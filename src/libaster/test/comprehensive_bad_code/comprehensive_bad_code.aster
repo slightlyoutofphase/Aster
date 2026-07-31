@@ -1,0 +1,724 @@
+// ============================================================================
+// ASTER COMPREHENSIVE COMPILER "MUST NEVER COMPILE" TORTURE TEST
+// ============================================================================
+
+module test.comprehensive_bad_code
+
+// FIX: Removed `Writer`, `FileHandle` from core as they don't natively exist there
+// FIX: Added `Task`, `unsafe_detach` which are inside `core`
+use core.{MutBypass, Finalizer, Text, Bytes, Span, Bool, Maybe, Sequence, Task, unsafe_detach}
+// FIX: Import String from std
+use std.{String}
+
+// ----------------------------------------------------------------------------
+// MISSING STUBS TO PREVENT UNINTENTIONAL IDENTIFIER ERRORS
+// ----------------------------------------------------------------------------
+pub struct Point do
+    pub x: F64
+    pub y: F64
+end
+
+pub struct List[T] do end
+extend List do
+    pub fun new() -> List[T] = List {}
+    pub fun push(self: mut List[T], item: T) do end
+end
+
+pub enum ParseError do
+    BadDigit
+    Empty
+end
+
+pub fun parse_number(text: Text) -> U32 raises ParseError = 0
+
+pub fun print(msg: Text) -> Void do end
+
+pub opaque type FileHandle
+
+pub async fun perform_cleanup() do end
+
+pub interface Writer do end
+
+// ----------------------------------------------------------------------------
+// Should fail due to use of reserved word as generic param and field name
+// ----------------------------------------------------------------------------
+pub struct Illegal[let] do
+  pub x: or
+end
+
+// ----------------------------------------------------------------------------
+
+// 1. OMITTED ELSE UNIFICATION (Section 7.1)
+// ----------------------------------------------------------------------------
+// FAILURE: The omitted `else` rule strictly evaluates an `if` expression to `Void`.
+// Therefore, the `then` branch MUST evaluate to `Void`. Here, it evaluates to `I32`.
+fun fail_omitted_else(flag: Bool) do
+    let x = if flag then
+        42
+    end
+end
+
+// 2. AMBIGUOUS API BOUNDARY (Section 8.1.1)
+// ----------------------------------------------------------------------------
+// FAILURE: A function taking multiple borrows and returning a borrow MUST explicitly
+// define its region boundary using `where return depends(...)`. The compiler
+// mathematically refuses to guess the provenance.
+fun fail_missing_depends(a: ref Text, b: ref Text) -> ref Text do
+    if a.len() > b.len() then a else b end
+end
+
+// 3. OPEN STRUCTURAL RECORD INSTANTIATION (Section 4.5)
+// ----------------------------------------------------------------------------
+// FAILURE: Open structural records (`...`) define row-polymorphism constraints.
+// They are exclusively generic bounds/parameter constraints and cannot be
+// instantiated as concrete runtime values.
+fun fail_open_struct() do
+    let invalid_val = { x: 10.0, y: 20.0, ... }
+end
+
+// 4. TASK LINEARITY AND IMPLICIT DROP (Section 12.1 / 12.2)
+// ----------------------------------------------------------------------------
+// FAILURE: `Task[T]` is a Linear Type. It cannot be implicitly dropped at the end
+// of a scope. It must be explicitly `await`ed or `cancel()`ed. Dropping it here
+// is a hard compile error to prevent "fire-and-forget" goroutine leaks.
+async fun process() do end
+
+async fun fail_task_leak() do
+    let task = spawn process()
+    // ERROR: `task` falls out of scope here without being consumed.
+end
+
+// 5. CLOSURE MUTABILITY THEOREM VIOLATION (Section 8.2 / 9.7.6)
+// ----------------------------------------------------------------------------
+// FAILURE: The closure mutates `counter`. Therefore, the compiler intrinsically 
+// types the closure object as requiring a `mut` loan. Assigning it to an immutable
+// `let` binding and attempting to invoke it violates the Region Graph.
+fun fail_closure_mutability() do
+    var counter: U32 = 0
+    let inc = fun() do
+        counter += 1
+    end
+    inc() // ERROR: Requires `mut_inc()` through a `var mut_inc = inc` binding.
+end
+
+// 6. CONST EVALUATION SANDBOX LEAK (Section 6.4.1)
+// ----------------------------------------------------------------------------
+// FAILURE: A `const fun` may allocate dynamically inside the CTFE engine, but
+// all dynamically allocated heap memory must be deterministically freed before
+// the value crosses the CTFE-to-runtime boundary. Returning a dynamically
+// allocated string/heap-pointer from a const context is a sandbox leak.
+pub const fun fail_const_leak() -> String do
+    String.from("This allocation leaks into the runtime AST!")
+end
+
+// 7. PARTIAL MOVE OF FINALIZABLE TYPE (Section 5.2 / 9.7.5)
+// ----------------------------------------------------------------------------
+// FAILURE: Types that implement `finalize` (destructors) cannot be partially moved.
+// Doing so would pass partially uninitialized memory to the destructor at scope exit.
+pub struct Resource do
+    pub data: U64
+end
+
+conform Resource to Finalizer do
+    fun finalize(self: mut Self) do end
+end
+
+fun fail_finalizable_partial_move() do
+    let r = Resource { data: 100 }
+    let move x = r.data // ERROR: Cannot partially move a type with a destructor.
+end
+
+// 8. STREAMING ITERATOR ESCAPE (Section 7.3.3)
+// ----------------------------------------------------------------------------
+// FAILURE: The standard library `Sequence::next` method declares `depends(self)`.
+// The `for ref` loop desugars to a streaming borrow tightly bound to the loop body.
+// Pushing this reference into an external collection violates the Region Graph.
+fun fail_streaming_escape(data: ref Span[U8]) do
+    // Assume `List[T]` is a standard library heap list
+    var escapes = List[ref U8]::new()
+    
+    for ref item in data do
+        escapes.push(item) // ERROR: `item` region does not outlive the loop iteration.
+    end
+end
+
+// 9. INHERENT FUNCTION OVERLOADING (Section 8.4)
+// ----------------------------------------------------------------------------
+// FAILURE: Aster strictly forbids inherent function overloading. You cannot define
+// multiple functions with the same name in the same namespace, even with different
+// arities or types.
+extend Resource do
+    pub fun process(self: ref Resource) do end
+    pub fun process(self: ref Resource, flag: Bool) do end // ERROR: Overload conflict.
+end
+
+// 10. UNHANDLED TYPED EFFECTS (Section 7.6)
+// ----------------------------------------------------------------------------
+// FAILURE: The function calls `parse_number` which declares `raises ParseError`.
+// The caller does not declare `raises`, nor does it use `try` or `handle`.
+fun fail_unhandled_effect(text: Text) -> U32 do
+    // ERROR: Unhandled effect `raises ParseError`. Must use `try` or `handle`.
+    parse_number(text) 
+end
+
+// 11. MISSING LOOP BINDING MODE (Section 7.3)
+// ----------------------------------------------------------------------------
+// FAILURE: Iteration modes must be explicit. The programmer must write `for ref`,
+// `for mut`, or `for move` so the binding mode is visibly decoupled from the iterator.
+fun fail_implicit_loop_mode(items: ref Span[U32]) do
+    for x in items do
+        x
+    end
+end
+
+// 12. INVALID ALIASING VIA MOVE (Section 5.2 / 9.7.2)
+// ----------------------------------------------------------------------------
+// FAILURE: Moving a Place inherently invalidates the source binding. A Place strictly
+// cannot be moved if there is *any* live Loan covering it in the Region Graph.
+fun fail_move_whilst_borrowed() do
+    let val = 42
+    let reference = ref val
+    
+    let move stolen = val // ERROR: `val` cannot be moved while `reference` is live.
+    print(*reference)
+end
+
+// 13. SUSPENDING IN DEFER (Section 7.4)
+// ----------------------------------------------------------------------------
+// FAILURE: Deferred code executes during panic unwinding and synchronous returns.
+// Therefore, `defer` blocks must be completely infallible and non-suspending.
+async fun cleanup() do end
+
+async fun fail_defer_suspend() do
+    defer await cleanup() // ERROR: `await` (suspend point) forbidden in `defer`.
+end
+
+// 14. STRUCTURAL CONFORMANCE LIMIT (Section 6.10)
+// ----------------------------------------------------------------------------
+// FAILURE: Conformances can strictly only be applied to nominal types (struct,
+// enum, opaque). Open structural records natively reject independent conformances.
+interface Serializable do end
+
+// ERROR: Cannot conform an anonymous structural record.
+conform { width: F64, height: F64 } to Serializable do
+end
+
+// 15. OPERATOR OVERLOADING AS METHODS (Section 7.7)
+// ----------------------------------------------------------------------------
+// FAILURE: Operators cannot be overloaded via inherent methods. They must be
+// explicitly implemented via the standard library `core.ops` interfaces.
+pub struct Vector do
+    pub x: F64
+end
+
+extend Vector do
+    // ERROR: Invalid identifier `+`. Operators map exclusively to interfaces.
+    pub fun +(self: ref Vector, other: ref Vector) -> Vector do
+        Vector { x: self.x + other.x }
+    end
+end
+
+// 16. VIEW COERCION CHAINING (Section 4.7)
+// ----------------------------------------------------------------------------
+// FAILURE: Implicit coercions strictly cannot chain. A `view fun` can adapt
+// Type A to Type B, but the compiler will not automatically chain it to Type C.
+pub struct WrapperA(Text)
+pub struct WrapperB(Text)
+
+extend WrapperA do
+    view fun to_b(self: ref WrapperA) -> ref WrapperB = panic "stub"
+end
+extend WrapperB do
+    view fun to_span(self: ref WrapperB) -> ref Span[Byte] = panic "stub"
+end
+
+fun read_span(s: ref Span[Byte]) do end
+
+fun fail_view_chain() do
+    let a = WrapperA("test")
+    // ERROR: Requires explicit adaptation. Compiler refuses to chain A -> B -> Span.
+    read_span(a) 
+end
+
+// 17. UNSAFE DETACH WITH CAPTURED BORROWS (Section 12.5)
+// ----------------------------------------------------------------------------
+// FAILURE: A task can only be detached from the structured concurrency tree if
+// the compiler mathematically proves it has ZERO captured borrows.
+async fun fail_unsafe_detach() do
+    var local_data = 100
+    
+    // Task implicitly captures `mut local_data` because of the internal mutation.
+    let task = spawn async do
+        local_data += 1
+    end
+    
+    // ERROR: Cannot detach a task possessing active CFG borrow dependencies.
+    unsafe_detach(task)
+end
+
+// 18. IMPLICIT TRUTHINESS NARROWING (Section 7.1)
+// ----------------------------------------------------------------------------
+// FAILURE: `if` conditions strictly require an expression that evaluates to `Bool`.
+// Aster does not perform C-style implicit truthiness casts for pointers or integers.
+fun fail_truthiness(ptr: ptr U8, count: U32) do
+    if ptr then end // ERROR: Expected Bool, found `ptr U8`.
+    if count then end // ERROR: Expected Bool, found `U32`.
+end
+
+// 19. ESCAPING LOCAL BORROW (Section 9.7.4)
+// ----------------------------------------------------------------------------
+// FAILURE: Returning a reference to a locally allocated variable. The CFG detects
+// that the requested output Origin outlives the local allocation constraint.
+fun fail_escape_local() -> ref U64 do
+    let local_val: U64 = 99
+    ref local_val // ERROR: `local_val` dropped at end of scope; reference escapes.
+end
+
+// 20. UNSAFE BYPASS IN SAFE CODE (Section 9.3 & 9.6)
+// ----------------------------------------------------------------------------
+// FAILURE: Dereferencing a raw pointer or accessing the interior of a `MutBypass`
+// strictly requires an explicit `unsafe do` block.
+fun fail_unsafe_leak(p: ptr U8) do
+    let val = *p // ERROR: Dereference of raw pointer requires `unsafe`.
+end
+
+// 21. EXISTENTIAL OBJECT SAFETY (Section 6.9)
+// ----------------------------------------------------------------------------
+// FAILURE: An interface is NOT object safe if it contains methods returning `Self`
+// (other than the receiver). It cannot be dynamically erased into `any Trait`.
+interface Cloneable do
+    fun clone(self: ref Self) -> Self
+end
+
+fun fail_object_safety(obj: ref any Cloneable) do
+    // ERROR: `Cloneable` is not object safe. Cannot form existential `any`.
+end
+
+// 22. META HYGIENE TOKEN INJECTION (Section 11.5 / 11.7)
+// ----------------------------------------------------------------------------
+// FAILURE: Meta code cannot inject raw unhygienic string tokens into the AST.
+// Identifiers must be formally constructed via `ast.Ident::new` to bypass hygiene.
+meta fun fail_hygiene(const name: Text) -> Type = quote do
+    fun hygiene_target() do end
+end
+
+// 23. NON-EXHAUSTIVE DOMAIN MATCH (Section 7.2)
+// ----------------------------------------------------------------------------
+// FAILURE: Pattern matching on open primitive domains (like U32) strictly requires 
+// an `else` branch or mathematically exhaustive coverage.
+fun fail_non_exhaustive(val: U32) -> U32 do
+    match val do
+        case 1 => 10
+        case 2..100 => 20
+        // ERROR: Match on `U32` is not exhaustive. Missing `else`.
+    end
+end
+
+// 24. OVERLAPPING LSWR AMBIGUITY WITHOUT DISAMBIGUATION (Section 11.4.2)
+// ----------------------------------------------------------------------------
+// FAILURE: Strict Unambiguous Priority (SUP). If a lexical scope contains multiple
+// valid conformances for a trait query, the compiler halts instantly. It does NOT 
+// guess based on specificity.
+interface Logger do
+    fun log(self: ref Self)
+end
+
+conform Text to Logger do
+    fun log(self: ref Text) do end
+end
+
+conform U32 to Logger do
+    // ERROR: Conformance of 'U32' to 'Logger' is missing method 'log'.
+end
+
+// Simulating a second overlapping conformance in the same scope
+conform Text to Logger do // ERROR: Duplicate/overlapping conformance in scope.
+    fun log(self: ref Text) do end
+end
+
+fun fail_ambiguous_lswr(t: Text) do
+    // Even if one was imported rather than defined locally, this call would fail
+    // without `using conform Module::Text to Logger`.
+    t.log() 
+end
+
+// 25. STRUCTURAL REBORROWING ON INVARIANT GENERICS WITH MUT (Section 9.7.3)
+// ----------------------------------------------------------------------------
+// FAILURE: Generic types are strictly invariant. Structural reborrowing can shallow-copy
+// a struct containing `ref T`. However, `mut T` forces move semantics. Attempting to
+// pass `Container[mut T]` into a function expecting `Container[ref T]` fails because
+// `mut` does not implicitly downgrade through an invariant generic boundary.
+pub struct Container[T] do
+    pub data: T
+end
+
+fun read_container(c: Container[ref U8]) do end
+
+fun fail_invariant_mut_downgrade() do
+    var val: U8 = 0
+    let c = Container[mut U8] { data: mut val }
+    
+    // ERROR: Expected `Container[ref U8]`, found `Container[mut U8]`.
+    // Generics are invariant. No implicit subtyping coercion occurs here.
+    read_container(c) 
+end
+
+// 26. C-VARIADIC FUNCTION OUTSIDE EXTERN (Section 13.2)
+// ----------------------------------------------------------------------------
+// FAILURE: Variadic parameters (`...`) are explicitly forbidden outside of 
+// strictly `extern "C"` ABI layouts.
+// ERROR: Variadic arguments are not permitted in native Aster functions.
+fun fail_variadic(fmt: Text, extra: Text) do
+    fmt
+end
+
+// 27. RECURSIVE ENUM WITHOUT INDIRECTION (Section 6.6)
+// ----------------------------------------------------------------------------
+// FAILURE: Enums defined recursively must wrap the recursive variant in an
+// indirection (like `Heap[Self]`) to ensure a finite, statically computable size.
+pub enum RecursiveList do
+    empty
+    // ERROR: Infinite size detected. `RecursiveList` must be behind indirection.
+    node(val: U32, next: RecursiveList) 
+end
+
+// 28. EXCLUSIVE MUTABILITY ALIASING VIOLATION (Section 5.3)
+// ----------------------------------------------------------------------------
+// FAILURE: `mut` enforces strict, exclusive uniqueness. Violating aliasing 
+// rules of a mutable borrow is a direct compiler error in safe code.
+fun fail_mut_alias() do
+    var data: U64 = 100
+    let a = mut data
+    let b = mut data // ERROR: Cannot take a second unique borrow while `a` is live.
+    
+    // Keeping `a` live
+    *a = 200
+end
+
+// 29. MODIFICATION THROUGH SHARED LOAN (Section 9.7.2)
+// ----------------------------------------------------------------------------
+// FAILURE: A Place cannot be mutated if there is *any* live Loan (Shared or Unique) 
+// covering it in the CFG.
+fun fail_shared_mutation() do
+    var num: I32 = 5
+    let shared = ref num
+    
+    num = 10 // ERROR: Cannot mutate `num` while shared loan is live.
+    
+    // Keeping `shared` live
+    let view = *shared
+end
+
+// 30. IMMUTABLE BINDING REASSIGNMENT (Section 5.1)
+// ----------------------------------------------------------------------------
+// FAILURE: `let` creates a strictly immutable binding. Reassignment is only 
+// allowed to `var` bindings or mutable places.
+fun fail_immutable_reassignment() do
+    let pt = Point { x: 0.0, y: 0.0 }
+    pt.x = 10.0 // ERROR: `pt` is an immutable binding (`let`).
+end
+
+// 32. INTERSECTION TYPE METHOD COLLISION (Section 6.9.1)
+// ----------------------------------------------------------------------------
+// FAILURE: Method name collisions between intersected interfaces are compile 
+// errors unless explicitly disambiguated at the call site.
+interface TestReader do fun close(self: mut Self) end
+interface TestWriter do fun close(self: mut Self) end
+
+fun fail_intersection_collision(rw: mut any (TestReader & TestWriter)) do
+    rw.close() // ERROR: Ambiguous call to `close`. Must disambiguate.
+end
+
+// 33. ARRAY COMPREHENSION MISSING BINDING MODE (EBNF / Section 7.3.2)
+// ----------------------------------------------------------------------------
+// FAILURE: Array comprehensions natively utilize `for` loop syntax, which 
+// rigorously requires an explicit `IterMode` (`move`, `ref`, or `mut`).
+fun fail_comprehension_mode() do
+    let source = [1, 2, 3]
+    let arr = [x * 2 for ref x in source]
+    arr
+end
+
+// 34. CTFE PURITY VIOLATION (Section 6.4.1)
+// ----------------------------------------------------------------------------
+// FAILURE: A `const fun` must be strictly deterministic and pure. It cannot 
+// invoke standard runtime functions lacking the `const` modifier.
+fun runtime_only() -> I32 = 42
+
+pub const fun fail_ctfe_purity() -> I32 do
+    runtime_only() // ERROR: Cannot call non-const function from const context.
+end
+
+// 35. DISJUNCTION IN GENERIC CONSTRAINTS (Section 11.2)
+// ----------------------------------------------------------------------------
+// FAILURE: `where` clauses reject unsatisfied interface predicates.
+struct ConstraintPayload do end
+interface ConstraintReader do end
+fun fail_constraint_disjunction(value: ConstraintPayload) where ConstraintPayload: ConstraintReader do
+    value
+end
+
+// 36. INCOMPLETE STRUCT INITIALIZATION (Section 6.5)
+// ----------------------------------------------------------------------------
+// FAILURE: Struct construction requires all fields initialized. If a field 
+// lacks an inline default value, it cannot be omitted from the literal.
+pub struct StrictData do
+    pub a: U32
+    pub b: U32
+end
+
+fun fail_omitted_fields() do
+    let data = StrictData { a: 10 } // ERROR: Field `b` is uninitialized.
+end
+
+// 37. UNSAFE FUNCTION CALL IN SAFE CONTEXT (Section 13.1)
+// ----------------------------------------------------------------------------
+// FAILURE: Calling an explicitly `unsafe` function strictly requires an 
+// `unsafe do` block.
+unsafe fun risky_hardware_op() do end
+
+fun fail_missing_unsafe_block() do
+    risky_hardware_op() // ERROR: Requires `unsafe do` block.
+end
+
+// 38. DEPENDS CONFLICT IN CLOSURE RETURN (Section 8.1.1)
+// ----------------------------------------------------------------------------
+// FAILURE: If a function returns a reference derived from a captured closure 
+// parameter, it MUST formally declare `depends` on that closure.
+fun fail_closure_depends(cb: (ref Text) -> ref Text) -> ref Text do
+    let local_str = "test"
+    cb(ref local_str) // ERROR: Returned reference lacks formal `depends` boundary.
+end
+
+// 39. MULTIPLE MUTABLE BORROW CAPTURES IN CLOSURES (Section 9.7.6)
+// ----------------------------------------------------------------------------
+// FAILURE: Generating multiple closures that mutably capture the same variable 
+// violates the CFG Region Graph by attempting to create parallel Unique Loans.
+fun fail_multiple_mut_closures() do
+    var counter = 0
+    let c1 = fun() do counter += 1 end
+    let c2 = fun() do counter += 1 end // ERROR: Cannot take a second Unique Loan.
+    
+    // Keeping `c1` live
+    c1()
+end
+
+// ============================================================================
+// NEW ADVANCED COMPILER TORTURE TESTS (40-49)
+// ============================================================================
+
+// 40. NESTED STRUCTURAL FIELD MUTABLE ALIASING (Section 5.3)
+// ----------------------------------------------------------------------------
+// FAILURE: Attempting to take a mutable borrow of a parent struct while a mutable 
+// borrow of an inner field is still active. This constitutes a direct aliasing violation.
+fun fail_nested_aliasing() do
+    var pt = Point { x: 1.0, y: 2.0 }
+    let pt_ref = mut pt.x
+    let parent_ref = mut pt // ERROR: Cannot take a unique borrow while incompatible loans exist.
+    *pt_ref = 150.0
+end
+
+// 41. NON-SYMMETRIC TASK AWAIT IN CONDITIONAL PATH (Section 12.1)
+// ----------------------------------------------------------------------------
+// FAILURE: A Task[T] must be statically verified as awaited or canceled along 
+// all paths. Having a branch that fails to await the task is a compilation error.
+async fun fail_non_symmetric_task(cond: Bool) do
+    let t = spawn process()
+    if cond then
+        await t
+    else
+        // ERROR: `t` falls out of scope here without being awaited or canceled.
+    end
+end
+
+// 42. BOUNDED EXECUTION LIMIT EXCEEDED INSIDE CTFE ENGINE (Section 6.4.1)
+// ----------------------------------------------------------------------------
+// FAILURE: A `const fun` must terminate within a bounded state/iteration limit.
+// Exceeding the maximum allowed CTFE iterations triggers a compile-time CTFE error.
+pub const fun fail_ctfe_loop() -> U32 do
+    var i = 0
+    while i <= 20000 do
+        i += 1
+    end
+    i
+end
+
+pub const BadConstVal: U32 = fail_ctfe_loop()
+
+// 43. IF BRANCH TYPE MISMATCH (Section 7.1)
+// ----------------------------------------------------------------------------
+// FAILURE: The `then` and `else` branches of an `if` expression must unify to the
+// same type (or one of them must be `Never`). Providing mismatched types like U32 and Text
+// is a hard compile-time error.
+fun fail_branch_type_mismatch(cond: Bool) -> U32 do
+    return if cond then
+        42
+    else
+        "not a number" // ERROR: If branch types mismatch
+    end
+end
+
+// 44. STRUCT RECORD PATTERN WITH ARBITRARY TYPE MISMATCH (Section 4.5)
+// ----------------------------------------------------------------------------
+// FAILURE: Attempting to assign or unpack a structural record with fields of 
+// mismatched types, forcing a type mismatch.
+fun fail_record_type_mismatch() do
+    let r: { x: F64, y: F64 } = { x: 1.0, y: 2.0 }
+    let m: { x: Text, y: Text } = r // ERROR: Type mismatch
+end
+
+// 45. MISSING ASSOCIATED TYPE IN CONFORMANCE (Section 6.10)
+// ----------------------------------------------------------------------------
+// FAILURE: When implementing Sequence, the programmer must define all associated 
+
+pub struct MissingTypeSeq do
+    pub val: U32
+end
+
+conform MissingTypeSeq to Sequence do
+    // ERROR: Conformance is missing type 'Element'.
+    fun next(self: mut Self) -> Maybe[U32] where return depends(self) do
+        Maybe.none
+    end
+end
+
+// 46. NON-EXHAUSTIVE PATTERN MATCH ON BOOL (Section 7.2)
+// ----------------------------------------------------------------------------
+// FAILURE: Pattern matching on a Bool type requires exhaustive coverage. If only
+// `case true` is provided, and `case false` or `else` is missing, the compiler aborts.
+fun fail_bool_exhaustiveness(cond: Bool) -> U32 do
+    match cond do
+        case true => 1
+        // ERROR: Match on 'Bool' is not exhaustive. Missing 'else'.
+    end
+end
+
+// 47. STATIC ARRAY INDEX OUT OF BOUNDS (Section 7.8)
+// ----------------------------------------------------------------------------
+// FAILURE: The compiler performs static array index checks if the target array 
+// is defined with a literal size and indexed with a literal integer index.
+fun fail_static_bounds_check() -> U32 do
+    let arr: [U32; 3] = [1, 2, 3]
+    arr[5] // ERROR: Array index 5 is out of bounds.
+end
+
+// 48. FUNCTION TYPE SIGNATURE MISMATCH (Section 4.7)
+// ----------------------------------------------------------------------------
+// FAILURE: Assigning a function of type `(Text) -> Text` to a binding statically 
+// typed as `(U32) -> U32` causes a strict type mismatch error.
+fun fail_func_type_mismatch() do
+    let f: (U32) -> U32 = fun(x: Text) -> Text do x end // ERROR: Type mismatch
+end
+
+// 49. REFERENCE TO BLOCK LOCAL ESCAPING BLOCK SCOPE (Section 9.7.4)
+// ----------------------------------------------------------------------------
+// FAILURE: Taking a reference to a variable declared inside a block (`do ... end`), 
+// and trying to use it as an expression at the end of the block, causes an escape error.
+fun fail_block_local_escape() do
+    do
+        let block_local = 42
+        ref block_local // ERROR: `block_local` dropped at end of scope; reference escapes.
+    end
+end
+
+pub struct TaskContainer do
+    pub task: MutBypass[Task[Void]]
+end
+
+async fun work(data: ref Text) do
+    // uses data
+end
+
+fun fail_linear_anti_leak() do
+    let local_text: Text = "local"
+    
+    // task inherently depends on the lifetime region of local_text
+    let t = spawn work(ref local_text)
+    
+    // ERROR: Statically forbidden. A Task carrying active borrow dependencies
+    // cannot enter a MutBypass context because it evades static drop analysis.
+    let container = TaskContainer { task: MutBypass(t) }
+end
+
+pub struct RefContainer[T] do
+    pub value: T
+end
+
+fun fail_cyclic_evasion() do
+    var stack_val: U64 = 42
+    let loan: ref U64 = ref stack_val
+    
+    // ERROR: Cannot wrap a local stack loan inside MutBypass. 
+    // MutBypass forbids Non-Cyclic (stack-bound) reference types.
+    let bypass = MutBypass(RefContainer[ref U64] { value: loan })
+end
+
+interface Reader do
+    fun read(self: mut Self) -> U8
+end
+
+pub struct BadDelegate do
+    pub file_path: Text // Text does not implement Reader
+end
+
+// ERROR: Text does not conform to Reader; delegation is invalid.
+conform BadDelegate to Reader do
+    delegate to file_path
+end
+
+pub struct AsyncResource do
+    pub id: U32
+end
+
+conform AsyncResource to Finalizer do
+    // ERROR: finalize must be synchronous and infallible. 
+    // Suspending functions or inline 'await' statements are strictly prohibited.
+    async fun finalize(self: mut Self) do
+        await perform_cleanup()
+    end
+end
+
+// In a foreign module context:
+fun fail_opaque_access(h: FileHandle) do
+    // ERROR: FileHandle is nominal and opaque. 
+    // Its representation cannot be inspected or directly destructured.
+    let FileHandle { fd, .. } = h 
+end
+
+// ERROR: Primitive types (U32) and structural records cannot be used 
+// as context parameters to avoid resolution ambiguity.
+fun fail_primitive_context() -> Void given timeout: U32 do
+    // logic
+end
+
+pub struct Device do
+    pub port: U16
+end
+
+extend Device do
+    // ERROR: extend blocks can only declare methods, associated functions, 
+    // or nested types. State fields cannot be appended post-declaration.
+    pub active: Bool
+end
+
+extern "C" do
+    // ERROR: 'any Writer' has an unstable, language-specific fat-pointer ABI.
+    // It cannot cross the standard C-FFI boundary directly.
+    fun register_writer(w: any Writer) -> I32
+end
+
+pub struct MyBool do
+    val: Bool
+end
+
+// ERROR: The short-circuiting operator 'and' is a locked primitive operator.
+// It cannot be overloaded via interfaces or inherent methods.
+interface And[RHS] do
+    type Output
+    fun and(self: Self, rhs: RHS) -> Output
+end
+
+conform MyBool to And[MyBool] do
+    type Output = MyBool
+    fun and(self: MyBool, rhs: MyBool) -> MyBool = MyBool { val: self.val and rhs.val }
+end

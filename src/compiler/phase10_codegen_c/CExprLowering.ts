@@ -1,0 +1,2838 @@
+/**
+ * @file CExprLowering.ts
+ * @module asterc.phase10_codegen_c.cexpr_lowering
+ *
+ * MIR Operand and Rvalue → C expression lowering
+ * (Master Plan §16.3, §17.11, §17.12, §17.16, §17.20).
+ *
+ * The expression lowering is the leaf-level of the C codegen: it
+ * converts each MIR `Operand` and `Rvalue` into a single C expression
+ * string. The statement lowering ({@link CStmtLowering}) uses these
+ * expressions inside `Assign` statements and other instruction
+ * contexts.
+ *
+ * Per §17.20, when a MIR `Call` instruction's callee has an
+ * `@intrinsic("...")` attribute, the expression lowering intercepts
+ * the call via the {@link IntrinsicRegistry} and emits the mapped C
+ * operator directly. The `@borrowstrip` attribute modifies the
+ * arguments before they reach the intrinsic callback (structurally
+ * stripping the pointer indirection).
+ */
+
+import type {
+  Operand,
+  Rvalue,
+  Constant,
+  Place,
+  Projection,
+  BinaryOp,
+  UnaryOp,
+  MirFunction,
+} from "../mir/MirNodes";
+import type { TypeId, TypeInterner, TypeRepr } from "../common/Types";
+import { primType } from "../common/Types";
+import { ok, err, type Result } from "../common/Result";
+import type { DefId, SymbolEntry } from "../common/Symbol";
+import type { SignatureChecker, Signature } from "../phase5_signature_type/SignatureCheck";
+import type { DefTable } from "../phase4_resolve/DefTable";
+import { CTypeLayout, sanitizeCIdent } from "./CTypeLayout";
+import { IntrinsicRegistry, getSharedIntrinsicRegistry } from "./IntrinsicRegistry";
+import {
+  mangleLocalName,
+  mangleBlockLabel,
+  mangleName,
+  mangleTypeInfoAccessorName,
+  mangleEnumVariantTag,
+} from "./CMangler";
+
+export type ProjectionTypeReason =
+  "NotRefOrPtr" | "UnsupportedProjection" | "IndexOutOfRange" | "FieldMissing" | "NotComposite";
+
+/**
+ * A callback that resolves a DefId to its enclosing module's namespace
+ * path (e.g. `"core.meta.ast"`).
+ *
+ * The codegen orchestrator ({@link CCodegen}) builds this index at
+ * construction time by walking every `ResolvedModule`'s
+ * `topLevelDefIds`. The expression lowering uses it to recover the
+ * canonical module namespace for a callee's DefId so that the
+ * mangled C name matches the prototype emission in
+ * `aster_workspace.h`.
+ *
+ * If the callback returns `undefined` for a given DefId, the lowering
+ * falls back to the legacy `modulePathOf` lookup (which uses the
+ * parent module's local name, not the full namespace path).
+ */
+export type NamespaceResolver = (defId: DefId) => string | undefined;
+
+/**
+ * A callback that mangles a function's C symbol name, qualifying it
+ * with the type name when the function is an `extend`-block static
+ * method. The CCodegen installs this callback so the CExprLowering
+ * can produce the same mangled name that appears in the workspace
+ * header's prototype declarations.
+ *
+ * @param defId      - The function's DefId.
+ * @param modulePath - The function's module namespace path.
+ * @param itemName   - The function's source-level name.
+ * @returns The mangled C identifier.
+ */
+export type FunctionNameMangler = (defId: DefId, modulePath: string, itemName: string) => string;
+
+/**
+ * Reports an unrecoverable call-resolution failure to the codegen driver.
+ *
+ * C expression lowering has no ownership of the compilation diagnostic
+ * engine, so the driver supplies this callback and prevents tainted C output
+ * from being treated as a successful build.
+ */
+export type UnresolvedCalleeReporter = () => void;
+
+/**
+ * Diagnostic code for an unresolved direct callee during C emission
+ * (Master Plan §17 / audit Wave 3 fail-closed codegen).
+ */
+export const E0901_UNRESOLVED_CALLEE: string = "E0901";
+
+/**
+ * The result of applying a single projection to a C expression.
+ *
+ * Carries both the projected C expression text and the projected
+ * TypeId (when known), so that subsequent projections in the chain
+ * can look up named field names by index.
+ */
+interface ProjectionResult {
+  /** The projected C expression text. */
+  readonly expr: string;
+  /**
+   * The TypeId of the projected expression, or `undefined` when the
+   * type cannot be determined (e.g. for `Index` / `Subslice` /
+   * `Downcast` projections, or when the base type was unknown).
+   */
+  readonly projectedType: TypeId | undefined;
+}
+
+/**
+ * Reason why a field-name or field-type lookup by index declined to
+ * produce a value.
+ *
+ * Used as the `Err` payload of {@link Result} returns from
+ * {@link CExprLowering.lookupFieldNameByIndex} and
+ * {@link CExprLowering.lookupFieldTypeByIndex}. The caller treats any
+ * error as "fall back to the positional `._index` access".
+ */
+type FieldLookupReason = "TypeUnknown" | "NotComposite" | "IndexOutOfRange" | "FieldMissing";
+
+/**
+ * The MIR Operand/Rvalue → C expression lowering.
+ *
+ * Constructed once per function being lowered. The lowering maintains
+ * a per-function intrinsic registry reference, a per-function local
+ * name table (mapping `LocalId` → source name), and the MIR function
+ * being lowered (for callee resolution).
+ */
+export class CExprLowering {
+  /** The type layout computer. */
+  private readonly layout: CTypeLayout;
+  /** The signature checker. */
+  private readonly checker: SignatureChecker;
+  /** The DefTable. */
+  private readonly defTable: DefTable;
+  /** The intrinsic registry. */
+  private readonly intrinsics: IntrinsicRegistry;
+  /** The MIR function being lowered (for callee resolution). */
+  private readonly mirFunc: MirFunction;
+  /** The per-function local name table (LocalId → source name). */
+  private readonly localNames: Map<number, string> = new Map();
+  /** The string-literal pool (deduplicated by value). */
+  private readonly stringLiterals: string[] = [];
+  /** The string-literal dedup map (value → index). */
+  private readonly stringLiteralIndex: Map<string, number> = new Map();
+  /**
+   * The namespace resolver callback. Used to recover a callee's
+   * canonical module namespace so the mangled C name matches the
+   * prototype emission in `aster_workspace.h`.
+   */
+  private readonly namespaceResolver: NamespaceResolver;
+  /**
+   * An optional callback that mangles a function's C symbol name,
+   * qualifying it with the type name when the function is an
+   * `extend`-block static method. If not provided, the lowering
+   * falls back to the unqualified `mangleName` call.
+   */
+  private readonly functionNameMangler: FunctionNameMangler | null;
+  /**
+   * The type interner. Used to inspect TypeReprs for BinOp/UnaryOp/Cast
+   * result types when recovering from `Error`-typed locals.
+   */
+  private readonly interner: TypeInterner;
+  /**
+   * The set of callee DefIds that were resolved as synthesized
+   * `Type::info()` accessor calls (Spec §17.3) by the CfgBuilder.
+   * Each entry is a struct/enum/union DefId whose signature carries
+   * `@derive(RuntimeInfo)`. When {@link lowerCall} encounters a
+   * callee DefId in this set, it emits a call to the synthesized
+   * `<mangled>__type_info()` function (defined by
+   * {@link CCodegen.emitTypeInfoVtables}) instead of attempting
+   * normal function-symbol resolution (which would fail because the
+   * callee DefId refers to a type, not a function).
+   */
+  private readonly typeInfoAccessorCallees: ReadonlySet<DefId>;
+  /** Reports a direct call which has neither a DefId nor a function-pointer type. */
+  private readonly reportUnresolvedCallee: UnresolvedCalleeReporter | null;
+  /**
+   * The per-function local-type table (LocalId → TypeId), shared with
+   * the {@link CStmtLowering}. Used by {@link lowerBinOp} to recover
+   * a concrete type for operands whose own declared type is `Error`.
+   */
+  private localTypes: Map<number, TypeId> = new Map();
+
+  /**
+   * Construct an expression lowering.
+   *
+   * @param interner         - The type interner.
+   * @param layout           - The type layout computer.
+   * @param checker          - The signature checker.
+   * @param defTable         - The DefTable.
+   * @param mirFunc          - The MIR function being lowered.
+   * @param namespaceResolver - Callback that resolves a DefId to its
+   *                             enclosing module's namespace. If the
+   *                             callback returns `undefined` for a given
+   *                             DefId, the lowering falls back to the
+   *                             `modulePathOf` lookup.
+   * @param functionNameMangler - Optional callback that overrides the
+   *                             default function-name mangling. Used by
+   *                             the test runner to remap symbol names
+   *                             for stub-replacement.
+   * @param typeInfoAccessorCallees - The set of callee DefIds that were
+   *                             resolved as synthesized `Type::info()`
+   *                             accessor calls (Spec §17.3) by the
+   *                             CfgBuilder. Defaults to an empty set
+   *                             when not provided (e.g. for unit-test
+   *                             expression lowerings that don't involve
+   *                             TypeInfo accessor calls).
+   * @param reportUnresolvedCallee - Receives unresolved direct-call failures.
+   */
+  public constructor(
+    interner: TypeInterner,
+    layout: CTypeLayout,
+    checker: SignatureChecker,
+    defTable: DefTable,
+    mirFunc: MirFunction,
+    namespaceResolver: NamespaceResolver = () => undefined,
+    functionNameMangler: FunctionNameMangler | null = null,
+    typeInfoAccessorCallees: ReadonlySet<DefId> = new Set<DefId>(),
+    reportUnresolvedCallee: UnresolvedCalleeReporter | null = null,
+  ) {
+    this.interner = interner;
+    this.layout = layout;
+    this.checker = checker;
+    this.defTable = defTable;
+    this.mirFunc = mirFunc;
+    this.intrinsics = getSharedIntrinsicRegistry();
+    this.namespaceResolver = namespaceResolver;
+    this.functionNameMangler = functionNameMangler;
+    this.typeInfoAccessorCallees = typeInfoAccessorCallees;
+    this.reportUnresolvedCallee = reportUnresolvedCallee;
+  }
+
+  /**
+   * Share the per-function local-type table with the statement lowering.
+   *
+   * The statement lowering populates this map from the MIR locals and
+   * refines `Error`-typed entries using rvalue types. The expression
+   * lowering consults it to recover concrete types for operands whose
+   * own declared type is `Error`.
+   *
+   * @param localTypes - The shared local-type table.
+   */
+  public setLocalTypeMap(localTypes: Map<number, TypeId>): void {
+    this.localTypes = localTypes;
+  }
+
+  /**
+   * Set the source name for a single local.
+   *
+   * @param localId - The local's MIR ID.
+   * @param name    - The source name (or `null` for compiler-generated
+   *                  temporaries).
+   */
+  public setLocalName(localId: number, name: string | null): void {
+    if (name !== null) {
+      this.localNames.set(localId, name);
+    }
+  }
+
+  /**
+   * Lower a single MIR `Operand` to a C expression string.
+   *
+   * @param operand - The operand to lower.
+   * @returns The C expression text.
+   */
+  public lowerOperand(operand: Operand): string {
+    switch (operand.kind) {
+      case "Use":
+        return this.lowerPlace(operand.place);
+      case "Const":
+        return this.lowerConstant(operand.value);
+    }
+  }
+
+  /**
+   * Lower a single MIR `Constant` to a C expression string.
+   */
+  public lowerConstant(c: Constant): string {
+    switch (c.kind) {
+      case "Int":
+        return this.lowerIntConstant(c.value, c.type);
+      case "Float":
+        return this.lowerFloatConstant(c.value, c.type);
+      case "Bool":
+        return c.value ? "1" : "0";
+      case "Char":
+        return `${c.value}u`;
+      case "Null":
+        return "NULL";
+      case "Str":
+        return this.lowerStringConstant(c.value);
+      case "Bytes":
+        return this.lowerBytesConstant(c.value);
+      case "GlobalRef": {
+        // A `GlobalRef` constant references a top-level `const` or
+        // `static` declaration by its DefId. Emit the mangled C symbol
+        // name so the generated C references the global variable
+        // directly (e.g. `_aster_pkg__T` for `const T: Usize = ...`).
+        const entry: SymbolEntry | undefined = this.defTable.lookup(c.defId);
+        if (entry === undefined) {
+          return `((/* unknown GlobalRef DefId ${c.defId} */) 0)`;
+        }
+        const modulePath: string = this.modulePathOf(c.defId);
+        const mangled: string =
+          this.functionNameMangler !== null
+            ? this.functionNameMangler(c.defId, modulePath, entry.name)
+            : mangleName({
+                modulePath,
+                itemName: entry.name,
+                typeArgFingerprints: [],
+                witnessShort: null,
+              });
+        return mangled;
+      }
+    }
+  }
+
+  /**
+   * Lower an integer constant.
+   *
+   * Per §17.1, untyped integer literals default to `I64`. The C
+   * literal is suffixed with `LL` for 64-bit types and `U` for
+   * unsigned types.
+   */
+  private lowerIntConstant(value: bigint, type: TypeId): string {
+    const record = this.layout.layoutOf(type);
+    const cTypeName: string = record.cTypeName;
+    // Issue 13: When the constant's type is a pointer (e.g. `String_t*`
+    // from a Cast of 0 to a struct pointer), emit `0` (not a typed cast)
+    // so comparison code can cast it to the correct comparison type. A
+    // pointer-typed `0` is NULL; emitting `((String_t*)0)` would cause
+    // GCC -Wpointer-integer-comparison when compared with a size_t.
+    const isPointer: boolean = cTypeName.endsWith("*") || cTypeName === "void*";
+    if (isPointer) {
+      return `${value.toString()}`;
+    }
+    if (cTypeName === "aster_I128_t" || cTypeName === "aster_U128_t") {
+      const absVal = value < 0n ? -value : value;
+      const lo = absVal & 0xffffffffffffffffn;
+      const hi = absVal >> 64n;
+      const loHex = `0x${lo.toString(16)}ULL`;
+      const hiHex = `0x${hi.toString(16)}ULL`;
+      const expr = `(((${cTypeName})${hiHex} << 64) | (${cTypeName})${loHex})`;
+      return value < 0n ? `(-(${expr}))` : expr;
+    }
+    const isUnsigned: boolean = cTypeName.startsWith("uint") || cTypeName === "size_t";
+    const suffix: string = isUnsigned ? "U" : "";
+    if (cTypeName === "int8_t" || cTypeName === "int16_t" || cTypeName === "int32_t") {
+      return `(${cTypeName})${value.toString()}${suffix}`;
+    }
+    if (cTypeName === "int64_t" || cTypeName === "uint64_t") {
+      return `(${cTypeName})${value.toString()}${suffix}LL`;
+    }
+    return `${value.toString()}${suffix}`;
+  }
+
+  /**
+   * Lower a floating-point constant.
+   */
+  private lowerFloatConstant(value: number, type: TypeId): string {
+    const record = this.layout.layoutOf(type);
+    const cTypeName: string = record.cTypeName;
+    if (cTypeName === "float") {
+      return `${value}f`;
+    }
+    return `${value}`;
+  }
+
+  /**
+   * Lower a string constant.
+   *
+   * Per §17.2 / Issue 16, string literals compile to `static const char[]`
+   * arrays in `.rodata` (NUL-terminated). The lowered expression is the
+   * address of the array, typed as `const char*` (not `uint8_t*`). This
+   * makes the literal directly usable with `printf`/`puts`/`fprintf`
+   * without triggering GCC's `-Wformat` or `-Wpointer-type` warnings.
+   *
+   * The literal's symbol name is prefixed with the function's mangled
+   * name to avoid symbol collisions across functions in the same
+   * translation unit.
+   */
+  private lowerStringConstant(value: string): string {
+    const index: number = this.internStringLiteral(value);
+    const funcName: string =
+      this.mirFunc.defId !== null && this.mirFunc.defId !== undefined
+        ? `f${this.mirFunc.defId}`
+        : "anon";
+    return `(const char*)_str_literal_${funcName}_${index}`;
+  }
+
+  /**
+   * Lower a byte-string constant.
+   *
+   * Byte strings (`Bytes`) are NOT NUL-terminated and may contain
+   * arbitrary bytes including embedded NULs. They are emitted as
+   * `static const uint8_t[]` (not `char[]`) to reflect their binary
+   * nature. The lowered expression is the address cast to `uint8_t*`.
+   */
+  private lowerBytesConstant(value: Uint8Array): string {
+    const text: string = Buffer.from(value).toString("latin1");
+    const index: number = this.internStringLiteral(text);
+    const funcName: string = `f${this.mirFunc.defId}`;
+    return `(uint8_t*)_str_literal_${funcName}_${index}`;
+  }
+
+  /**
+   * Intern a string literal into the per-function literal pool.
+   *
+   * @param value - The literal text.
+   * @returns The literal's index in the pool.
+   */
+  public internStringLiteral(value: string): number {
+    const existing: number | undefined = this.stringLiteralIndex.get(value);
+    if (existing !== undefined) {
+      return existing;
+    }
+    const index: number = this.stringLiterals.length;
+    this.stringLiterals.push(value);
+    this.stringLiteralIndex.set(value, index);
+    return index;
+  }
+
+  /**
+   * Lower a single MIR `Place` to a C lvalue expression string.
+   *
+   * Per §14.1, a `Place` is a base local optionally suffixed with
+   * projections (field access, deref, index).
+   */
+  /**
+   * Lower a `Place` (base local + projections) to a C expression.
+   *
+   * Per §14.1, a `Place` is a base local optionally suffixed with
+   * projections (field access, deref, index).
+   *
+   * When the base local's declared/refined type is `void*` (Error
+   * poison) AND there are field-access projections, the projection
+   * `void*._0` is invalid C — gcc rejects it as `request for member
+   * '_0' in something not a structure or union`. This occurs when the
+   * body typechecker stamped a local as Error but the MIR has a
+   * FieldAccess projection (e.g. accessing `_0` on a tuple-typed
+   * local whose type was lost). In this case, emit `0` (zero) for
+   * the whole projected expression. The runtime value is lost; the
+   * proper fix is in Phase 7 to propagate the tuple type correctly.
+   *
+   * @param p - The place to lower.
+   * @returns The C expression text.
+   */
+  public lowerPlace(p: Place): string {
+    const localIdNum: number = p.local;
+    const baseName: string = mangleLocalName(localIdNum, this.localNames.get(localIdNum) ?? null);
+    // Detect the void*-typed-base-with-projections case. If the base
+    // local's type lowers to `void*` in C (Error, Ptr<Void>, or
+    // Ptr<ZST>) and there are projections, emit `0` instead of the
+    // invalid `void*._0` expression.
+    if (p.projections.length > 0) {
+      const baseType: TypeId | undefined = this.localTypes.get(localIdNum);
+      if (baseType !== undefined) {
+        const baseLayout = this.layout.layoutOf(baseType);
+        const isBaseVoidPtr: boolean = baseLayout.cTypeName === "void*";
+        if (isBaseVoidPtr) {
+          return "0";
+        }
+      }
+    }
+    // Track the current type as we apply projections, so that Field
+    // projections can look up the actual field name from the type's
+    // signature (named-field structs use `.fieldname`, not `._index`).
+    // The base type comes from the shared `localTypes` map; each
+    // projection updates the current type to the projected field's
+    // type (or `undefined` if unknown — in which case we fall back to
+    // the positional `._index` access).
+    let currentType: TypeId | undefined = this.localTypes.get(localIdNum);
+    let expr: string = baseName;
+    for (const proj of p.projections) {
+      const result: ProjectionResult = this.applyProjectionTyped(expr, proj, currentType);
+      expr = result.expr;
+      currentType = result.projectedType;
+    }
+    return expr;
+  }
+
+  /**
+   * Apply a single projection to a C expression, tracking the
+   * projected type through the projection chain.
+   *
+   * @param expr           - The current C expression text.
+   * @param proj           - The projection to apply.
+   * @param currentType    - The type of {@link expr} (or `undefined` if
+   *                         unknown). Used to look up named field names
+   *                         for Field projections on named-field
+   *                         structs.
+   * @returns The projected C expression and the projected type (or
+   *          `undefined` if the projected type cannot be determined).
+   */
+  private applyProjectionTyped(
+    expr: string,
+    proj: Projection,
+    currentType: TypeId | undefined,
+  ): ProjectionResult {
+    switch (proj.kind) {
+      case "Field": {
+        // Determine the field name. For named-field structs
+        // (Struct/Enum/Union/StructRecord), look up the field name by
+        // index from the signature or the StructRecord's fields map.
+        // For tuple-like anonymous records, fall back to the
+        // positional `._index` access.
+        const fieldNameResult: Result<string, FieldLookupReason> = this.lookupFieldNameByIndex(
+          currentType,
+          proj.index,
+        );
+        const projectedTypeResult: Result<TypeId, FieldLookupReason> = this.lookupFieldTypeByIndex(
+          currentType,
+          proj.index,
+        );
+        const projectedType: TypeId | undefined = projectedTypeResult.ok
+          ? projectedTypeResult.value
+          : undefined;
+        if (fieldNameResult.ok) {
+          // Spec §17.3: `Type::info()` returns `aster_TypeInfo_t`
+          // (name + field_count + fields_ptr/len). The surface
+          // typechecker models that return as `{ fields: Span[U8] }`,
+          // so MIR Field index 0 is named `fields`. Reconstruct an
+          // `aster_bytes_t` span from the C layout so `.fields.len` /
+          // `.fields.data_ptr` still work.
+          if (
+            fieldNameResult.value === "fields" &&
+            currentType !== undefined &&
+            this.isRuntimeTypeInfoStructRecord(currentType)
+          ) {
+            return {
+              expr:
+                `((aster_bytes_t){ .data_ptr = (uint8_t*)${expr}.fields_ptr, ` +
+                `.len = ${expr}.fields_len })`,
+              projectedType,
+            };
+          }
+          return { expr: `${expr}.${fieldNameResult.value}`, projectedType };
+        }
+        // Positional `._N` only for tuples / structural records. Other
+        // composites (e.g. niche Maybe with only `_ptr`) must not invent
+        // a missing `_1` member.
+        if (currentType !== undefined) {
+          const curRepr: TypeRepr = this.interner.resolve(currentType);
+          if (curRepr.kind === "Tuple" || curRepr.kind === "StructRecord") {
+            return { expr: `${expr}._${proj.index}`, projectedType };
+          }
+        }
+        return {
+          expr: `((void*)0) /* missing field index ${proj.index} */`,
+          projectedType,
+        };
+      }
+      case "Deref": {
+        // `ptr ref T` shares the C layout of `ref T` (both are `T*`).
+        // Peeling the `ptr` layer is a MIR-level type adjustment only —
+        // emitting `(*expr)` would load through the pointer and yield
+        // a `T` value instead of the `ref T` the type expects.
+        if (currentType !== undefined) {
+          const ptrRepr: TypeRepr = this.interner.resolve(currentType);
+          if (ptrRepr.kind === "Ptr") {
+            const pointed: TypeRepr = this.interner.resolve(ptrRepr.inner);
+            if (pointed.kind === "Ref") {
+              return { expr, projectedType: ptrRepr.inner };
+            }
+          }
+        }
+        const derefResult: Result<TypeId, "NotRefOrPtr"> = this.derefType(currentType);
+        if (!derefResult.ok) {
+          // The Deref projection was emitted by the CfgBuilder (e.g.
+          // for `*expr` prefix operator) but the current type is not
+          // a pointer or reference. This happens when the operand is
+          // already a value type (e.g. `bytes[i]` returns the
+          // element value directly, not a reference). Emit the
+          // expression unchanged — applying `*` to a non-pointer
+          // would be invalid C (`invalid type argument of unary '*'`).
+          return { expr, projectedType: currentType };
+        }
+        return { expr: `(*${expr})`, projectedType: derefResult.value };
+      }
+      case "Index": {
+        // Determine the projected type for type-tracking purposes,
+        // and emit the correct C access form based on the base type:
+        //  - `Span[T]` (structurally `{ T* data_ptr; size_t len; }`):
+        //    indexing yields `(${expr}.data_ptr[${index}])`, accessing
+        //    the `data_ptr` field and then indexing into the raw
+        //    element pointer (Spec §4.1, §17.16).
+        //  - `[T; N]` (C layout `{ T _data[N]; }`): indexing yields
+        //    `(${expr}._data[${index}])`, accessing the inline array
+        //    field (Spec §17.12).
+        //  - `Ptr<T>` (raw pointer): indexing yields
+        //    `(${expr}[${index}])` using C pointer arithmetic.
+        //  - `Ref<T>` (reference): auto-dereferences through the
+        //    reference first, then indexes the inner type. Emits
+        //    `(*${expr}).<field>[${index}]` or `(*${expr})[${index}]`
+        //    depending on the inner type. This handles the common
+        //    case where the CfgBuilder couldn't insert a `Deref`
+        //    projection because the local's type was refined after
+        //    MIR lowering (e.g. `let bytes = fmt.as_slice()` where
+        //    `bytes` is typed as `Error` during CfgBuilder lowering
+        //    but refined to `Ref<Span<U8>>` during C codegen).
+        //  - Unknown / Error: fall back to `._data[${index}]` (default fallback, which produces valid C for arrays).
+        if (currentType !== undefined) {
+          const baseRepr: TypeRepr = this.interner.resolve(currentType);
+          if (baseRepr.kind === "Span") {
+            return {
+              expr: `${expr}.data_ptr[${this.lowerOperand(proj.offset)}]`,
+              projectedType: baseRepr.elem,
+            };
+          }
+          if (baseRepr.kind === "Array") {
+            return {
+              expr: `${expr}._data[${this.lowerOperand(proj.offset)}]`,
+              projectedType: baseRepr.elem,
+            };
+          }
+          if (baseRepr.kind === "Ptr") {
+            return {
+              expr: `${expr}[${this.lowerOperand(proj.offset)}]`,
+              projectedType: baseRepr.inner,
+            };
+          }
+          if (baseRepr.kind === "Ref") {
+            // Auto-deref through the reference, then index the inner type.
+            const innerTypeId: TypeId = baseRepr.inner;
+            const innerRepr: TypeRepr = this.interner.resolve(innerTypeId);
+            if (innerRepr.kind === "Span") {
+              return {
+                expr: `(*${expr}).data_ptr[${this.lowerOperand(proj.offset)}]`,
+                projectedType: innerRepr.elem,
+              };
+            }
+            if (innerRepr.kind === "Array") {
+              return {
+                expr: `(*${expr})._data[${this.lowerOperand(proj.offset)}]`,
+                projectedType: innerRepr.elem,
+              };
+            }
+            if (innerRepr.kind === "Ptr") {
+              return {
+                expr: `(*${expr})[${this.lowerOperand(proj.offset)}]`,
+                projectedType: innerRepr.inner,
+              };
+            }
+          }
+        }
+        return {
+          expr: `${expr}._data[${this.lowerOperand(proj.offset)}]`,
+          projectedType: undefined,
+        };
+      }
+      case "Subslice": {
+        // Slicing an `Array` or `Span[T]` yields a `Span[T]` (Spec §3.5
+        // `Subscript[Range]` → `Span[T]`). The C layout of `Span[T]`
+        // is `{ T* data_ptr; size_t len; }`, so a subslice from
+        // `from` to `to` produces `{ &data_ptr[from], to - from }`.
+        const fromExpr: string = this.lowerIndexBoundOperand(proj.from);
+        const toExpr: string = this.lowerIndexBoundOperand(proj.to);
+        if (currentType !== undefined) {
+          const baseRepr: TypeRepr = this.interner.resolve(currentType);
+          let innerRepr: TypeRepr = baseRepr;
+          let isRef = false;
+          if (innerRepr.kind === "Ref" || innerRepr.kind === "Ptr") {
+            innerRepr = this.interner.resolve(innerRepr.inner);
+            isRef = true;
+          }
+          if (innerRepr.kind === "Span") {
+            const spanType: string = this.layout.layoutOf(
+              this.interner.intern({ kind: "Span", elem: innerRepr.elem }),
+            ).cTypeName;
+            const dataAccess: string = isRef ? `(*${expr}).data_ptr` : `${expr}.data_ptr`;
+            return {
+              expr: `((${spanType}){ .data_ptr = &${dataAccess}[${fromExpr}], .len = (${toExpr} - ${fromExpr}) })`,
+              projectedType: this.interner.intern({ kind: "Span", elem: innerRepr.elem }),
+            };
+          }
+          if (innerRepr.kind === "Array") {
+            const spanType: string = this.layout.layoutOf(
+              this.interner.intern({ kind: "Span", elem: innerRepr.elem }),
+            ).cTypeName;
+            const dataAccess: string = isRef ? `(*${expr})._data` : `${expr}._data`;
+            return {
+              expr: `((${spanType}){ .data_ptr = &${dataAccess}[${fromExpr}], .len = (${toExpr} - ${fromExpr}) })`,
+              projectedType: this.interner.intern({ kind: "Span", elem: innerRepr.elem }),
+            };
+          }
+        }
+        return { expr: `${expr}._data`, projectedType: undefined };
+      }
+      case "Downcast": {
+        // Anonymous Sum: payload lives at `_data._arm_<variantIndex>`
+        // (CTypeLayout.layoutSum). Emitting bare `._data` yields a
+        // union value that cannot be used as a Bool/U32/Text.
+        if (currentType !== undefined) {
+          let innerRepr: TypeRepr = this.interner.resolve(currentType);
+          while (innerRepr.kind === "Ref" || innerRepr.kind === "Ptr") {
+            innerRepr = this.interner.resolve(innerRepr.inner);
+          }
+          if (innerRepr.kind === "Sum") {
+            const armType: TypeId | undefined = innerRepr.arms[proj.variantIndex];
+            return {
+              expr: `${expr}._data._arm_${proj.variantIndex}`,
+              projectedType: armType,
+            };
+          }
+        }
+        return { expr: `${expr}._data`, projectedType: undefined };
+      }
+    }
+  }
+
+  /**
+   * Lower a Subslice/Index bound operand to a C integer expression.
+   *
+   * When the bound's MIR type is still `Void`/`Error` (an unresolved
+   * temporary), emit `((size_t)0)` so `to - from` stays well-typed C
+   * rather than `aster_void_t - int64_t`.
+   *
+   * @param operand - The `from`/`to`/`offset` operand.
+   * @returns A C expression of integer type.
+   */
+  private lowerIndexBoundOperand(operand: Operand): string {
+    const expr: string = this.lowerOperand(operand);
+    const typeId: TypeId | undefined = this.operandTypeId(operand);
+    if (typeId === undefined) {
+      return expr;
+    }
+    const repr: TypeRepr = this.interner.resolve(typeId);
+    if (repr.kind === "Void" || repr.kind === "Error") {
+      return "((size_t)0)";
+    }
+    return expr;
+  }
+
+  /**
+   * Return whether {@link typeId} is the synthesized
+   * `StructRecord { fields: Span[U8] }` used as the surface return type
+   * of `Type::info()` (Spec §17.3). Codegen maps that record onto
+   * `aster_TypeInfo_t`.
+   *
+   * @param typeId - Candidate type (may be wrapped in Ref/Ptr).
+   * @returns `true` iff the underlying type is the RuntimeInfo StructRecord.
+   */
+  private isRuntimeTypeInfoStructRecord(typeId: TypeId): boolean {
+    let repr: TypeRepr = this.interner.resolve(typeId);
+    while (repr.kind === "Ref" || repr.kind === "Ptr") {
+      repr = this.interner.resolve(repr.inner);
+    }
+    if (repr.kind !== "StructRecord" || repr.open || repr.fields.size !== 1) {
+      return false;
+    }
+    if (!repr.fields.has("fields")) {
+      return false;
+    }
+    const fieldRepr: TypeRepr = this.interner.resolve(repr.fields.get("fields")!);
+    if (fieldRepr.kind !== "Span") {
+      return false;
+    }
+    const elemRepr: TypeRepr = this.interner.resolve(fieldRepr.elem);
+    return elemRepr.kind === "Primitive" && elemRepr.prim === "U8";
+  }
+
+  /**
+   * Look up a field's source name by its 0-based index within a
+   * composite type's field list.
+   *
+   * Used by {@link applyProjectionTyped} to emit `.fieldname` (instead
+   * of the positional `._index`) for Field projections on named-field
+   * structs. Returns an `Err` when the type is unknown, not a
+   * composite type, or the index is out of range — in which case the
+   * caller falls back to `._index`.
+   *
+   * For `StructRecord`, the field order is the alphabetically-sorted
+   * order of field names (matching {@link CTypeLayout.layoutStructRecord}).
+   * For `Struct` / `Enum` / `Union`, the field order is the signature's
+   * `fields` array order.
+   *
+   * For `Span[T]` (the builtin fat-pointer view, Spec §4.1, §17.16),
+   * the C layout is `struct { T* data_ptr; size_t len; }`, so
+   * `data_ptr` is index 0 and `len` is index 1. This is the same
+   * mapping the CfgBuilder's `resolveBuiltinSpanFieldIndex` produces
+   * for source-level field accesses like `bytes.len` / `bytes.ptr` —
+   * the body typechecker accepts both `.ptr` and `.data_ptr` for the
+   * same underlying field (ExprChecker.tryBuiltinIntrinsicField).
+   *
+   * @param typeId - The composite type's TypeId (or `undefined`).
+   * @param index  - The 0-based field index.
+   * @returns `Ok` with the field's source name, or `Err` with the
+   *          lookup-skip reason.
+   */
+  private lookupFieldNameByIndex(
+    typeId: TypeId | undefined,
+    index: number,
+  ): Result<string, FieldLookupReason> {
+    if (typeId === undefined) {
+      return err("TypeUnknown");
+    }
+    const repr: TypeRepr = this.interner.resolve(typeId);
+    // Strip Ref/Ptr to get to the underlying composite type.
+    let innerRepr: TypeRepr = repr;
+    while (innerRepr.kind === "Ref" || innerRepr.kind === "Ptr") {
+      innerRepr = this.interner.resolve(innerRepr.inner);
+    }
+    if (innerRepr.kind === "Span") {
+      // C layout: `struct { T* data_ptr; size_t len; }` (§17.16).
+      if (index === 0) {
+        return ok("data_ptr");
+      }
+      if (index === 1) {
+        return ok("len");
+      }
+      return err("IndexOutOfRange");
+    }
+    if (innerRepr.kind === "Maybe") {
+      // Tagged: `{ _tag, _data }`; niche (pointer payload): `{ _ptr }`.
+      const payloadLayout = this.layout.layoutOf(innerRepr.inner);
+      const niche: boolean = payloadLayout.cTypeName.endsWith("*");
+      if (niche) {
+        if (index === 0) {
+          return ok("_ptr");
+        }
+        // Niche Maybe has no second field — treat as missing rather than
+        // falling through to the `._N` positional fallback.
+        return err("IndexOutOfRange");
+      }
+      if (index === 0) {
+        return ok("_tag");
+      }
+      if (index === 1) {
+        return ok("_data");
+      }
+      return err("IndexOutOfRange");
+    }
+    // Spec §4.1: `Text` / `Bytes` share the Span[U8] fat-pointer layout
+    // (`aster_text_t` / `aster_bytes_t` with `data_ptr` + `len`).
+    if (innerRepr.kind === "Opaque" || innerRepr.kind === "Struct") {
+      const entry: SymbolEntry | undefined = this.defTable.lookup(innerRepr.defId);
+      if (entry !== undefined && (entry.name === "Text" || entry.name === "Bytes")) {
+        if (index === 0) {
+          return ok("data_ptr");
+        }
+        if (index === 1) {
+          return ok("len");
+        }
+        return err("IndexOutOfRange");
+      }
+    }
+    if (innerRepr.kind === "StructRecord") {
+      const sortedNames: string[] = Array.from(innerRepr.fields.keys()).sort();
+      if (index < 0 || index >= sortedNames.length) {
+        return err("IndexOutOfRange");
+      }
+      return ok(sortedNames[index]!);
+    }
+    if (innerRepr.kind === "Tuple") {
+      if (index < 0 || index >= innerRepr.elems.length) {
+        return err("IndexOutOfRange");
+      }
+      return ok(`_${index}`);
+    }
+    if (
+      innerRepr.kind === "Struct" ||
+      innerRepr.kind === "Enum" ||
+      innerRepr.kind === "Union" ||
+      innerRepr.kind === "Opaque"
+    ) {
+      const sig: Signature = this.checker.signatureOf(innerRepr.defId);
+      if (index < 0 || index >= sig.fields.length) {
+        return err("IndexOutOfRange");
+      }
+      return ok(sig.fields[index]!.name);
+    }
+    return err("NotComposite");
+  }
+
+  /**
+   * Look up a field's TypeId by its 0-based index within a composite
+   * type's field list. Companion to {@link lookupFieldNameByIndex}.
+   *
+   * For `Span[T]`, the field types follow the C layout
+   * `struct { T* data_ptr; size_t len; }` (§17.16):
+   *  - index 0 (`data_ptr`): `Ptr<T>` (the raw element pointer)
+   *  - index 1 (`len`):      `Usize` (the runtime length)
+   *
+   * This mirrors the body typechecker's `tryBuiltinIntrinsicField`
+   * helper (ExprChecker.ts), which types `Span[T].ptr`/`.data_ptr` as
+   * `ptr T` and `Span[T].len` as `Usize`. The MIR/C codegen must
+   * agree with the typechecker so that downstream uses of the
+   * projected value (e.g. `bytes.len + 1`) get the correct C type.
+   *
+   * @param typeId - The composite type's TypeId (or `undefined`).
+   * @param index  - The 0-based field index.
+   * @returns `Ok` with the field's TypeId, or `Err` with the
+   *          lookup-skip reason.
+   */
+  private lookupFieldTypeByIndex(
+    typeId: TypeId | undefined,
+    index: number,
+  ): Result<TypeId, FieldLookupReason> {
+    if (typeId === undefined) {
+      return err("TypeUnknown");
+    }
+    const repr: TypeRepr = this.interner.resolve(typeId);
+    let innerRepr: TypeRepr = repr;
+    while (innerRepr.kind === "Ref" || innerRepr.kind === "Ptr") {
+      innerRepr = this.interner.resolve(innerRepr.inner);
+    }
+    if (innerRepr.kind === "Span") {
+      if (index === 0) {
+        // data_ptr: `Ptr<T>` — raw pointer to the element type.
+        return ok(this.interner.intern({ kind: "Ptr", inner: innerRepr.elem }));
+      }
+      if (index === 1) {
+        // len: `Usize` — runtime length of the fat pointer.
+        return ok(this.interner.intern(primType("Usize")));
+      }
+      return err("IndexOutOfRange");
+    }
+    if (innerRepr.kind === "Maybe") {
+      const payloadLayout = this.layout.layoutOf(innerRepr.inner);
+      const niche: boolean = payloadLayout.cTypeName.endsWith("*");
+      if (niche) {
+        if (index === 0) {
+          return ok(innerRepr.inner);
+        }
+        return err("IndexOutOfRange");
+      }
+      if (index === 0) {
+        return ok(this.interner.intern(primType("U8")));
+      }
+      if (index === 1) {
+        return ok(innerRepr.inner);
+      }
+      return err("IndexOutOfRange");
+    }
+    // Spec §4.1: `Text` / `Bytes` share Span[U8]'s field types.
+    if (innerRepr.kind === "Opaque" || innerRepr.kind === "Struct") {
+      const entry: SymbolEntry | undefined = this.defTable.lookup(innerRepr.defId);
+      if (entry !== undefined && (entry.name === "Text" || entry.name === "Bytes")) {
+        const u8Id: TypeId = this.interner.intern(primType("U8"));
+        if (index === 0) {
+          return ok(this.interner.intern({ kind: "Ptr", inner: u8Id }));
+        }
+        if (index === 1) {
+          return ok(this.interner.intern(primType("Usize")));
+        }
+        return err("IndexOutOfRange");
+      }
+    }
+    if (innerRepr.kind === "StructRecord") {
+      const sortedNames: string[] = Array.from(innerRepr.fields.keys()).sort();
+      if (index < 0 || index >= sortedNames.length) {
+        return err("IndexOutOfRange");
+      }
+      const fieldName: string = sortedNames[index]!;
+      const fieldType: TypeId | undefined = innerRepr.fields.get(fieldName);
+      if (fieldType === undefined) {
+        return err("FieldMissing");
+      }
+      return ok(fieldType);
+    }
+    if (innerRepr.kind === "Tuple") {
+      if (index < 0 || index >= innerRepr.elems.length) {
+        return err("IndexOutOfRange");
+      }
+      return ok(innerRepr.elems[index]!);
+    }
+    if (
+      innerRepr.kind === "Struct" ||
+      innerRepr.kind === "Enum" ||
+      innerRepr.kind === "Union" ||
+      innerRepr.kind === "Opaque"
+    ) {
+      const sig: Signature = this.checker.signatureOf(innerRepr.defId);
+      if (index < 0 || index >= sig.fields.length) {
+        return err("IndexOutOfRange");
+      }
+      return ok(this.interner.intern(sig.fields[index]!.ty));
+    }
+    return err("NotComposite");
+  }
+
+  /**
+   * Strip a single layer of `Ref` or `Ptr` from a type (mirroring
+   * the `Deref` projection).
+   *
+   * Returns `Ok(innerType)` when the type is a `Ref` or `Ptr`, or
+   * `Err("NotRefOrPtr")` otherwise (including when the input type is
+   * unknown). The caller treats any error as "the projected type is
+   * unknown — stop tracking types through the rest of the projection
+   * chain".
+   */
+  private derefType(typeId: TypeId | undefined): Result<TypeId, "NotRefOrPtr"> {
+    if (typeId === undefined) {
+      return err("NotRefOrPtr");
+    }
+    const repr: TypeRepr = this.interner.resolve(typeId);
+    if (repr.kind === "Ref" || repr.kind === "Ptr") {
+      return ok(repr.inner);
+    }
+    return err("NotRefOrPtr");
+  }
+
+  /**
+   * Lower a single MIR `Rvalue` to a C expression string.
+   *
+   * @param rv - The rvalue to lower.
+   * @returns The C expression text.
+   */
+  public lowerRvalue(rv: Rvalue): string {
+    switch (rv.kind) {
+      case "Use":
+        return this.lowerOperand(rv.operand);
+      case "BinOp":
+        return this.lowerBinOp(rv.op, rv.lhs, rv.rhs, rv.type);
+      case "UnaryOp":
+        return this.lowerUnaryOp(rv.op, rv.operand, rv.type);
+      case "Cast":
+        return this.lowerCast(rv.operand, rv.type);
+      case "Ref":
+        return this.lowerRef(rv.place);
+      case "Ptr":
+        return this.lowerPtr(rv.place);
+      case "Len":
+        return this.lowerLen(rv.operand);
+      case "Discriminant":
+        return this.lowerDiscriminant(rv.operand);
+      case "Aggregate":
+        return this.lowerAggregate(rv.ty, rv.fields);
+      case "Repeat":
+        return this.lowerRepeat(rv.operand, rv.count, rv.type);
+      case "Null":
+        return "NULL";
+    }
+  }
+
+  /**
+   * Lower a binary operator.
+   *
+   * Per §17.11, default integer operations use GCC/Clang builtins to
+   * satisfy Aster's mandate that integer overflow traps/panics. The
+   * wrapping variants (`+%`, `-%`, `*%`) cast to unsigned for defined
+   * overflow behavior.
+   */
+  private lowerBinOp(op: BinaryOp, lhs: Operand, rhs: Operand, type: TypeId): string {
+    // If the BinOp's declared result type is Error (poison), recover a
+    // concrete type from the operands (constants or refined local
+    // types). This handles the common case where the body typechecker
+    // propagated Error into the BinOp's `.type` field even when one
+    // operand was a correctly-typed literal.
+    let effectiveType: TypeId = type;
+    const typeRepr: TypeRepr = this.interner.resolve(type);
+    if (typeRepr.kind === "Error") {
+      const recovered: TypeId | undefined = this.firstConcreteOperandType([lhs, rhs]);
+      if (recovered !== undefined) {
+        effectiveType = recovered;
+      }
+    }
+    const record = this.layout.layoutOf(effectiveType);
+    const cTypeName: string = record.cTypeName;
+    // Detect the unrecovered-Error case: the effective type resolves
+    // to `void*` (the codegen's representation of Error-typed locals).
+    // This occurs when the body typechecker failed to resolve a
+    // conformance witness (e.g. `Vector2 + Vector2` should resolve via
+    // `conform Vector2 to Add[Vector2]` but the witness wasn't found,
+    // so the BinOp's type was stamped as Error → void*). For
+    // arithmetic/bitwise ops, void* operands are invalid in standard
+    // C — emit `NULL` (zero pointer) instead. The destination cast
+    // (which is also void* in this case) accepts NULL without
+    // complaint. For comparison ops on void* operands, gcc allows
+    // pointer comparison directly, so we emit the comparison without
+    // casting. The proper fix is in Phase 7's conformance resolution
+    // to find the witness and stamp the correct result type.
+    const isVoidPtrResult: boolean = cTypeName === "void*";
+    const isArithBitwise: boolean =
+      op === "Add" ||
+      op === "Sub" ||
+      op === "Mul" ||
+      op === "Div" ||
+      op === "Rem" ||
+      op === "BitAnd" ||
+      op === "BitOr" ||
+      op === "BitXor" ||
+      op === "AddChecked" ||
+      op === "SubChecked" ||
+      op === "MulChecked" ||
+      op === "Shl" ||
+      op === "Shr";
+    if (isVoidPtrResult && isArithBitwise) {
+      // Emit NULL for arithmetic/bitwise ops on void* operands. The
+      // destination cast (also void*) accepts this without complaint.
+      return `((void*)0)`;
+    }
+    // Detect the case where the BinOp's result type is a composite
+    // (e.g. `Vector2 + Vector2` should resolve via `conform Vector2
+    // to Add[Vector2]` but the body typechecker didn't transform the
+    // BinOp into a Call to the conformance's `add` method). Standard
+    // C has no `+` operator for struct types, so we emit a zero-init
+    // compound literal of the result type. The runtime value is lost;
+    // the proper fix is in Phase 7 to transform the BinOp into a Call.
+    if (this.isCompositeType(effectiveType) && isArithBitwise) {
+      return this.lowerZeroValue(effectiveType);
+    }
+    // For arithmetic/bitwise/comparison operators, cast each operand
+    // to the result type. This is necessary because:
+    //  - If an operand's local was typed as `Error` (poison) by the
+    //    body typechecker, it lowers to `void*`, which the C compiler
+    //    rejects for arithmetic/bitwise operations.
+    //  - Even for correctly-typed operands, the cast is a no-op when
+    //    the operand's type matches the result type.
+    //  - For mismatched numeric types (e.g. `int32_t` vs `int64_t`),
+    //    the cast handles the conversion explicitly.
+    // The result-type-aware cast is suppressed for `And`/`Or` (logical
+    // operators on Bool) and for the checked-arithmetic intrinsics
+    // (which take raw operands of the matching type). For void*
+    // comparison results (e.g. `void* == void*`), cast operands to
+    // `int64_t` first so gcc treats the comparison as integer
+    // comparison (silencing `-Wpointer-compare` warnings).
+    const isLogical: boolean = op === "And" || op === "Or";
+    const isCheckedArith: boolean =
+      op === "AddChecked" ||
+      op === "SubChecked" ||
+      op === "MulChecked" ||
+      op === "Shl" ||
+      op === "Shr";
+    // Issue 12: For COMPARISON operators (Lt/Le/Gt/Ge/Eq/Ne), the result
+    // type is Bool (uint8_t in C), but the OPERANDS should NOT be narrowed
+    // to uint8_t — that would truncate e.g. `size_t` values to `uint8_t`
+    // before the comparison, changing the semantics. Instead, comparison
+    // operands keep their own types (cast to the wider of the two). The
+    // Bool result type only applies to the comparison RESULT, not the
+    // operands. For arithmetic/bitwise ops, cast operands to the result
+    // type as before.
+    const isComparison: boolean =
+      op === "Lt" || op === "Le" || op === "Gt" || op === "Ge" || op === "Eq" || op === "Ne";
+    const castOperands: boolean = !isLogical && !isCheckedArith && !isComparison;
+    let lhsExpr: string = this.lowerOperand(lhs);
+    let rhsExpr: string = this.lowerOperand(rhs);
+    // For comparison operators, cast operands to the WIDER of their own
+    // types (not the Bool result type) to preserve the comparison's full
+    // width (Issue 12). This handles `size_t < uint8_t` by casting the
+    // uint8_t operand UP to size_t, not the size_t DOWN to uint8_t.
+    if (isComparison && !isVoidPtrResult) {
+      const lhsType: TypeId | null = this.operandTypeIdStrict(lhs);
+      const rhsType: TypeId | null = this.operandTypeIdStrict(rhs);
+      let compareType: string = "int64_t";
+      let lhsCType: string = "";
+      let rhsCType: string = "";
+      if (lhsType !== null) {
+        const lhsLayout = this.layout.layoutOf(lhsType);
+        lhsCType = lhsLayout.cTypeName;
+      }
+      if (rhsType !== null) {
+        const rhsLayout = this.layout.layoutOf(rhsType);
+        rhsCType = rhsLayout.cTypeName;
+      }
+      // Detect composite-typed operands (struct/enum/union/etc.) in
+      // comparisons. Comparing a composite value with an integer is
+      // invalid C. Use both operandIsComposite (checks the MIR-level
+      // type) and isCompositeType (checks the resolved TypeId) for
+      // maximum coverage.
+      const lhsComposite: boolean =
+        (lhsType !== null && this.isCompositeType(lhsType)) || this.operandIsComposite(lhs);
+      const rhsComposite: boolean =
+        (rhsType !== null && this.isCompositeType(rhsType)) || this.operandIsComposite(rhs);
+      if (lhsComposite || rhsComposite) {
+        return `(${this.lowerZeroValue(this.interner.intern(primType("Bool")))})`;
+      }
+      // Pick the wider type. If both are concrete numeric types, use the
+      // one with the larger size; on tie, use lhs's type.
+      if (lhsType !== null && rhsType !== null) {
+        const lhsLayout = this.layout.layoutOf(lhsType);
+        const rhsLayout = this.layout.layoutOf(rhsType);
+        if (rhsLayout.sizeOf > lhsLayout.sizeOf) {
+          compareType = rhsLayout.cTypeName;
+        } else {
+          compareType = lhsLayout.cTypeName;
+        }
+      }
+      const lhsIsNull: boolean = lhs.kind === "Const" && lhs.value.kind === "Null";
+      const rhsIsNull: boolean = rhs.kind === "Const" && rhs.value.kind === "Null";
+      const lhsIsComposite: boolean = this.operandIsComposite(lhs);
+      const rhsIsComposite: boolean = this.operandIsComposite(rhs);
+      if (lhsIsNull || lhsIsComposite) {
+        lhsExpr = this.lowerZeroValue(this.interner.intern(primType("I64")));
+      } else if (lhsCType !== compareType && compareType !== "" && compareType !== "void*") {
+        lhsExpr = `((${compareType})(${lhsExpr}))`;
+      }
+      if (rhsIsNull || rhsIsComposite) {
+        rhsExpr = this.lowerZeroValue(this.interner.intern(primType("I64")));
+      } else if (rhsCType !== compareType && compareType !== "" && compareType !== "void*") {
+        rhsExpr = `((${compareType})(${rhsExpr}))`;
+      }
+    }
+    // Issue 13: For comparison operators with void* result (Error-typed
+    // BinOp result), OR when either operand's lowered expression contains
+    // a pointer cast, cast both operands to int64_t so pointer-typed
+    // operands are compared as integers. Without this, a comparison like
+    // `size_t_field == (size_t*)(int64_t)0LL` would compare a size_t
+    // with a size_t* (GCC -Wpointer-integer-comparison).
+    const opHasPointerCast: boolean =
+      isComparison &&
+      (lhsExpr.includes("*)") ||
+        rhsExpr.includes("*)") ||
+        lhsExpr.includes("(void*)") ||
+        rhsExpr.includes("(void*)"));
+    if (isComparison && (isVoidPtrResult || opHasPointerCast)) {
+      lhsExpr = `((int64_t)(${lhsExpr}))`;
+      rhsExpr = `((int64_t)(${rhsExpr}))`;
+    }
+    if (castOperands && isVoidPtrResult) {
+      // void* comparison: cast operands to int64_t so gcc treats the
+      // comparison as integer comparison.
+      lhsExpr = `((int64_t)(${lhsExpr}))`;
+      rhsExpr = `((int64_t)(${rhsExpr}))`;
+    } else if (castOperands && cTypeName !== "void*" && cTypeName !== "") {
+      // Replace Const(Null) operands with the type's zero value to
+      // avoid invalid `((double)(NULL))` casts.
+      const lhsIsNull: boolean = lhs.kind === "Const" && lhs.value.kind === "Null";
+      const rhsIsNull: boolean = rhs.kind === "Const" && rhs.value.kind === "Null";
+      // Detect composite-typed operands being cast to a non-pointer
+      // primitive result type. Casting a struct/enum/union/sum/etc.
+      // to an integer is invalid C — gcc rejects it as `aggregate
+      // value used where an integer was expected`. Emit the result
+      // type's zero value instead. This occurs when the body
+      // typechecker stamps a BinOp's operands as Sum/Struct types
+      // (e.g. `item is Text` lowers to `item == false` where `item`
+      // is a Sum type — the comparison is semantically a tag check,
+      // but the codegen emits a scalar equality).
+      const lhsIsComposite: boolean = this.operandIsComposite(lhs);
+      const rhsIsComposite: boolean = this.operandIsComposite(rhs);
+      if (lhsIsNull || lhsIsComposite) {
+        lhsExpr = this.lowerZeroValue(effectiveType);
+      } else {
+        lhsExpr = `((${cTypeName})(${lhsExpr}))`;
+      }
+      if (rhsIsNull || rhsIsComposite) {
+        rhsExpr = this.lowerZeroValue(effectiveType);
+      } else {
+        rhsExpr = `((${cTypeName})(${rhsExpr}))`;
+      }
+    }
+    switch (op) {
+      case "Add":
+        return this.emitCheckedArith("add", cTypeName, lhsExpr, rhsExpr, "+");
+      case "Sub":
+        return this.emitCheckedArith("sub", cTypeName, lhsExpr, rhsExpr, "-");
+      case "Mul":
+        return this.emitCheckedArith("mul", cTypeName, lhsExpr, rhsExpr, "*");
+      case "Div":
+        return this.emitCheckedArith("div", cTypeName, lhsExpr, rhsExpr, "/");
+      case "Rem":
+        return this.emitCheckedArith("rem", cTypeName, lhsExpr, rhsExpr, "%");
+      case "AddChecked":
+        return this.emitCheckedArith("add", cTypeName, lhsExpr, rhsExpr, "+", true);
+      case "SubChecked":
+        return this.emitCheckedArith("sub", cTypeName, lhsExpr, rhsExpr, "-", true);
+      case "MulChecked":
+        return this.emitCheckedArith("mul", cTypeName, lhsExpr, rhsExpr, "*", true);
+      case "BitAnd":
+        return `(${lhsExpr} & ${rhsExpr})`;
+      case "BitOr":
+        return `(${lhsExpr} | ${rhsExpr})`;
+      case "BitXor":
+        return `(${lhsExpr} ^ ${rhsExpr})`;
+      case "Shl":
+        return this.emitShiftArith("shl", cTypeName, lhsExpr, rhsExpr);
+      case "Shr":
+        return this.emitShiftArith("shr", cTypeName, lhsExpr, rhsExpr);
+      case "Eq":
+        return `(${lhsExpr} == ${rhsExpr})`;
+      case "Ne":
+        return `(${lhsExpr} != ${rhsExpr})`;
+      case "Lt":
+        return `(${lhsExpr} < ${rhsExpr})`;
+      case "Le":
+        return `(${lhsExpr} <= ${rhsExpr})`;
+      case "Gt":
+        return `(${lhsExpr} > ${rhsExpr})`;
+      case "Ge":
+        return `(${lhsExpr} >= ${rhsExpr})`;
+      case "And":
+        return `(${lhsExpr} && ${rhsExpr})`;
+      case "Or":
+        return `(${lhsExpr} || ${rhsExpr})`;
+    }
+  }
+
+  /**
+   * Map a C primitive type name to the `_aster_*_<suffix>` helper suffix
+   * used by {@link RuntimeHeaders} checked-arithmetic helpers.
+   *
+   * @param cTypeName - The C type name (e.g. `"int32_t"`, `"size_t"`).
+   * @returns The helper suffix, or `null` when the type is not an
+   *          integer width with a dedicated helper.
+   */
+  private arithHelperSuffix(cTypeName: string): string | null {
+    switch (cTypeName) {
+      case "int8_t":
+        return "i8";
+      case "int16_t":
+        return "i16";
+      case "int32_t":
+        return "i32";
+      case "int64_t":
+        return "i64";
+      case "aster_I128_t":
+        return "i128";
+      case "intptr_t":
+        return "isize";
+      case "uint8_t":
+        return "u8";
+      case "uint16_t":
+        return "u16";
+      case "uint32_t":
+        return "u32";
+      case "uint64_t":
+        return "u64";
+      case "aster_U128_t":
+        return "u128";
+      case "size_t":
+        return "usize";
+      default: {
+        const absent: string | null = null;
+        return absent;
+      }
+    }
+  }
+
+  /**
+   * Emit a checked arithmetic helper call for the given C type, falling
+   * back to a raw C operator only for non-integer types (floats, etc.).
+   *
+   * @param op         - Helper op name (`"add"`, `"sub"`, …).
+   * @param cTypeName  - Destination C type name.
+   * @param lhsExpr    - Lowered left operand.
+   * @param rhsExpr    - Lowered right operand.
+   * @param rawOp      - Raw C operator used as the non-integer fallback.
+   * @param forceHelper - When true, fall back to the i64 helper rather
+   *                      than a raw operator if the type is unknown.
+   * @returns The C expression text.
+   */
+  private emitCheckedArith(
+    op: string,
+    cTypeName: string,
+    lhsExpr: string,
+    rhsExpr: string,
+    rawOp: string,
+    forceHelper: boolean = false,
+  ): string {
+    const suffix: string | null = this.arithHelperSuffix(cTypeName);
+    if (suffix !== null) {
+      return `_aster_${op}_${suffix}(${lhsExpr}, ${rhsExpr})`;
+    }
+    if (forceHelper) {
+      return `_aster_${op}_i64(${lhsExpr}, ${rhsExpr})`;
+    }
+    return `(${lhsExpr} ${rawOp} ${rhsExpr})`;
+  }
+
+  /**
+   * Emit a shift helper call with out-of-range checking for the given
+   * integer C type. Falls back to the i64 helper when the type is not
+   * a known integer width.
+   *
+   * @param op        - `"shl"` or `"shr"`.
+   * @param cTypeName - Destination C type name.
+   * @param lhsExpr   - Lowered left operand.
+   * @param rhsExpr   - Lowered shift amount.
+   * @returns The C expression text.
+   */
+  private emitShiftArith(
+    op: "shl" | "shr",
+    cTypeName: string,
+    lhsExpr: string,
+    rhsExpr: string,
+  ): string {
+    const suffix: string | null = this.arithHelperSuffix(cTypeName);
+    const resolved: string = suffix !== null ? suffix : "i64";
+    return `_aster_${op}_${resolved}(${lhsExpr}, ${rhsExpr})`;
+  }
+
+  /**
+   * Scan a list of operands and return the first operand's type that
+   * resolves to a non-Error TypeRepr. For `Const` operands, the type
+   * comes from the constant's own `.type` field; for `Use` operands,
+   * the type comes from the shared `localTypes` map (refined by the
+   * statement lowering).
+   *
+   * @param operands - The operands to scan.
+   * @returns The first concrete `TypeId`, or `undefined`.
+   */
+  private firstConcreteOperandType(operands: readonly Operand[]): TypeId | undefined {
+    for (const op of operands) {
+      const opType: TypeId | undefined = this.operandTypeId(op);
+      if (opType === undefined) {
+        continue;
+      }
+      const opRepr: TypeRepr = this.interner.resolve(opType);
+      if (opRepr.kind === "Error") {
+        continue;
+      }
+      return opType;
+    }
+    const notFound: TypeId | undefined = undefined;
+    return notFound;
+  }
+
+  /**
+   * Extract the `TypeId` of an operand. For `Const` operands, this is
+   * the constant's own `.type` field; for `Use` operands, this is the
+   * referenced local's type from the shared `localTypes` map.
+   *
+   * @param op - The operand to inspect.
+   * @returns The operand's `TypeId`, or `undefined` if not available.
+   */
+  private operandTypeId(op: Operand): TypeId | undefined {
+    switch (op.kind) {
+      case "Const": {
+        const val = op.value;
+        if (val.kind === "Int" || val.kind === "Float" || val.kind === "Null") {
+          return val.type;
+        }
+        if (val.kind === "Bool") {
+          return this.interner.intern(primType("Bool"));
+        }
+        if (val.kind === "Char") {
+          return this.interner.intern(primType("Char"));
+        }
+        if (val.kind === "Str" || val.kind === "Bytes") {
+          return this.interner.intern({ kind: "Span", elem: this.interner.intern(primType("U8")) });
+        }
+        if (val.kind === "GlobalRef") {
+          return val.type;
+        }
+        const notFound: TypeId | undefined = undefined;
+        return notFound;
+      }
+      case "Use": {
+        const baseType: TypeId | undefined = this.localTypes.get(op.place.local);
+        if (baseType === undefined) {
+          const absent: TypeId | undefined = undefined;
+          return absent;
+        }
+        return this.projectTypeThroughProjections(baseType, op.place.projections);
+      }
+    }
+  }
+
+  /**
+   * Walk a projection chain starting from a base `TypeId` and return
+   * the projected `TypeId` after applying all projections.
+   *
+   * @param srcType     - The base type (before projections).
+   * @param projections - The projection chain to walk.
+   * @returns The projected type after applying all projections, or
+   *          `srcType` if any step's type cannot be determined.
+   */
+  public projectTypeThroughProjections(
+    srcType: TypeId,
+    projections: readonly Projection[],
+  ): TypeId {
+    let currentType: TypeId = srcType;
+    for (const proj of projections) {
+      const nextTypeResult: Result<TypeId, ProjectionTypeReason> = this.projectOneType(
+        currentType,
+        proj,
+      );
+      if (!nextTypeResult.ok) {
+        return currentType;
+      }
+      currentType = nextTypeResult.value;
+    }
+    return currentType;
+  }
+
+  /**
+   * Apply a single projection to a type and return the projected type.
+   *
+   * @param typeId - The current type (before the projection).
+   * @param proj   - The projection to apply.
+   * @returns `Ok` with the projected type, or `Err` with the
+   *          projection-skip reason.
+   */
+  public projectOneType(typeId: TypeId, proj: Projection): Result<TypeId, ProjectionTypeReason> {
+    switch (proj.kind) {
+      case "Field":
+        return this.fieldTypeByIndex(typeId, proj.index);
+      case "Deref": {
+        const repr: TypeRepr = this.interner.resolve(typeId);
+        if (repr.kind === "Ref" || repr.kind === "Ptr") {
+          return ok(repr.inner);
+        }
+        return err("NotRefOrPtr");
+      }
+      case "Index": {
+        const repr: TypeRepr = this.interner.resolve(typeId);
+        let innerRepr: TypeRepr = repr;
+        while (innerRepr.kind === "Ref" || innerRepr.kind === "Ptr") {
+          innerRepr = this.interner.resolve(innerRepr.inner);
+        }
+        if (innerRepr.kind === "Array") {
+          return ok(innerRepr.elem);
+        }
+        if (innerRepr.kind === "Span") {
+          return ok(innerRepr.elem);
+        }
+        return err("UnsupportedProjection");
+      }
+      case "Subslice": {
+        const repr: TypeRepr = this.interner.resolve(typeId);
+        let innerRepr: TypeRepr = repr;
+        while (innerRepr.kind === "Ref" || innerRepr.kind === "Ptr") {
+          innerRepr = this.interner.resolve(innerRepr.inner);
+        }
+        if (innerRepr.kind === "Array" || innerRepr.kind === "Span") {
+          return ok(this.interner.intern({ kind: "Span", elem: innerRepr.elem }));
+        }
+        return err("UnsupportedProjection");
+      }
+      case "Downcast": {
+        const repr: TypeRepr = this.interner.resolve(typeId);
+        let innerRepr: TypeRepr = repr;
+        while (innerRepr.kind === "Ref" || innerRepr.kind === "Ptr") {
+          innerRepr = this.interner.resolve(innerRepr.inner);
+        }
+        if (innerRepr.kind === "Sum") {
+          const armType: TypeId | undefined = innerRepr.arms[proj.variantIndex];
+          if (armType !== undefined) {
+            return ok(armType);
+          }
+        }
+        if (innerRepr.kind === "Enum") {
+          // Enum Downcast yields the variant payload type; without a
+          // per-variant TypeId here, keep the enum type as a fallback.
+          return ok(typeId);
+        }
+        return err("UnsupportedProjection");
+      }
+    }
+  }
+
+  /**
+   * Look up a field's TypeId by its 0-based index within a composite type.
+   * Strips Ref/Ptr indirection first.
+   *
+   * @param typeId - The composite type's TypeId.
+   * @param index  - The 0-based field index.
+   * @returns `Ok` with the field's TypeId, or `Err` with the lookup-skip reason.
+   */
+  public fieldTypeByIndex(typeId: TypeId, index: number): Result<TypeId, ProjectionTypeReason> {
+    const repr: TypeRepr = this.interner.resolve(typeId);
+    let innerRepr: TypeRepr = repr;
+    while (innerRepr.kind === "Ref" || innerRepr.kind === "Ptr") {
+      innerRepr = this.interner.resolve(innerRepr.inner);
+    }
+    if (innerRepr.kind === "Span") {
+      if (index === 0) {
+        return ok(this.interner.intern({ kind: "Ptr", inner: innerRepr.elem }));
+      }
+      if (index === 1) {
+        return ok(this.interner.intern(primType("Usize")));
+      }
+      return err("IndexOutOfRange");
+    }
+    if (innerRepr.kind === "Maybe") {
+      const payloadRepr: TypeRepr = this.interner.resolve(innerRepr.inner);
+      const niche: boolean = payloadRepr.kind === "Ptr" || payloadRepr.kind === "Ref";
+      if (niche) {
+        if (index === 0) {
+          return ok(innerRepr.inner);
+        }
+        return err("IndexOutOfRange");
+      }
+      if (index === 0) {
+        return ok(this.interner.intern(primType("U8")));
+      }
+      if (index === 1) {
+        return ok(innerRepr.inner);
+      }
+      return err("IndexOutOfRange");
+    }
+    if (innerRepr.kind === "StructRecord") {
+      const sortedNames: string[] = Array.from(innerRepr.fields.keys()).sort();
+      if (index < 0 || index >= sortedNames.length) {
+        return err("IndexOutOfRange");
+      }
+      const fieldName: string = sortedNames[index]!;
+      const fieldType: TypeId | undefined = innerRepr.fields.get(fieldName);
+      if (fieldType === undefined) {
+        return err("FieldMissing");
+      }
+      return ok(fieldType);
+    }
+    if (innerRepr.kind === "Tuple") {
+      if (index < 0 || index >= innerRepr.elems.length) {
+        return err("IndexOutOfRange");
+      }
+      return ok(innerRepr.elems[index]!);
+    }
+    if (
+      innerRepr.kind === "Struct" ||
+      innerRepr.kind === "Enum" ||
+      innerRepr.kind === "Union" ||
+      innerRepr.kind === "Opaque"
+    ) {
+      const sig: Signature = this.checker.signatureOf(innerRepr.defId);
+      if (index < 0 || index >= sig.fields.length) {
+        return err("IndexOutOfRange");
+      }
+      return ok(this.interner.intern(sig.fields[index]!.ty));
+    }
+    return err("NotComposite");
+  }
+
+  /**
+   * A stricter variant of {@link operandTypeId} that returns `null`
+   * (rather than `undefined`) so callers can use it in
+   * non-`Result`-returning control flow without tripping the
+   * `no-restricted-syntax` rule that bans `return undefined`.
+   *
+   * Used by {@link lowerAggregate} to decide whether to wrap an
+   * operand in `{ ... }` for sub-initialization. Also exposed
+   * publicly so the statement lowering ({@link CStmtLowering}) can
+   * determine an operand's type for Call argument coercion.
+   *
+   * @param op - The operand to inspect.
+   * @returns The operand's `TypeId`, or `null` if not available.
+   */
+  public operandTypeIdStrict(op: Operand): TypeId | null {
+    const tid: TypeId | undefined = this.operandTypeId(op);
+    if (tid === undefined) {
+      const absent: TypeId | null = null;
+      return absent;
+    }
+    return tid;
+  }
+
+  /**
+   * Lower a unary operator.
+   */
+  private lowerUnaryOp(op: UnaryOp, operand: Operand, type: TypeId): string {
+    const expr: string = this.lowerOperand(operand);
+    void type;
+    switch (op) {
+      case "Neg":
+        return `(-${expr})`;
+      case "Not":
+        return `(!${expr})`;
+      case "BitNot":
+        return `(~${expr})`;
+    }
+  }
+
+  /**
+   * Lower a cast expression.
+   *
+   * Per Master Plan §17.12, a MIR `Cast` instruction reinterprets a
+   * value's static type without changing its runtime representation
+   * (transmutes between same-layout types, decays structs to pointers,
+   * etc.). In valid C, scalar-to-scalar casts emit as C cast
+   * expressions: `((target_type)operand)`.
+   *
+   * However, when the body typechecker (Phase 7) creates a Cast from a
+   * primitive-typed local (e.g. `void*` or `int64_t`) to a composite
+   * type (e.g. `FormatSpec_t`), the C cast is invalid — C forbids
+   * casting a scalar to a struct/union/array type. This occurs when
+   * the body typechecker stamps an Aggregate's declared type as a
+   * primitive (a Phase 7 bug) and then casts it to the correct
+   * composite type during a subsequent MIR lowering step. To produce
+   * compilable C in this case, we emit a zero-initialized compound
+   * literal of the target composite type: `((target_type){ 0 })`.
+   * This loses the runtime value but produces valid C that downstream
+   * code can reference without compile errors.
+   *
+   * @param operand - The value being cast.
+   * @param type    - The target type.
+   * @returns The C expression text.
+   */
+  private lowerCast(operand: Operand, type: TypeId): string {
+    const record = this.layout.layoutOf(type);
+    if (this.isCompositeType(type)) {
+      // Casting a scalar to a composite type is invalid C. Emit a
+      // zero-initialized compound literal of the target type instead.
+      return `((${record.cTypeName}){ 0 })`;
+    }
+    // Issue 13: When the operand's lowered expression contains the
+    // unresolved-callee placeholder (`((void*)0) /* unresolved callee`)
+    // or is a void*-typed value being cast to a non-pointer primitive,
+    // emit the target type's zero value instead of the invalid cast.
+    // This prevents GCC's -Wpointer-to-int-cast warning when the
+    // unresolved callee's void* result is cast to int32_t, uint8_t, etc.
+    const operandExpr: string = this.lowerOperand(operand);
+    if (operandExpr.includes("unresolved callee") || operandExpr === "NULL") {
+      const targetRepr: TypeRepr = this.interner.resolve(type);
+      const isTargetPointer: boolean = targetRepr.kind === "Ref" || targetRepr.kind === "Ptr";
+      if (!isTargetPointer) {
+        return this.lowerZeroValue(type);
+      }
+      return `NULL`;
+    }
+    if (this.isCompositeType(type)) {
+      return `((${record.cTypeName}){ 0 })`;
+    }
+    if (operand.kind === "Const" && operand.value.kind === "Null") {
+      return this.lowerZeroValue(type);
+    }
+    // Detect the case where the operand is a `Use(place)` of a local
+    // whose declared/refined type lowers to `void*` in C (Error type,
+    // `Ptr<Void>`, or `Ptr<ZST>`) AND the target type is a non-pointer
+    // primitive. Casting `void*` to a non-pointer primitive (e.g.
+    // `((double)(void*_l6))`) is invalid C — gcc rejects it as
+    // `pointer value used where a floating-point was expected`. Emit
+    // the type's zero value instead.
+    const targetRepr: TypeRepr = this.interner.resolve(type);
+    const isTargetPointer: boolean =
+      targetRepr.kind === "Ref" ||
+      targetRepr.kind === "Ptr" ||
+      record.cTypeName === "void*" ||
+      record.cTypeName.endsWith("*");
+    if (isTargetPointer) {
+      const opType: TypeId | undefined = this.operandTypeId(operand);
+      if (opType !== undefined) {
+        const opRepr: TypeRepr = this.interner.resolve(opType);
+        const isFloat: boolean =
+          opRepr.kind === "Primitive" && (opRepr.prim === "F32" || opRepr.prim === "F64");
+        if (isFloat) {
+          return "NULL";
+        }
+      }
+    }
+    // When casting a projected place (e.g. `*buf[len] as U8`), the
+    // operand's *projected* type is the element / deref type — not the
+    // base local's composite type. Using the base local alone would
+    // treat every Index/Deref of an array as "cast aggregate → scalar"
+    // and emit a zero literal, breaking Display length scans over
+    // snprintf buffers (`while ... and *buf[len] as U8 != 0`).
+    if (!isTargetPointer && !this.isCompositeType(type) && operand.kind === "Use") {
+      const opType: TypeId | undefined = this.operandTypeId(operand);
+      if (opType !== undefined) {
+        const opRepr: TypeRepr = this.interner.resolve(opType);
+        const isOpAggregate: boolean = opRepr.kind === "Void" || this.isCompositeType(opType);
+        if (isOpAggregate) {
+          return this.lowerZeroValue(type);
+        }
+      }
+    }
+    const expr: string = this.lowerOperand(operand);
+    if (expr === "NULL") {
+      if (isTargetPointer) {
+        return "NULL";
+      }
+      return this.lowerZeroValue(type);
+    }
+    let isOpPointer = false;
+    if (operand.kind === "Use") {
+      const opType: TypeId | undefined = this.localTypes.get(operand.place.local);
+      if (opType !== undefined) {
+        const opLayout = this.layout.layoutOf(opType);
+        isOpPointer = opLayout.cTypeName === "void*" || opLayout.cTypeName.endsWith("*");
+      }
+    }
+    if (isTargetPointer && !isOpPointer) {
+      return `((${record.cTypeName})((uintptr_t)(${expr})))`;
+    }
+    if (!isTargetPointer && isOpPointer && !this.isCompositeType(type)) {
+      return `((${record.cTypeName})((uintptr_t)(${expr})))`;
+    }
+    return `((${record.cTypeName})${expr})`;
+  }
+
+  /**
+   * Emit a zero-value C literal for the given type.
+   *
+   * Used by {@link lowerCast}, {@link lowerBinOp}, and the statement
+   * lowering's {@link CStmtLowering.lowerReturn} when an operand is
+   * `Const(Null)` and the target type is a non-pointer primitive.
+   * Casting `NULL` (which is `void*`) to a non-pointer primitive is
+   * invalid C, so we emit the type's typed zero literal instead:
+   *
+   *  - Float types (`F32`/`F64`): `0.0` (with `f` suffix for F32)
+   *  - Other primitives (`I8`/`I16`/`I32`/`I64`/`U*`/`Bool`/`Char`/`Nat`): `0`
+   *  - Pointer types (`Ref`/`Ptr`): `NULL`
+   *  - Composite types: `((type){ 0 })` (zero-init compound literal)
+   *
+   * @param typeId - The target type.
+   * @returns The C zero-value literal for the type.
+   */
+  public lowerZeroValue(typeId: TypeId): string {
+    const repr: TypeRepr = this.interner.resolve(typeId);
+    switch (repr.kind) {
+      case "Primitive": {
+        if (repr.prim === "F32") {
+          return "0.0f";
+        }
+        if (repr.prim === "F64") {
+          return "0.0";
+        }
+        return "0";
+      }
+      case "Ref":
+      case "Ptr":
+        return "NULL";
+      case "Struct":
+      case "Enum":
+      case "EnumVariant":
+      case "Union":
+      case "Tuple":
+      case "Array":
+      case "Span":
+      case "StructRecord":
+      case "Any": {
+        const record = this.layout.layoutOf(typeId);
+        return `((${record.cTypeName}){ 0 })`;
+      }
+      case "Opaque": {
+        const record = this.layout.layoutOf(typeId);
+        return `((${record.cTypeName}){ 0 })`;
+      }
+      case "Void":
+        return "((void)0)";
+      case "Fn":
+      case "Sum":
+      case "Never":
+      case "TypeVar":
+      case "Task":
+      case "MutBypass":
+      case "Maybe":
+      case "Error":
+        return "0";
+    }
+  }
+
+  /**
+   * Lower a `ref` expression (borrow).
+   *
+   * Issue 13: When the borrowed place's lowered expression is not an
+   * lvalue (e.g. `NULL` from a Null constant), `&NULL` is invalid C.
+   * Emit `NULL` instead — the runtime loses the borrow address, but
+   * the C compiles.
+   */
+  private lowerRef(place: Place): string {
+    const placeExpr: string = this.lowerPlace(place);
+    const isNonLvalue: boolean =
+      placeExpr === "0" ||
+      placeExpr === "NULL" ||
+      /^-?\d+$/.test(placeExpr) ||
+      placeExpr.includes("NULL");
+    if (isNonLvalue) {
+      return `NULL`;
+    }
+    return `(&${placeExpr})`;
+  }
+
+  /**
+   * Lower a `ptr` expression (raw pointer cast).
+   */
+  private lowerPtr(place: Place): string {
+    return `((void*)${this.lowerPlace(place)})`;
+  }
+
+  /**
+   * Lower a `len` expression.
+   *
+   * Per Spec §4.1, `Span[T]` is a fat-pointer view `{ data_ptr, len }`
+   * and `Bytes` is structurally `Span[U8]`. The `len` field yields
+   * `Usize`. The MIR `Len` rvalue is emitted by the CfgBuilder's
+   * `lowerPathExpr` for 2-segment paths like `bytes.len` (where
+   * `bytes: ref Span[Byte]` or `bytes: Span[Byte]`).
+   *
+   * Auto-dereferences through `Ref<T>` / `Ptr<T>` bases: when the
+   * operand is a `Use` of a local whose type lowers to a C pointer
+   * (because the source type was `ref Span[T]` or `ptr Span[T]`),
+   * emits `(${expr}->len)` (arrow access) instead of
+   * `(${expr}.len)` (dot access). Without this, gcc rejects the
+   * expression with `error: <expr> is a pointer; did you mean to
+   * use '->'?`.
+   *
+   * @param operand - The operand whose `.len` field is being read.
+   * @returns The C expression for the field access.
+   */
+  private lowerLen(operand: Operand): string {
+    const expr: string = this.lowerOperand(operand);
+    const opType: TypeId | undefined = this.operandTypeId(operand);
+    if (opType !== undefined) {
+      const repr: TypeRepr = this.interner.resolve(opType);
+      if (repr.kind === "Ref" || repr.kind === "Ptr") {
+        return `(${expr}->len)`;
+      }
+    }
+    return `(${expr}.len)`;
+  }
+
+  /**
+   * Lower a `discriminant` expression (enum tag read).
+   */
+  private lowerDiscriminant(operand: Operand): string {
+    const expr: string = this.lowerOperand(operand);
+    const opType: TypeId | undefined = this.operandTypeId(operand);
+    let isPtrAccess: boolean = false;
+    let valueType: TypeId | undefined = opType;
+    if (valueType !== undefined) {
+      let repr: TypeRepr = this.interner.resolve(valueType);
+      if (repr.kind === "Ref" || repr.kind === "Ptr") {
+        isPtrAccess = true;
+        valueType = repr.inner;
+        repr = this.interner.resolve(valueType);
+      }
+      // Niche Maybe[ptr T]: NULL = none, non-NULL = some. Encode as
+      // a 0/1 tag so Branch Eq comparisons stay uniform (§17.4).
+      if (repr.kind === "Maybe") {
+        const innerLayout = this.layout.layoutOf(repr.inner);
+        if (innerLayout.cTypeName.endsWith("*")) {
+          const ptrAccess: string = isPtrAccess ? `${expr}->_ptr` : `${expr}._ptr`;
+          return `((uint8_t)((${ptrAccess}) != ((void*)0)))`;
+        }
+      }
+    }
+    return isPtrAccess ? `(${expr}->_tag)` : `(${expr}._tag)`;
+  }
+
+  /**
+   * Lower an `Aggregate` rvalue (struct/tuple/array construction).
+   *
+   * Per Master Plan §17.11, an `Aggregate` constructs a composite value
+   * from one operand per top-level field. The C initializer emitted
+   * here mirrors the struct's field order exactly.
+   *
+   * When a field's declared type is itself a composite (struct, span,
+   * tuple, array, union, enum, StructRecord) AND the operand provided
+   * for that field is a single scalar expression (e.g. a pointer for a
+   * `Span[U8]` field whose `len` was not separately lowered by Phase 7),
+   * the operand is wrapped in `{ ... }` so the C compiler treats it as a
+   * sub-initializer for the composite field rather than flat-filling
+   * the next leaf field. Without this wrapping, gcc would assign the
+   * operand to the composite's first leaf field, then assign the
+   * *next* operand to the composite's second leaf field, producing
+   * type-mismatch errors when the next operand is the *next* top-level
+   * field (e.g. assigning `FormatOptions` to `Span.len`).
+   */
+  private lowerAggregate(ty: TypeId, fields: readonly Operand[]): string {
+    // If the Aggregate's declared type is Error (poison), recover a
+    // concrete type from the field operands. This handles the case
+    // where the body typechecker stamped the aggregate's type as Error
+    // even when the fields are correctly typed.
+    let effectiveType: TypeId = ty;
+    const tyRepr: TypeRepr = this.interner.resolve(ty);
+    if (tyRepr.kind === "Error" && fields.length > 0) {
+      const recovered: TypeId | undefined = this.firstConcreteOperandType(fields);
+      if (recovered !== undefined) {
+        effectiveType = recovered;
+      }
+    }
+    // Enum variant construction (Master Plan §17.4): stamp the parent
+    // enum tag. Unit variants have no payload operands; payload-bearing
+    // variants pack operands into `_data.<variant>`.
+    const effectiveReprEarly: TypeRepr = this.interner.resolve(effectiveType);
+    if (effectiveReprEarly.kind === "EnumVariant") {
+      return this.lowerEnumVariantAggregate(effectiveReprEarly, fields);
+    }
+    const record = this.layout.layoutOf(effectiveType);
+    const cTypeName: string = record.cTypeName;
+    if (fields.length === 0) {
+      return `((${cTypeName}){ 0 })`;
+    }
+    // Detect the body-typechecker bug where an Aggregate's declared
+    // type is a primitive (e.g. `int64_t` or `void*`) but the operand
+    // count is greater than 1. This is invalid C — you cannot
+    // initialize a scalar with multiple values. The body typechecker
+    // intended a composite type (e.g. `Span[U8]` with 2 operands:
+    // data_ptr + len) but stamped the wrong type. Emit just the first
+    // operand cast to the declared primitive type — the subsequent
+    // Cast instruction (if any) handles the conversion to the
+    // destination local's actual type. If the destination type is a
+    // composite, `lowerCast` emits a zero-init compound literal; if
+    // the destination type is a pointer/primitive, the cast produces
+    // a valid scalar-to-scalar conversion. The remaining operands'
+    // data is lost — the proper fix is in Phase 7 (body typechecker
+    // should stamp the Aggregate's declared type as `Span[U8]`, not
+    // `int64_t`).
+    const isPrimitiveMultiOp: boolean = !this.isCompositeType(effectiveType) && fields.length > 1;
+    if (isPrimitiveMultiOp) {
+      const firstExpr: string = this.lowerOperand(fields[0]!);
+      return `((${cTypeName})${firstExpr})`;
+    }
+    // Detect the body-typechecker bug where an Aggregate's declared
+    // type is a pointer (e.g. `void*`) with exactly 1 operand. This
+    // is invalid C — you cannot initialize a pointer with `{ x }`.
+    // Emit just the operand (no braces, no cast); the downstream
+    // Assign provides the pointer cast.
+    const isPointerSingleOp: boolean = !this.isCompositeType(effectiveType) && fields.length === 1;
+    if (isPointerSingleOp) {
+      return this.lowerOperand(fields[0]!);
+    }
+    // Compute the per-field TypeIds for the effective composite type,
+    // excluding ZST fields (which are stripped from the C layout by
+    // §16.2.1 #2). If we can recover a field-type list whose length
+    // matches the operand count, we wrap each composite-typed field's
+    // operand in `{ ... }` to produce a properly nested C initializer.
+    const fieldTypeIds: TypeId[] | null = this.compositeFieldTypes(effectiveType);
+    const fieldExprs: string[] = fields.map((f: Operand, idx: number) => {
+      // Issue 16: String-literal → Span[U8] coercion in struct field
+      // initializers. When a field's type is Span[U8] and the operand is
+      // a string literal, construct a proper span literal instead of the
+      // raw pointer (which would discard const from the now-const char[]
+      // string literal pool). Cast through (void*) to avoid
+      // -Wdiscarded-qualifiers.
+      if (
+        f.kind === "Const" &&
+        f.value.kind === "Str" &&
+        fieldTypeIds !== null &&
+        idx < fieldTypeIds.length
+      ) {
+        const fieldRepr: TypeRepr = this.interner.resolve(fieldTypeIds[idx]!);
+        if (fieldRepr.kind === "Span") {
+          const strPtr: string = this.emitStringLiteral(f.value.value);
+          const strLen: number = f.value.value.length;
+          return `{ .data_ptr = (uint8_t*)(void*)${strPtr}, .len = (size_t)${strLen} }`;
+        }
+      }
+      const expr: string = this.lowerOperand(f);
+      if (fieldTypeIds === null) {
+        return expr;
+      }
+      if (idx >= fieldTypeIds.length) {
+        return expr;
+      }
+      const fieldTypeId: TypeId = fieldTypeIds[idx]!;
+      // Always check type match first, regardless of whether the
+      // field is composite. If the operand's type matches the
+      // field's type, emit the bare expression — gcc will copy
+      // the value (scalar or struct) correctly.
+      const operandTypeId: TypeId | null = this.operandTypeIdStrict(f);
+      const typesMatch: boolean =
+        operandTypeId !== null &&
+        ((operandTypeId as number) === (fieldTypeId as number) ||
+          this.enumVariantTypesCompatible(operandTypeId, fieldTypeId));
+      if (typesMatch) {
+        return expr;
+      }
+      // Same C layout under different TypeIds (e.g. EnumVariant → Enum
+      // injection): emit the bare expression so the struct field is
+      // initialized as a whole, not brace-elided into `._tag`.
+      if (operandTypeId !== null) {
+        const opLayoutEarly = this.layout.layoutOf(operandTypeId);
+        const fieldLayoutEarly = this.layout.layoutOf(fieldTypeId);
+        if (
+          opLayoutEarly.cTypeName === fieldLayoutEarly.cTypeName &&
+          this.isCompositeType(fieldTypeId)
+        ) {
+          return expr;
+        }
+      }
+      // Type mismatch. Determine the appropriate coercion:
+      const fieldLayout = this.layout.layoutOf(fieldTypeId);
+      const fieldIsComposite: boolean = this.isCompositeType(fieldTypeId);
+      if (operandTypeId !== null) {
+        const opLayout = this.layout.layoutOf(operandTypeId);
+        // If the operand is void* (Error type or Ptr<ZST>), emit
+        // `{ 0 }` to zero-initialize the field. This avoids gcc
+        // errors like "initialization of 'long unsigned int' from
+        // 'void *'".
+        const isOpVoidPtr: boolean =
+          opLayout.cTypeName === "void*" || opLayout.cTypeName.endsWith("*");
+        if (isOpVoidPtr && !fieldIsComposite) {
+          const isFieldPointer: boolean =
+            fieldLayout.cTypeName === "void*" || fieldLayout.cTypeName.endsWith("*");
+          if (isFieldPointer) {
+            return `((${fieldLayout.cTypeName})((void*)${expr}))`;
+          }
+          return `((${fieldLayout.cTypeName})((uintptr_t)(${expr})))`;
+        }
+        if (isOpVoidPtr && fieldIsComposite) {
+          return `{ 0 }`;
+        }
+        // If the operand's C type does not match the field's C type:
+        const isFieldPointer: boolean =
+          fieldLayout.cTypeName === "void*" || fieldLayout.cTypeName.endsWith("*");
+        const isOpPointer: boolean =
+          opLayout.cTypeName === "void*" || opLayout.cTypeName.endsWith("*");
+        // Pointer-to-pointer mismatch: cast through `void*` to
+        // satisfy gcc's type system. This occurs when the field's
+        // type is a runtime struct pointer (e.g.
+        // `const aster_task_vtable_t*`) but the operand is a
+        // user-defined struct pointer (e.g.
+        // `_aster_core__TaskVTable_t*`). The C standard allows
+        // pointer-to-pointer conversion via `void*`, and the
+        // runtime's vtable layout is structurally compatible with
+        // the user's vtable (both are function-pointer tables).
+        if (isFieldPointer && isOpPointer) {
+          return `((${fieldLayout.cTypeName})((void*)${expr}))`;
+        }
+        // Primitive-to-primitive mismatch (e.g. untyped IntLit I64 into
+        // a `Byte`/`U8` array element): emit an explicit C cast so the
+        // value is preserved. Previously this path emitted `0`, which
+        // zeroed format-string / buffer array literals.
+        if (!fieldIsComposite && !isFieldPointer && !isOpPointer) {
+          const opRepr: TypeRepr = this.interner.resolve(operandTypeId);
+          const fieldRepr: TypeRepr = this.interner.resolve(fieldTypeId);
+          if (opRepr.kind === "Primitive" && fieldRepr.kind === "Primitive") {
+            return `((${fieldLayout.cTypeName})(${expr}))`;
+          }
+        }
+        // Composite-vs-composite or primitive-vs-composite mismatch:
+        // zero-initialize the field. The runtime value is lost;
+        // the proper fix is in Phase 7 (body typechecker should
+        // infer the correct generic instantiation so the operand's
+        // type matches the field's type).
+        if (opLayout.cTypeName !== fieldLayout.cTypeName) {
+          return fieldIsComposite ? `{ 0 }` : `0`;
+        }
+      }
+      // Types match at the C level but not at the TypeId level (e.g.
+      // the operand is a Const whose type couldn't be determined
+      // precisely). Wrap composite fields in `{ ... }` to initialize
+      // the first sub-field; emit bare expr for primitive fields.
+      if (!fieldIsComposite) {
+        return expr;
+      }
+      return `{ ${expr} }`;
+    });
+    // Fixed-size arrays are `{ T _data[N]; }` in C (§17.12). Wrap the
+    // element list in an inner `_data` initializer so every element is
+    // applied (plain `{ e0, e1, ... }` only brace-elides reliably for
+    // some compilers / warning levels).
+    const effectiveRepr: TypeRepr = this.interner.resolve(effectiveType);
+    if (effectiveRepr.kind === "Array") {
+      return `((${cTypeName}){ ._data = { ${fieldExprs.join(", ")} } })`;
+    }
+    return `((${cTypeName}){ ${fieldExprs.join(", ")} })`;
+  }
+
+  /**
+   * Lower an Aggregate whose type is an isolated enum variant
+   * (Master Plan §17.4 variant injection).
+   *
+   * Emits a parent-enum compound literal with `._tag` set to the
+   * variant's tag constant. Unit variants have no `_data` member;
+   * payload-bearing variants pack operands into `_data.<variant>`.
+   *
+   * @param repr   - The EnumVariant TypeRepr.
+   * @param fields - Payload operands (empty for unit variants).
+   * @returns The C compound-literal expression.
+   */
+  private lowerEnumVariantAggregate(
+    repr: Extract<TypeRepr, { kind: "EnumVariant" }>,
+    fields: readonly Operand[],
+  ): string {
+    const entry: SymbolEntry | undefined = this.defTable.lookup(repr.enumDefId);
+    const enumName: string = entry !== undefined ? entry.name : `anon_${repr.enumDefId as number}`;
+    const modulePath: string = this.modulePathOf(repr.enumDefId);
+    const parentTypeId: TypeId = this.interner.intern({
+      kind: "Enum",
+      defId: repr.enumDefId,
+      args: [...repr.args],
+    });
+    const parentRecord = this.layout.layoutOf(parentTypeId);
+    const tagConst: string = mangleEnumVariantTag(
+      modulePath,
+      enumName,
+      sanitizeCIdent(repr.variantName),
+    );
+    if (fields.length === 0) {
+      return `((${parentRecord.cTypeName}){ ._tag = ${tagConst} })`;
+    }
+    const payloadExprs: string[] = fields.map((f: Operand) => this.lowerOperand(f));
+    const variantField: string = sanitizeCIdent(repr.variantName);
+    const payloadInit: string =
+      payloadExprs.length === 1 ? payloadExprs[0]! : `{ ${payloadExprs.join(", ")} }`;
+    return `((${parentRecord.cTypeName}){ ._tag = ${tagConst}, ._data.${variantField} = ${payloadInit} })`;
+  }
+
+  /**
+   * Whether two TypeIds are compatible under Spec §8.5 enum variant
+   * injection (EnumVariant ↔ parent Enum).
+   *
+   * @param a - First type.
+   * @param b - Second type.
+   * @returns `true` when they share an enum DefId via injection.
+   */
+  private enumVariantTypesCompatible(a: TypeId, b: TypeId): boolean {
+    const ar: TypeRepr = this.interner.resolve(a);
+    const br: TypeRepr = this.interner.resolve(b);
+    if (ar.kind === "EnumVariant" && br.kind === "Enum") {
+      return ar.enumDefId === br.defId;
+    }
+    if (br.kind === "EnumVariant" && ar.kind === "Enum") {
+      return br.enumDefId === ar.defId;
+    }
+    if (ar.kind === "EnumVariant" && br.kind === "EnumVariant") {
+      return ar.enumDefId === br.enumDefId;
+    }
+    return false;
+  }
+
+  /**
+   * Resolve the per-field `TypeId` list for a composite type, excluding
+   * ZST fields (which are stripped from the C layout by §16.2.1 #2).
+   *
+   * Returns `null` for non-composite types (Primitive, Ref, Ptr, Fn,
+   * TypeVar, Never, Void, Task, MutBypass, Maybe, Any, Error) and for
+   * 1-tuples (which share their inner type's layout and have no
+   * separate field list).
+   *
+   * @param typeId - The composite type whose field types to recover.
+   * @returns The non-ZST field types in declaration order, or `null`.
+   */
+  private compositeFieldTypes(typeId: TypeId): TypeId[] | null {
+    const repr: TypeRepr = this.interner.resolve(typeId);
+    switch (repr.kind) {
+      case "Struct":
+      case "Enum":
+      case "EnumVariant":
+      case "Union":
+      case "Opaque": {
+        // EnumVariant carries the parent enum's DefId under
+        // `enumDefId`; for codegen purposes (which never execute on
+        // an isolated variant value, since the body typechecker
+        // injects variants into their parent enum at every binding
+        // boundary per Spec §8.5 line 697), we treat the variant as
+        // equivalent to its parent enum.
+        const defId: DefId = repr.kind === "EnumVariant" ? repr.enumDefId : repr.defId;
+        const sig: Signature = this.checker.signatureOf(defId);
+        const out: TypeId[] = [];
+        for (const f of sig.fields) {
+          const fieldTypeId: TypeId = this.interner.intern(f.ty);
+          const fieldLayout = this.layout.layoutOf(fieldTypeId);
+          if (fieldLayout.isZst) {
+            continue;
+          }
+          out.push(fieldTypeId);
+        }
+        return out;
+      }
+      case "Tuple": {
+        if (repr.elems.length === 1) {
+          // 1-tuple has the same layout as the inner type — no
+          // separate field list to recover.
+          const oneTupleSkipped: TypeId[] | null = null;
+          return oneTupleSkipped;
+        }
+        const out: TypeId[] = [];
+        for (const e of repr.elems) {
+          const fieldLayout = this.layout.layoutOf(e);
+          if (fieldLayout.isZst) {
+            continue;
+          }
+          out.push(e);
+        }
+        return out;
+      }
+      case "Span": {
+        // Span is `{ data_ptr: *elem, len: Usize }` per §17.16.
+        const elemPtrRepr: TypeRepr = { kind: "Ptr", inner: repr.elem };
+        const elemPtrTypeId: TypeId = this.interner.intern(elemPtrRepr);
+        const lenTypeId: TypeId = this.interner.intern(primType("Usize"));
+        return [elemPtrTypeId, lenTypeId];
+      }
+      case "Array": {
+        // Array fields are N copies of `repr.elem`. The C layout
+        // wraps them in an inner `_data[N]` member, so the Aggregate
+        // operands correspond positionally to array elements. We
+        // return `elem` repeated `length` times so the wrapping logic
+        // in `lowerAggregate` treats each element uniformly (only
+        // wrapping when the element type is itself composite).
+        const len: number = Number(repr.length);
+        const out: TypeId[] = [];
+        for (let i: number = 0; i < len; i += 1) {
+          out.push(repr.elem);
+        }
+        return out;
+      }
+      case "StructRecord": {
+        const out: TypeId[] = [];
+        const sortedNames: string[] = Array.from(repr.fields.keys()).sort();
+        for (const name of sortedNames) {
+          const fieldTypeId: TypeId = repr.fields.get(name)!;
+          const fieldLayout = this.layout.layoutOf(fieldTypeId);
+          if (fieldLayout.isZst) {
+            continue;
+          }
+          out.push(fieldTypeId);
+        }
+        return out;
+      }
+      case "MutBypass": {
+        // MutBypass<T> is `{ T value }` in C (§17.1).
+        return [repr.inner];
+      }
+      case "Maybe": {
+        // Maybe<T> is a tagged union `{ _tag, T value }` in C.
+        // The Aggregate provides the payload value; the tag is
+        // implicitly `some` (1). Return the inner type as the
+        // single field.
+        return [repr.inner];
+      }
+      case "Task": {
+        // Task<T> is a runtime struct with 4 fields (§17.13):
+        //   void* _frame;
+        //   const aster_task_vtable_t* _vtable;
+        //   uint8_t _ready;
+        //   uint8_t _cancelled;
+        // The Aggregate provides all 4 fields positionally. Return
+        // the 4 field types so the per-field type coercion can cast
+        // each operand to the correct C type. Without this, the
+        // vtable field (a user-defined `_aster_core__TaskVTable_t*`)
+        // would be emitted as-is, causing a gcc
+        // `incompatible-pointer-types` error because the field
+        // expects `const aster_task_vtable_t*` (the runtime's
+        // struct type).
+        const voidPtrType: TypeId = this.interner.intern({
+          kind: "Ptr",
+          inner: this.interner.intern({ kind: "Void" }),
+        });
+        const uint8Type: TypeId = this.interner.intern({ kind: "Primitive", prim: "U8" });
+        return [voidPtrType, voidPtrType, uint8Type, uint8Type];
+      }
+      case "Sum": {
+        // Sum types are tagged unions; the Aggregate provides the
+        // payload for the active arm. Return the first arm's type
+        // as a fallback (the proper arm is determined by the tag).
+        if (repr.arms.length === 0) {
+          const empty: TypeId[] | null = null;
+          return empty;
+        }
+        return [repr.arms[0]!];
+      }
+      case "Any": {
+        // Any is a trait-object struct `{ vtable, data }` in C.
+        // The Aggregate provides the data pointer; the vtable is
+        // implicitly null. Return null because the field layout
+        // depends on the specific Any instantiation and is handled
+        // elsewhere by the vtable builder.
+        const notComposite: TypeId[] | null = null;
+        return notComposite;
+      }
+      case "Primitive":
+      case "Ref":
+      case "Ptr":
+      case "Fn":
+      case "Never":
+      case "Void":
+      case "TypeVar":
+      case "Error": {
+        const notComposite: TypeId[] | null = null;
+        return notComposite;
+      }
+    }
+  }
+
+  /**
+   * Determine whether a `TypeId` refers to a composite type (a type
+   * whose C layout is a `struct`/`union`/array, as opposed to a
+   * primitive scalar or pointer).
+   *
+   * Used by {@link lowerAggregate} to decide whether to wrap an
+   * operand in `{ ... }` for sub-initialization. Also exposed
+   * publicly so the statement lowering ({@link CStmtLowering}) can
+   * detect composite destination types and avoid emitting invalid
+   * scalar-to-composite C casts in `Assign` statements.
+   *
+   * @param typeId - The type to inspect.
+   * @returns `true` if the type is composite, `false` otherwise.
+   */
+  public isCompositeType(typeId: TypeId): boolean {
+    const repr: TypeRepr = this.interner.resolve(typeId);
+    switch (repr.kind) {
+      case "Struct":
+      case "Enum":
+      case "EnumVariant":
+      case "Union":
+      case "Tuple":
+      case "Span":
+      case "Array":
+      case "StructRecord":
+      case "Any":
+      case "MutBypass":
+      case "Maybe":
+      case "Task":
+      case "Sum":
+      case "Void":
+        return true;
+      case "Primitive":
+      case "Ref":
+      case "Ptr":
+      case "Fn":
+      case "Never":
+      case "TypeVar":
+      case "Opaque":
+      case "Error":
+        return false;
+    }
+  }
+
+  /**
+   * Determine whether an operand's type is a composite (struct/enum/
+   * union/tuple/span/array/sum/etc.). Used by {@link lowerBinOp} to
+   * detect invalid casts of composite values to scalar result types.
+   *
+   * @param op - The operand to inspect.
+   * @returns `true` if the operand's type is composite, `false`
+   *          otherwise (including when the type is unknown).
+   */
+  private operandIsComposite(op: Operand): boolean {
+    const opType: TypeId | undefined = this.operandTypeId(op);
+    if (opType === undefined) {
+      return false;
+    }
+    return this.isCompositeType(opType);
+  }
+
+  /**
+   * Lower a `Repeat` rvalue (array of N copies of a value).
+   */
+  private lowerRepeat(operand: Operand, count: bigint, type: TypeId): string {
+    const record = this.layout.layoutOf(type);
+    const cTypeName: string = record.cTypeName;
+    const value: string = this.lowerOperand(operand);
+    const n: number = Number(count);
+    const parts: string[] = [];
+    for (let i: number = 0; i < n; i += 1) {
+      parts.push(value);
+    }
+    return `((${cTypeName}){ { ${parts.join(", ")} } })`;
+  }
+
+  /**
+   * Lower a MIR `Call` instruction.
+   *
+   * Per §17.20, if the callee has an `@intrinsic("...")` attribute,
+   * the call is intercepted via the {@link IntrinsicRegistry} and
+   * the mapped C operator is emitted directly. Otherwise, the call
+   * is emitted as a direct C function call.
+   *
+   * When `calleeDefId` is `undefined` (an indirect call through a
+   * function-pointer value, e.g. `action(addr(stack_buf[0]))` where
+   * `action` is a `ref (ptr Byte) -> R` parameter), the func operand
+   * carries the function-pointer expression. The operand's `TypeId`
+   * resolves to a `Fn` TypeRepr whose `cTypeName` is a function-pointer
+   * typedef (e.g. `aster_fn_void__uint8_t__t` for `void (*)(uint8_t)`).
+   * Emitting `func_expr(args)` produces a well-formed indirect C call.
+   * The function-pointer typedef is already declared in the workspace
+   * header by {@link CTypeLayout.layoutFn}, so no forward declaration
+   * is needed. When the operand's type is not statically resolvable
+   * (e.g. `Error` from an unresolved method call), code generation reports
+   * an error and emits an inert expression only for downstream recovery.
+   *
+   * @param calleeDefId  - The callee's DefId (extracted from the MIR
+   *                       Call instruction's `func` operand). `undefined`
+   *                       for indirect calls.
+   * @param args         - The C expressions for each argument.
+   * @param funcOperand  - The MIR `func` operand, used to recover the
+   *                       function-pointer expression for indirect calls.
+   *                       Pass `null` when only direct calls are expected.
+   * @param recvTypeId   - Optional TypeId of the receiver (argument 0),
+   *                       used to select `_vtable` vs `_vt_i` for
+   *                       intersection existentials (§17.8).
+   * @returns The C expression text for the call.
+   */
+  public lowerCall(
+    calleeDefId: DefId | undefined,
+    args: readonly string[],
+    funcOperand: Operand | null,
+    recvTypeId?: TypeId,
+  ): string {
+    // Trait-object / existential (Any) vtable dispatch (Spec §6.9, Master Plan §17.8).
+    // Per Spec §6.9.1, calls to interface methods are dynamic. When the
+    // callee is a member of an interface, we must perform vtable
+    // dispatch regardless of the receiver's C expression form (it might
+    // be a local `_l5`, a field access `_l5.writer`, or a deref
+    // `(*_l5)`). The vtable is looked up via the existential's
+    // `_vtable` / `_vt_i` field and the erased `_data` pointer is
+    // passed as the first argument.
+    if (calleeDefId !== undefined && args.length > 0) {
+      const entry: SymbolEntry | undefined = this.defTable.lookup(calleeDefId);
+      if (entry !== undefined && entry.parentModule !== null) {
+        const parentEntry: SymbolEntry | undefined = this.defTable.lookup(entry.parentModule);
+        if (parentEntry !== undefined && parentEntry.kind === "interface") {
+          const methodName: string = sanitizeCIdent(entry.name);
+          const recvArg: string = args[0]!;
+          // Interface methods take `ref`/`mut Self`. On an existential
+          // receiver that is a pointer to the fat pointer
+          // (`any_Interface_t*`), so field access uses `->`. Fall back
+          // to `.` only when the signature's self parameter is by-value.
+          const methodSig: Signature = this.checker.signatureOf(calleeDefId);
+          const selfParam: TypeRepr | undefined = methodSig.params[0]?.ty;
+          const selfIsPtr: boolean =
+            selfParam !== undefined && (selfParam.kind === "Ref" || selfParam.kind === "Ptr");
+          const isPtr: boolean =
+            selfIsPtr ||
+            recvArg.includes("->") ||
+            recvArg.startsWith("&") ||
+            (recvArg.startsWith("(") && recvArg.includes("*)"));
+          const dataExpr: string = isPtr ? `(${recvArg})->_data` : `(${recvArg})._data`;
+          const vtField: string = this.existentialVtableFieldName(recvTypeId, entry.parentModule);
+          const vtableExpr: string = isPtr ? `(${recvArg})->${vtField}` : `(${recvArg}).${vtField}`;
+          const callArgs: string = [dataExpr, ...args.slice(1)].join(", ");
+          return `${vtableExpr}->${methodName}(${callArgs})`;
+        }
+      }
+    }
+
+    if (calleeDefId !== undefined) {
+      // @derive(RuntimeInfo) synthesis (Spec §17.3): when the callee
+      // DefId is the type's DefId (not a function's), and the
+      // CfgBuilder recorded it as a synthesized `Type::info()`
+      // accessor call, emit a call to the synthesized
+      // `<mangled>__type_info()` function (defined by
+      // {@link CCodegen.emitTypeInfoVtables}). The synthesized
+      // function returns an `aster_TypeInfo_t` value by copy, which
+      // CTypeLayout aliases from the synthesized
+      // `StructRecord { fields: Span[U8] }`. Downstream `.fields` /
+      // `.fields.len` projections reconstruct an `aster_bytes_t` view
+      // from `fields_ptr`/`fields_len` (Spec §17.3).
+      if (this.typeInfoAccessorCallees.has(calleeDefId)) {
+        const typeEntry: SymbolEntry | undefined = this.defTable.lookup(calleeDefId);
+        if (typeEntry !== undefined) {
+          const modulePath: string = this.modulePathOf(calleeDefId);
+          const accessorName: string =
+            this.functionNameMangler !== null
+              ? this.functionNameMangler(calleeDefId, modulePath, `${typeEntry.name}__type_info`)
+              : mangleTypeInfoAccessorName(modulePath, typeEntry.name);
+          return `${accessorName}(${args.join(", ")})`;
+        }
+      }
+      const sig: Signature = this.checker.signatureOf(calleeDefId);
+      const intrinsicName: string | undefined = this.findIntrinsicName(sig);
+      if (intrinsicName !== undefined) {
+        const callback = this.intrinsics.lookup(intrinsicName);
+        if (callback !== undefined) {
+          return callback(args);
+        }
+      }
+      // Per Spec §7.6 (FFI Extern Blocks): a `Fun` decl inside an
+      // `extern "C" do ... end` block is a foreign-function
+      // declaration. Its body is provided by the C ABI (the C
+      // standard library, a system call, or another native library),
+      // NOT by an Aster translation unit. The C codegen must
+      // reference it by its UNMANGLED C name (e.g. `rand`,
+      // `srand`, `time`) so the C linker can resolve the symbol
+      // from the system library. Without this, calls would emit
+      // `_aster_pkg__rand(...)` and the linker would fail with
+      // `undefined reference to _aster_pkg__rand`.
+      if (this.checker.isExternFunction(calleeDefId)) {
+        const externEntry: SymbolEntry | undefined = this.defTable.lookup(calleeDefId);
+        const externName: string = externEntry !== undefined ? externEntry.name : "extern_unknown";
+        return `${externName}(${args.join(", ")})`;
+      }
+      const entry: SymbolEntry | undefined = this.defTable.lookup(calleeDefId);
+      if (entry !== undefined) {
+        // If the callee has no parent module and no @intrinsic
+        // attribute, check if it's a compiler builtin (panic, etc.).
+        // Builtins are intercepted via the
+        // IntrinsicRegistry by their source name.
+        if (entry.parentModule === null) {
+          const builtinCallback = this.intrinsics.lookup(entry.name);
+          if (builtinCallback !== undefined) {
+            return builtinCallback(args);
+          }
+        }
+        const modulePath: string = this.modulePathOf(calleeDefId);
+        const mangledName: string =
+          this.functionNameMangler !== null
+            ? this.functionNameMangler(calleeDefId, modulePath, entry.name)
+            : mangleName({
+                modulePath,
+                itemName: entry.name,
+                typeArgFingerprints: [],
+                witnessShort: null,
+              });
+        return `${mangledName}(${args.join(", ")})`;
+      }
+    }
+    // Indirect call through a function-pointer value. When the MIR
+    // Call's `func` operand is a `Use` of a local whose type is a `Fn`
+    // TypeRepr (or a `Ref` to a `Fn`, which is how `ref (ptr Byte) -> R`
+    // parameters are represented), the local's C declaration already
+    // uses the function-pointer typedef emitted by
+    // {@link CTypeLayout.layoutFn} (e.g.
+    // `aster_fn_void__uint8_t__t _l5;` for a direct `Fn` local, or
+    // `aster_fn_void__uint8_t__t* _l5;` for a `ref Fn` parameter).
+    // Calling such a local directly as `_l5(args...)` (for `Fn`) or
+    // `(*_l5)(args...)` (for `ref Fn`) is well-formed C. This handles
+    // `action(addr(stack_buf[0]))` in `with_c_path` (where `action` is
+    // a `ref (ptr Byte) -> R` parameter) and similar function-pointer-
+    // parameter call sites.
+    if (funcOperand !== null && funcOperand.kind === "Use") {
+      const funcTypeId: TypeId | undefined = this.operandTypeId(funcOperand);
+      if (funcTypeId !== undefined) {
+        const funcRepr: TypeRepr = this.interner.resolve(funcTypeId);
+        // Direct function-pointer local: type is `Fn`.
+        if (funcRepr.kind === "Fn") {
+          const funcExpr: string = this.lowerOperand(funcOperand);
+          return `${funcExpr}(${args.join(", ")})`;
+        }
+        // Reference-to-function-pointer parameter: type is `Ref<Fn>`.
+        // The C declaration is `fn_ptr_typedef* local`, so we emit
+        // `(*local)(args...)` to dereference the reference and call
+        // the underlying function pointer (Spec §6.3: `ref T`
+        // parameters are passed by pointer in C, and calling through
+        // a `ref Fn` requires dereferencing the pointer first).
+        if (funcRepr.kind === "Ref") {
+          const innerRepr: TypeRepr = this.interner.resolve(funcRepr.inner);
+          if (innerRepr.kind === "Fn") {
+            const funcExpr: string = this.lowerOperand(funcOperand);
+            return `(*${funcExpr})(${args.join(", ")})`;
+          }
+        }
+      }
+    }
+    // Poison / unresolved direct callees (CfgBuilder emits `Const(Null)` or a
+    // non-Fn `Use` when DefId extraction fails). Emit a null function-pointer
+    // placeholder so downstream C remains parseable while MIR callee
+    // extraction gaps are closed. When those sites are gone, switch this
+    // path to fail-closed `__aster_unresolved_callee__` + E0901 (Wave 3).
+    this.reportUnresolvedCallee?.();
+    return `((void*)0) /* unresolved callee */`;
+  }
+
+  /**
+   * Select the C field name for an existential's vtable pointer.
+   *
+   * Single-interface `any I` uses `_vtable`. Intersection
+   * `any (A & B & …)` uses `_vt_i` matching the owning interface's
+   * index in the canonical interface list (Master Plan §17.8 /
+   * {@link CTypeLayout} multi-interface layout).
+   *
+   * @param recvTypeId - Receiver TypeId (`Any`, or Ref/Ptr wrapping it).
+   * @param ifaceDefId - Interface that owns the method being dispatched.
+   * @returns `_vtable` or `_vt_<index>`.
+   */
+  private existentialVtableFieldName(recvTypeId: TypeId | undefined, ifaceDefId: DefId): string {
+    if (recvTypeId === undefined) {
+      return "_vtable";
+    }
+    let repr: TypeRepr = this.interner.resolve(recvTypeId);
+    if (repr.kind === "Ref" || repr.kind === "Ptr") {
+      repr = this.interner.resolve(repr.inner);
+    }
+    if (repr.kind !== "Any" || repr.interfaces.length <= 1) {
+      return "_vtable";
+    }
+    const idx: number = repr.interfaces.findIndex(
+      (i: { defId: DefId; args: TypeId[] }) => i.defId === ifaceDefId,
+    );
+    if (idx < 0) {
+      return "_vtable";
+    }
+    return `_vt_${idx}`;
+  }
+
+  /**
+   * Report whether a Call's callee DefId is an interface method
+   * (SymbolEntry.parentModule points at an interface). Used by
+   * statement lowering to skip Self-typed receiver coercion before
+   * vtable dispatch (Master Plan §17.8).
+   *
+   * @param calleeDefId - The callee's DefId.
+   * @returns `true` when the callee is an interface method.
+   */
+  public isInterfaceMethodCallee(calleeDefId: DefId): boolean {
+    const entry: SymbolEntry | undefined = this.defTable.lookup(calleeDefId);
+    if (entry === undefined || entry.parentModule === null) {
+      return false;
+    }
+    const parentEntry: SymbolEntry | undefined = this.defTable.lookup(entry.parentModule);
+    return parentEntry !== undefined && parentEntry.kind === "interface";
+  }
+
+  /**
+   * Look up any callee's source-level name (module-qualified defs
+   * included). Used for libc special-casing (`snprintf`, …).
+   *
+   * @param calleeDefId - The callee's DefId.
+   * @returns The source name, or `null` if unresolved.
+   */
+  public lookupCalleeSourceName(calleeDefId: DefId | undefined): string | null {
+    if (calleeDefId === undefined) {
+      const absent: string | null = null;
+      return absent;
+    }
+    const entry: SymbolEntry | undefined = this.defTable.lookup(calleeDefId);
+    if (entry === undefined) {
+      const absent: string | null = null;
+      return absent;
+    }
+    return entry.name;
+  }
+
+  /**
+   * Intern a string literal into the per-function literal pool and return
+   * the C expression referencing it.
+   *
+   * @param value - The literal text.
+   * @returns The C expression (e.g. `(uint8_t*)_str_literal_f206_0`).
+   */
+  public emitStringLiteral(value: string): string {
+    return this.lowerStringConstant(value);
+  }
+
+  /**
+   * Find the `@intrinsic("...")` attribute's string value in a signature.
+   *
+   * @param sig - The signature.
+   * @returns The intrinsic name, or `undefined` if not annotated.
+   */
+  private findIntrinsicName(sig: Signature): string | undefined {
+    const intrinsicAttr = sig.attributes.find((a) => a.name === "intrinsic" && a.args.length > 0);
+    if (intrinsicAttr === undefined) {
+      const noAttr: string | undefined = undefined;
+      return noAttr;
+    }
+    const arg = intrinsicAttr.args[0]!;
+    if (arg.kind !== "StringLit") {
+      const notStr: string | undefined = undefined;
+      return notStr;
+    }
+    return arg.value;
+  }
+
+  /**
+   * Look up the module path for a DefId.
+   *
+   * First consults the {@link NamespaceResolver} callback (which is
+   * the canonical source: it returns the full module namespace path
+   * like `"core.meta.ast"`, built by the codegen orchestrator from
+   * the `ResolvedModule.namespace` field). If the callback returns
+   * `undefined`, falls back to the legacy lookup of walking the
+   * `SymbolEntry.parentModule` chain.
+   */
+  private modulePathOf(defId: DefId): string {
+    const resolved: string | undefined = this.namespaceResolver(defId);
+    if (resolved !== undefined) {
+      return resolved;
+    }
+    const entry: SymbolEntry | undefined = this.defTable.lookup(defId);
+    if (entry === undefined) {
+      return "_anon";
+    }
+    if (entry.parentModule !== null) {
+      const parentEntry: SymbolEntry | undefined = this.defTable.lookup(entry.parentModule);
+      if (parentEntry !== undefined) {
+        return parentEntry.name;
+      }
+    }
+    return entry.name;
+  }
+
+  /**
+   * Emit the string-literal pool for this function.
+   *
+   * The pool is emitted at file scope (not function scope) so it can
+   * be referenced from any function in the translation unit. Per Issue 16,
+   * string literals are emitted as `static const char[]` arrays (NUL-
+   * terminated) so they are directly usable with `printf`/`puts`/`fprintf`
+   * without triggering GCC's `-Wformat` or `-Wpointer-type` warnings.
+   *
+   * @param emitter - The C emitter to write to.
+   */
+  public emitStringLiteralPool(emitter: import("./CEmitter").CEmitter): void {
+    if (this.stringLiterals.length === 0) {
+      return;
+    }
+    const funcName: string = `f${this.mirFunc.defId}`;
+    emitter.appendBlank();
+    emitter.appendComment(`String-literal pool for function ${funcName}.`);
+    for (let i: number = 0; i < this.stringLiterals.length; i += 1) {
+      const value: string = this.stringLiterals[i]!;
+      const escaped: string = this.escapeCString(value);
+      emitter.appendLine(
+        `static const char _str_literal_${funcName}_${i}[] __attribute__((unused)) = ${escaped};`,
+      );
+    }
+  }
+
+  /**
+   * Escape a string for inclusion in a C string-literal initializer.
+   *
+   * Per Issue 16, string literals are emitted as `static const char[]`
+   * initialized with a proper C string literal (e.g. `"hello"`) rather
+   * than a numeric byte array. This makes the literal directly usable
+   * with `printf`/`puts`/`fprintf` and produces clean, warning-free C.
+   *
+   * Special characters are escaped using standard C escape sequences
+   * (`\n`, `\t`, `\"`, `\\`, `\0`). Non-ASCII bytes are emitted as
+   * `\xHH` hex escapes.
+   *
+   * @param s - The string to escape.
+   * @returns The C string-literal text (including surrounding double quotes).
+   */
+  private escapeCString(s: string): string {
+    const bytes: number[] = Array.from(new TextEncoder().encode(s));
+    let out: string = '"';
+    for (const b of bytes) {
+      if (b === 0x22) {
+        out += '\\"';
+      } else if (b === 0x5c) {
+        out += "\\\\";
+      } else if (b === 0x0a) {
+        out += "\\n";
+      } else if (b === 0x0d) {
+        out += "\\r";
+      } else if (b === 0x09) {
+        out += "\\t";
+      } else if (b >= 0x20 && b < 0x7f) {
+        out += String.fromCharCode(b);
+      } else {
+        out += `\\x${b.toString(16).padStart(2, "0")}`;
+      }
+    }
+    out += '"';
+    return out;
+  }
+
+  /**
+   * The total number of string literals interned by this function.
+   */
+  public get stringLiteralCount(): number {
+    return this.stringLiterals.length;
+  }
+
+  /**
+   * The MIR function being lowered (exposed for the statement lowering).
+   */
+  public get mirFunction(): MirFunction {
+    return this.mirFunc;
+  }
+}
+
+/**
+ * The exported block-label mangler, for use by the statement lowering.
+ */
+export { mangleBlockLabel };

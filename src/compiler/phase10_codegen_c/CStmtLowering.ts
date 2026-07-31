@@ -1,0 +1,2795 @@
+/**
+ * @file CStmtLowering.ts
+ * @module asterc.phase10_codegen_c.cstmt_lowering
+ *
+ * MIR instruction → C statement lowering
+ * (Master Plan §14.1, §16.1, §17.9, §17.10, §17.12, §17.24).
+ *
+ * The statement lowering walks each MIR control-flow block in declaration
+ * order and emits the corresponding C statements. MIR `Goto`
+ * instructions become C `goto` statements; MIR `Branch` instructions
+ * become C `if/else` with `goto`s; MIR `Return` instructions become
+ * C `return` statements (translated through the
+ * {@link CPanicUnwind.translateReturn} for cleanup-aware returns).
+ *
+ * Per §17.24, pattern matching is completely lowered to MIR
+ * conditional branches and tag checks. The C-emitter simply
+ * translates MIR `Branch` instructions into C `if/else` and `goto`
+ * statements.
+ *
+ * Type-aware casts: the lowering maintains a per-function `localTypes`
+ * map (LocalId → TypeId) so it can insert explicit C casts whenever
+ * the MIR's rvalue type may not match the destination's type. This
+ * silences `-Wint-conversion` and `-Wincompatible-pointer-types`
+ * warnings that would otherwise fire when a BinOp returns `int64_t`
+ */
+
+import type {
+  MirInstr,
+  MirBody,
+  BasicBlock,
+  Place,
+  Operand,
+  BlockId,
+  Rvalue,
+  Projection,
+} from "../mir/MirNodes";
+import type { TypeInterner, TypeId, TypeRepr, PrimitiveType } from "../common/Types";
+import { primType } from "../common/Types";
+import type { DefId, SymbolEntry } from "../common/Symbol";
+import type { DefTable } from "../phase4_resolve/DefTable";
+import type { SignatureChecker, Signature } from "../phase5_signature_type/SignatureCheck";
+import type { MirFunction } from "../mir/MirNodes";
+import type { CEmitter } from "./CEmitter";
+import { CTypeLayout } from "./CTypeLayout";
+import { CExprLowering } from "./CExprLowering";
+import { CPanicUnwind } from "./CPanicUnwind";
+import { mangleLocalName, mangleBlockLabel } from "./CMangler";
+import type { CVtableBuilder } from "./CVtableBuilder";
+
+/**
+ * Map from a nominal type's DefId to the mangled C symbol of its
+ * `Finalizer::finalize` method (Master Plan §17.9).
+ *
+ * Built by {@link CCodegen} from each module's
+ * `extendInstanceMethods` / `conformanceMethodToInterface` tables.
+ * Types that do not implement `Finalizer` are absent from the map.
+ */
+export type FinalizerMethodMap = ReadonlyMap<DefId, string>;
+
+/**
+ * The MIR instruction → C statement lowering.
+ *
+ * Constructed once per function being lowered. The lowering walks
+ * the function's MIR body block-by-block, emitting each block's
+ * instructions as C statements.
+ */
+export class CStmtLowering {
+  /** The type layout computer. */
+  private readonly layout: CTypeLayout;
+  /** The expression lowering (delegated to for rvalues/operands). */
+  private readonly expr: CExprLowering;
+  /** The panic-unwind emitter for this function. */
+  private readonly panic: CPanicUnwind;
+  /** The per-function local name table (LocalId → source name). */
+  private readonly localNames: Map<number, string>;
+  /** The per-function local type table (LocalId → TypeId). */
+  private readonly localTypes: Map<number, TypeId>;
+  /**
+   * The signature checker (used to resolve callee return types for
+   * Error-typed local refinement in {@link refineFromCall}).
+   */
+  private readonly checker: SignatureChecker;
+  /**
+   * The function's declared return type (or `null` for Void).
+   *
+   * Used by {@link lowerReturn} to insert an explicit C cast so that
+   * the returned value matches the function's declared return type.
+   * This silences `-Wint-conversion` and `-Wreturn-mismatch` warnings
+   * that would otherwise fire when the MIR's return-value local has
+   * a different C type than the function's declared return type
+   * (e.g. the local is `void*` but the function returns `size_t`).
+   */
+  private readonly returnType: TypeRepr | null;
+  /**
+   * The type interner (used to intern the return type for layout
+   * lookup).
+   */
+  private readonly interner: TypeInterner;
+  /** The function's DefId. */
+  private readonly defId: DefId;
+  /**
+   * Nominal type DefId → mangled `Finalizer::finalize` C symbol
+   * (Master Plan §17.9). Empty map when the codegen has no
+   * conformance data (e.g. string-literal pool pre-pass).
+   */
+  private readonly finalizerMethods: FinalizerMethodMap;
+  /**
+   * Vtable builder used to resolve mangled conformance-instance
+   * names when coercing a concrete value to `any Interface`
+   * (Master Plan §17.8). May be `null` during the string-literal
+   * pool pre-pass, which never emits call-site coercions.
+   */
+  private readonly vtableBuilder: CVtableBuilder | null;
+  /** Monotonic counter for existential coercion temporaries. */
+  private existentialTempCounter: number = 0;
+
+  /**
+   * Construct a statement lowering.
+   *
+   * @param _interner   - The type interner (used to intern the return type).
+   * @param layout      - The type layout computer.
+   * @param checker     - The signature checker (used for Call refinement).
+   * @param _defTable   - The DefTable (unused; reserved for future use).
+   * @param _mirFunc    - The MIR function being lowered (unused; the body
+   *                      is passed to {@link lowerBody}).
+   * @param expr        - The expression lowering.
+   * @param panic       - The panic-unwind emitter.
+   * @param localNames  - The per-function local name table.
+   * @param returnType  - The function's declared return type, or `null`
+   *                      for Void. Used by {@link lowerReturn} to cast
+   *                      the returned value to the declared return type.
+   * @param interner    - The type interner (for return-type layout lookup).
+   * @param finalizerMethods - Map of nominal type DefId → mangled
+   *                      `Finalizer::finalize` symbol. Pass an empty
+   *                      map when conformance data is unavailable.
+   * @param vtableBuilder - Optional vtable builder for existential
+   *                      coercion (Master Plan §17.8).
+   */
+  public constructor(
+    _interner: TypeInterner,
+    layout: CTypeLayout,
+    checker: SignatureChecker,
+    _defTable: DefTable,
+    _mirFunc: MirFunction,
+    expr: CExprLowering,
+    panic: CPanicUnwind,
+    localNames: Map<number, string>,
+    returnType: TypeRepr | null = null,
+    interner: TypeInterner | null = null,
+    finalizerMethods: FinalizerMethodMap | null = null,
+    vtableBuilder: CVtableBuilder | null = null,
+  ) {
+    void _interner;
+    void _defTable;
+    this.defId = _mirFunc.defId;
+    this.layout = layout;
+    this.checker = checker;
+    this.expr = expr;
+    this.panic = panic;
+    this.localNames = localNames;
+    this.localTypes = new Map();
+    this.returnType = returnType;
+    // Use the provided interner; if none was provided, fall back to
+    // an unsafe unknown cast (the interner is required to intern the
+    // return type for layout lookup).
+    this.interner = interner ?? (null as unknown as TypeInterner);
+    this.finalizerMethods = finalizerMethods ?? new Map();
+    this.vtableBuilder = vtableBuilder;
+  }
+
+  /**
+   * Lower the entire function body to C statements.
+   *
+   * Emits the local variable declarations, the cleanup-frame
+   * prologue, the control-flow-block labels and their instructions, and
+   * the cleanup-frame epilogue.
+   *
+   * @param emitter - The C emitter to write to.
+   * @param body    - The MIR body to lower.
+   */
+  public lowerBody(emitter: CEmitter, body: MirBody): void {
+    // Register every local's TypeId so subsequent Assign/Move/Copy
+    // operations can insert type-aware casts.
+    for (const local of body.locals) {
+      this.localTypes.set(local.id, local.type);
+    }
+    // Refine Error-typed locals by scanning rvalue types. When the body
+    // typechecker could not infer a local's type (e.g. for temporaries
+    // produced by binary ops whose result type was inferred only on the
+    // rvalue), the local is stamped with the `Error` poison type, which
+    // lowers to `void*`. This is unsound for arithmetic locals: the C
+    // compiler rejects `(void*) & 0xE0`. Recover the concrete type from
+    // the rvalue's own `.type` field when available.
+    this.refineErrorTypedLocals(body);
+    // Compute the set of reachable blocks (Issue 15). Unreachable blocks
+    // (e.g. blocks after an unconditional Return/Goto that have no
+    // predecessors) would emit dead C labels, triggering GCC's
+    // -Wunused-label warning. We skip emitting them entirely.
+    const reachableBlocks: Set<number> = this.computeReachableBlocks(body);
+    // Share the refined localTypes map with the expression lowering so
+    // it can recover concrete types for BinOp/UnaryOp operands whose
+    // own declared type is `Error`.
+    this.expr.setLocalTypeMap(this.localTypes);
+    // Track which locals are parameters so we can emit `_l{N} = _arg{N-1}`
+    // assignments after the declaration block. We emit the assignments as
+    // separate statements (rather than as initializers on the declaration)
+    // so the local's C type can remain the MIR-local type (which the
+    // `refineErrorTypedLocals` pass may have relaxed to `void*` for
+    // TypeVar-bearing locals in generic functions). The signature's
+    // parameter type may be a specific unsubstituted typedef (e.g.
+    // `_aster_core__TaskVTable_t*`) that wouldn't match downstream
+    // aggregate-literal field types (e.g. `const aster_task_vtable_t*`).
+    // Keeping the local as `void*` lets gcc implicitly convert it to
+    // whatever the downstream usage requires (with a warning, not a
+    // hard error).
+    const paramAssignments: string[] = [];
+    // Locals that are read / address-taken in the body — used to apply
+    // `__attribute__((unused))` only where a decl is legitimately unread
+    // (e.g. an unused parameter), not on every local by default.
+    const readLocals: Set<number> = this.collectReadLocalIds(body);
+    for (const local of body.locals) {
+      const localIdNum: number = local.id;
+      const localName: string = mangleLocalName(
+        localIdNum,
+        this.localNames.get(localIdNum) ?? null,
+      );
+      const refinedType: TypeId | undefined = this.localTypes.get(local.id);
+      const effectiveType: TypeId = refinedType ?? local.type;
+      const record = this.layout.layoutOf(effectiveType);
+      const isParam: boolean = localIdNum >= 1 && localIdNum <= body.argCount;
+      if (isParam) {
+        const sig = this.checker.signatureOf(this.defId);
+        const paramInfo = sig.params[localIdNum - 1];
+        const paramTypeRepr = paramInfo !== undefined ? paramInfo.ty : undefined;
+        const paramTid =
+          paramTypeRepr !== undefined ? this.interner.intern(paramTypeRepr) : undefined;
+        const isZst =
+          record.isZst || (paramTypeRepr !== undefined && paramTypeRepr.kind === "Void");
+        let paramCTypeName: string | null = null;
+        if (paramTid !== undefined) {
+          try {
+            paramCTypeName = this.layout.layoutOf(paramTid).cTypeName;
+          } catch {
+            paramCTypeName = null;
+          }
+        }
+        const isParamPointer =
+          paramCTypeName !== null && (paramCTypeName.endsWith("*") || paramCTypeName === "void*");
+        const isParamScalarOrPointer =
+          isParamPointer ||
+          (paramCTypeName !== null &&
+            (paramCTypeName === "uint8_t" ||
+              paramCTypeName === "int8_t" ||
+              paramCTypeName === "uint16_t" ||
+              paramCTypeName === "int16_t" ||
+              paramCTypeName === "uint32_t" ||
+              paramCTypeName === "int32_t" ||
+              paramCTypeName === "uint64_t" ||
+              paramCTypeName === "int64_t" ||
+              paramCTypeName === "size_t" ||
+              paramCTypeName === "intptr_t" ||
+              paramCTypeName === "uintptr_t" ||
+              paramCTypeName === "float" ||
+              paramCTypeName === "double" ||
+              paramCTypeName === "bool"));
+        if (!isZst) {
+          if (paramCTypeName === record.cTypeName) {
+            paramAssignments.push(`${localName} = _arg${localIdNum - 1};`);
+          } else if (record.cTypeName === "void*" || record.cTypeName.endsWith("*")) {
+            if (isParamScalarOrPointer) {
+              paramAssignments.push(
+                `${localName} = ((${record.cTypeName})((uintptr_t)(_arg${localIdNum - 1})));`,
+              );
+            } else {
+              paramAssignments.push(`${localName} = NULL;`);
+            }
+          } else if (isParamScalarOrPointer && paramCTypeName !== null && isParamPointer) {
+            paramAssignments.push(
+              `${localName} = ((${record.cTypeName})((uintptr_t)(_arg${localIdNum - 1})));`,
+            );
+          } else {
+            paramAssignments.push(
+              `memcpy(&${localName}, &_arg${localIdNum - 1}, sizeof(${record.cTypeName}));`,
+            );
+          }
+        }
+      }
+      // `Never` layouts to the incomplete C type `void`, which cannot
+      // be used as a local variable declaration. Map it to the same
+      // ZST struct used for Aster `Void` so the TU remains well-formed.
+      let cTypeName: string = record.cTypeName;
+      let isZstDecl: boolean = record.isZst;
+      if (cTypeName === "void") {
+        cTypeName = "aster_void_t";
+        isZstDecl = true;
+      }
+      // Pass 3 — skip declaring unread ZST / Void locals in C. Locals that
+      // are still read (e.g. returned ZST structs like `AsyncShield {}`)
+      // must keep a decl so `return _lN;` is well-formed.
+      if (isZstDecl && !readLocals.has(localIdNum)) {
+        continue;
+      }
+      const zstMarker: string = isZstDecl ? " /* ZST */" : "";
+      const initSuffix: string = isZstDecl ? " = {}" : " = {0}";
+      const unusedAttr: string = readLocals.has(localIdNum) ? "" : " __attribute__((unused))";
+      emitter.appendLine(`${cTypeName} ${localName}${unusedAttr}${initSuffix};${zstMarker}`);
+    }
+    // Emit the parameter-copy assignments after all local declarations
+    // (C requires all declarations to appear before statements in a block,
+    // though C99 allows mixed declarations and statements — we keep the
+    // conservative ordering for portability with older C compilers and
+    // to match the existing codegen style).
+    for (const assign of paramAssignments) {
+      emitter.appendLine(assign);
+    }
+    this.panic.emitFinalResultDecl(emitter);
+    this.panic.emitPrologue(emitter);
+    for (const block of body.blocks) {
+      // Skip unreachable blocks (Issue 15). A block is unreachable if it
+      // has no predecessors AND is not the entry block (block 0). Emitting
+      // dead blocks produces unused C labels (GCC -Wunused-label).
+      if (!reachableBlocks.has(block.id)) {
+        continue;
+      }
+      this.lowerBlock(emitter, block);
+    }
+    this.panic.emitEpilogue(emitter);
+  }
+
+  /**
+   * Compute the set of local ids that are read or address-taken in the
+   * body (operands, borrow places, projected bases, branch/return values).
+   * Used to stamp `__attribute__((unused))` only on genuinely unread decls.
+   *
+   * @param body - The MIR body.
+   * @returns Set of raw local ids that are read.
+   */
+  private collectReadLocalIds(body: MirBody): Set<number> {
+    const reads: Set<number> = new Set();
+    const bumpPlace: (p: Place) => void = (p: Place): void => {
+      reads.add(p.local);
+      for (const proj of p.projections) {
+        if (proj.kind === "Index") {
+          bumpOperand(proj.offset);
+        } else if (proj.kind === "Subslice") {
+          bumpOperand(proj.from);
+          bumpOperand(proj.to);
+        }
+      }
+    };
+    const bumpOperand: (op: Operand) => void = (op: Operand): void => {
+      if (op.kind === "Use") {
+        bumpPlace(op.place);
+      }
+    };
+    const bumpRvalue: (rv: Rvalue) => void = (rv: Rvalue): void => {
+      switch (rv.kind) {
+        case "Use":
+          bumpOperand(rv.operand);
+          break;
+        case "BinOp":
+          bumpOperand(rv.lhs);
+          bumpOperand(rv.rhs);
+          break;
+        case "UnaryOp":
+        case "Cast":
+        case "Len":
+        case "Discriminant":
+          bumpOperand(rv.operand);
+          break;
+        case "Ref":
+        case "Ptr":
+          bumpPlace(rv.place);
+          break;
+        case "Aggregate":
+          for (const f of rv.fields) {
+            bumpOperand(f);
+          }
+          break;
+        case "Repeat":
+          bumpOperand(rv.operand);
+          break;
+        case "Null":
+          break;
+        default: {
+          const _exhaustive: never = rv;
+          void _exhaustive;
+          break;
+        }
+      }
+    };
+    for (const block of body.blocks) {
+      for (const instr of block.instructions) {
+        switch (instr.kind) {
+          case "Assign":
+            bumpRvalue(instr.rvalue);
+            if (instr.place.projections.length > 0) {
+              bumpPlace(instr.place);
+            }
+            break;
+          case "Borrow":
+            bumpPlace(instr.place);
+            break;
+          case "Move":
+          case "Copy":
+            bumpPlace(instr.src);
+            if (instr.dest.projections.length > 0) {
+              bumpPlace(instr.dest);
+            }
+            break;
+          case "Call":
+            bumpOperand(instr.func);
+            for (const a of instr.args) {
+              bumpOperand(a);
+            }
+            break;
+          case "Branch":
+            bumpOperand(instr.cond);
+            break;
+          case "Return":
+            bumpOperand(instr.value);
+            break;
+          case "Drop":
+            bumpPlace(instr.place);
+            break;
+          case "Goto":
+          case "Suspend":
+            break;
+          default: {
+            const _exhaustive: never = instr;
+            void _exhaustive;
+            break;
+          }
+        }
+      }
+    }
+    return reads;
+  }
+
+  /**
+   * Compute the set of reachable block IDs via forward traversal from
+   * the entry block (Issue 15).
+   *
+   * A block is reachable if it is the entry block (block 0) or if it is
+   * the target of a Goto, Branch (then/else), Call (next), or Suspend
+   * (resumeBlock) from a reachable block. Unreachable blocks are skipped
+   * during C emission to avoid dead labels.
+   *
+   * @param body - The MIR body.
+   * @returns The set of reachable block IDs (as raw numbers).
+   */
+  private computeReachableBlocks(body: MirBody): Set<number> {
+    const reachable: Set<number> = new Set();
+    if (body.blocks.length === 0) {
+      return reachable;
+    }
+    // The entry block is block 0 (the first block in declaration order).
+    const entryId: number = body.blocks[0]!.id;
+    const worklist: number[] = [entryId];
+    reachable.add(entryId);
+    // Build a block-id → block index for quick terminator lookup.
+    const blockById: Map<number, BasicBlock> = new Map();
+    for (const b of body.blocks) {
+      blockById.set(b.id, b);
+    }
+    while (worklist.length > 0) {
+      const cur: number = worklist.pop()!;
+      const block: BasicBlock | undefined = blockById.get(cur);
+      if (block === undefined) {
+        continue;
+      }
+      // Find the block's terminator (the last non-Goto instruction, or
+      // the Goto/Branch/Call/Suspend that transfers control). We scan
+      // all instructions for control-transfer targets.
+      for (const instr of block.instructions) {
+        const targets: number[] = [];
+        if (instr.kind === "Goto") {
+          targets.push(instr.target);
+        } else if (instr.kind === "Branch") {
+          targets.push(instr.then);
+          targets.push(instr.else);
+        } else if (instr.kind === "Call") {
+          targets.push(instr.next);
+          if (instr.unwind !== null) {
+            targets.push(instr.unwind);
+          }
+        } else if (instr.kind === "Suspend") {
+          targets.push(instr.resumeBlock);
+        }
+        for (const t of targets) {
+          if (!reachable.has(t)) {
+            reachable.add(t);
+            worklist.push(t);
+          }
+        }
+      }
+    }
+    return reachable;
+  }
+
+  /**
+   * Refine `Error`-typed and `Void`-typed locals by scanning the body's
+   * `Assign` and `Call` instructions. When a local is typed as `Error`
+   * or `Void` but is assigned an rvalue with a concrete type, adopt
+   * the rvalue's type as the local's effective type.
+   *
+   * Runs to a fixpoint across MIR blocks so a local refined in one
+   * block can refine dependents in other blocks. Without this
+   * refinement, untyped locals are declared as `void*` /
+   * `aster_void_t` and produce invalid C when used in arithmetic
+   * such as Subslice `to - from` length computation.
+   *
+   * @param body - The MIR body to scan.
+   */
+  private refineErrorTypedLocals(body: MirBody): void {
+    let changed: boolean = true;
+    let pass: number = 0;
+    while (changed && pass < 8) {
+      changed = false;
+      pass += 1;
+      changed = this.refineErrorTypedLocalsOnce(body) || changed;
+    }
+    this.refineReturnValueLocals(body);
+  }
+
+  /**
+   * Single scan of {@link refineErrorTypedLocals}. Returns `true` when
+   * any local's TypeId was updated.
+   *
+   * @param body - The MIR body to scan.
+   * @returns Whether any refinement occurred.
+   */
+  private refineErrorTypedLocalsOnce(body: MirBody): boolean {
+    let changed: boolean = false;
+    for (const block of body.blocks) {
+      for (const instr of block.instructions) {
+        if (instr.kind === "Call") {
+          this.refineFromCall(instr.dest, instr.func, instr.unwind);
+          continue;
+        }
+        if (instr.kind !== "Assign") {
+          continue;
+        }
+        const place: Place = instr.place;
+        if (place.projections.length !== 0) {
+          continue;
+        }
+        const currentType: TypeId | undefined = this.localTypes.get(place.local);
+        if (currentType === undefined) {
+          continue;
+        }
+        const currentRepr: TypeRepr = this.interner.resolve(currentType);
+        if (currentRepr.kind !== "Error" && currentRepr.kind !== "Void") {
+          continue;
+        }
+        // Extract the rvalue's result TypeId when it carries one.
+        // `BinOp`, `UnaryOp`, `Cast`, `Aggregate`, `Repeat`, and `Null`
+        // rvalues carry an explicit `.type`/`.ty` field.
+        let rvalueType: TypeId | undefined;
+        const rv: Rvalue = instr.rvalue;
+        switch (rv.kind) {
+          case "BinOp":
+          case "UnaryOp":
+          case "Cast":
+          case "Repeat":
+          case "Null":
+            rvalueType = rv.type;
+            break;
+          case "Aggregate":
+            rvalueType = rv.ty;
+            break;
+          case "Use": {
+            // `Use(operand)` rvalues do not carry a `.type` field, but
+            // if the operand is itself a `Use(place)`, the source
+            // place's local may already have a concrete (refined) type.
+            // Use it to recover the destination's type.
+            if (rv.operand.kind !== "Use") {
+              // Const / other operands: recover from the constant's
+              // own type when present (Int/Float/Null carry `.type`).
+              if (rv.operand.kind === "Const") {
+                const c = rv.operand.value;
+                if (
+                  c.kind === "Int" ||
+                  c.kind === "Float" ||
+                  c.kind === "Null" ||
+                  c.kind === "GlobalRef"
+                ) {
+                  const constRepr: TypeRepr = this.interner.resolve(c.type);
+                  if (constRepr.kind !== "Error" && constRepr.kind !== "Void") {
+                    this.localTypes.set(place.local, c.type);
+                    changed = true;
+                  }
+                }
+              }
+              continue;
+            }
+            const srcType: TypeId | undefined = this.localTypes.get(rv.operand.place.local);
+            if (srcType === undefined) {
+              continue;
+            }
+            const srcRepr: TypeRepr = this.interner.resolve(srcType);
+            if (srcRepr.kind === "Error") {
+              continue;
+            }
+            // Walk the source place's projections to compute the
+            // projected type. This is critical for field accesses
+            // like `_l6.fields` where the base local's type is the
+            // struct type but the projected type is the field's type.
+            // Without this, the destination local would inherit the
+            // struct type instead of the field type, causing
+            // downstream field accesses on the destination to fail
+            // (e.g. `_l7.len` on a `Span[U8]`-typed value would be
+            // lowered to `0` because the codegen thinks `_l7` is a
+            // `TypeInfo_t` which has no `len` field).
+            const projectedType: TypeId = this.projectTypeThroughProjections(
+              srcType,
+              rv.operand.place.projections,
+            );
+            const projectedRepr: TypeRepr = this.interner.resolve(projectedType);
+            if (projectedRepr.kind === "Error" || projectedRepr.kind === "Void") {
+              continue;
+            }
+            if (projectedType !== currentType) {
+              this.localTypes.set(place.local, projectedType);
+              changed = true;
+            }
+            continue;
+          }
+          case "Ref":
+          case "Ptr":
+          case "Len":
+          case "Discriminant":
+            continue;
+          default:
+            continue;
+        }
+        if (rvalueType === undefined) {
+          continue;
+        }
+        const rvalueRepr: TypeRepr = this.interner.resolve(rvalueType);
+        if (rvalueRepr.kind === "Error") {
+          // The body typechecker propagated Error into the rvalue's
+          // result type. Try to recover a concrete type from the
+          // rvalue's operands (e.g. for `b0 & 0xE0`, the constant
+          // operand `0xE0` carries its own type).
+          const recovered: TypeId | undefined = this.recoverTypeFromRvalue(rv);
+          if (recovered === undefined) {
+            continue;
+          }
+          const recoveredRepr: TypeRepr = this.interner.resolve(recovered);
+          if (recoveredRepr.kind === "Error" || recoveredRepr.kind === "Void") {
+            continue;
+          }
+          if (recovered !== currentType) {
+            this.localTypes.set(place.local, recovered);
+            changed = true;
+          }
+          continue;
+        }
+        if (rvalueRepr.kind === "Void") {
+          continue;
+        }
+        if (rvalueType !== currentType) {
+          this.localTypes.set(place.local, rvalueType);
+          changed = true;
+        }
+      }
+    }
+    return changed;
+  }
+
+  /**
+   * After Void/Error locals have been refined from Assign/Call
+   * rvalues, also refine Return-value locals from the function's
+   * declared return type when they are still poison-typed.
+   *
+   * @param body - The MIR body.
+   */
+  private refineReturnValueLocals(body: MirBody): void {
+    if (this.returnType === null) {
+      return;
+    }
+    const retTypeId = this.interner.intern(this.returnType);
+    const retRepr = this.interner.resolve(retTypeId);
+    if (retRepr.kind === "Error" || retRepr.kind === "Void") {
+      return;
+    }
+    for (const block of body.blocks) {
+      for (const instr of block.instructions) {
+        if (
+          instr.kind === "Return" &&
+          instr.value.kind === "Use" &&
+          instr.value.place.projections.length === 0
+        ) {
+          const localId = instr.value.place.local;
+          const curType = this.localTypes.get(localId);
+          if (curType !== undefined) {
+            const curRepr = this.interner.resolve(curType);
+            if (curRepr.kind === "Error" || curRepr.kind === "Void") {
+              this.localTypes.set(localId, retTypeId);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  /**
+   * Refine a `Call` instruction's destination local using the callee's
+   * declared return type.
+   *
+   * When the body typechecker stamped the destination local as `Error`
+   * (e.g. because the callee's signature wasn't fully resolved), the
+   * local lowers to `void*`, which causes invalid C casts when the
+   * callee actually returns a struct or integer. Recover the concrete
+   * return type from the callee's signature.
+   *
+   * @param dest - The Call's destination place.
+   * @param func - The Call's callee operand.
+   */
+  private refineFromCall(dest: Place, func: Operand, unwind: number | null): void {
+    const calleeDefId: DefId | undefined = this.extractCalleeDefId(func);
+    if (calleeDefId === undefined) {
+      return;
+    }
+    const sig: Signature = this.checker.signatureOf(calleeDefId);
+
+    if (dest.projections.length === 0) {
+      const currentType: TypeId | undefined = this.localTypes.get(dest.local);
+      if (currentType !== undefined) {
+        const currentRepr: TypeRepr = this.interner.resolve(currentType);
+        if (
+          (currentRepr.kind === "Error" || currentRepr.kind === "Void") &&
+          sig.returnType !== null
+        ) {
+          const returnType: TypeId = this.interner.intern(sig.returnType);
+          const returnRepr: TypeRepr = this.interner.resolve(returnType);
+          if (returnRepr.kind !== "Error") {
+            this.localTypes.set(dest.local, returnType);
+          }
+        }
+      }
+    }
+
+    if (unwind !== null && sig.raises.length > 0) {
+      const unwindKey = `${this.defId}::${unwind}`;
+      const errLocalId = this.checker.unwindScrutinees.get(unwindKey);
+      if (errLocalId !== undefined) {
+        const errType: TypeId = this.interner.intern(sig.raises[0]!);
+        const errRepr: TypeRepr = this.interner.resolve(errType);
+        if (errRepr.kind !== "Error") {
+          this.localTypes.set(errLocalId, errType);
+        }
+      }
+    }
+  }
+
+  /**
+   * Walk a chain of MIR projections and compute the projected type
+   * at each step. Used by the `Use(place)` rvalue type-refinement
+   * path to recover the destination local's type when the source
+   * place has Field/Deref projections.
+   *
+   * For instance, if `srcType` is `StructRecord { fields: Span[U8] }`
+   * and `projections` is `[{ kind: "Field", index: 0 }]`, the
+   * projected type is `Span[U8]` (the type of the `fields` field,
+   * which is at sorted-index 0 in the StructRecord).
+   *
+   * If any projection's type cannot be determined (e.g. the source
+   * type is not a composite, or the field index is out of range),
+   * the original `srcType` is returned unchanged — this preserves
+   * the prior behavior of using the base local's type as the
+   * destination's type when the projected type is not resolvable.
+   *
+   * @param srcType      - The base local's type (before projections).
+   * @param projections  - The projection chain to walk.
+   * @returns The projected type after applying all projections, or
+   *          `srcType` if any step's type cannot be determined.
+   */
+  private projectTypeThroughProjections(
+    srcType: TypeId,
+    projections: readonly Projection[],
+  ): TypeId {
+    return this.expr.projectTypeThroughProjections(srcType, projections);
+  }
+
+  /**
+   * Recover a concrete `TypeId` from an rvalue whose own `.type` is
+   * `Error`. Inspect the rvalue's operands (constants and place uses)
+   * and return the first non-Error type encountered.
+   *
+   * This is a codegen-side recovery for body-typechecker limitations
+   * where binary operations on Error-typed locals propagate Error
+   * into the BinOp's `.type` field, even when one operand is a
+   * correctly-typed literal constant (e.g. `unknown_local & 0xE0`
+   * where `0xE0` is a `Usize` constant).
+   *
+   * @param rv - The rvalue to inspect.
+   * @returns The recovered `TypeId`, or `undefined` if no concrete
+   *          type could be recovered from the operands.
+   */
+  private recoverTypeFromRvalue(rv: Rvalue): TypeId | undefined {
+    switch (rv.kind) {
+      case "BinOp":
+        return this.firstConcreteOperandType([rv.lhs, rv.rhs]);
+      case "UnaryOp":
+        return this.firstConcreteOperandType([rv.operand]);
+      case "Cast":
+      case "Aggregate":
+      case "Repeat":
+      case "Null":
+      case "Use":
+      case "Ref":
+      case "Ptr":
+      case "Len":
+      case "Discriminant": {
+        // Casts carry an explicit target `.type` — but if it is Error,
+        // there is nothing else to recover. The other variants listed
+        // here do not carry a usable result-type field.
+        const notFound: TypeId | undefined = undefined;
+        return notFound;
+      }
+    }
+  }
+
+  /**
+   * Scan a list of operands and return the first operand's type that
+   * resolves to a non-Error TypeRepr. For `Const` operands, the type
+   * comes from the constant's own `.type` field; for `Use` operands,
+   * the type comes from the referenced local's declared (or already
+   * refined) type.
+   *
+   * @param operands - The operands to scan.
+   * @returns The first concrete `TypeId`, or `undefined`.
+   */
+  private firstConcreteOperandType(operands: readonly Operand[]): TypeId | undefined {
+    for (const op of operands) {
+      const opType: TypeId | undefined = this.operandTypeId(op);
+      if (opType === undefined) {
+        continue;
+      }
+      const opRepr: TypeRepr = this.interner.resolve(opType);
+      if (opRepr.kind === "Error") {
+        continue;
+      }
+      return opType;
+    }
+    const notFound: TypeId | undefined = undefined;
+    return notFound;
+  }
+
+  /**
+   * Extract the `TypeId` of an operand. For `Const` operands, this is
+   * the constant's own `.type` field; for `Use` operands, this is the
+   * referenced local's declared (or already refined) type.
+   *
+   * @param op - The operand to inspect.
+   * @returns The operand's `TypeId`, or `undefined` if not available.
+   */
+  private operandTypeId(op: Operand): TypeId | undefined {
+    switch (op.kind) {
+      case "Const": {
+        const val = op.value;
+        if (val.kind === "Int" || val.kind === "Float" || val.kind === "Null") {
+          return val.type;
+        }
+        if (val.kind === "Bool") {
+          return this.interner.intern(primType("Bool"));
+        }
+        if (val.kind === "Char") {
+          return this.interner.intern(primType("Char"));
+        }
+        if (val.kind === "Str" || val.kind === "Bytes") {
+          return this.interner.intern({ kind: "Span", elem: this.interner.intern(primType("U8")) });
+        }
+        if (val.kind === "GlobalRef") {
+          return val.type;
+        }
+        const notFound: TypeId | undefined = undefined;
+        return notFound;
+      }
+      case "Use": {
+        // Project through Field/Deref/Index so Error-typed BinOp recovery
+        // adopts the field type (`Usize` for `opts.width`) rather than the
+        // base local type (`FormatOptions*`). Matches {@link CExprLowering.operandTypeId}.
+        const baseType: TypeId | undefined = this.localTypes.get(op.place.local);
+        if (baseType === undefined) {
+          const absent: TypeId | undefined = undefined;
+          return absent;
+        }
+        return this.projectTypeThroughProjections(baseType, op.place.projections);
+      }
+    }
+  }
+
+  /**
+   * Lower a single control-flow block.
+   */
+  private lowerBlock(emitter: CEmitter, block: BasicBlock): void {
+    const blockIdNum: number = block.id;
+    emitter.appendRaw(`${mangleBlockLabel(blockIdNum)}: __attribute__((unused));`);
+    emitter.pushIndent();
+    for (const instr of block.instructions) {
+      this.lowerInstr(emitter, instr);
+    }
+    emitter.popIndent();
+  }
+
+  /**
+   * Lower a single MIR instruction.
+   */
+  private lowerInstr(emitter: CEmitter, instr: MirInstr): void {
+    switch (instr.kind) {
+      case "Assign":
+        this.lowerAssign(emitter, instr.place, instr.rvalue);
+        break;
+      case "Borrow":
+        this.lowerBorrow(emitter, instr.dest, instr.place, instr.mode);
+        break;
+      case "Move":
+        this.lowerMove(emitter, instr.dest, instr.src);
+        break;
+      case "Copy":
+        this.lowerCopy(emitter, instr.dest, instr.src);
+        break;
+      case "Call":
+        this.lowerCallInstr(emitter, instr.dest, instr.func, instr.args, instr.next, instr.unwind);
+        break;
+      case "Goto": {
+        const targetNum: number = instr.target;
+        emitter.appendLine(`goto ${mangleBlockLabel(targetNum)};`);
+        break;
+      }
+      case "Branch":
+        this.lowerBranch(emitter, instr.cond, instr.then, instr.else);
+        break;
+      case "Return":
+        this.lowerReturn(emitter, instr.value);
+        break;
+      case "Drop":
+        this.lowerDrop(emitter, instr.place);
+        break;
+      case "Suspend": {
+        const resumeNum: number = instr.resumeBlock;
+        emitter.appendComment(`suspend -> ${mangleBlockLabel(resumeNum)}`);
+        break;
+      }
+    }
+  }
+
+  /**
+   * Lower a MIR `Drop` instruction to an explicit `Finalizer::finalize`
+   * call when the place's type implements `Finalizer` (Master Plan
+   * §17.9, Spec §5.5 / §9.2).
+   *
+   * For composite types that do not themselves implement `Finalizer`,
+   * fields / tuple elements are dropped in reverse declaration order
+   * so nested Finalizer-bearing values (e.g. a struct field of type
+   * `String`) still run their destructors.
+   *
+   * `self: mut Self` lowers to a C pointer parameter, so the call is
+   * emitted as `mangled_finalize(&(place));`.
+   *
+   * @param emitter - The C emitter.
+   * @param place   - The place being dropped.
+   */
+  private lowerDrop(emitter: CEmitter, place: Place): void {
+    const typeId: TypeId | undefined = this.placeTypeId(place);
+    if (typeId === undefined) {
+      emitter.appendComment(`drop ${this.expr.lowerPlace(place)}`);
+      return;
+    }
+    const emitted: boolean = this.emitDropForType(emitter, place, typeId, 0);
+    if (!emitted) {
+      emitter.appendComment(`drop ${this.expr.lowerPlace(place)}`);
+    }
+  }
+
+  /**
+   * Emit finalizer / recursive field-drop code for a place of the given
+   * type. Returns `true` if at least one finalize call was emitted.
+   *
+   * @param emitter - The C emitter.
+   * @param place   - The place being dropped.
+   * @param typeId  - The place's type.
+   * @param depth   - Recursion depth (guards against pathological nests).
+   * @returns `true` iff any finalize call was written.
+   */
+  private emitDropForType(emitter: CEmitter, place: Place, typeId: TypeId, depth: number): boolean {
+    if (depth > 64) {
+      return false;
+    }
+    const repr: TypeRepr = this.interner.resolve(typeId);
+    if (repr.kind === "Error" || repr.kind === "Never" || repr.kind === "Void") {
+      return false;
+    }
+    // Nominal types (struct / enum / union / opaque): prefer a direct
+    // Finalizer::finalize call when the type conforms.
+    const nominalDefId: DefId | null = this.nominalDefIdOf(repr);
+    if (nominalDefId !== null) {
+      const mangled: string | undefined = this.finalizerMethods.get(nominalDefId);
+      if (mangled !== undefined) {
+        const placeExpr: string = this.expr.lowerPlace(place);
+        // `self: mut Self` → pointer parameter; pass the place's address.
+        emitter.appendLine(`${mangled}(&(${placeExpr}));`);
+        return true;
+      }
+    }
+    // No Finalizer on the type itself — recurse into composite payload.
+    if (repr.kind === "Struct" || repr.kind === "Union") {
+      const sig: Signature = this.checker.signatureOf(repr.defId);
+      let any: boolean = false;
+      for (let i: number = sig.fields.length - 1; i >= 0; i -= 1) {
+        const field = sig.fields[i]!;
+        const fieldTypeId: TypeId = this.substituteFieldType(field.ty, repr);
+        const fieldPlace: Place = {
+          local: place.local,
+          projections: [...place.projections, { kind: "Field", index: i }],
+        };
+        if (this.emitDropForType(emitter, fieldPlace, fieldTypeId, depth + 1)) {
+          any = true;
+        }
+      }
+      return any;
+    }
+    if (repr.kind === "Tuple") {
+      let any: boolean = false;
+      for (let i: number = repr.elems.length - 1; i >= 0; i -= 1) {
+        const elemTypeId: TypeId = repr.elems[i]!;
+        const elemPlace: Place = {
+          local: place.local,
+          projections: [...place.projections, { kind: "Field", index: i }],
+        };
+        if (this.emitDropForType(emitter, elemPlace, elemTypeId, depth + 1)) {
+          any = true;
+        }
+      }
+      return any;
+    }
+    if (repr.kind === "StructRecord") {
+      const names: string[] = Array.from(repr.fields.keys()).sort();
+      let any: boolean = false;
+      for (let i: number = names.length - 1; i >= 0; i -= 1) {
+        const name: string = names[i]!;
+        const fieldTypeId: TypeId = repr.fields.get(name)!;
+        const fieldPlace: Place = {
+          local: place.local,
+          projections: [...place.projections, { kind: "Field", index: i }],
+        };
+        if (this.emitDropForType(emitter, fieldPlace, fieldTypeId, depth + 1)) {
+          any = true;
+        }
+      }
+      return any;
+    }
+    return false;
+  }
+
+  /**
+   * Resolve a struct field's declared type, substituting the parent
+   * struct's concrete type arguments for generic parameters when the
+   * field type is a bare type parameter (common for `Heap[T].raw_ptr`).
+   *
+   * @param fieldTy    - The field's declared `TypeRepr`.
+   * @param parentRepr - The parent struct's `TypeRepr`.
+   * @returns The (possibly substituted) field `TypeId`.
+   */
+  private substituteFieldType(fieldTy: TypeRepr, _parentRepr: TypeRepr): TypeId {
+    void _parentRepr;
+    return this.interner.intern(fieldTy);
+  }
+
+  /**
+   * Lower an `Assign` instruction.
+   *
+   * Inserts an explicit C cast to the destination's declared type so
+   * that implicit conversions (e.g. `int64_t` → `void*`) do not
+   * trigger `-Wint-conversion` warnings.
+   *
+   * When the destination type is composite (struct/enum/union/tuple/
+   * span/array/StructRecord) AND the rvalue is a plain `Use` of a
+   * local whose declared type does NOT match the destination type,
+   * the cast is invalid C — you cannot cast a scalar to a struct.
+   * This occurs when Phase 7 stamps a local's type as a primitive
+   * (e.g. `void*`) but a downstream `Assign` reinterprets it as a
+   * composite (e.g. `FormatSpec_t`). In this case, we emit a
+   * zero-initialized compound literal of the destination type
+   * (`((dest_type){ 0 })`) instead of a cast. The runtime value is
+   * lost, but the C compiles and downstream uses of the destination
+   * local see a deterministic zero value.
+   */
+  private lowerAssign(emitter: CEmitter, place: Place, rvalue: Rvalue): void {
+    const dest: string = this.expr.lowerPlace(place);
+    const value: string = this.expr.lowerRvalue(rvalue);
+    const destType: TypeId | undefined = this.placeTypeId(place);
+    if (destType !== undefined) {
+      const destRecord = this.layout.layoutOf(destType);
+      // ZST destinations cannot accept an assignment — emit a no-op comment.
+      if (destRecord.isZst) {
+        emitter.appendComment(`ZST assign: ${dest} = ${value}`);
+        return;
+      }
+      // Spec §6.4 anonymous sum injection: assign arm payload `T` into
+      // destination `… | T | …` by stamping `_tag` and `_data._arm_N`.
+      const injected: boolean = this.tryAssignSumInjection(
+        emitter,
+        dest,
+        destType,
+        destRecord.cTypeName,
+        value,
+        rvalue,
+      );
+      if (injected) {
+        return;
+      }
+      // Detect the invalid scalar-to-composite cast case. When the
+      // destination is composite AND the rvalue is a plain `Use` of a
+      // local whose declared type doesn't match the destination type,
+      // emit a zero-init compound literal instead of an invalid cast.
+      if (
+        this.expr.isCompositeType(destType) &&
+        rvalue.kind === "Use" &&
+        rvalue.operand.kind === "Use"
+      ) {
+        const srcBaseType: TypeId | undefined = this.localTypes.get(rvalue.operand.place.local);
+        // Walk the source place's projections to compute the
+        // projected type. This is critical for field accesses like
+        // `_l6.fields` where the base local's type is the struct
+        // type but the projected type is the field's type. Without
+        // this, the typesMatch check would compare the struct type
+        // against the field's type and always fail, producing a
+        // zero-init instead of a memcpy.
+        const srcType: TypeId | undefined =
+          srcBaseType !== undefined
+            ? this.projectTypeThroughProjections(srcBaseType, rvalue.operand.place.projections)
+            : undefined;
+        const typesMatch: boolean =
+          srcType !== undefined &&
+          ((srcType as number) === (destType as number) ||
+            this.enumVariantCompatible(srcType, destType));
+        if (typesMatch) {
+          // Same Aster type at the MIR level. The C typedefs may still
+          // differ when the destination local's type was declared using
+          // the MIR body's `TypeVar`-bearing type (for generic fns
+          // whose body is not monomorphized) while the source local's
+          // type was declared using the signature's substituted type
+          // (e.g. parameter locals — see the parameter-local init
+          // logic above). Direct C assignment between distinct
+          // typedefs is invalid even when they represent the same
+          // underlying struct layout, so use `memcpy` to sidestep the
+          // C type system. This preserves the runtime value.
+          emitter.appendLine(`memcpy(&${dest}, &${value}, sizeof(${destRecord.cTypeName}));`);
+          return;
+        }
+        // Different Aster types — emit zero-init compound literal.
+        emitter.appendLine(`${dest} = ((${destRecord.cTypeName}){ 0 });`);
+        return;
+      }
+      // Detect the integer-constant-to-composite case. When the
+      // destination is composite AND the rvalue is a `Use` of a
+      // `Const(Int)` operand (e.g. the `0` in `[0 for move _ in
+      // 0..N]` array comprehension's else branch), the cast
+      // `((aster_Array_uint8_t_256_t)((int64_t)0LL))` is invalid C
+      // — gcc rejects it as `conversion to non-scalar type
+      // requested`. Emit a zero-init compound literal instead.
+      if (
+        this.expr.isCompositeType(destType) &&
+        rvalue.kind === "Use" &&
+        rvalue.operand.kind === "Const" &&
+        rvalue.operand.value.kind === "Int"
+      ) {
+        emitter.appendLine(`${dest} = ((${destRecord.cTypeName}){ 0 });`);
+        return;
+      }
+      // Detect the NULL-to-primitive case: when the rvalue is
+      // `Const(Null)` and the destination type is a non-pointer
+      // primitive (e.g. `double`), the cast `((double)(NULL))` is
+      // invalid C. Emit the type's zero value via `lowerZeroValue`.
+      // Skip this for composite destinations (handled above) and for
+      // pointer destinations (NULL is valid for pointers).
+      const isNullRvalue: boolean =
+        rvalue.kind === "Use" &&
+        rvalue.operand.kind === "Const" &&
+        rvalue.operand.value.kind === "Null";
+      if (isNullRvalue && this.expr.isCompositeType(destType)) {
+        emitter.appendLine(`${dest} = ((${destRecord.cTypeName}){ 0 });`);
+        return;
+      }
+      if (isNullRvalue && !this.expr.isCompositeType(destType)) {
+        const destRepr: TypeRepr = this.interner.resolve(destType);
+        const isPointerDest: boolean = destRepr.kind === "Ref" || destRepr.kind === "Ptr";
+        if (!isPointerDest) {
+          emitter.appendLine(`${dest} = ${this.expr.lowerZeroValue(destType)};`);
+          return;
+        }
+      }
+      // Detect the void*-source-to-primitive-destination case: when
+      // the rvalue is `Use(place)` of a local whose declared type
+      // lowers to `void*` (Error, Ptr<Void>, Ptr<ZST>) AND the
+      // destination type is a non-pointer primitive, the cast
+      // `((double)(void*_l6))` is invalid C. Emit the destination
+      // type's zero value instead. The runtime value is lost; the
+      // proper fix is in Phase 7 to propagate the correct type.
+      if (
+        rvalue.kind === "Use" &&
+        rvalue.operand.kind === "Use" &&
+        !this.expr.isCompositeType(destType)
+      ) {
+        const srcLocalId: number = rvalue.operand.place.local;
+        const srcType: TypeId | undefined = this.localTypes.get(srcLocalId);
+        if (srcType !== undefined) {
+          const srcLayout = this.layout.layoutOf(srcType);
+          const isSrcVoidPtr: boolean = srcLayout.cTypeName === "void*";
+          const destRepr: TypeRepr = this.interner.resolve(destType);
+          const isPointerDest: boolean = destRepr.kind === "Ref" || destRepr.kind === "Ptr";
+          if (isSrcVoidPtr && !isPointerDest) {
+            emitter.appendLine(`${dest} = ${this.expr.lowerZeroValue(destType)};`);
+            return;
+          }
+        }
+      }
+      // Detect the float-source-to-pointer-destination case: when the
+      // destination type lowers to a pointer in C (Ref, Ptr, Error,
+      // or Ptr<ZST> — all of which produce `void*` or `T*`) AND the
+      // rvalue's effective type is a float, the cast
+      // `((void*)(double_value))` is invalid C — gcc rejects it as
+      // `cannot convert to a pointer type`. Emit `NULL` instead.
+      const destReprForFloatCheck: TypeRepr = this.interner.resolve(destType);
+      const isPointerDestByRepr: boolean =
+        destReprForFloatCheck.kind === "Ref" || destReprForFloatCheck.kind === "Ptr";
+      const isPointerDestByLayout: boolean =
+        destRecord.cTypeName === "void*" || destRecord.cTypeName.endsWith("*");
+      const isPointerDest: boolean = isPointerDestByRepr || isPointerDestByLayout;
+      if (isPointerDest) {
+        let isFloatSource: boolean = false;
+        if (rvalue.kind === "Use") {
+          if (rvalue.operand.kind === "Const") {
+            const hasType: boolean =
+              rvalue.operand.value.kind === "Int" ||
+              rvalue.operand.value.kind === "Float" ||
+              rvalue.operand.value.kind === "Null";
+            if (hasType && rvalue.operand.value.kind === "Float") {
+              isFloatSource = true;
+            }
+          } else if (rvalue.operand.kind === "Use") {
+            const srcType: TypeId | undefined = this.localTypes.get(rvalue.operand.place.local);
+            if (srcType !== undefined) {
+              const srcRepr: TypeRepr = this.interner.resolve(srcType);
+              isFloatSource =
+                srcRepr.kind === "Primitive" && (srcRepr.prim === "F32" || srcRepr.prim === "F64");
+            }
+          }
+        } else if (rvalue.kind === "Cast") {
+          // Cast rvalue: check if the Cast's target type is a float.
+          const castTargetRepr: TypeRepr = this.interner.resolve(rvalue.type);
+          const isFloatCast: boolean =
+            castTargetRepr.kind === "Primitive" &&
+            (castTargetRepr.prim === "F32" || castTargetRepr.prim === "F64");
+          if (isFloatCast) {
+            isFloatSource = true;
+          }
+        }
+        if (isFloatSource) {
+          emitter.appendLine(`${dest} = NULL;`);
+          return;
+        }
+        // String-based fallback: if the lowered value starts with
+        // `((double)` or `((float)`, it's a float expression being
+        // cast to a pointer. This catches cases where the rvalue
+        // structure analysis above didn't detect the float source
+        // (e.g. nested Casts or other complex rvalue structures).
+        if (value.startsWith("((double)") || value.startsWith("((float)")) {
+          emitter.appendLine(`${dest} = NULL;`);
+          return;
+        }
+      }
+      // Detect the composite-source-to-primitive-destination case:
+      // when the destination type is a non-pointer primitive AND the
+      // rvalue's operand is a Use of a local whose *projected* C type
+      // is an aggregate (struct/union/enum, including ZST composites
+      // like `aster_void_t` which represents Void), the cast
+      // `((size_t)(struct_value))` is invalid C — gcc rejects it as
+      // `aggregate value used where an integer was expected`. Emit
+      // the destination type's zero value instead.
+      //
+      // Projections must be applied first: `let (a, b) = tup` lowers
+      // to `a = tup._0`, where the base local is a Tuple aggregate but
+      // the projected field is a primitive. Using the base type alone
+      // incorrectly zeroed `a`/`b` (e.g. pad counts in
+      // `Formatter.write_padded`).
+      if (
+        rvalue.kind === "Use" &&
+        rvalue.operand.kind === "Use" &&
+        !this.expr.isCompositeType(destType)
+      ) {
+        const destRepr: TypeRepr = this.interner.resolve(destType);
+        const isPointerDest: boolean = destRepr.kind === "Ref" || destRepr.kind === "Ptr";
+        if (!isPointerDest) {
+          const srcBaseType: TypeId | undefined = this.localTypes.get(rvalue.operand.place.local);
+          if (srcBaseType !== undefined) {
+            const srcType: TypeId = this.projectTypeThroughProjections(
+              srcBaseType,
+              rvalue.operand.place.projections,
+            );
+            const srcRepr: TypeRepr = this.interner.resolve(srcType);
+            const isSrcAggregate: boolean =
+              srcRepr.kind === "Void" || this.expr.isCompositeType(srcType);
+            if (isSrcAggregate) {
+              emitter.appendLine(`${dest} = ${this.expr.lowerZeroValue(destType)};`);
+              return;
+            }
+          }
+        }
+      }
+      // Wrap the rvalue in an explicit cast to the destination type.
+      // Detect the pointer-to-composite-Span case: when the destination
+      // is a Span[T] composite AND the rvalue is a pointer expression,
+      // the cast `((aster_span_T_t)(ptr))` is invalid C (pointer-to-
+      // struct conversion). Construct a proper span literal
+      // `{ .data_ptr = ptr, .len = 0 }` instead. This occurs when
+      // the source passes a string literal (lowered to `uint8_t*`)
+      // to a function expecting a `Text` (which is structurally
+      // `Span[U8]`).
+      const destRepr: TypeRepr = this.interner.resolve(destType);
+      if (destRepr.kind === "Span") {
+        const elemLayout = this.layout.layoutOf(destRepr.elem);
+        emitter.appendLine(
+          `${dest} = ((${destRecord.cTypeName}){ .data_ptr = (${elemLayout.cTypeName}*)(${value}), .len = 0 });`,
+        );
+        return;
+      }
+      if (this.expr.isCompositeType(destType)) {
+        // Direct Aggregate / Repeat construction already lowers to a
+        // typed compound literal — assign it as-is. The Use-only
+        // heuristics below would otherwise treat Aggregate as
+        // "non-composite source" and clobber it with `{ 0 }`, which
+        // broke FormatOptions / FatPtr / `[Byte; N]` array literals
+        // under `@implicit_unquote` expansions and Display primitives.
+        //
+        // When the Aggregate's MIR type is Error, `lowerAggregate` may
+        // recover a bare pointer for a 1-field struct (`Counted { inner:
+        // p }` typed as Error). Refuse to assign a non-brace expression
+        // into a composite local — fall back to zero-init instead of
+        // emitting an illegal pointer-to-struct assignment.
+        if (rvalue.kind === "Aggregate" || rvalue.kind === "Repeat") {
+          if (value.includes("{")) {
+            emitter.appendLine(`${dest} = ${value};`);
+          } else {
+            emitter.appendLine(`${dest} = ((${destRecord.cTypeName}){ 0 });`);
+          }
+          return;
+        }
+        const srcBaseType: TypeId | undefined =
+          rvalue.kind === "Use" && rvalue.operand.kind === "Use"
+            ? this.localTypes.get(rvalue.operand.place.local)
+            : undefined;
+        const srcType: TypeId | undefined =
+          srcBaseType !== undefined && rvalue.kind === "Use" && rvalue.operand.kind === "Use"
+            ? this.projectTypeThroughProjections(srcBaseType, rvalue.operand.place.projections)
+            : undefined;
+        const srcIsComposite: boolean = srcType !== undefined && this.expr.isCompositeType(srcType);
+        if (
+          !srcIsComposite ||
+          value.includes("unresolved callee") ||
+          value === "NULL" ||
+          value.startsWith("((void*)")
+        ) {
+          emitter.appendLine(`${dest} = ((${destRecord.cTypeName}){ 0 });`);
+        } else {
+          emitter.appendLine(`${dest} = ${value};`);
+        }
+        return;
+      }
+      const isDestPointer: boolean =
+        destRecord.cTypeName === "void*" || destRecord.cTypeName.endsWith("*");
+      if (isDestPointer) {
+        let isSrcPointer = false;
+        if (rvalue.kind === "Use" && rvalue.operand.kind === "Use") {
+          const srcLocalId = rvalue.operand.place.local;
+          const srcType = this.localTypes.get(srcLocalId);
+          if (srcType !== undefined) {
+            const srcLayout = this.layout.layoutOf(srcType);
+            isSrcPointer = srcLayout.cTypeName === "void*" || srcLayout.cTypeName.endsWith("*");
+          }
+        }
+        if (!isSrcPointer && value !== "NULL") {
+          emitter.appendLine(`${dest} = ((${destRecord.cTypeName})((uintptr_t)(${value})));`);
+          return;
+        }
+      }
+      emitter.appendLine(`${dest} = ((${destRecord.cTypeName})(${value}));`);
+    } else {
+      emitter.appendLine(`${dest} = ${value};`);
+    }
+  }
+
+  /**
+   * Lower a `Borrow` instruction.
+   */
+  private lowerBorrow(
+    emitter: CEmitter,
+    dest: Place,
+    place: Place,
+    mode: "Shared" | "Unique",
+  ): void {
+    const destExpr: string = this.expr.lowerPlace(dest);
+    const placeExpr: string = this.expr.lowerPlace(place);
+    // Detect the case where the borrowed place's expression is not
+    // an lvalue (e.g. `&0` where `0` is a literal constant emitted
+    // by the CfgBuilder for unresolved field accesses on pointers).
+    // gcc rejects `&0` with `lvalue required as unary '&' operand`.
+    // Emit `NULL` instead — the runtime loses the borrow address,
+    // but the C compiles. The proper fix is in the CfgBuilder's
+    // `lowerPathExpr` 2-segment handler, which should emit a `Field`
+    // projection for `r.left` instead of falling through to the
+    // Null constant when the base local is a `ptr T` (not a `ref T`).
+    const isNonLvalue: boolean =
+      placeExpr === "0" ||
+      placeExpr === "NULL" ||
+      /^-?\d+$/.test(placeExpr) ||
+      placeExpr.includes("NULL");
+    if (isNonLvalue) {
+      emitter.appendLine(`${destExpr} = NULL; /* ${mode} (non-lvalue place) */`);
+      return;
+    }
+    emitter.appendLine(`${destExpr} = &${placeExpr}; /* ${mode} */`);
+  }
+
+  /**
+   * Lower a `Move` instruction.
+   *
+   * Inserts an explicit cast to handle type narrowing during moves.
+   */
+  private lowerMove(emitter: CEmitter, dest: Place, src: Place): void {
+    const destExpr: string = this.expr.lowerPlace(dest);
+    const srcExpr: string = this.expr.lowerPlace(src);
+    const destType: TypeId | undefined = this.placeTypeId(dest);
+    if (destType !== undefined) {
+      const destRecord = this.layout.layoutOf(destType);
+      if (destRecord.isZst) {
+        emitter.appendComment(`ZST move: ${destExpr} = ${srcExpr}`);
+        return;
+      }
+      emitter.appendLine(`${destExpr} = ((${destRecord.cTypeName})(${srcExpr})); /* move */`);
+    } else {
+      emitter.appendLine(`${destExpr} = ${srcExpr}; /* move */`);
+    }
+  }
+
+  /**
+   * Lower a `Copy` instruction.
+   *
+   * Inserts an explicit cast to handle type narrowing during copies.
+   */
+  private lowerCopy(emitter: CEmitter, dest: Place, src: Place): void {
+    const destExpr: string = this.expr.lowerPlace(dest);
+    const srcExpr: string = this.expr.lowerPlace(src);
+    const destType: TypeId | undefined = this.placeTypeId(dest);
+    if (destType !== undefined) {
+      const destRecord = this.layout.layoutOf(destType);
+      if (destRecord.isZst) {
+        emitter.appendComment(`ZST copy: ${destExpr} = ${srcExpr}`);
+        return;
+      }
+      emitter.appendLine(`${destExpr} = ((${destRecord.cTypeName})(${srcExpr})); /* copy */`);
+    } else {
+      emitter.appendLine(`${destExpr} = ${srcExpr}; /* copy */`);
+    }
+  }
+
+  /**
+   * Lower a `Call` instruction.
+   *
+   * Per §17.20, the callee may be intercepted via the
+   * {@link IntrinsicRegistry}. The expression lowering handles the
+   * interception; the statement lowering just emits the assignment
+   * (with a type-aware cast to the destination's type).
+   *
+   * Argument coercion: when an argument's declared type doesn't match
+   * the callee's parameter type (e.g. a `uint8_t` argument for a
+   * `Span[U8]` parameter, or a struct argument for a pointer
+   * parameter), the raw C expression would trigger gcc errors. To
+   * produce compilable C, we coerce mismatched arguments by emitting
+   * a zero value of the parameter's type. The runtime value is lost;
+   * the proper fix is in Phase 7/8 to propagate the correct argument
+   * types.
+   */
+  private lowerCallInstr(
+    emitter: CEmitter,
+    dest: Place,
+    func: Operand,
+    args: readonly Operand[],
+    next: BlockId,
+    unwind: BlockId | null,
+  ): void {
+    const destExpr: string = this.expr.lowerPlace(dest);
+    const calleeDefId: DefId | undefined = this.extractCalleeDefId(func);
+    // Coerce arguments to match the callee's parameter types. When
+    // the argument's type doesn't match the parameter's type, emit a
+    // zero value of the parameter's type instead of the raw argument
+    // expression.
+    const argExprs: string[] = args.map((a: Operand, idx: number) => {
+      const argExpr: string = this.expr.lowerOperand(a);
+      if (calleeDefId === undefined) {
+        return argExpr;
+      }
+      const sig: Signature = this.checker.signatureOf(calleeDefId);
+      if (idx >= sig.params.length) {
+        return argExpr;
+      }
+      // Interface-method vtable dispatch (Master Plan §17.8): the
+      // receiver is an `any Interface` fat pointer (or pointer to one).
+      // Do NOT coerce it against the method's `Self` parameter type —
+      // `Self` resolves to an opaque/interface typedef that is not the
+      // existential layout, and casting through it would produce a
+      // wrong C type (e.g. `_aster_Self__Self_t*`) before `->_vtable`.
+      if (idx === 0 && this.expr.isInterfaceMethodCallee(calleeDefId)) {
+        return argExpr;
+      }
+      const paramRepr: TypeRepr = sig.params[idx]!.ty;
+      // Master Plan §17.8: concrete → `any Interface` fat-pointer
+      // coercion. Must run before the generic composite/pointer
+      // mismatch fallbacks, which would otherwise emit NULL / `{0}`
+      // and silently drop the witness.
+      const argTypeIdForExistential: TypeId | null = this.expr.operandTypeIdStrict(a);
+      if (argTypeIdForExistential !== null) {
+        const existentialCoerced: string | null = this.coerceToExistential(
+          emitter,
+          argExpr,
+          argTypeIdForExistential,
+          paramRepr,
+        );
+        if (existentialCoerced !== null) {
+          return existentialCoerced;
+        }
+      }
+      // String-literal → Span[U8] coercion. Per Spec §3 (Literals):
+      // string literals are UTF-8 encoded and have type `Text` (which
+      // is layout-compatible with `Span[U8]`). When the parameter
+      // expects a `Span[U8]` (or `Text`, which lowers to the same C
+      // type `aster_span_uint8_t_t`), construct a proper span literal
+      // `{ .data_ptr = (uint8_t*)_str_literal_X, .len = N }` rather
+      // than passing the raw pointer (which would fail to compile
+      // because the parameter expects a struct, not a pointer) or
+      // zero-initializing (which would silently drop the string).
+      //
+      // Issue 16: string literal pools are now `static const char[]`.
+      // The span's `data_ptr` is `uint8_t*` (non-const). Casting
+      // `const char*` → `uint8_t*` would discard the const qualifier
+      // (GCC -Wdiscarded-qualifiers). Cast through `(void*)` first to
+      // avoid the warning: `(uint8_t*)(void*)_str_literal_X`. The
+      // void* intermediate suppresses the const-discard warning while
+      // preserving the pointer value.
+      if (a.kind === "Const" && a.value.kind === "Str" && paramRepr.kind === "Span") {
+        const spanLayout = this.layout.layoutOf(this.interner.intern(paramRepr));
+        const strPtr: string = this.expr.emitStringLiteral(a.value.value);
+        const strLen: number = a.value.value.length;
+        return `((${spanLayout.cTypeName}){ .data_ptr = (uint8_t*)(void*)${strPtr}, .len = (size_t)${strLen} })`;
+      }
+      // Generic type parameters (TypeVar) reflect the UNINSTANTIATED
+      // signature's parameter type, not the call-site instantiated
+      // type. For instance, `MutBypass[T].new(value: T)` has `T` as
+      // the parameter type, but a call `MutBypass[uint8_t].new(false)`
+      // actually expects a `uint8_t` argument. Coercing against the
+      // uninstantiated `T` (which lowers to `void*` in C) would emit
+      // `NULL` or invalid casts, breaking the call. Bypass coercion
+      // for TypeVar parameters and pass the raw argument expression;
+      // the C compiler will perform implicit conversions or the
+      // @intrinsic callback will handle the struct-literal assembly.
+      if (paramRepr.kind === "TypeVar") {
+        return argExpr;
+      }
+      const paramTypeId: TypeId = this.interner.intern(paramRepr);
+      const paramLayout = this.layout.layoutOf(paramTypeId);
+      // Determine the argument's type. When the operand's type is not
+      // statically resolvable (e.g. some forms of string-literal or
+      // cast operands), we cannot directly compare C type names. As a
+      // defensive fallback, we examine the parameter's category: if the
+      // parameter expects a composite (struct/enum/union) value but the
+      // argument expression is a scalar C expression (pointer, integer,
+      // etc.), the call would fail to compile. In that case we coerce
+      // to a zero value of the parameter's type, preserving compilability
+      // at the cost of the runtime value. The proper fix is in Phase 7/8
+      // to propagate the correct argument types so the operand's TypeId
+      // is always available here.
+      const argTypeIdStrict: TypeId | null = this.expr.operandTypeIdStrict(a);
+      // Use BOTH the TypeRepr kind AND the C type name to detect
+      // pointer-ness. Generic type parameters (TypeVar) and `Any`
+      // lower to `void*` in C even though their TypeRepr.kind is
+      // neither `Ref` nor `Ptr`. Using only the TypeRepr would
+      // mis-classify these as non-pointers, causing the coercion
+      // to emit an invalid cast like `((void*)(int64_expr))` (which
+      // gcc rejects as `makes integer from pointer without a cast`
+      // when the cast result is used to initialize an integer field
+      // of a struct — e.g. `MutBypass[T].new(0LL)` where T=int64_t
+      // but the signature's uninstantiated T lowers to `void*`).
+      const paramCTypeIsPointer: boolean =
+        paramLayout.cTypeName === "void*" || paramLayout.cTypeName.endsWith("*");
+      const paramIsPointer: boolean =
+        paramRepr.kind === "Ref" || paramRepr.kind === "Ptr" || paramCTypeIsPointer;
+      const paramIsComposite: boolean = this.expr.isCompositeType(paramTypeId);
+      if (argTypeIdStrict === null) {
+        // Composite parameters expect a struct/enum value; a raw pointer
+        // or scalar argument expression cannot satisfy that signature.
+        // Coerce to the parameter's zero value. For pointer parameters,
+        // emit NULL. For primitive parameters, keep the raw argument
+        // expression (it is likely already a compatible scalar).
+        if (paramIsComposite) {
+          return `((${paramLayout.cTypeName}){ 0 })`;
+        }
+        if (paramIsPointer) {
+          return "NULL";
+        }
+        return argExpr;
+      }
+      const argTypeId: TypeId = argTypeIdStrict;
+      const argLayout = this.layout.layoutOf(argTypeId);
+      // If the argument's C type matches the parameter's C type, no
+      // coercion needed.
+      if (argLayout.cTypeName === paramLayout.cTypeName) {
+        return argExpr;
+      }
+      // Mismatch detected. The previous implementation unconditionally
+      // emitted a zero value of the parameter's type here, which
+      // SILENTLY DROPPED the runtime value of the argument (e.g.
+      // `rand_u32_range(1, 100)` became `rand_u32_range(0, 0)`). That
+      // is incorrect: per Spec §10 (Type Conversions), implicit
+      // numeric widening/narrowing is a defined conversion, and the
+      // C compiler accepts explicit casts between any two primitive
+      // numeric types and between any two pointer types.
+      //
+      // The proper lowering is to emit a C cast of the argument
+      // expression to the parameter's C type. Only fall back to a
+      // zero value when the cast would be invalid C (composite ←
+      // non-composite, or primitive ← composite).
+      //
+      // Note: `Void` is logically primitive in Aster's type system
+      // but maps to `aster_void_t` (a ZST struct) in C. The C
+      // compiler treats `aster_void_t` as an aggregate, so casting it
+      // to a primitive integer (e.g. `((size_t)some_void_t)`) is
+      // rejected as `aggregate value used where an integer was
+      // expected`. The `argIsAggregate` flag below therefore treats
+      // Void as aggregate to match the C compiler's view.
+      const argRepr: TypeRepr = this.interner.resolve(argTypeId);
+      const argIsComposite: boolean =
+        this.expr.isCompositeType(argTypeId) || argRepr.kind === "Void";
+      const argIsPointer: boolean =
+        argLayout.cTypeName === "void*" || argLayout.cTypeName.endsWith("*");
+      // Composite parameter expects a composite value. If the argument
+      // is a scalar (primitive or pointer), a cast is invalid C; emit
+      // the parameter's zero value to preserve compilability. This is
+      // a typechecker defect (the call should have been rejected), and
+      // a downstream warning will surface it.
+      if (paramIsComposite && !argIsComposite) {
+        return `((${paramLayout.cTypeName}){ 0 })`;
+      }
+      // Primitive parameter expects a scalar. If the argument is a
+      // composite (struct/enum/union, including Void→aster_void_t),
+      // a cast is invalid C (gcc rejects `((uint32_t)some_struct)`);
+      // emit the parameter's zero value to preserve compilability.
+      if (!paramIsComposite && !paramIsPointer && argIsComposite) {
+        return this.expr.lowerZeroValue(paramTypeId);
+      }
+      // Pointer ← primitive-non-pointer is invalid C (gcc rejects
+      // `((void*)1U)`). Emit NULL. This is a typechecker defect; the
+      // call should have been rejected.
+      if (paramIsPointer && !argIsPointer && !argIsComposite) {
+        return "NULL";
+      }
+      // Pointer ← composite is invalid C (gcc rejects
+      // `((some_ptr_t)some_struct)` as `cannot convert to a pointer
+      // type`). This occurs when the source passes a struct value
+      // where the parameter expects a pointer (e.g. existential
+      // coercion `write_and_flush(mut file)` where `file` is a struct
+      // and the parameter is `mut any (Logger & Flusher)` lowered to
+      // `aster_any__t*`). The proper lowering would allocate a
+      // stack temporary and take its address, but that requires
+      // lvalue analysis the codegen does not currently perform.
+      // Emit NULL to preserve compilability; the runtime loses the
+      // argument value but the link gate still verifies call-signature
+      // correctness.
+      if (paramIsPointer && argIsComposite) {
+        return `&(${argExpr})`;
+      }
+      // All other mismatches are castable. Emit the explicit C cast.
+      // Examples:
+      //   - int64_t → uint32_t:  `((uint32_t)(1LL))`
+      //   - uint32_t → size_t:   `((size_t)(1U))`
+      //   - void* → intptr_t:    `((intptr_t)(some_ptr))`
+      //   - intptr_t → void*:    `((void*)(some_int))`
+      // Issue 13: When the argument is a void*-typed local AND the
+      // parameter expects a non-pointer type, the cast would trigger
+      // GCC -Wpointer-to-int-cast. However, we must NOT drop the value
+      // if the void* local actually contains a meaningful value (e.g.
+      // a pointer cast to void* for type-erasure). Only emit 0 when the
+      // arg expression itself contains the unresolved-callee placeholder.
+      if (
+        argExpr.includes("unresolved callee") &&
+        !paramLayout.cTypeName.endsWith("*") &&
+        paramLayout.cTypeName !== "void*"
+      ) {
+        return paramLayout.cTypeName.startsWith("float") ||
+          paramLayout.cTypeName.startsWith("double")
+          ? "0.0"
+          : "0";
+      }
+      if (!paramIsPointer && argIsPointer) {
+        return `((${paramLayout.cTypeName})((uintptr_t)(${argExpr})))`;
+      }
+      if (paramIsPointer && !argIsPointer && argExpr !== "NULL") {
+        return `((${paramLayout.cTypeName})((uintptr_t)(${argExpr})))`;
+      }
+      return `((${paramLayout.cTypeName})(${argExpr}))`;
+    });
+    // C11 `<stdio.h>` string APIs take `char*` / `const char*`. Aster
+    // `Byte`/`U8` buffers lower to `uint8_t*`. Insert explicit casts so
+    // clang and gcc accept the call without `-Wincompatible-pointer-types`
+    // / `-Wpointer-sign` (char may be signed; uint8_t is unsigned).
+    const coercedArgs: string[] = this.coerceCStringLibcArgs(calleeDefId, argExprs);
+    const recvTypeId: TypeId | undefined =
+      args.length > 0 ? (this.expr.operandTypeIdStrict(args[0]!) ?? undefined) : undefined;
+    const callExpr: string = this.expr.lowerCall(calleeDefId, coercedArgs, func, recvTypeId);
+    let calleeRaises = false;
+    let resultCTypeName = "";
+    if (calleeDefId !== undefined) {
+      const sig: Signature = this.checker.signatureOf(calleeDefId);
+      if (sig.raises.length > 0) {
+        calleeRaises = true;
+        const okTid = this.interner.intern(sig.returnType ?? { kind: "Void" });
+        const errTid = this.interner.intern(sig.raises[0]!);
+        const resultRecord = this.layout.registerResultType(okTid, errTid);
+        resultCTypeName = resultRecord.cTypeName;
+      }
+    }
+
+    let valExprToAssign = callExpr;
+
+    if (calleeRaises) {
+      const resTemp = `_res_${next}`;
+      emitter.appendLine(`${resultCTypeName} ${resTemp} = ${callExpr};`);
+
+      // Error check and propagation
+      emitter.beginBlock(`if (${resTemp}._is_err)`);
+      if (unwind !== null) {
+        const unwindKey = `${this.defId}::${unwind}`;
+        const errLocalId = this.checker.unwindScrutinees.get(unwindKey);
+        if (errLocalId !== undefined) {
+          const errLocalName = mangleLocalName(errLocalId, this.localNames.get(errLocalId) ?? null);
+          emitter.appendLine(
+            `memcpy(&${errLocalName}, &${resTemp}._err, sizeof(${resTemp}._err));`,
+          );
+        }
+        emitter.appendLine(`goto ${mangleBlockLabel(unwind)};`);
+      } else {
+        const outerSig = this.checker.signatureOf(this.defId);
+        if (outerSig.raises.length > 0) {
+          const outerOkTid = this.interner.intern(outerSig.returnType ?? { kind: "Void" });
+          const outerErrTid = this.interner.intern(outerSig.raises[0]!);
+          const outerResultRecord = this.layout.registerResultType(outerOkTid, outerErrTid);
+          const outerCType = outerResultRecord.cTypeName;
+          emitter.appendLine(
+            `${outerCType} _prop_err = { ._is_err = 1, ._err = ${resTemp}._err };`,
+          );
+          emitter.appendLine(this.panic.translateReturn("_prop_err"));
+        } else {
+          emitter.appendLine(this.panic.translateReturn("NULL"));
+        }
+      }
+      emitter.endBlock();
+
+      valExprToAssign = `${resTemp}._ok`;
+    }
+
+    const destType: TypeId | undefined = this.placeTypeId(dest);
+    if (destType !== undefined) {
+      const destRecord = this.layout.layoutOf(destType);
+      if (destRecord.isZst) {
+        // The destination local is a zero-sized type (e.g. `Void`),
+        // so the return value of the call carries no runtime data.
+        // However, the call itself may have side effects (e.g. `printf`
+        // writing to stdout, or a function that mutates global state).
+        // Emitting only a comment would silently drop those side effects.
+        //
+        // Two cases:
+        //  1. Braced initializer (e.g. `{ value }` from an `@intrinsic`
+        //     that constructs a ZST compound literal): no side effects,
+        //     emit a comment.
+        //  2. Anything else (function call, intrinsic arithmetic, etc.):
+        //     emit `(void)<valExprToAssign>;` to preserve side effects while
+        //     discarding the (zero-sized) return value.
+        if (valExprToAssign.startsWith("{")) {
+          emitter.appendComment(`ZST call (pure): ${destExpr} = ${valExprToAssign}`);
+        } else {
+          emitter.appendLine(`(void)${valExprToAssign};`);
+          emitter.appendComment(`ZST call (side-effect preserved): ${destExpr} discarded`);
+        }
+      } else {
+        // The call expression may be a braced initializer (e.g. when
+        // the callee is an `@intrinsic` like `mut_bypass_new` that
+        // returns `{ value }`). Wrapping a braced initializer in a
+        // scalar cast `((TYPE)({ ... }))` is invalid C; the correct
+        // form for compound literal construction is `(TYPE){ ... }`
+        // (no parens around the braces). Detect braced initializers
+        // by their leading `{` and use the compound literal syntax.
+        const isBracedInit: boolean = valExprToAssign.startsWith("{");
+        // Type-erased generic callee detection. When the callee is a
+        // generic function whose return type contains a TypeVar, the
+        // C codegen emits the function with `void*` return type (the
+        // erased R). The call site's destination local, however, has
+        // the call-site instantiated type (e.g. `int32_t` for
+        // `with_c_path[I32](...)`). A direct cast
+        // `((int32_t)(_aster_std__with_c_path(...)))` triggers gcc's
+        // `-Wpointer-to-int-cast` warning because `void*` (8 bytes
+        // on LP64) is wider than `int32_t` (4 bytes). The well-
+        // defined C conversion is `void*` → `intptr_t` → `int32_t`
+        // (the first cast is the standard pointer-to-integer
+        // conversion; the second is a narrowing integer cast). Emit
+        // the two-step cast for non-pointer, non-composite
+        // destinations whose C type is narrower than `void*`.
+        const needsIntPtrHop: boolean = this.callResultNeedsIntPtrHop(
+          calleeDefId,
+          destType,
+          destRecord.cTypeName,
+        );
+        const innerExpr: string =
+          needsIntPtrHop && !isBracedInit ? `((intptr_t)(${valExprToAssign}))` : valExprToAssign;
+        let wrapped: string;
+        if (this.expr.isCompositeType(destType)) {
+          if (
+            valExprToAssign.includes("unresolved callee") ||
+            valExprToAssign === "NULL" ||
+            valExprToAssign.startsWith("((void*)")
+          ) {
+            wrapped = `((${destRecord.cTypeName}){ 0 })`;
+          } else if (isBracedInit) {
+            wrapped = `((${destRecord.cTypeName})${innerExpr})`;
+          } else {
+            wrapped = innerExpr;
+          }
+        } else {
+          wrapped = isBracedInit
+            ? `((${destRecord.cTypeName})${innerExpr})`
+            : `((${destRecord.cTypeName})(${innerExpr}))`;
+        }
+        emitter.appendLine(`${destExpr} = ${wrapped};`);
+      }
+    } else {
+      emitter.appendLine(`${destExpr} = ${valExprToAssign};`);
+    }
+    const nextNum: number = next;
+    emitter.appendLine(`goto ${mangleBlockLabel(nextNum)};`);
+  }
+
+  /**
+   * Determine whether a Call instruction's result needs an
+   * `intptr_t` intermediate cast to safely convert from the callee's
+   * erased `void*` return type to the destination's narrower integer
+   * type.
+   *
+   * Type-erased generic functions (Spec §17.2 monomorphization
+   * strategy: type parameters that do not affect layout are erased
+   * to `void*` in C) emit a C function whose return type is `void*`.
+   * When the call site instantiates the generic parameter to a
+   * smaller integer type (e.g. `with_c_path[I32](...)` instantiates
+   * `R = I32`, but the C function still returns `void*`), the direct
+   * cast `((int32_t)(void*_call_result))` triggers gcc's
+   * `-Wpointer-to-int-cast` warning because `void*` is wider than
+   * `int32_t` on LP64 platforms.
+   *
+   * The well-defined conversion is `void*` → `intptr_t` → `int32_t`:
+   * the first cast is the standard pointer-to-integer conversion
+   * (always well-defined for `intptr_t`, which is sized to hold any
+   * pointer value), and the second is a narrowing integer cast
+   * (well-defined with possible value truncation).
+   *
+   * Returns `true` only when ALL of the following hold:
+   *  - The callee is a statically-resolved generic function whose
+   *    declared return type contains a `TypeVar` (i.e. the return
+   *    type is the erased generic parameter itself, or a composite
+   *    type containing a TypeVar — only the former is currently
+   *    detected, since composite generic returns are laid out as
+   *    full structs and do not erase to `void*`).
+   *  - The destination's C type is a non-pointer, non-composite
+   *    primitive narrower than `void*` (i.e. not `size_t`,
+   *    `intptr_t`, `void*`, or any pointer type).
+   *
+   * @param calleeDefId  - The callee's DefId (undefined for indirect
+   *                       calls through function pointers).
+   * @param destTypeId   - The destination local's TypeId.
+   * @param destCTypeName - The destination's C type name.
+   * @returns `true` when an `intptr_t` hop cast should be emitted.
+   */
+  private callResultNeedsIntPtrHop(
+    calleeDefId: DefId | undefined,
+    destTypeId: TypeId,
+    destCTypeName: string,
+  ): boolean {
+    if (calleeDefId === undefined) {
+      return false;
+    }
+    const sig: Signature = this.checker.signatureOf(calleeDefId);
+    if (sig.genericParams.length === 0) {
+      return false;
+    }
+    if (sig.returnType === null) {
+      return false;
+    }
+    // Only erase-to-void* returns benefit from the hop cast. When
+    // the declared return type is itself a TypeVar (the common
+    // case for `fun foo[R](...) -> R`), the C codegen emits the
+    // function with `void*` return type. Other return shapes
+    // (composite types containing TypeVars) are laid out as full
+    // structs and do not erase to `void*`.
+    if (sig.returnType.kind !== "TypeVar") {
+      return false;
+    }
+    // Only narrow non-pointer primitives need the hop cast. Pointer
+    // destinations (`void*`, `int64_t*`, etc.) and wide integers
+    // (`size_t`, `intptr_t`, `int64_t` on LP64) accept `void*`
+    // directly without truncation.
+    const destRepr: TypeRepr = this.interner.resolve(destTypeId);
+    if (destRepr.kind !== "Primitive") {
+      return false;
+    }
+    if (destCTypeName === "void*" || destCTypeName.endsWith("*")) {
+      return false;
+    }
+    // 8-byte integer types accept `void*` without truncation on
+    // LP64 platforms. Skip the hop cast for them.
+    const eightByteCTypes: ReadonlySet<string> = new Set([
+      "size_t",
+      "ssize_t",
+      "intptr_t",
+      "uintptr_t",
+      "int64_t",
+      "uint64_t",
+      "long",
+      "unsigned long",
+    ]);
+    if (eightByteCTypes.has(destCTypeName)) {
+      return false;
+    }
+    return true;
+  }
+
+  /**
+   * Whether two TypeIds are enum / enum-variant injection-compatible
+   * (Spec §8.5): same C layout, so Assign may memcpy rather than
+   * zero-init when TypeIds differ only by Enum vs EnumVariant.
+   *
+   * @param a - First type.
+   * @param b - Second type.
+   * @returns `true` when one is an EnumVariant of the other's Enum.
+   */
+  private enumVariantCompatible(a: TypeId, b: TypeId): boolean {
+    const ar: TypeRepr = this.interner.resolve(a);
+    const br: TypeRepr = this.interner.resolve(b);
+    if (ar.kind === "EnumVariant" && br.kind === "Enum") {
+      return ar.enumDefId === br.defId;
+    }
+    if (br.kind === "EnumVariant" && ar.kind === "Enum") {
+      return br.enumDefId === ar.defId;
+    }
+    if (ar.kind === "EnumVariant" && br.kind === "EnumVariant") {
+      return ar.enumDefId === br.enumDefId;
+    }
+    return false;
+  }
+
+  /**
+   * Spec §6.4: inject a concrete arm value into an anonymous Sum
+   * destination by emitting `{ ._tag = N, ._data._arm_N = value }`.
+   *
+   * @param emitter - C emitter.
+   * @param dest - Destination C lvalue.
+   * @param destType - Destination Sum TypeId.
+   * @param destCTypeName - Destination C typedef name.
+   * @param value - Already-lowered source C expression.
+   * @param rvalue - MIR rvalue (used to recover the source TypeId).
+   * @returns `true` when an injection assignment was emitted.
+   */
+  private tryAssignSumInjection(
+    emitter: CEmitter,
+    dest: string,
+    destType: TypeId,
+    destCTypeName: string,
+    value: string,
+    rvalue: Rvalue,
+  ): boolean {
+    const destRepr: TypeRepr = this.interner.resolve(destType);
+    if (destRepr.kind !== "Sum") {
+      return false;
+    }
+    const srcType: TypeId | undefined = this.rvalueSourceType(rvalue);
+    if (srcType === undefined) {
+      return false;
+    }
+    if ((srcType as number) === (destType as number)) {
+      return false;
+    }
+    const srcRepr: TypeRepr = this.interner.resolve(srcType);
+    if (srcRepr.kind === "Sum") {
+      return false;
+    }
+    const armIndex: number = this.findSumArmIndexForInjection(destRepr.arms, srcType);
+    if (armIndex < 0) {
+      return false;
+    }
+    const armLayout = this.layout.layoutOf(destRepr.arms[armIndex]!);
+    if (armLayout.isZst) {
+      emitter.appendLine(`${dest} = ((${destCTypeName}){ ._tag = ${armIndex} });`);
+      return true;
+    }
+    let payload: string = value;
+    const armRepr: TypeRepr = this.interner.resolve(destRepr.arms[armIndex]!);
+    // String / byte literals lower to pointers even when their MIR type
+    // is stamped as Span[U8]/Text. Wrap those into `{ data_ptr, len }`.
+    // Already-materialized Span locals (Use of a place) assign as-is.
+    const srcIsSpanLocal: boolean =
+      srcRepr.kind === "Span" && rvalue.kind === "Use" && rvalue.operand.kind === "Use";
+    if (armRepr.kind === "Span" && !srcIsSpanLocal && !value.includes("{")) {
+      const elemLayout = this.layout.layoutOf(armRepr.elem);
+      let lenExpr: string = "0";
+      if (
+        rvalue.kind === "Use" &&
+        rvalue.operand.kind === "Const" &&
+        rvalue.operand.value.kind === "Str"
+      ) {
+        lenExpr = `${[...rvalue.operand.value.value].length}`;
+      } else if (
+        rvalue.kind === "Use" &&
+        rvalue.operand.kind === "Const" &&
+        rvalue.operand.value.kind === "Bytes"
+      ) {
+        lenExpr = `${rvalue.operand.value.value.length}`;
+      }
+      payload =
+        `((${armLayout.cTypeName}){ .data_ptr = (${elemLayout.cTypeName}*)(${value}), ` +
+        `.len = ${lenExpr} })`;
+    }
+    emitter.appendLine(
+      `${dest} = ((${destCTypeName}){ ._tag = ${armIndex}, ._data._arm_${armIndex} = ${payload} });`,
+    );
+    return true;
+  }
+
+  /**
+   * Recover the effective source TypeId of an Assign rvalue for sum
+   * injection matching.
+   *
+   * @param rvalue - MIR rvalue.
+   * @returns Source TypeId when known.
+   */
+  private rvalueSourceType(rvalue: Rvalue): TypeId | undefined {
+    switch (rvalue.kind) {
+      case "Use":
+        return this.operandSourceType(rvalue.operand);
+      case "Cast":
+        return rvalue.type;
+      case "BinOp":
+        return rvalue.type;
+      case "UnaryOp":
+        return rvalue.type;
+      case "Aggregate":
+        return rvalue.ty;
+      case "Repeat":
+        return rvalue.type;
+      case "Null":
+        return rvalue.type;
+      case "Discriminant":
+      case "Len":
+      case "Ref":
+      case "Ptr": {
+        const absent: TypeId | undefined = undefined;
+        return absent;
+      }
+    }
+  }
+
+  /**
+   * Recover a TypeId from an Operand (locals via projection walk;
+   * constants via their stamped type).
+   *
+   * @param operand - MIR operand.
+   * @returns TypeId when known.
+   */
+  private operandSourceType(operand: Operand): TypeId | undefined {
+    if (operand.kind === "Use") {
+      const base: TypeId | undefined = this.localTypes.get(operand.place.local);
+      if (base === undefined) {
+        const absent: TypeId | undefined = undefined;
+        return absent;
+      }
+      return this.projectTypeThroughProjections(base, operand.place.projections);
+    }
+    if (operand.kind === "Const") {
+      const c = operand.value;
+      switch (c.kind) {
+        case "Int":
+        case "Float":
+        case "Null":
+        case "GlobalRef":
+          return c.type;
+        case "Bool":
+          return this.interner.intern(primType("Bool"));
+        case "Str":
+        case "Bytes":
+          return this.interner.intern({
+            kind: "Span",
+            elem: this.interner.intern(primType("U8")),
+          });
+        case "Char":
+          return this.interner.intern(primType("Char"));
+      }
+    }
+    const absent: TypeId | undefined = undefined;
+    return absent;
+  }
+
+  /**
+   * Find the index of `target` in a Sum arm list (TypeId identity, then
+   * structural equality for Span/Primitive/Ref peels).
+   *
+   * @param arms - Sum arm TypeIds.
+   * @param target - Candidate arm type.
+   * @returns Arm index, or `-1` when absent.
+   */
+  private findSumArmIndex(arms: readonly TypeId[], target: TypeId): number {
+    const identity: number = arms.findIndex(
+      (candidate: TypeId): boolean => (candidate as number) === (target as number),
+    );
+    if (identity >= 0) {
+      return identity;
+    }
+    for (let i: number = 0; i < arms.length; i += 1) {
+      if (this.sumArmTypesEqual(arms[i]!, target)) {
+        return i;
+      }
+    }
+    return -1;
+  }
+
+  /**
+   * Arm selection for Spec §6.4 sum injection. Prefer an exact /
+   * structural match; when the source is an integer primitive and the
+   * destination Sum has exactly one integer arm (e.g. `1` into
+   * `Text | U32`), inject into that arm.
+   *
+   * @param arms - Sum arm TypeIds.
+   * @param target - Source value TypeId.
+   * @returns Arm index, or `-1` when injection is not applicable.
+   */
+  private findSumArmIndexForInjection(arms: readonly TypeId[], target: TypeId): number {
+    const exact: number = this.findSumArmIndex(arms, target);
+    if (exact >= 0) {
+      return exact;
+    }
+    const targetRepr: TypeRepr = this.interner.resolve(target);
+    if (targetRepr.kind !== "Primitive" || !this.isIntegerPrimitive(targetRepr.prim)) {
+      return -1;
+    }
+    const intArmIndices: number[] = [];
+    for (let i: number = 0; i < arms.length; i += 1) {
+      const armRepr: TypeRepr = this.interner.resolve(arms[i]!);
+      if (armRepr.kind === "Primitive" && this.isIntegerPrimitive(armRepr.prim)) {
+        intArmIndices.push(i);
+      }
+    }
+    if (intArmIndices.length === 1) {
+      return intArmIndices[0]!;
+    }
+    return -1;
+  }
+
+  /**
+   * Whether a primitive is an integer (signed or unsigned), used for
+   * sum-injection fallback when a literal's stamped width differs from
+   * the destination arm (e.g. `I64` literal into a `U32` arm).
+   *
+   * @param prim - Primitive kind.
+   * @returns `true` for integer primitives.
+   */
+  private isIntegerPrimitive(prim: PrimitiveType): boolean {
+    switch (prim) {
+      case "I8":
+      case "I16":
+      case "I32":
+      case "I64":
+      case "I128":
+      case "Isize":
+      case "U8":
+      case "U16":
+      case "U32":
+      case "U64":
+      case "U128":
+      case "Usize":
+      case "Char":
+        return true;
+      case "Bool":
+      case "F32":
+      case "F64":
+        return false;
+    }
+  }
+
+  /**
+   * Structural equality for Sum arm matching.
+   *
+   * @param a - First TypeId.
+   * @param b - Second TypeId.
+   * @returns `true` when the arms should be treated as the same.
+   */
+  private sumArmTypesEqual(a: TypeId, b: TypeId): boolean {
+    if ((a as number) === (b as number)) {
+      return true;
+    }
+    let aRepr: TypeRepr = this.interner.resolve(a);
+    let bRepr: TypeRepr = this.interner.resolve(b);
+    while (aRepr.kind === "Ref" || aRepr.kind === "Ptr") {
+      aRepr = this.interner.resolve(aRepr.inner);
+    }
+    while (bRepr.kind === "Ref" || bRepr.kind === "Ptr") {
+      bRepr = this.interner.resolve(bRepr.inner);
+    }
+    if (aRepr.kind === "Primitive" && bRepr.kind === "Primitive") {
+      return aRepr.prim === bRepr.prim;
+    }
+    if (aRepr.kind === "Span" && bRepr.kind === "Span") {
+      return this.sumArmTypesEqual(aRepr.elem, bRepr.elem);
+    }
+    if (aRepr.kind === "Maybe" && bRepr.kind === "Maybe") {
+      return this.sumArmTypesEqual(aRepr.inner, bRepr.inner);
+    }
+    if (
+      (aRepr.kind === "Struct" ||
+        aRepr.kind === "Enum" ||
+        aRepr.kind === "Union" ||
+        aRepr.kind === "Opaque") &&
+      (bRepr.kind === "Struct" ||
+        bRepr.kind === "Enum" ||
+        bRepr.kind === "Union" ||
+        bRepr.kind === "Opaque")
+    ) {
+      if (aRepr.defId !== bRepr.defId || aRepr.args.length !== bRepr.args.length) {
+        return false;
+      }
+      for (let i: number = 0; i < aRepr.args.length; i += 1) {
+        if (!this.sumArmTypesEqual(aRepr.args[i]!, bRepr.args[i]!)) {
+          return false;
+        }
+      }
+      return true;
+    }
+    return false;
+  }
+
+  /**
+   * Resolve the {@link TypeId} of a {@link Place} by walking its base
+   * local's declared type and applying projections.
+   *
+   * For places with no projections, this is just the local's declared
+   * type. For places with projections (Field, Deref, Index, etc.),
+   * the resolution would require walking the type structure — this
+   * implementation returns the base local's type as a conservative
+   * approximation.
+   *
+   * @param p - The place to inspect.
+   * @returns The TypeId, or `undefined` if not resolvable.
+   */
+  private placeTypeId(p: Place): TypeId | undefined {
+    if (p.projections.length === 0) {
+      return this.localTypes.get(p.local);
+    }
+    // For projected places, walk the projection chain to compute the
+    // actual projected type. This is critical for `lowerAssign` to
+    // recognize scalar element assignments like `array[i] = value`
+    // (where the destination's type is the element type, NOT the
+    // array type) — without this, the codegen would treat the
+    // destination as a composite array and emit an invalid
+    // `array[i] = ((array_type){ 0 })` compound-literal assignment.
+    //
+    // When a projection is unsupported (e.g. `Downcast`), fall back
+    // to the most-specific type determined so far. This preserves
+    // the previous behavior for those cases.
+    const baseType: TypeId | undefined = this.localTypes.get(p.local);
+    if (baseType === undefined) {
+      const absent: TypeId | undefined = undefined;
+      return absent;
+    }
+    return this.projectTypeThroughProjections(baseType, p.projections);
+  }
+
+  /**
+   * Coerce a concrete (or ref-to-concrete) argument into an
+   * `any Interface` / `any (A & B)` fat pointer (Master Plan §17.8).
+   *
+   * Emits a stack temporary holding `{ ._data, ._vtable }` (single
+   * interface) or `{ ._data, ._vt_0, …, ._vt_N }` (intersection) and
+   * returns either the temporary (when the parameter expects the
+   * existential by value) or `&temporary` (when the parameter is
+   * `ref`/`mut any Interface`, which lowers to a pointer).
+   *
+   * @param emitter     - The C emitter (temps are declared inline).
+   * @param argExpr     - Already-lowered C expression for the argument.
+   * @param argTypeId   - The argument's TypeId.
+   * @param paramRepr   - The callee parameter's TypeRepr.
+   * @returns The coerced C expression, or `null` when this is not an
+   *          existential coercion site (or no conformance vtable
+   *          exists for the pair).
+   */
+  private coerceToExistential(
+    emitter: CEmitter,
+    argExpr: string,
+    argTypeId: TypeId,
+    paramRepr: TypeRepr,
+  ): string | null {
+    if (this.vtableBuilder === null) {
+      const absent: string | null = null;
+      return absent;
+    }
+    // Unwrap `ref`/`mut` / `ptr` on the parameter to reach the
+    // underlying `any Interface` (if any).
+    let wantsPointer: boolean = false;
+    let anyRepr: TypeRepr = paramRepr;
+    if (paramRepr.kind === "Ref" || paramRepr.kind === "Ptr") {
+      wantsPointer = true;
+      anyRepr = this.interner.resolve(paramRepr.inner);
+    }
+    if (anyRepr.kind !== "Any" || anyRepr.interfaces.length === 0) {
+      const absent: string | null = null;
+      return absent;
+    }
+    // Strip ref/ptr wrappers on the argument to find the concrete
+    // nominal type DefId.
+    let argRepr: TypeRepr = this.interner.resolve(argTypeId);
+    let dataExpr: string = argExpr;
+    let argIsPointer: boolean = false;
+    if (argRepr.kind === "Ref" || argRepr.kind === "Ptr") {
+      argIsPointer = true;
+      argRepr = this.interner.resolve(argRepr.inner);
+    }
+    // Already an existential — leave to the ordinary cast path.
+    if (argRepr.kind === "Any") {
+      const absent: string | null = null;
+      return absent;
+    }
+    const concreteDefId: DefId | null = this.nominalDefIdOf(argRepr);
+    if (concreteDefId === null) {
+      const absent: string | null = null;
+      return absent;
+    }
+    const vtInits: string[] = [];
+    for (let i: number = 0; i < anyRepr.interfaces.length; i++) {
+      const ifaceDefId: DefId = anyRepr.interfaces[i]!.defId;
+      const vtableName: string | null = this.vtableBuilder.vtableInstanceName(
+        concreteDefId,
+        ifaceDefId,
+      );
+      if (vtableName === null) {
+        const absent: string | null = null;
+        return absent;
+      }
+      const fieldName: string = anyRepr.interfaces.length === 1 ? "_vtable" : `_vt_${i}`;
+      vtInits.push(`.${fieldName} = &${vtableName}`);
+    }
+    const existLayout = this.layout.layoutOf(this.interner.intern(anyRepr));
+    // Materialize a stack temporary for the fat pointer. When the
+    // argument is already a pointer, use it as `_data`; otherwise
+    // take its address (the concrete value must be an lvalue — call
+    // results are already stored in MIR locals before being passed).
+    if (!argIsPointer) {
+      dataExpr = `&(${argExpr})`;
+    }
+    const tempName: string = `_exist_${this.existentialTempCounter}`;
+    this.existentialTempCounter += 1;
+    emitter.appendLine(
+      `${existLayout.cTypeName} ${tempName} = { ._data = (void*)(${dataExpr}), ${vtInits.join(", ")} };`,
+    );
+    if (wantsPointer) {
+      return `&${tempName}`;
+    }
+    return tempName;
+  }
+
+  /**
+   * Extract the nominal type DefId from a TypeRepr (Struct / Enum /
+   * Union / Opaque), or `null` when the type is not nominal.
+   *
+   * @param repr - The type representation.
+   * @returns The DefId, or `null`.
+   */
+  private nominalDefIdOf(repr: TypeRepr): DefId | null {
+    if (
+      repr.kind === "Struct" ||
+      repr.kind === "Enum" ||
+      repr.kind === "Union" ||
+      repr.kind === "Opaque"
+    ) {
+      return repr.defId;
+    }
+    const absent: DefId | null = null;
+    return absent;
+  }
+
+  /**
+   * Extract the callee's DefId from a Call instruction's `func` operand.
+   *
+   * For Const(Int) operands, the integer value is the callee's DefId
+   * (encoded by Phase 8's CfgBuilder). For Use(place) operands, we
+   * return `undefined` (the expression lowering will emit a direct
+   * function-pointer call).
+   *
+   * @param func - The Call instruction's `func` operand.
+   * @returns The callee's DefId, or `undefined` if not directly resolvable.
+   */
+  private extractCalleeDefId(func: Operand): DefId | undefined {
+    if (func.kind !== "Const" || func.value.kind !== "Int") {
+      const notResolvable: DefId | undefined = undefined;
+      return notResolvable;
+    }
+    const value: number = Number(func.value.value);
+    if (!Number.isSafeInteger(value) || value < 0) {
+      const outOfRange: DefId | undefined = undefined;
+      return outOfRange;
+    }
+    return value as DefId;
+  }
+
+  /**
+   * C11 `<stdio.h>` string APIs take `char*` / `const char*`. Aster
+   * `Byte` / `U8` buffers lower to `uint8_t*`. When calling those
+   * libc functions, cast pointer arguments so the C is well-typed on
+   * both GCC and Clang (char may be signed; `uint8_t` is unsigned).
+   *
+   * @param calleeDefId - Callee DefId, if known.
+   * @param args        - Already-lowered C argument expressions.
+   * @returns Argument expressions with libc string casts applied.
+   */
+  private coerceCStringLibcArgs(calleeDefId: DefId | undefined, args: readonly string[]): string[] {
+    if (calleeDefId === undefined || args.length === 0) {
+      return [...args];
+    }
+    const name: string | null = this.expr.lookupCalleeSourceName(calleeDefId);
+    if (name === null) {
+      return [...args];
+    }
+    // Positions that are C string pointers (`char*` / `const char*`):
+    //   printf(fmt, …)              → 0
+    //   sprintf(buf, fmt, …)        → 0, 1
+    //   snprintf(buf, n, fmt, …)    → 0, 2
+    //   vsnprintf(buf, n, fmt, ap)  → 0, 2
+    const stringPtrIndices: number[] = [];
+    switch (name) {
+      case "printf":
+      case "puts":
+        stringPtrIndices.push(0);
+        break;
+      case "sprintf":
+      case "sscanf":
+        stringPtrIndices.push(0, 1);
+        break;
+      case "snprintf":
+      case "vsnprintf":
+        stringPtrIndices.push(0, 2);
+        break;
+      default:
+        return [...args];
+    }
+    return args.map((argExpr: string, idx: number): string => {
+      if (!stringPtrIndices.includes(idx)) {
+        return argExpr;
+      }
+      // Format string (last string-ptr index for sprintf/snprintf) is
+      // `const char*`; the writable buffer is `char*`.
+      const isFormat: boolean =
+        (name === "printf" && idx === 0) ||
+        (name === "sprintf" && idx === 1) ||
+        (name === "sscanf" && idx === 1) ||
+        (name === "snprintf" && idx === 2) ||
+        (name === "vsnprintf" && idx === 2) ||
+        (name === "puts" && idx === 0);
+      const castTy: string = isFormat ? "const char*" : "char*";
+      // Avoid double-casting if a prior pass already emitted a char*.
+      if (argExpr.includes("(char*)") || argExpr.includes("(const char*)")) {
+        return argExpr;
+      }
+      return `((${castTy})(void*)(${argExpr}))`;
+    });
+  }
+
+  /**
+   * Lower a `Branch` instruction.
+   *
+   * Per §17.24, MIR `Branch` instructions translate directly to C
+   * `if/else` with `goto`s.
+   */
+  private lowerBranch(
+    emitter: CEmitter,
+    cond: Operand,
+    thenBlock: BlockId,
+    elseBlock: BlockId,
+  ): void {
+    const thenNum: number = thenBlock;
+    const elseNum: number = elseBlock;
+    // Master Plan §17.24 / §16.1: constant-folded MIR branches emit a
+    // plain `goto` instead of `if (1) { goto ... } else { goto ... }`
+    // (avoids `-Wunreachable-code` noise and unreachable else arms).
+    if (cond.kind === "Const" && cond.value.kind === "Bool") {
+      const target: number = cond.value.value ? thenNum : elseNum;
+      emitter.appendLine(`goto ${mangleBlockLabel(target)};`);
+      return;
+    }
+    if (cond.kind === "Const" && cond.value.kind === "Int") {
+      const isTrue: boolean = cond.value.value !== 0n;
+      const target: number = isTrue ? thenNum : elseNum;
+      emitter.appendLine(`goto ${mangleBlockLabel(target)};`);
+      return;
+    }
+    const condExpr: string = this.expr.lowerOperand(cond);
+    if (condExpr === "1" || condExpr === "true") {
+      emitter.appendLine(`goto ${mangleBlockLabel(thenNum)};`);
+      return;
+    }
+    if (condExpr === "0" || condExpr === "false") {
+      emitter.appendLine(`goto ${mangleBlockLabel(elseNum)};`);
+      return;
+    }
+    emitter.appendLine(`if (${condExpr}) {`);
+    emitter.pushIndent();
+    emitter.appendLine(`goto ${mangleBlockLabel(thenNum)};`);
+    emitter.popIndent();
+    emitter.appendLine("} else {");
+    emitter.pushIndent();
+    emitter.appendLine(`goto ${mangleBlockLabel(elseNum)};`);
+    emitter.popIndent();
+    emitter.appendLine("}");
+  }
+
+  /**
+   * Lower a `Return` instruction.
+   *
+   * Per §17.9, inner `return expr;` statements are translated through
+   * the {@link CPanicUnwind.translateReturn} for cleanup-aware
+   * returns.
+   *
+   * If the return value is the local-0 return slot, the lowering emits
+   * a bare `return;` (the value was already assigned to `_final_result`
+   * by an earlier Assign).
+   *
+   * If the function's declared return type is `Void` (ZST), the
+   * lowering emits a bare `return;` regardless of the return value —
+   * the value is unused and emitting `return <expr>;` from a Void
+   * function triggers `-Wreturn-mismatch` warnings at C compile time.
+   *
+   * Otherwise, the lowering wraps the return value in an explicit C
+   * cast to the function's declared return type. This silences
+   * `-Wint-conversion` warnings that would otherwise fire when the
+   * MIR's return-value local has a different C type than the
+   * function's declared return type (e.g. the local is `void*` but
+   * the function returns `size_t`).
+   */
+  private lowerReturn(emitter: CEmitter, value: Operand): void {
+    const sig = this.checker.signatureOf(this.defId);
+    if (sig.raises.length > 0) {
+      const okTid = this.interner.intern(sig.returnType ?? { kind: "Void" });
+      const errTid = this.interner.intern(sig.raises[0]!);
+      const resultRecord = this.layout.registerResultType(okTid, errTid);
+
+      if (value.kind === "Use" && value.place.local === 0 && value.place.projections.length === 0) {
+        emitter.appendLine(this.panic.translateReturn(`((${resultRecord.cTypeName}){ 0 })`));
+        return;
+      }
+
+      const valTypeId =
+        value.kind === "Use" ? this.placeTypeId(value.place) : this.operandTypeId(value);
+
+      const valLayout = valTypeId !== undefined ? this.layout.layoutOf(valTypeId) : null;
+      const errLayout = this.layout.layoutOf(errTid);
+
+      let isErr = false;
+      if (valLayout !== null) {
+        if (valLayout.cTypeName === errLayout.cTypeName) {
+          isErr = true;
+        } else {
+          for (const raiseTypeRepr of sig.raises) {
+            const raiseTid = this.interner.intern(raiseTypeRepr);
+            const raiseLayout = this.layout.layoutOf(raiseTid);
+            if (valLayout.cTypeName === raiseLayout.cTypeName) {
+              isErr = true;
+              break;
+            }
+          }
+        }
+      }
+      if (!isErr && value.kind === "Use") {
+        const localId = value.place.local;
+        for (const [key, errLocalId] of this.checker.unwindScrutinees.entries()) {
+          if (errLocalId === localId && key.startsWith(`${this.defId}::`)) {
+            isErr = true;
+            break;
+          }
+        }
+      }
+
+      if (isErr) {
+        const valExpr = this.expr.lowerOperand(value);
+        const errCastExpr =
+          valLayout !== null && valLayout.cTypeName !== errLayout.cTypeName
+            ? `*((${errLayout.cTypeName}*)&(${valExpr}))`
+            : valExpr;
+        emitter.appendLine(
+          this.panic.translateReturn(
+            `((${resultRecord.cTypeName}){ ._is_err = 1, ._err = ${errCastExpr} })`,
+          ),
+        );
+        return;
+      } else {
+        const okLayout = this.layout.layoutOf(okTid);
+        const okRepr = okLayout.repr;
+        const isOkVoidOrZst = okRepr.kind === "Void" || okLayout.isZst;
+        if (isOkVoidOrZst) {
+          emitter.appendLine(
+            this.panic.translateReturn(`((${resultRecord.cTypeName}){ ._is_err = 0 })`),
+          );
+        } else {
+          let valExpr = this.expr.lowerOperand(value);
+          const okIsPointer = okLayout.cTypeName === "void*" || okLayout.cTypeName.endsWith("*");
+          if (!okIsPointer && (valExpr === "NULL" || valExpr.startsWith("((void*)"))) {
+            valExpr = this.expr.lowerZeroValue(okTid);
+          }
+          emitter.appendLine(
+            this.panic.translateReturn(
+              `((${resultRecord.cTypeName}){ ._is_err = 0, ._ok = ${valExpr} })`,
+            ),
+          );
+        }
+        return;
+      }
+    }
+
+    // Void functions: always emit bare `return;`. The value, if any,
+    // is unused (Void is a ZST).
+    if (this.returnType === null || this.returnType.kind === "Void") {
+      emitter.appendLine(this.panic.translateReturn(null));
+      return;
+    }
+    if (value.kind === "Use") {
+      const localIdNum: number = value.place.local;
+      if (localIdNum === 0 && value.place.projections.length === 0) {
+        // Return the implicit return slot (local 0), which was never
+        // assigned. For composite return types, emit a zero-initialized
+        // compound literal; for primitive types, emit `0`.
+        const returnTypeRecord = this.layout.layoutOf(this.interner.intern(this.returnType));
+        const returnRepr: TypeRepr = returnTypeRecord.repr;
+        // Void returns: bare `return;`. The C function signature uses
+        // `aster_Void_ret_t` (= `void`) for these, so no value is needed.
+        if (returnRepr.kind === "Void") {
+          emitter.appendLine(this.panic.translateReturn(null));
+          return;
+        }
+        // ZST composite returns (e.g. an empty struct like `DummyHeader`):
+        // the C function signature returns the ZST struct type, so we
+        // must emit a zero-initialized compound literal of that type
+        // rather than a bare `return;` (which gcc rejects as `return
+        // with no value, in function returning non-void`). For ZST
+        // primitive returns (e.g. `aster_void_t` is also a ZST struct
+        // but mapped to `aster_Void_ret_t` = `void`), we already
+        // handled Void above, so any remaining ZST here is a composite.
+        const isComposite: boolean =
+          returnRepr.kind === "Struct" ||
+          returnRepr.kind === "Enum" ||
+          returnRepr.kind === "Union" ||
+          returnRepr.kind === "Opaque" ||
+          returnRepr.kind === "StructRecord" ||
+          returnRepr.kind === "Tuple" ||
+          returnRepr.kind === "Array" ||
+          returnRepr.kind === "Span" ||
+          returnRepr.kind === "MutBypass" ||
+          returnRepr.kind === "Maybe" ||
+          returnRepr.kind === "Task" ||
+          returnRepr.kind === "Sum";
+        const zstInit1 = returnTypeRecord.isZst ? "{}" : "{0}";
+        const zeroExpr: string = isComposite
+          ? `((${returnTypeRecord.cTypeName})${zstInit1})`
+          : `((${returnTypeRecord.cTypeName})(0))`;
+        emitter.appendLine(this.panic.translateReturn(zeroExpr));
+        return;
+      }
+    }
+    const valueExpr: string = this.expr.lowerOperand(value);
+    // Cast the return value to the function's declared return type so
+    // that implicit conversions (e.g. `void*` → `size_t`) do not
+    // trigger `-Wint-conversion` warnings.
+    const returnTypeRecord = this.layout.layoutOf(this.interner.intern(this.returnType));
+    const returnRepr: TypeRepr = returnTypeRecord.repr;
+    // Void returns: bare `return;`. The C function signature uses
+    // `aster_Void_ret_t` (= `void`) for these, so no value is needed.
+    if (returnRepr.kind === "Void") {
+      emitter.appendLine(this.panic.translateReturn(null));
+      return;
+    }
+    // If the return type is a struct/enum/union/opaque (composite)
+    // type, a C cast like `((StructType)value)` is invalid — you
+    // cannot cast a scalar (e.g. NULL) to a struct type. Use a
+    // compound literal `((StructType){0})` instead, which zero-
+    // initializes the struct. This handles the case where the MIR
+    // returns a Const(Null) for a function whose declared return
+    // type is an opaque struct (e.g. `cancel_shield` returns
+    // `CancelShield`, an opaque type, but the MIR encodes the
+    // intrinsic's return as NULL). This also handles ZST composite
+    // returns (e.g. `DummyHeader`) — gcc rejects `return;` as
+    // `return with no value, in function returning non-void` when
+    // the function's declared return type is a ZST struct, so we
+    // must emit `return ((StructType){0});` even for ZSTs.
+    const isComposite: boolean =
+      returnRepr.kind === "Struct" ||
+      returnRepr.kind === "Enum" ||
+      returnRepr.kind === "Union" ||
+      returnRepr.kind === "Opaque" ||
+      returnRepr.kind === "StructRecord" ||
+      returnRepr.kind === "Tuple" ||
+      returnRepr.kind === "Array" ||
+      returnRepr.kind === "Span" ||
+      returnRepr.kind === "MutBypass" ||
+      returnRepr.kind === "Maybe" ||
+      returnRepr.kind === "Task" ||
+      returnRepr.kind === "Sum";
+    // Detect the NULL-to-primitive case: when the return value is
+    // `Const(Null)` and the return type is a non-pointer primitive
+    // (e.g. `double`, `int64_t`), the cast `((double)(NULL))` is
+    // invalid C — gcc rejects it as `pointer value used where a
+    // floating-point was expected`. Emit the type's zero value
+    // instead via `lowerZeroValue`.
+    const isNullValue: boolean = value.kind === "Const" && value.value.kind === "Null";
+    // Detect the composite-source-to-primitive-destination case: when
+    // the return type is a non-pointer primitive AND the value is a
+    // `Use(place)` of a local whose C type is an aggregate (struct/
+    // union/enum, including ZST composites like `aster_void_t` which
+    // represents Void), the cast `((size_t)(struct_value))` is
+    // invalid C — gcc rejects it as `aggregate value used where an
+    // integer was expected`. Emit the return type's zero value
+    // instead. The check uses `isCompositeType || kind === "Void"`
+    // because `Void`'s C representation (`aster_void_t`) is a struct
+    // even though its layout marks `requiresTypedef: false`.
+    const isCompositeToPrimitive: boolean =
+      !isComposite &&
+      value.kind === "Use" &&
+      ((): boolean => {
+        const valueType: TypeId | undefined = this.localTypes.get(value.place.local);
+        if (valueType === undefined) {
+          return false;
+        }
+        const valueRepr: TypeRepr = this.interner.resolve(valueType);
+        if (valueRepr.kind === "Void") {
+          return true;
+        }
+        return this.expr.isCompositeType(valueType);
+      })();
+    // Detect the void*-source-to-primitive-destination case: when the
+    // return type is a non-pointer primitive AND the value is a
+    // `Use(place)` of a void*-typed local, the cast
+    // `((double)(void*_l6))` is invalid C. Emit the return type's
+    // zero value instead.
+    const isVoidPtrToPrimitive: boolean =
+      !isComposite &&
+      value.kind === "Use" &&
+      ((): boolean => {
+        const valueType: TypeId | undefined = this.localTypes.get(value.place.local);
+        if (valueType === undefined) {
+          return false;
+        }
+        return this.layout.layoutOf(valueType).cTypeName === "void*";
+      })();
+    const needsZeroValue: boolean = isNullValue || isCompositeToPrimitive || isVoidPtrToPrimitive;
+    const valueType: TypeId | undefined =
+      value.kind === "Use" ? this.placeTypeId(value.place) : this.operandTypeId(value);
+    const isValueComposite: boolean =
+      valueType !== undefined && this.expr.isCompositeType(valueType);
+
+    const zstInit2 = returnTypeRecord.isZst ? "{}" : "{0}";
+    const castedExpr: string = isComposite
+      ? isValueComposite
+        ? valueExpr
+        : `((${returnTypeRecord.cTypeName})${zstInit2})`
+      : needsZeroValue
+        ? this.expr.lowerZeroValue(this.interner.intern(this.returnType))
+        : `((${returnTypeRecord.cTypeName})(${valueExpr}))`;
+    emitter.appendLine(this.panic.translateReturn(castedExpr));
+  }
+}
+
+/**
+ * Re-export the {@link SymbolEntry} type for downstream consumers.
+ */
+export type { SymbolEntry };

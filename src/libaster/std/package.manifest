@@ -1,0 +1,17 @@
+{
+    name: "std",
+    hash: "0x7b5e3babd1ef3edc0d4880ba23461e4935fac14ecbf9c51ff3a8964acd3c6bf7",
+    version: "1.0.0",
+    target: "library",
+    modules: [
+        "std"
+    ],
+    dependencies: {
+        "core": { version: "^1.0.0", hash: "0xfcd8db8fbd4b02ce858c17c699e4727bb8bf983750a18de5bd786fc75e5477cf" }
+    },
+    meta_capabilities: {
+        read_env: false,
+        filesystem: false,
+        network: false
+    }
+}

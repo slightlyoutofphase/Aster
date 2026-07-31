@@ -1,0 +1,1290 @@
+// ============================================================================
+// ASTER COMPREHENSIVE COMPILER "MUST ALWAYS COMPILE" TORTURE TEST
+// ============================================================================
+
+module test.comprehensive_good_code
+
+// 1. MODULES AND IMPORTS
+// ----------------------------------------------------------------------------
+// Validates file-scoped imports and namespace segregation (Section 4.6, 6.2).
+// `Text` and `Bytes` act as borrowed views natively (Section 4.1).
+use core.{Add, Text, Bytes, Span, Bool, Maybe, Byte}
+use core.meta.ast.{Decl, TypeNode, Ident}
+use std.{Writer, IOError}
+
+fun print_text(msg: Text) do
+    let bytes = msg.as_slice()
+    var out = std::stdout()
+    let _ = handle out.write(bytes) do case _ => 0 end
+end
+
+fun println_text(msg: Text) do
+    let bytes = msg.as_slice()
+    var out = std::stdout()
+    let _ = handle out.write(bytes) do case _ => 0 end
+    let nl: [Byte; 1] = [10 as Byte]
+    let _ = handle out.write(nl[0..1]) do case _ => 0 end
+end
+
+// Local implementation of ConsoleWriter to make the module self-contained
+pub struct ConsoleWriter do end
+
+conform ConsoleWriter to Writer do
+    fun write(self: mut ConsoleWriter, buf: ref Span[Byte]) -> Usize raises IOError do
+        var out = std::stdout()
+        handle out.write(buf) do
+            case _ => 0
+        end
+    end
+end
+
+// 2. PRIMITIVES, ALIASES, AND OPAQUE TYPES
+// ----------------------------------------------------------------------------
+// Validates nominal distinction for opaque types vs transparent aliases.
+type Meter = F64
+opaque type FileHandle // Nominally distinct, representation hidden.
+
+extend FileHandle do
+    pub fun close(self: mut FileHandle) do
+        // Mock close
+    end
+end
+
+pub struct DummyHeader do end
+extend DummyHeader do
+    pub fun is_corrupt(self: ref DummyHeader) -> Bool = false
+end
+
+fun read_header(file: mut FileHandle) -> DummyHeader raises ParseError do
+    DummyHeader {}
+end
+
+// 3. ENUMS AS FIRST-CLASS TYPES & SUM TYPE INFERENCE
+// ----------------------------------------------------------------------------
+// Validates Section 6.6 and 7.1.
+pub enum NetworkState do
+    disconnected
+    connecting(retries: U8)
+    connected(latency: F32)
+end
+
+// Torture Test: Implicit Variant Injection & Sum Type Unification
+// The type checker must unify `NetworkState.connected` and `NetworkState.disconnected`
+// into the parent `NetworkState` enum, OR into an anonymous sum type if unconstrained.
+fun get_state(is_up: Bool) -> NetworkState do
+    // `if` is an expression. Both branches yield distinct variant types.
+    // The compiler must intrinsically inject them into the `NetworkState` return type.
+    if is_up then
+        NetworkState.connected(latency: 12.5)
+    else
+        NetworkState.disconnected
+    end
+end
+
+// 4. STRUCTURAL RECORDS (OPEN AND CLOSED) & FLOW TYPING
+// ----------------------------------------------------------------------------
+// Validates Section 4.5 and 7.2.1.
+// Open structural record constraint `...` accepts any struct with these fields.
+fun print_bounds(shape: ref { width: F64, height: F64, ... }) do
+    // Validates logical operators and strict left-to-right evaluation.
+    if shape.width > 0.0 and shape.height > 0.0 then
+        // Do nothing, implicitly evaluates to Void due to omitted else.
+    end
+end
+
+pub struct Window do
+    pub title: Text
+    pub width: F64
+    pub height: F64
+end
+
+// Flow typing interacting with structural records.
+// FIX: Open constraints cannot be instantiated or passed by value (Section 4.5).
+// They must act as parameter constraints, therefore we require `ref`.
+fun dynamic_inspect(item: Text | ref { width: F64, height: F64, ... }) do
+    // Flow typing operator `is` (Section 7.2.1) dynamically narrows the sum type.
+    if item is Text then
+        // `item` is natively `Text` here.
+        let len = item.as_slice().len
+    else
+        // `item` is natively the `ref` open record constraint here.
+        print_bounds(item)
+    end
+end
+
+// 5. BORROW CHECKER BOUNDARIES (`depends` & Structural Reborrowing)
+// ----------------------------------------------------------------------------
+// Validates Section 8.1.1 and 9.7.3. This is a primary torture test for the
+// Region Graph formalization.
+
+// Torture Test: Multiple Provenance Unification
+// The returned borrow depends on BOTH inputs.
+fun longest(a: ref Text, b: ref Text) -> ref Text where return depends(a, b) do
+    if a.as_slice().len > b.as_slice().len then a else b end
+end
+
+@derive(Copy)
+pub struct BufferView[T] do
+    pub data: ref Span[T]
+end
+
+// Torture Test: Structural Reborrowing on Invariant Generics
+// Aster generics are invariant. `BufferView[U8]` cannot be subtyped.
+fun read_view(v: BufferView[U8]) do 
+    // Logic omitted
+end
+
+fun test_reborrow() do
+    let buffer: [U8; 32] = [0 for move _ in 0..32]
+    
+    // `long_span` has a long liveness region Origin.
+    let long_span: ref Span[U8] = buffer[0..32]
+    let view = BufferView[U8] { data: long_span }
+    
+    // The compiler must synthesize an ephemeral shallow struct here via
+    // Structural Reborrowing to pass the invariant generic without moving
+    // and invalidating `long_span` in the caller scope.
+    read_view(view)
+    
+    // This is valid because `view` was structurally reborrowed, not moved.
+    let x = view.data.len
+end
+
+// 6. INTERFACES, GATs, AND CONFORMANCES
+// ----------------------------------------------------------------------------
+// Validates Section 6.9 and 6.10.
+
+interface Allocator do
+    // Generic Associated Type (GAT)
+    type Ptr[T]
+    fun alloc[U](self: mut Self, value: U) -> Ptr[U]
+end
+
+pub struct ArenaAllocator do
+    offset: Usize = 0 // Validates struct field default initialization
+end
+
+pub struct ArenaPtr[T] do
+    addr: Usize
+end
+
+// Validates instantiating a GAT inside a conform block.
+conform ArenaAllocator to Allocator do
+    type Ptr[T] = ArenaPtr[T]
+    
+    fun alloc[U](self: mut Self, value: U) -> ArenaPtr[U] do
+        let ptr = ArenaPtr[U] { addr: self.offset }
+        self.offset += size_of(U)
+        ptr // implicit return
+    end
+end
+
+// 7. STREAMING ITERATORS AND LOOP DESUGARING
+// ----------------------------------------------------------------------------
+// Validates Section 7.3 and 7.3.3.
+
+interface Sequence do
+    type Element
+    // GAT dependent on the borrow region of the iterator itself.
+    fun next(self: mut Self) -> Maybe[Element] where return depends(self)
+end
+
+interface Iterable do
+    type Iter where Iter: Sequence
+    fun iterate(self: Self) -> Iter
+end
+
+// Desugaring test: Array intrinsic lowering vs interface dispatch.
+fun test_loops() do
+    let nums: [U8; 5] = [1, 2, 3, 4, 5]
+    
+    // Array intrinsic bypass: Compiler strictly emits safe memory pointers,
+    // bypassing `Iterable` entirely (Section 7.3.2).
+    for ref n in nums do
+        let x = *n
+    end
+    
+    // Loop expressions & completion branches (Section 7.3).
+    let search_result: U8 = for move n in nums do
+        if n == 3 then break n end
+    else
+        0 // Evaluates to 0 if the loop exhausts naturally.
+    end
+end
+
+// 8. ERROR HANDLING & EFFECTS (`raises`, `try`, `handle`)
+// ----------------------------------------------------------------------------
+// Validates Section 7.6.
+
+pub enum ParseError do
+    empty
+    invalid_char(idx: Usize)
+end
+
+fun parse_number(data: Text) -> U32 raises ParseError do
+    if data.as_slice().len == 0 then
+        // Explicitly typed error effect.
+        raise ParseError.empty
+    end
+    42 // dummy value
+end
+
+fun test_errors() -> U32 do
+    let text: Text = "123"
+    
+    // `handle` is an expression that intercepts and resolves the effect.
+    let val = handle parse_number(text) do
+        case ParseError.empty => 0
+        case ParseError.invalid_char { idx } => 0
+    end
+    
+    val
+end
+
+// 9. CLOSURES & ENVIRONMENT CAPTURE MUTABILITY
+// ----------------------------------------------------------------------------
+// Validates Section 8.2 and 9.7.6 (Closure Mutability Theorem).
+
+fun test_closures() do
+    var counter: U32 = 0
+    
+    // Because `counter` is mutated inside the closure, the closure's
+    // internally generated struct contains a `mut` field. Therefore,
+    // the closure inherently requires a `mut Self` binding to be called.
+    let inc = fun() do
+        counter += 1
+    end
+    
+    // If `inc` were declared as `let`, this call would fail borrow checking.
+    // However, because we mutated state, Aster forces `inc` to be `mut`able
+    // to prevent aliased data races.
+    var mut_inc = inc
+    mut_inc()
+end
+
+// 10. STRUCTURED CONCURRENCY & ASYNC BOUNDARIES
+// ----------------------------------------------------------------------------
+// Validates Section 12.
+
+async fun process_data(data: mut Span[U8]) do
+    data[0] = 255
+end
+
+async fun test_async() do
+    var buffer: [U8; 10] = [0 for move _ in 0..10]
+    
+    // Torture Test: Async Borrow Proofs (Section 12.2 / 12.6).
+    // `process_data` takes a `mut` borrow. `spawn` eagerly executes it.
+    // The compiler mathematically attaches `depends(buffer)` to `task`.
+    let task = spawn process_data(mut buffer[0..5])
+    
+    // The CFG absolutely forbids dropping or moving `buffer` or implicitly
+    // dropping `task` without `await`ing or `cancel`ing it.
+    await task
+    
+    // Buffer is now safely accessible again.
+end
+
+// 11. METAPROGRAMMING & CONST EVALUATION
+// ----------------------------------------------------------------------------
+// Validates Section 11.5, 11.6, and 11.9.
+
+// Const fun: Evaluated purely at compile time.
+pub const fun compute_max(a: Usize, b: Usize) -> Usize = 
+    if a > b then a else b end
+
+// Meta fun returning a TypeNode. Evaluated in Phase 3.
+meta fun SelectInteger(const size: Usize) -> TypeNode do
+    if size <= 8 then
+        quote do U8 end
+    else
+        quote do U16 end
+    end
+end
+
+// Unquoting `#{}` injects the AST node back into the struct declaration.
+pub struct OptimizedHeader[const N: Usize] do
+    pub count: #{SelectInteger(N)}
+end
+
+pub fun test_meta() do
+    let h1 = OptimizedHeader[8] { count: 0 } 
+    let h2 = OptimizedHeader[16] { count: 0 }
+end
+
+// 12. LEXICALLY SCOPED WITNESS RESOLUTION (LSWR)
+// ----------------------------------------------------------------------------
+// Validates Section 11.4 (The "Zero Confusion" Resolution Calculus).
+
+interface Serializable do
+    fun serialize(self: ref Self) -> Bytes
+end
+
+// Conformance A (Base)
+conform Text to Serializable do
+    fun serialize(self: ref Text) -> Bytes = unsafe do *(addr(self.as_slice()) as ptr Bytes) end
+end
+
+// FIX: We do not declare an overlapping Conformance B here.
+// Doing so in the exact same file/lexical scope is a hard compile error per Section 6.10.
+
+fun test_lswr() do
+    let s: Text = "test"
+    
+    // Torture Test: LSWR Ambiguity Resolution.
+    // If a conflicting conformance were imported into this file from a foreign 
+    // module, calling an interface method without disambiguation would be a 
+    // hard compile error. We explicitly disambiguate using `using conform`.
+    // The compiler uses Witness Stamping to permanently bind this exact
+    // conformance to the interface call.
+    using conform Text to Serializable
+    let b = s.serialize()
+end
+
+// 13. DELEGATION & COMPOSITION
+// ----------------------------------------------------------------------------
+// Validates Section 6.13.
+
+pub struct BaseStream do
+    pub fd: I32
+end
+
+interface Reader do
+    fun read(self: mut Self) -> U8
+end
+
+conform BaseStream to Reader do
+    fun read(self: mut BaseStream) -> U8 = 0 // Dummy
+end
+
+pub struct SecureStream do
+    pub inner: BaseStream
+end
+
+// Delegates the entire interface implementation to the inner field.
+conform SecureStream to Reader do
+    delegate to inner
+end
+
+// 14. CONTEXT PARAMETERS (DEPENDENCY INJECTION)
+// ----------------------------------------------------------------------------
+// Validates Section 8.6.
+
+// Requires `alloc` to be provided in the invisible call context.
+fun create_buffer(size: Usize) -> mut Span[U8] given alloc: mut ArenaAllocator do
+    panic // Logic omitted, stubbed with diverging panic
+end
+
+fun test_context() do
+    var my_arena = ArenaAllocator {}
+    
+    // `with` injects the mutable borrow of the arena into the lexical context.
+    with mut my_arena do
+        let buf = create_buffer(1024)
+    end
+end
+
+// 15. PIPELINE OPERATOR & VIEW CONVERSIONS
+// ----------------------------------------------------------------------------
+// Validates Section 7.10 and 8.5.
+
+pub struct MyText(Text)
+
+extend MyText do
+    // Restricted implicit view coercion at function boundaries.
+    view fun as_slice(self: ref MyText) -> ref Span[Byte] do
+        let MyText(t) = *self
+        t.as_slice()
+    end
+end
+
+fun hash_bytes(data: ref Span[Byte]) -> U64 = 0 // Dummy
+
+fun test_pipeline() do
+    let my_text = MyText("Pipeline Test")
+    
+    // Pipeline flows left to right.
+    // `my_text` implicitly uses `view fun as_slice` to adapt to `ref Span[Byte]`.
+    let hash_val = my_text |> hash_bytes()
+end
+
+// 16. FFI, UNSAFE, AND LAYOUT ANNOTATIONS
+// ----------------------------------------------------------------------------
+// Validates Section 13.
+
+@repr(C)
+pub struct RawData do
+    pub id: U32
+    pub payload: ptr U8
+end
+
+extern "C" do
+    fun process_raw_data(data: ptr RawData) -> I32
+end
+
+fun test_unsafe() do
+    var data = RawData { id: 1, payload: unsafe do 0x00 as ptr U8 end }
+    
+    // Unsafe block required for taking raw address and FFI calls.
+    unsafe do
+        let p: ptr RawData = addr(data)
+        let result = process_raw_data(p)
+    end
+end
+
+// 17. PATTERN BINDING AND PARTIAL MOVES
+// ----------------------------------------------------------------------------
+// Validates Section 5.2 and 7.5.
+
+pub struct Point do
+    pub x: F64
+    pub y: F64
+end
+
+fun test_destructure() do
+    let p = Point { x: 10.0, y: 20.0 }
+    
+    // Structural destructuring with partial binding.
+    // Requires exact match or explicit ignore `..`.
+    let Point { x: my_x, .. } = p
+end
+
+// 18. INTERSECTION TYPES & MULTI-CAPABILITY EXISTENTIALS
+// ----------------------------------------------------------------------------
+// Validates Section 6.9.1. The compiler must correctly compose multiple
+// interface capabilities into a single existential vtable boundary.
+
+interface Logger do
+    fun log(self: ref Self, msg: Text)
+end
+
+interface Flusher do
+    fun flush(self: mut Self)
+end
+
+// `any (Logger & Flusher)` denotes an existential object dynamically 
+// guaranteeing both capabilities via unified virtual dispatch.
+fun write_and_flush(device: mut any (Logger & Flusher)) do
+    device.log("Data written")
+    device.flush()
+end
+
+pub struct FileLogger do
+    fd: I32 = 0
+end
+
+conform FileLogger to Logger do
+    fun log(self: ref FileLogger, msg: Text) do
+        // Dummy
+    end
+end
+
+conform FileLogger to Flusher do
+    fun flush(self: mut FileLogger) do
+        // Dummy
+    end
+end
+
+fun test_intersection() do
+    var file = FileLogger {}
+    // Coerces `mut file` into an existential satisfying both interfaces.
+    write_and_flush(mut file)
+end
+
+// 19. THE `MutBypass[T]` INTRINSIC & SAFE ALIASING
+// ----------------------------------------------------------------------------
+// Validates Section 9.6. `MutBypass` is Aster's mathematical foundation for 
+// interior mutability, explicitly bypassing standard CFG aliasing restrictions.
+use core.MutBypass
+
+pub struct ThreadSafeCounter do
+    // `MutBypass` signals to the compiler that the inner U64 may be mutated 
+    // even when exclusively accessed through an immutable `ref` loan.
+    inner: MutBypass[U64]
+end
+
+extend ThreadSafeCounter do
+    pub fun increment(self: ref ThreadSafeCounter) do
+        // Mutating a `MutBypass` intrinsically requires an `unsafe` block,
+        // because the compiler shifts the data-race safety proof to the developer.
+        unsafe do
+            // Conceptually representing an atomic add or mutex lock
+            let p: ptr U64 = addr(self.inner) as ptr U64
+            *p = *p + 1
+        end
+    end
+end
+
+fun test_mut_bypass() do
+    let counter = ThreadSafeCounter { inner: core.MutBypass.new(0) }
+    // Safely mutating state using a shared, immutable reference!
+    counter.increment() 
+end
+
+// 20. HIGHER-KINDED TYPES (HKT) & PARTIAL APPLICATION
+// ----------------------------------------------------------------------------
+// Validates Section 11.1. Aster fundamentally supports types taking other types 
+// as generic parameters, eliminating template hacks.
+
+interface Functor[F[_]] do
+    fun map[A, B](self: F[A], f: (A) -> B) -> F[B]
+end
+
+pub enum Result[T, E] do
+    ok(T)
+    err(E)
+end
+
+// Torture Test: HKT Partial Application
+// We conform `Result[_, E]` (partially applied) to `Functor`.
+// The `_` natively acts as the compile-time hole for the `F[_]` constructor.
+conform Result[_, E] to Functor[Result[_, E]] do
+    fun map[A, B](self: Result[A, E], f: (A) -> B) -> Result[B, E] do
+        match self do
+            // Variant type injection intrinsically coercces `Result.ok(val)` into `Result[B, E]`
+            case Result.ok(val) => Result.ok(f(val))
+            case Result.err(e) => Result.err(e)
+        end
+    end
+end
+
+// 21. ADVANCED CONTROL FLOW & OMITTED ELSE VOID UNIFICATION
+// ----------------------------------------------------------------------------
+// Validates Section 7.1.
+
+fun test_control_flow(flag: Bool) do
+    // The omitted `else` rule strictly evaluates this `if` to `Void`.
+    // Therefore, the `then` branch MUST evaluate to `Void`.
+    if flag then
+        let temp = 10
+        // Because `let` bindings are statements, the block ends with Void naturally.
+    end
+    
+    // Unification Divergence:
+    // If a branch diverges via `Never` (like a return, break, or panic), it is 
+    // mathematically ignored during branch type unification.
+    let number: U32 = if flag then
+        100
+    else
+        return // Diverges, evaluates to `Never`
+    end
+    
+    // Flow typing with native union bindings
+    let union_val: Text | U32 = 42
+    if union_val is U32 then
+        // `union_val` is natively narrowed to `U32` in this lexical scope.
+        let x = union_val + 1 
+    end
+end
+
+// 22. CONST GENERICS AND ARRAY OPERATIONS
+// ----------------------------------------------------------------------------
+// Validates Section 11.1 and 7.8.
+
+pub struct Matrix[T, const Rows: Usize, const Cols: Usize] do
+    // Const arithmetic evaluated structurally in type position
+    pub data: [T; Rows * Cols] 
+end
+
+// Failable indexing applied to an array defined by const generic parameters
+fun safe_matrix_read(m: ref Matrix[F32, 4, 4], index: Usize) -> Maybe[F32] do
+    match m.data[?index] do
+        case some(val_ref) => Maybe.some(*val_ref)
+        case none => Maybe.none
+    end
+end
+
+// 23. DEFER SEMANTICS & DETERMINISTIC DESTRUCTION
+// ----------------------------------------------------------------------------
+// Validates Section 7.4 and 9.2.
+
+fun perform_complex_io(file: mut FileHandle) raises ParseError do
+    // defer statements are queued and executed strictly in reverse order 
+    // upon any exit (return, raise, panic, or normal block end).
+    defer file.close()
+    
+    let header = try read_header(mut file)
+    
+    if header.is_corrupt() then
+        // `file.close()` is implicitly invoked before propagating this error.
+        raise ParseError.empty
+    end
+end
+
+// 24. OPERATOR OVERLOADING ON BORROWED TYPES
+// ----------------------------------------------------------------------------
+// Validates Section 7.7.
+
+pub struct Vector2 do
+    pub x: F64
+    pub y: F64
+end
+
+// Conforming explicitly on the borrowed types ensures `ref a + ref b` 
+// does not consume the original owned values. `Self` maps to `ref Vector2`.
+conform ref Vector2 to Add[ref Vector2] do
+    type Output = Vector2
+    fun add(self: ref Vector2, rhs: ref Vector2) -> Vector2 do
+        Vector2 { x: self.x + rhs.x, y: self.y + rhs.y }
+    end
+end
+
+fun test_operator() do
+    let v1 = Vector2 { x: 1.0, y: 2.0 }
+    let v2 = Vector2 { x: 3.0, y: 4.0 }
+    
+    // Desugars structurally to `(ref v1).add(ref v2)` without consuming inputs.
+    let v3 = ref v1 + ref v2
+end
+
+// 25. STATIC DROP ANALYSIS AND SYMMETRIC MOVES
+// ----------------------------------------------------------------------------
+// Validates Section 5.2. Aster natively tracks partial moves and requires 
+// branches to be symmetric if the object is used or dropped uniformly later.
+
+fun process_symmetric_move(cond: Bool) do
+    let p = Point { x: 10.0, y: 20.0 }
+    var result_x: F64 = 0.0
+    
+    if cond then
+        // Move out of x exclusively
+        let move my_x = p.x
+        result_x = my_x
+    else
+        // For the CFG to reconverge safely without hidden drop flags,
+        // the `else` branch MUST also symmetrically move `x` (or the program
+        // must diverge).
+        let move other_x = p.x
+        result_x = other_x
+    end
+    
+    // `p.y` is still perfectly initialized and accessible.
+    let safe_y = p.y
+end
+
+// 26. HARDWARE STATICS AND CONST UNSAFE
+// ----------------------------------------------------------------------------
+// Validates Section 6.3.
+
+// Casting integers to pointers is unsafe, but permitted directly in `static` 
+// initialization expressions to define hardware registers at compile time.
+pub static UART_TX: ptr U32 = unsafe do 0x4000_2000 as ptr U32 end
+
+fun write_uart(byte: U8) do
+    unsafe do
+        // volatile_write would be the standard compiler intrinsic here,
+        // but direct pointer dereference is technically valid syntax in unsafe.
+        *UART_TX = byte as U32
+    end
+end
+
+// 27. DETERMINISTIC METHOD DISAMBIGUATION
+// ----------------------------------------------------------------------------
+// Validates Section 8.4. Aster forbids inherent overloading, but allows 
+// name sharing between interfaces and inherent methods with strict resolution.
+
+pub struct Device do
+    pub active: Bool
+end
+
+interface Startable do
+    fun start(self: mut Self)
+end
+
+conform Device to Startable do
+    fun start(self: mut Device) do
+        self.active = true
+    end
+end
+
+extend Device do
+    // This inherent method shadows the interface method by the resolution 
+    // hierarchy (Inherent > Interface > Generic).
+    pub fun start(self: mut Device) do
+        self.active = false
+    end
+end
+
+fun test_disambiguation() do
+    var d = Device { active: false }
+    
+    // Resolves inherently to the `extend` block method (sets active to false)
+    d.start()
+    
+    // Resolves explicitly to the interface method via fully-qualified path
+    Startable::start(mut d)
+end
+
+// 28. MACRO AST QUOTING AND EXPRESSION UNQUOTING
+// ----------------------------------------------------------------------------
+// Validates Section 11.6 and 11.7.
+
+meta fun generate_getter(const field_name: Text, type FieldType) -> Decl do
+    // 1. Allocate a flat, deterministic compile-time stack buffer
+    var buf: [Byte; 64] = [0 for move _ in 0..64]
+    
+    // 2. Copy "get_" at compile-time
+    let prefix = "get_".as_slice()
+    var i: Usize = 0
+    while i < prefix.len do
+        buf[i] = *prefix[i]
+        i += 1
+    end
+    
+    // 3. Append the field name at compile-time
+    let suffix = field_name.as_slice()
+    var j: Usize = 0
+    while j < suffix.len and (i + j) < 64 do
+        buf[i + j] = *suffix[j]
+        j += 1
+    end
+    
+    // 4. Safely package the stack bytes into a Text view
+    let name_text = unsafe do
+        @repr(C) struct FatPtr do data_ptr: ptr Byte, len: Usize end
+        let fat = FatPtr { data_ptr: addr(buf[0]) as ptr Byte, len: i + j }
+        *(addr(fat) as ptr Text)
+    end
+    
+    // 5. Build the AST nodes (Ident::new is now const!)
+    let func_name = Ident::new(name_text)
+    let f_ident = Ident::new(field_name)
+    
+    quote do
+        pub fun #{func_name}(self: ref Self) -> #{FieldType} do
+            self.#{f_ident}
+        end
+    end
+end
+
+// 29. EXHAUSTIVE PATTERN MATCHING WITH RANGES
+// ----------------------------------------------------------------------------
+// Validates Section 7.2.
+
+fun categorize_level(level: U32) -> Text do
+    match level do
+        case 0 => "zero"
+        case 1..10 => "low"
+        case 11..50 => "medium"
+        // Matching on open primitive domains like U32 strictly requires an 
+        // `else` branch or mathematically exhaustive coverage.
+        else => "high"
+    end
+end
+
+// 30. CLOSURES CAPTURING BORROWS
+// ----------------------------------------------------------------------------
+// Validates Section 8.2 and 8.1.1 (Closure Borrow Propagation).
+
+fun filter_with_threshold(data: ref Span[U32], threshold: U32) -> U32 do
+    // The closure intrinsically captures `threshold` by Shared borrow (ref).
+    let is_valid = fun(x: U32) -> Bool do
+        x >= threshold
+    end
+    
+    var count: U32 = 0
+    for ref item in data do
+        if is_valid(*item) then
+            count += 1
+        end
+    end
+    count
+end
+
+// ============================================================================
+// NEW ADVANCED COMPILER TORTURE TESTS (31-35)
+// ============================================================================
+
+// 31. CONST FUN WITH COMPILE-TIME HEAP ALLOCATION
+// ----------------------------------------------------------------------------
+// Validates Section 6.4.1. The compiler's CTFE engine allows complex control 
+// flow and even sandboxed memory allocation, provided all heap data is 
+// strictly deterministically freed before the final value crosses the 
+// CTFE-to-runtime boundary.
+
+pub const fun compute_primes(const max: Usize) -> Usize do
+    // A standard `while` loop within a const function.
+    // We simulate an allocation-heavy operation. In reality, standard libraries 
+    // might allocate memory behind the scenes during CTFE iterations.
+    var count: Usize = 0
+    var i: Usize = 2
+    
+    while i < max do
+        var is_prime = true
+        var j: Usize = 2
+        while j * j <= i do
+            if i % j == 0 then
+                is_prime = false
+                break
+            end
+            j += 1
+        end
+        if is_prime then
+            count += 1
+        end
+        i += 1
+    end
+    
+    count // Returns a purely flat, structurally verifiable value.
+end
+
+// Evaluated strictly at compile time.
+pub const PrimeCountTo100: Usize = compute_primes(100)
+
+// 32. ASYNC ACTORS AND EXCLUSIVE STATE ISOLATION
+// ----------------------------------------------------------------------------
+// Validates Section 12.4. Aster naturally models Actors using `spawn move async` 
+// to permanently capture state into a detached, isolated state machine loop.
+
+pub struct CounterState do
+    pub count: U64
+end
+
+interface ChannelReceiver[T] do
+    fun recv(self: mut Self) -> Task[Maybe[T]]
+end
+
+async fun run_actor(rx: mut any ChannelReceiver[U64]) do
+    // The `move async` block explicitly captures `rx` and `state` exclusively.
+    // The compiler statically verifies that absolutely no parallel access 
+    // to `state` can occur because the state machine uniquely owns it.
+    let loop_task = spawn move async do
+        var state = CounterState { count: 0 }
+        
+        while let some(msg) = await rx.recv() do
+            state.count += msg
+        end
+    end
+    
+    // We await the actor loop. If the channel is closed, it completes safely.
+    await loop_task
+end
+
+// 33. ERROR EFFECT UNIFICATION AND DEFER UNWINDING
+// ----------------------------------------------------------------------------
+// Validates Section 7.6 and 7.6.1. Multiple distinct error effects are 
+// automatically flattened into a union, and `defer` guarantees teardown 
+// even during error propagation.
+
+pub enum CustomIOError do
+    not_found
+    access_denied
+end
+
+fun read_config() -> Text raises CustomIOError, ParseError do
+    // Multiple distinct effects are declared. The compiler inherently treats
+    // the error channel as the union `CustomIOError | ParseError`.
+    
+    // Defer is deterministically executed if a raise occurs below.
+    defer 0 // Dummy operation representing teardown logic
+    
+    let path: Text = "config.txt"
+    if path.as_slice().len == 0 then
+        raise CustomIOError.not_found
+    end
+    
+    // Propagating a potential ParseError via `try`
+    let data = try parse_number(path)
+    
+    "config_valid"
+end
+
+// 34. INTERSECTION AND GENERIC CONSTRAINTS
+// ----------------------------------------------------------------------------
+// Validates Section 6.9.1. Intersections can be used directly in generic 
+// constraints to guarantee multiple capabilities without virtual dispatch overhead.
+
+// `T: Logger & Flusher` ensures `T` strictly implements both capabilities.
+fun process_generic_stream[T](device: mut T) where T: Logger & Flusher do
+    // This is monomorphized at compile-time. No `any` vtable is used.
+    device.log("Generic data written")
+    device.flush()
+end
+
+fun test_generic_intersection() do
+    var file = FileLogger {}
+    // `FileLogger` conforms to both `Logger` and `Flusher`, satisfying the bound.
+    process_generic_stream(mut file)
+end
+
+// 35. MULTIPLE DEPENDS BOUNDARIES (REGION GRAPH)
+// ----------------------------------------------------------------------------
+// Validates Section 8.1.1 and 9.7.4. If a struct containing multiple references 
+// is returned, the compiler merges their lifetimes into the strictest intersection.
+
+pub struct TextPair do
+    pub first: ref Text
+    pub second: ref Text
+end
+
+// The returned struct's regions mathematically depend on both `a` and `b`.
+fun zip_texts(a: ref Text, b: ref Text) -> TextPair where return depends(a, b) do
+    TextPair { first: a, second: b }
+end
+
+fun test_multiple_depends() do
+    let x: Text = "Hello"
+    let pair: TextPair = if true then
+        let y: Text = "World"
+        // If we tried to return `zip_texts(ref x, ref y)` out of this block,
+        // it would be a hard compile error because `y` does not outlive the block,
+        // and the Region Graph CFG enforces the boundary defined by `depends`.
+        zip_texts(ref x, ref x) 
+    else
+        zip_texts(ref x, ref x)
+    end
+end
+
+// ============================================================================
+// NEW ADVANCED COMPILER TORTURE TESTS (36-45)
+// ============================================================================
+
+// 36. MULTIDIMENSIONAL TUPLE RETRIEVAL & UNPACKING
+// ----------------------------------------------------------------------------
+// Validates nested structural tuples, positional patterns, and recursive tuple matching.
+fun test_tuple_unpacking() -> I32 do
+    let complex_tuple: (I32, (I32, F64), Text) = (42, (100, 3.14), "nested")
+    let (x, (y, z), s) = complex_tuple
+    x + y
+end
+
+// 37. STREAMING ITERATOR ADAPTER WITH REGION PROPAGATION
+// ----------------------------------------------------------------------------
+// Validates implementing Sequence with an adapter struct that delegates fields, 
+// maps a mapper, and forwards region liveness contracts.
+pub struct SpecificSequence do
+    pub val: U32
+end
+
+conform SpecificSequence to Sequence do
+    type Element = U32
+    fun next(self: mut SpecificSequence) -> Maybe[U32] do
+        Maybe.some(self.val)
+    end
+end
+
+pub struct MapView do
+    pub inner: SpecificSequence
+    pub factor: U32
+end
+
+conform MapView to Sequence do
+    type Element = U32
+    fun next(self: mut MapView) -> Maybe[U32] do
+        match self.inner.next() do
+            case Maybe.some(val) => Maybe.some(val * self.factor)
+            case Maybe.none => Maybe.none
+        end
+    end
+end
+
+// 38. NESTED ANONYMOUS UNION FLOW-TYPING & INTERPOLATION
+// ----------------------------------------------------------------------------
+// Validates complex multi-layer nested union type representation, flow-typed 
+// 'is' narrowing, and safe return value coercion back to another union.
+fun process_nested_union(item: Text | U32 | Bool) -> Text | U32 do
+    var res: Text | U32 = ""
+    if item is Text then
+        res = item
+    else if item is U32 then
+        res = item + 10
+    else
+        // Since item is Bool here, we coerce to Text or U32
+        if item then
+            res = 1
+        end
+    end
+    res
+end
+
+// 39. UNIQUE MUTABLE REBORROW CHAINING & PASS-THROUGH
+// ----------------------------------------------------------------------------
+// Validates reborrowing a unique mutable pointer across multiple function call 
+// boundaries, ensuring that the unique loan stays active and doesn't get moved.
+fun modify_increment(val: mut U32) do
+    *val = *val + 1
+end
+
+fun delegate_modification(val: mut U32) do
+    modify_increment(val)
+end
+
+fun test_reborrow_chain() -> U32 do
+    var num: U32 = 42
+    delegate_modification(mut num)
+    num
+end
+
+// 40. CONST MULTI-PHASE EVALUATION WITH DEEP CTFE LOOPS
+// ----------------------------------------------------------------------------
+// Validates nested structural execution inside CTFE (Compile-Time Function Execution),
+// recursively computing values to assign to static array sizes and global values.
+pub const fun compute_fib(n: U32) -> U32 do
+    if n == 0 then
+        0
+    else
+        if n == 1 then
+            1
+        else
+            compute_fib(n - 1) + compute_fib(n - 2)
+        end
+    end
+end
+
+pub const Fib10: U32 = compute_fib(10)
+pub struct FibContainer do
+    pub values: [U32; Fib10]
+end
+
+// 41. HIGH-ORDER FUNCTIONAL CLOSURE INVOCATION
+// ----------------------------------------------------------------------------
+// Validates higher-order closures and functional passing of function values as 
+// parameters, performing captured environment applications.
+fun apply_twice(cb: ref (U32) -> U32, val: U32) -> U32 do
+    cb(cb(val))
+end
+
+fun test_higher_order_closures() -> U32 do
+    let factor: U32 = 2
+    let double_func = fun(x: U32) -> U32 do
+        x * factor
+    end
+    apply_twice(ref double_func, 5) // Should return 20
+end
+
+// 42. NESTED STRUCTURAL RECORDS WITH AD-HOC DATA FLOW
+// ----------------------------------------------------------------------------
+// Validates deeply nested structural records, passing them safely through 
+// open row-polymorphism constraints, and field access checking.
+fun inspect_coordinate(point: ref { x: F64, y: F64, ... }) -> F64 do
+    point.x + point.y
+end
+
+fun process_complex_records() -> F64 do
+    let nested_record = {
+        label: "position",
+        coords: { x: 12.3, y: 45.6, active: true }
+    }
+    inspect_coordinate(ref nested_record.coords)
+end
+
+// 43. RECURSIVE VARIANT INJECTION & RE-REFINEMENT
+// ----------------------------------------------------------------------------
+// Validates variant-to-enum automatic injection constraints, matching them, 
+// and converting them between overlapping anonymous sum types.
+pub enum LogLevel do
+    debug
+    info
+    warn
+    error(code: U32)
+end
+
+fun adjust_log_level(level: ref LogLevel.error) -> LogLevel do
+    let inner_code = level.code
+    LogLevel.error(code: inner_code + 100)
+end
+
+// 44. LINEAR TASK LIFESPAN AND SUSPENSION COORDINATION
+// ----------------------------------------------------------------------------
+// Validates linear task creation with explicit await points and defer execution,
+// confirming that spawning an asynchronous task meets active region requirements.
+async fun perform_async_computation(input: U32) -> U32 do
+    input * 2
+end
+
+async fun test_task_lifespan_coordination() -> U32 do
+    let t = spawn perform_async_computation(21)
+    let res = await t
+    res
+end
+
+// 45. CONCURRENT PROTOCOL BRIDGE THROUGH INTERSECTIONS
+// ----------------------------------------------------------------------------
+// Validates advanced triple interface intersections, creating existential 
+// trait objects, and invoking multiple capabilities across a single virtual boundary.
+interface Informer do
+    fun get_status(self: ref Self) -> Bool
+end
+
+pub struct PipeBridge do
+    pub data: U8
+    pub open: Bool
+end
+
+interface ByteReader do
+    fun read(self: mut Self) -> U8
+end
+
+interface ByteWriter do
+    fun write(self: mut Self, val: U8)
+end
+
+conform PipeBridge to ByteReader do
+    fun read(self: mut Self) -> U8 = self.data
+end
+
+// Re-using Writer from Logger/Flusher section
+conform PipeBridge to ByteWriter do
+    fun write(self: mut Self, val: U8) do
+        self.data = val
+    end
+end
+
+conform PipeBridge to Informer do
+    fun get_status(self: ref Self) -> Bool = self.open
+end
+
+fun bridge_data(dev: mut any (ByteReader & ByteWriter & Informer)) -> U8 do
+    if dev.get_status() then
+        let val = dev.read()
+        dev.write(val + 1)
+        1
+    else
+        0
+    end
+end
+
+fun test_bridge_transition() -> U8 do
+    var pipe = PipeBridge { data: 5, open: true }
+    bridge_data(mut pipe)
+end
+
+// ============================================================================
+// NEW ADVANCED COMPILER TORTURE TESTS (46-48)
+// ============================================================================
+
+// 46. IO AND FORMATTING EVALUATION
+// ----------------------------------------------------------------------------
+fun test_io_formatting() do
+    let greeting: Text = "Hello, Aster! Properly imported and formatted."
+    println_text(greeting)
+    
+    var writer = ConsoleWriter {}
+    
+    let b_arr: [Byte; 1] = [65 as Byte]
+    let _ = handle writer.write(b_arr[0..1]) do
+        case IOError.FileNotFound => 0
+        case IOError.PermissionDenied => 0
+        case _ => 0
+    end
+    
+    let nl_arr: [Byte; 1] = [10 as Byte]
+    let _ = handle writer.write(nl_arr[0..1]) do
+        case IOError.FileNotFound => 0
+        case IOError.PermissionDenied => 0
+        case _ => 0
+    end
+end
+
+// 47. COMPLEX ALGORITHMS & HEAP MEMORY MANAGEMENT (BST)
+// ----------------------------------------------------------------------------
+use core.{malloc, free}
+
+pub struct Node do
+    pub value: I32
+    pub left: ptr Node
+    pub right: ptr Node
+end
+
+pub fun bst_insert(root: ptr Node, value: I32) -> ptr Node do
+    if root as Usize == 0 then
+        unsafe do
+            let new_node: ptr Node = malloc(size_of(Node)) as ptr Node
+            *new_node = Node { value: value, left: 0 as ptr Node, right: 0 as ptr Node }
+            return new_node
+        end
+    else
+        unsafe do
+            let r: mut Node = mut *root
+            if value < r.value then
+                let left_node = bst_insert(r.left, value)
+                r.left = left_node
+            else
+                let right_node = bst_insert(r.right, value)
+                r.right = right_node
+            end
+            return root
+        end
+    end
+end
+
+pub fun bst_find(root: ptr Node, value: I32) -> Bool do
+    if root as Usize == 0 then
+        return false
+    else
+        unsafe do
+            let r: ref Node = ref *root
+            if r.value == value then
+                return true
+            else if value < r.value then
+                return bst_find(r.left, value)
+            else
+                return bst_find(r.right, value)
+            end
+        end
+    end
+end
+
+pub fun bst_free(root: ptr Node) do
+    if root as Usize != 0 then
+        unsafe do
+            let r: ref Node = ref *root
+            bst_free(r.left)
+            bst_free(r.right)
+            free(root as ptr Void)
+        end
+    end
+end
+
+pub fun test_heap_bst() do
+    unsafe do
+        var root = 0 as ptr Node
+        root = bst_insert(root, 50)
+        root = bst_insert(root, 30)
+        root = bst_insert(root, 70)
+        root = bst_insert(root, 20)
+        root = bst_insert(root, 40)
+        
+        let found_30 = bst_find(root, 30)
+        let found_100 = bst_find(root, 100)
+        
+        bst_free(root)
+    end
+end
+
+// 48. ADDITIONAL METAPROGRAMMING & CONST EVALUATION EXAMPLES
+// ----------------------------------------------------------------------------
+pub const fun const_sum_squares(const n: U32) -> U32 do
+    var sum: U32 = 0
+    var i: U32 = 1
+    while i <= n do
+        sum += i * i
+        i += 1
+    end
+    sum
+end
+
+// Run at compile-time!
+pub const SumSquares10: U32 = const_sum_squares(10)
+
+meta fun SelectFloat(const precision: Usize) -> TypeNode do
+    if precision <= 32 then
+        quote do F32 end
+    else
+        quote do F64 end
+    end
+end
+
+pub struct PrecisionValue[const P: Usize] do
+    pub val: #{SelectFloat(P)}
+end
+
+pub fun test_more_meta() do
+    let v1 = PrecisionValue[32] { val: 0.0 }
+    let v2 = PrecisionValue[64] { val: 0.0 }
+    
+    let sq: U32 = SumSquares10
+end
+
+pub fun main() do
+end

@@ -1,0 +1,17 @@
+module external_b
+
+use core.{U32}
+
+pub interface ExtService do
+    fun perform(self: ref Self) -> U32
+end
+
+pub struct Target do
+    pub val: U32
+end
+
+conform Target to ExtService do
+    fun perform(self: ref Target) -> U32 do
+        self.val + 200
+    end
+end

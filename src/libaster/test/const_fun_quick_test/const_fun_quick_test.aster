@@ -1,0 +1,17 @@
+module const_fun_quick_test
+
+use std.{println}
+
+pub const fun try_it(a: Usize) -> Usize do
+  return 16 + 5 + a
+end
+
+const S: Usize = try_it(19)
+const T: Usize = S + 2
+static U: Usize = try_it(19)
+static V: Usize = U + 2
+
+pub fun main() -> Void do
+  println("{}", T)
+  println("{}", V)
+end

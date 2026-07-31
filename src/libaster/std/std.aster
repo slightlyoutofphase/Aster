@@ -1,0 +1,904 @@
+module std
+
+use core.{
+    Equatable, Finalizer, Duplicate, Maybe, Sequence, Allocator, Text, 
+    MemoryOrder, malloc, free, memcpy, open, close, read, write,
+    I8, I16, I32, I64, I128, Isize,
+    U8, U16, U32, U64, U128, Usize,
+    F32, F64, Bool, Char
+}
+use core.meta.ast.{Expr, Pattern, Decl, Ident, AstList}
+
+// ============================================================================
+// 1. C FFI Extensions
+// ============================================================================
+
+extern "C" do
+    // C-standard variadic string formatter. Allowed in Aster strictly within `extern "C"`.
+    fun snprintf(str: ptr Byte, size: Usize, format: ptr Byte, ...) -> I32
+end
+
+// ============================================================================
+// 2. Memory & Synchronization Types
+// ============================================================================
+
+// Unique Heap Allocation Wrapper (RAII)
+pub struct Heap[T] do
+    raw_ptr: ptr T
+end
+
+extend Heap do
+    pub fun new(value: T) -> Heap[T] do
+        unsafe do
+            let p = malloc(size_of(T)) as ptr T
+            if p as Usize == 0 then
+                panic "Allocation failed: Out of memory"
+            end
+            *p = move value
+            Heap[T] { raw_ptr: p }
+        end
+    end
+
+    pub fun get(self: ref Heap[T]) -> ref T do
+        unsafe do
+            *self.raw_ptr
+        end
+    end
+
+    pub fun get_mut(self: mut Heap[T]) -> mut T do
+        unsafe do
+            *self.raw_ptr
+        end
+    end
+end
+
+
+conform Heap to Finalizer do
+    fun finalize(self: mut Self) do
+        unsafe do
+            if self.raw_ptr as Usize != 0 then
+                let _dropped = move *self.raw_ptr
+                free(self.raw_ptr as ptr Void)
+                self.raw_ptr = 0 as ptr T
+            end
+        end
+    end
+end	
+
+// Thread-unsafe reference-counted pointer (Rc equivalent)
+struct CountedInner[T] do
+    value: T
+    count: core.MutBypass[Usize]
+end
+
+pub struct Counted[T] do
+    inner: ptr CountedInner[T]
+end
+
+extend Counted do
+    pub fun new(value: T) -> Counted[T] do
+        unsafe do
+            let p = malloc(size_of(CountedInner[T])) as ptr CountedInner[T]
+            if p as Usize == 0 then
+                panic "Counted allocation failed: Out of memory"
+            end
+            (*p).value = move value
+            
+            let count_ptr = addr((*p).count) as ptr Usize
+            *count_ptr = 1
+            Counted[T] { inner: p }
+        end
+    end
+
+    pub fun get(self: ref Counted[T]) -> ref T do
+        unsafe do
+            (*self.inner).value
+        end
+    end
+end
+
+conform Counted to Finalizer do
+    fun finalize(self: mut Self) do
+        unsafe do
+            if self.inner as Usize != 0 then
+                let count_ptr = addr((*self.inner).count) as ptr Usize
+                *count_ptr = *count_ptr - 1
+                if *count_ptr == 0 then
+                    let _dropped = move (*self.inner).value
+                    free(self.inner as ptr Void)
+                    self.inner = 0 as ptr CountedInner[T]
+                end
+            end
+        end
+    end
+end
+
+conform Counted to Duplicate do
+    fun duplicate(self: ref Self) -> Self do
+        unsafe do
+            let count_ptr = addr((*self.inner).count) as ptr Usize
+            *count_ptr = *count_ptr + 1
+            Self { inner: self.inner }
+        end
+    end
+end
+
+// Owned Dynamic UTF-8 String
+pub struct String do
+    data: ptr Byte
+    len: Usize
+    cap: Usize
+end
+
+extend String do
+    pub fun new() -> String = String { data: unsafe do 0 as ptr Byte end, len: 0, cap: 0 }
+
+    pub fun from(text: Text) -> String do
+        var s = String.new()
+        s.push_str(text)
+        s
+    end
+
+    pub fun push_byte(self: mut String, b: Byte) do
+        if self.len == self.cap then
+            let new_cap = if self.cap == 0 then 16 else self.cap * 2 end
+            unsafe do
+                let new_data = malloc(new_cap) as ptr Byte
+                if new_data as Usize == 0 then panic "String allocation failed" end
+                if self.len > 0 then
+                    let _ = memcpy(new_data as ptr Void, self.data as ptr Void, self.len)
+                end
+                if self.data as Usize != 0 then free(self.data as ptr Void) end
+                self.data = new_data
+                self.cap = new_cap
+            end
+        end
+        unsafe do
+            let p = (self.data as Usize + self.len) as ptr Byte
+            *p = b
+        end
+        self.len += 1
+    end
+
+    pub fun push_str(self: mut String, text: Text) do
+        let bytes = text.as_slice()
+        for ref b in bytes do
+            self.push_byte(*b)
+        end
+    end
+end
+
+conform String to Finalizer do
+    fun finalize(self: mut Self) do
+        unsafe do
+            if self.data as Usize != 0 then
+                free(self.data as ptr Void)
+                self.data = 0 as ptr Byte
+            end
+        end
+    end
+end
+
+conform String to Duplicate do
+    fun duplicate(self: ref String) -> String do
+        if self.len == 0 then
+            return String { data: unsafe do 0 as ptr Byte end, len: 0, cap: 0 }
+        end
+        unsafe do
+            let p = malloc(self.cap) as ptr Byte
+            if p as Usize == 0 then
+                panic "String duplication failed"
+            end
+            memcpy(p as ptr Void, self.data as ptr Void, self.len)
+            String { data: p, len: self.len, cap: self.cap }
+        end
+    end
+end
+
+// Mutex Synchronization Primitive
+pub struct Mutex[T] do
+    state: core.MutBypass[Bool]
+    value: core.MutBypass[T]
+end
+
+pub struct MutexGuard[T] do
+    mutex: ref Mutex[T]
+end
+
+extend Mutex do
+    pub fun new(value: T) -> Mutex[T] do
+        Mutex[T] {
+            state: core.MutBypass.new(false), 
+            value: core.MutBypass.new(move value)
+        }
+    end
+
+    pub fun lock(self: ref Mutex[T]) -> MutexGuard[T] do
+        unsafe do
+            let state_ptr = addr(self.state) as ptr Bool
+            while core.aster_atomic_exchange_bool(state_ptr, true, MemoryOrder.acquire.to_i32()) do
+                core.aster_thread_yield()
+            end
+            MutexGuard[T] { mutex: self }
+        end
+    end
+end
+
+extend MutexGuard do
+    pub fun get(self: ref MutexGuard[T]) -> ref T do
+        unsafe do
+            let val_ptr = addr(self.mutex.value) as ptr T
+            *val_ptr
+        end
+    end
+
+    pub fun get_mut(self: mut MutexGuard[T]) -> mut T do
+        unsafe do
+            let val_ptr = addr(self.mutex.value) as ptr T
+            *val_ptr
+        end
+    end
+end
+
+conform MutexGuard to Finalizer do
+    fun finalize(self: mut Self) do
+        unsafe do
+            let state_ptr = addr(self.mutex.state) as ptr Bool
+            core.aster_atomic_store_bool(state_ptr, false, MemoryOrder.release.to_i32())
+        end
+    end
+end
+
+// Lazy Evaluation Wrapper
+pub struct Lazy[T] do
+    initialized: core.MutBypass[Bool]
+    lock: core.MutBypass[Bool]
+    value: core.MutBypass[Maybe[T]]
+    initializer: () -> T
+end
+
+extend Lazy do
+    pub fun new(init_fn: () -> T) -> Lazy[T] do
+        Lazy[T] {
+            initialized: core.MutBypass.new(false),
+            lock: core.MutBypass.new(false),
+            value: core.MutBypass.new(Maybe[T].none),
+            initializer: init_fn
+        }
+    end
+
+    pub fun get(self: ref Lazy[T]) -> ref T do
+        unsafe do
+            let init_ptr = addr(self.initialized) as ptr Bool
+            let lock_ptr = addr(self.lock) as ptr Bool
+            let val_ptr = addr(self.value) as ptr Maybe[T]
+            
+            if !core.aster_atomic_load_bool(init_ptr, MemoryOrder.acquire.to_i32()) then
+                while core.aster_atomic_exchange_bool(lock_ptr, true, MemoryOrder.acquire.to_i32()) do
+                    core.aster_thread_yield()
+                end
+                
+                if !core.aster_atomic_load_bool(init_ptr, MemoryOrder.relaxed.to_i32()) then
+                    let init_val = (self.initializer)()
+                    *val_ptr = Maybe[T].some(init_val)
+                    core.aster_atomic_store_bool(init_ptr, true, MemoryOrder.release.to_i32())
+                end
+                
+                core.aster_atomic_store_bool(lock_ptr, false, MemoryOrder.release.to_i32())
+            end
+            
+            let val_ref: ref Maybe[T] = ref *val_ptr
+            match val_ref do
+                case some(val) => val
+                case none      => panic "Lazy initialization yielded structural divergence"
+            end
+        end
+    end
+end
+
+// ============================================================================
+// 3. POSIX File, Stream I/O & Readline
+// ============================================================================
+
+pub enum IOError do
+    PermissionDenied
+    FileNotFound
+    AlreadyExists
+    WouldBlock
+    BrokenPipe
+    InvalidInput
+    Other(I32)
+end
+
+pub interface Reader do
+    fun read(self: mut Self, buf: mut Span[Byte]) -> Usize raises IOError
+end
+
+pub interface Writer do
+    fun write(self: mut Self, buf: ref Span[Byte]) -> Usize raises IOError
+end
+
+// Generalized input parsing algorithm
+extend Reader do
+    pub fun read_line(self: mut Self) -> String raises IOError do
+        var result = String.new()
+        var byte_buf: [Byte; 1] = [0]
+        loop do
+            let n = try self.read(byte_buf[0..1])
+            if n == 0 then break end // EOF
+            
+            // Explicitly dereference the index to yield the owned value
+            let b = *byte_buf[0]
+            
+            if b as U8 == 10 then break end // \n
+            result.push_byte(b)
+        end
+        result
+    end
+end
+
+pub enum OpenMode do
+    Read
+    Write
+    Create
+    Append
+end
+
+pub struct File do
+    fd: I32
+end
+
+// Safe path-handling without global allocation for standard sizes
+pub fun with_c_path[R](path: Text, action: ref (ptr Byte) -> R) -> R do
+    let bytes = path.as_slice()
+    let len = bytes.len
+    if len < 256 then
+        var stack_buf: [Byte; 256] = [0 for move _ in 0..256]
+        unsafe do
+            if len > 0 then
+                let _ = memcpy(addr(stack_buf[0]) as ptr Void, addr(bytes[0]) as ptr Void, len)
+            end
+            stack_buf[len] = 0
+            action(addr(stack_buf[0]) as ptr Byte)
+        end
+    else
+        unsafe do
+            let heap_buf = malloc(len + 1) as ptr Void
+            if heap_buf as Usize == 0 then
+                panic "Allocation failure while transforming C path"
+            end
+            if len > 0 then
+                let _ = memcpy(heap_buf, addr(bytes[0]) as ptr Void, len)
+            end
+            let end_ptr = (heap_buf as Usize + len) as ptr Byte
+            *end_ptr = 0
+            defer free(heap_buf)
+            action(heap_buf as ptr Byte)
+        end
+    end
+end
+
+const fun mode_to_flags(mode: OpenMode) -> I32 do
+    match mode do
+        case OpenMode.Read   => 0
+        case OpenMode.Write  => 1 | 512
+        case OpenMode.Create => 1 | 512 | 1024
+        case OpenMode.Append => 1 | 512 | 8
+    end
+end
+
+extend File do
+    pub fun open(path: Text, mode: OpenMode) -> File raises IOError do
+        let flags = mode_to_flags(mode)
+        let default_permissions: I32 = 438 // 0666 octal
+        
+        let fd_result = with_c_path[I32](path, fun(c_path: ptr Byte) -> I32 do
+            unsafe do core::open(c_path, flags, default_permissions) end
+        end)
+        
+        if fd_result < 0 then
+            raise IOError.FileNotFound
+        end
+        
+        File { fd: fd_result }
+    end
+
+    pub fun close(self: mut File) do
+        if self.fd >= 0 then
+            unsafe do core::close(self.fd) end
+            self.fd = -1
+        end
+    end
+end
+
+conform File to Reader do
+    fun read(self: mut File, buf: mut Span[Byte]) -> Usize raises IOError do
+        if self.fd < 0 then raise IOError.Other(-1) end
+        let len = buf.len
+        if len == 0 then return 0 end
+        unsafe do
+            let bytes_read = core::read(self.fd, addr(buf[0]) as ptr Void, len)
+            if bytes_read < 0 then raise IOError.Other(-1) end
+            bytes_read as Usize
+        end
+    end
+end
+
+conform File to Writer do
+    fun write(self: mut File, buf: ref Span[Byte]) -> Usize raises IOError do
+        if self.fd < 0 then raise IOError.Other(-1) end
+        let len = buf.len
+        if len == 0 then return 0 end
+        unsafe do
+            let bytes_written = core::write(self.fd, addr(buf[0]) as ptr Void, len)
+            if bytes_written < 0 then raise IOError.Other(-1) end
+            bytes_written as Usize
+        end
+    end
+end
+
+conform File to Finalizer do
+    fun finalize(self: mut Self) do
+        self.close()
+    end
+end
+
+// Standard Streams
+pub struct Stdin do fd: I32 end
+pub struct Stdout do fd: I32 end
+pub struct Stderr do fd: I32 end
+
+pub fun stdin() -> Stdin = Stdin { fd: 0 }
+pub fun stdout() -> Stdout = Stdout { fd: 1 }
+pub fun stderr() -> Stderr = Stderr { fd: 2 }
+
+conform Stdin to Reader do
+    fun read(self: mut Stdin, buf: mut Span[Byte]) -> Usize raises IOError do
+        let len = buf.len
+        if len == 0 then return 0 end
+        unsafe do
+            let bytes_read = core::read(self.fd, addr(buf[0]) as ptr Void, len)
+            if bytes_read < 0 then raise IOError.Other(-1) end
+            bytes_read as Usize
+        end
+    end
+end
+
+conform Stdout to Writer do
+    fun write(self: mut Stdout, buf: ref Span[Byte]) -> Usize raises IOError do
+        let len = buf.len
+        if len == 0 then return 0 end
+        unsafe do
+            let bytes_written = core::write(self.fd, addr(buf[0]) as ptr Void, len)
+            if bytes_written < 0 then raise IOError.Other(-1) end
+            bytes_written as Usize
+        end
+    end
+end
+
+conform Stderr to Writer do
+    fun write(self: mut Stderr, buf: ref Span[Byte]) -> Usize raises IOError do
+        let len = buf.len
+        if len == 0 then return 0 end
+        unsafe do
+            let bytes_written = core::write(self.fd, addr(buf[0]) as ptr Void, len)
+            if bytes_written < 0 then raise IOError.Other(-1) end
+            bytes_written as Usize
+        end
+    end
+end
+
+// ============================================================================
+// 4. Advanced Formatting Engine (Display Trait)
+// ============================================================================
+
+pub enum Alignment do 
+  Left
+  Center
+  Right
+end
+
+pub struct FormatOptions do
+    pub align: Alignment
+    pub fill: Byte
+    pub width: Usize
+    pub precision: Maybe[Usize]
+    pub debug: Bool
+end
+
+extend FormatOptions do
+    pub const fun default() -> FormatOptions = FormatOptions {
+        align: Alignment.Left,
+        fill: 32, // Space
+        width: 0,
+        precision: Maybe[Usize].none,
+        debug: false
+    }
+end
+
+pub struct Formatter do
+    writer: mut any Writer
+end
+
+extend Formatter do
+    pub fun new(w: mut any Writer) -> Formatter where return depends(w) do
+        Formatter { writer: w }
+    end
+
+    pub fun write_str(self: mut Formatter, s: Text) -> Void raises IOError do
+        let bytes = s.as_slice()
+        var written: Usize = 0
+        let total = bytes.len
+        while written < total do
+            let n = try self.writer.write(bytes[written..total])
+            if n == 0 then raise IOError.BrokenPipe end
+            written += n
+        end
+    end
+
+    pub fun write_chars(self: mut Formatter, ch: Byte, count: Usize) -> Void raises IOError do
+        if count == 0 then return end
+        var buf: [Byte; 64] = [ch for move _ in 0..64]
+        var remaining = count
+        while remaining > 0 do
+            let chunk = if remaining > 64 as Usize then 64 as Usize else remaining end
+            try self.writer.write(buf[0..chunk])
+            remaining -= chunk
+        end
+    end
+
+    pub fun write_padded(self: mut Formatter, text: Text, opts: ref FormatOptions) -> Void raises IOError do
+        let text_len = text.as_slice().len
+        if opts.width <= text_len then
+            try self.write_str(text)
+            return
+        end
+
+        let diff = opts.width - text_len
+        let (pad_left, pad_right) = match opts.align do
+            case Alignment.Left => (0 as Usize, diff)
+            case Alignment.Right => (diff, 0 as Usize)
+            case Alignment.Center => (diff / 2, diff - (diff / 2))
+        end
+
+        try self.write_chars(opts.fill, pad_left)
+        try self.write_str(text)
+        try self.write_chars(opts.fill, pad_right)
+    end
+end
+
+pub interface Display do
+    fun fmt(self: ref Self, f: mut Formatter, opts: ref FormatOptions) -> Void raises IOError
+end
+
+// ============================================================================
+// 5. Generic Formatter Implementations (Wrappers & Collections)
+// ============================================================================
+
+conform Text to Display do
+    fun fmt(self: ref Text, f: mut Formatter, opts: ref FormatOptions) -> Void raises IOError do
+        if opts.debug then
+            try f.write_str("\"")
+            try f.write_padded(*self, opts)
+            try f.write_str("\"")
+        else
+            try f.write_padded(*self, opts)
+        end
+    end
+end
+
+conform String to Display do
+    fun fmt(self: ref String, f: mut Formatter, opts: ref FormatOptions) -> Void raises IOError do
+        unsafe do
+            @repr(C) struct FatPtr do data_ptr: ptr Byte, len: Usize end
+            let fat = FatPtr { data_ptr: self.data, len: self.len }
+            let txt_view = *(addr(fat) as ptr Text)
+            try Display::fmt(ref txt_view, mut f, opts)
+        end
+    end
+end
+
+conform Bool to Display do
+    fun fmt(self: ref Bool, f: mut Formatter, opts: ref FormatOptions) -> Void raises IOError do
+        let s: Text = if *self then "true" else "false" end
+        try f.write_padded(s, opts)
+    end
+end
+
+// Natively unwrap structural indirection
+conform Maybe to Display where T: Display do
+    fun fmt(self: ref Maybe[T], f: mut Formatter, opts: ref FormatOptions) -> Void raises IOError do
+        match *self do
+            case some(ref val) => try Display::fmt(val, mut f, opts)
+            case none => try f.write_str("none")
+        end
+    end
+end
+
+conform Counted to Display where T: Display do
+    fun fmt(self: ref Counted[T], f: mut Formatter, opts: ref FormatOptions) -> Void raises IOError do
+        try Display::fmt(self.get(), mut f, opts)
+    end
+end
+
+conform Heap to Display where T: Display do
+    fun fmt(self: ref Heap[T], f: mut Formatter, opts: ref FormatOptions) -> Void raises IOError do
+        try Display::fmt(self.get(), mut f, opts)
+    end
+end
+
+// Safely bypass compiler opaqueness to print interior values
+conform core.MutBypass to Display where T: Display do
+    fun fmt(self: ref core.MutBypass[T], f: mut Formatter, opts: ref FormatOptions) -> Void raises IOError do
+        unsafe do
+            let val_ptr = addr(*self) as ptr T
+            try Display::fmt(ref *val_ptr, mut f, opts)
+        end
+    end
+end
+
+// ============================================================================
+// 6. Primitive Format Meta-Generators (snprintf integration)
+// ============================================================================
+
+meta fun impl_display_primitive(type T, const c_fmt_bytes_expr: Expr) -> Decl do
+    quote do
+        conform #{T} to Display do
+            fun fmt(self: ref #{T}, f: mut Formatter, opts: ref FormatOptions) -> Void raises IOError do
+                var buf: [Byte; 64] = [0 for move _ in 0..64]
+                let fmt: [Byte; 8] = #{c_fmt_bytes_expr}
+                unsafe do
+                    snprintf(addr(buf[0]), 64, addr(fmt[0]), *self)
+                end
+                
+                var len: Usize = 0
+                // FIXED: Explicitly dereference buf[len] before the cast
+                while len < 64 and *buf[len] as U8 != 0 do len += 1 end
+                
+                unsafe do
+                    @repr(C) struct FatPtr do data_ptr: ptr Byte, len: Usize end
+                    let fat = FatPtr { data_ptr: addr(buf[0]), len: len }
+                    let txt_view = *(addr(fat) as ptr Text)
+                    try f.write_padded(txt_view, opts)
+                end
+            end
+        end
+    end
+end
+
+// A dedicated float generator allows respecting the `{:.N}` precision FormatOption
+meta fun impl_display_float(type T) -> Decl do
+    quote do
+        conform #{T} to Display do
+            fun fmt(self: ref #{T}, f: mut Formatter, opts: ref FormatOptions) -> Void raises IOError do
+                var buf: [Byte; 64] = [0 for move _ in 0..64]
+                unsafe do
+                    if let some(prec) = opts.precision then
+                        // "%.*f" layout
+                        let c_fmt: [Byte; 5] = [37, 46, 42, 102, 0]
+                        snprintf(addr(buf[0]), 64, addr(c_fmt[0]), prec as I32, *self)
+                    else
+                        // "%f" layout
+                        let c_fmt: [Byte; 3] = [37, 102, 0]
+                        snprintf(addr(buf[0]), 64, addr(c_fmt[0]), *self)
+                    end
+                end
+                
+                var len: Usize = 0
+                while len < 64 and *buf[len] as U8 != 0 do len += 1 end
+                
+                unsafe do
+                    @repr(C) struct FatPtr do data_ptr: ptr Byte, len: Usize end
+                    let fat = FatPtr { data_ptr: addr(buf[0]), len: len }
+                    let txt_view = *(addr(fat) as ptr Text)
+                    try f.write_padded(txt_view, opts)
+                end
+            end
+        end
+    end
+end
+
+// Inject implementations (null-terminated format strings mapping to C standard)
+#{impl_display_primitive(I8,   quote do [37, 100, 0, 0, 0, 0, 0, 0] end)}
+#{impl_display_primitive(I16,  quote do [37, 100, 0, 0, 0, 0, 0, 0] end)}
+#{impl_display_primitive(I32,  quote do [37, 100, 0, 0, 0, 0, 0, 0] end)}
+#{impl_display_primitive(I64,  quote do [37, 108, 108, 100, 0, 0, 0, 0] end)}
+#{impl_display_primitive(Isize,quote do [37, 122, 100, 0, 0, 0, 0, 0] end)}
+
+#{impl_display_primitive(U8,   quote do [37, 117, 0, 0, 0, 0, 0, 0] end)}
+#{impl_display_primitive(U16,  quote do [37, 117, 0, 0, 0, 0, 0, 0] end)}
+#{impl_display_primitive(U32,  quote do [37, 117, 0, 0, 0, 0, 0, 0] end)}
+#{impl_display_primitive(U64,  quote do [37, 108, 108, 117, 0, 0, 0, 0] end)}
+#{impl_display_primitive(Usize,quote do [37, 122, 117, 0, 0, 0, 0, 0] end)}
+
+#{impl_display_float(F32)}
+#{impl_display_float(F64)}
+
+// ============================================================================
+// 7. Compile-Time Format Parser & I/O Macros
+// ============================================================================
+
+pub struct FormatSpec do
+    is_placeholder: Bool
+    lit: Text
+    opts: FormatOptions
+end
+
+/// Parses formatting sequences at compile time (e.g. "{}", "{?}", "{:10}")
+pub const fun parse_format(fmt: Text) -> [FormatSpec; 16] do
+    var specs: [FormatSpec; 16] = [
+        FormatSpec { is_placeholder: false, lit: "", opts: FormatOptions.default() } 
+        for move _ in 0..16
+    ]
+    
+    let bytes = fmt.as_slice()
+    let len = bytes.len
+    var spec_idx: Usize = 0
+    var last_idx: Usize = 0
+    var i: Usize = 0
+    
+    while i < len do
+        if (*bytes[i] as U8) == 123 then // '{'
+            // Capture preceding literal
+            if i > last_idx then
+                let lit_slice = bytes[last_idx..i]
+                if spec_idx < 16 then
+                    specs[spec_idx] = FormatSpec { 
+                        is_placeholder: false, 
+                        lit: unsafe do *(addr(lit_slice) as ptr Text) end,
+                        opts: FormatOptions.default()
+                    }
+                    spec_idx += 1
+                end
+            end
+            
+            // Advance past '{'
+            i += 1
+            var opts = FormatOptions.default()
+            
+            // Basic Specifier Parse Loop
+            while i < len and (*bytes[i] as U8) != 125 do // '}'
+                let ch = *bytes[i] as U8
+                if ch == 63 then // '?' (Debug mode)
+                    opts.debug = true
+                else if ch == 58 then // ':'
+                    // Very simple width parsing for proof of concept
+                    if i + 1 < len and (*bytes[i+1] as U8) >= 48 and (*bytes[i+1] as U8) <= 57 then
+                        opts.width = ((*bytes[i+1] as U8) - 48) as Usize
+                        i += 1
+                    end
+                end
+                i += 1
+            end
+            
+            if spec_idx < 16 then
+                specs[spec_idx] = FormatSpec { is_placeholder: true, lit: "", opts: move opts }
+                spec_idx += 1
+            end
+            
+            i += 1 // Advance past '}'
+            last_idx = i
+            continue
+        end
+        i += 1
+    end
+    
+    // Trailing literal
+    if last_idx < len and spec_idx < 16 then
+        let lit_slice = bytes[last_idx..len]
+        specs[spec_idx] = FormatSpec { 
+            is_placeholder: false, 
+            lit: unsafe do *(addr(lit_slice) as ptr Text) end,
+            opts: FormatOptions.default()
+        }
+    end
+    
+    specs
+end
+
+/// Prints multiple values using a compile-time parsed format string
+/// Natively callable as print("...", args) via @implicit_unquote
+@implicit_unquote
+pub meta fun print(const fmt_str: Text, args_expr: Expr) -> Expr do
+    let specs = parse_format(fmt_str)
+    
+    // Use the AstList handle
+    let arg_nodes: AstList[Expr] = if args_expr.is_tuple() then
+        args_expr.unwrap_tuple()
+    else
+        args_expr.into_list()
+    end
+    
+    var statements: [Expr; 32] = [quote do Void end for move _ in 0..32]
+    var stmt_idx: Usize = 0
+    var placeholder_idx: Usize = 0
+    
+    for move spec in specs do
+        if spec.is_placeholder then
+            if placeholder_idx < arg_nodes.len() then
+                // Extract the Expr directly by-value from the AstList
+                let arg = arg_nodes.get(placeholder_idx)
+                
+                let s_opts = spec.opts
+                let align_ident = match s_opts.align do
+                    case Alignment.Left => Ident::new("Left")
+                    case Alignment.Center => Ident::new("Center")
+                    case Alignment.Right => Ident::new("Right")
+                end
+                
+                let fill_expr = Expr::from_byte(s_opts.fill)
+                let width_expr = Expr::from_usize(s_opts.width)
+                let debug_expr = Expr::from_bool(s_opts.debug)
+                
+                let precision_stmt = match s_opts.precision do
+                    case some(p) => do
+                        let p_expr = Expr::from_usize(p)
+                        quote do Maybe[Usize].some(#{p_expr}) end
+                    end
+                    case none => quote do Maybe[Usize].none end
+                end
+
+                statements[stmt_idx] = quote do
+                    let opts = FormatOptions {
+                        align: Alignment.#{align_ident},
+                        fill: #{fill_expr},
+                        width: #{width_expr},
+                        precision: #{precision_stmt},
+                        debug: #{debug_expr}
+                    }
+                    Display::fmt(ref #{arg}, mut f, ref opts)
+                end
+                stmt_idx += 1
+                placeholder_idx += 1
+            end
+        else if spec.lit.as_slice().len > 0 then
+            let lit_expr = Expr::from_text(spec.lit)
+            statements[stmt_idx] = quote do
+                f.write_str(#{lit_expr})
+            end
+            stmt_idx += 1
+        end
+    end
+    
+    quote do
+        do
+            var out = stdout()
+            var f = Formatter.new(mut out)
+            handle do
+                #{statements[0..stmt_idx]}
+            end do
+                case _ => panic "IOError during print"
+            end
+        end
+    end
+end
+
+/// Prints multiple values using a format string, followed by a newline.
+/// Natively callable as println("...", args) via @implicit_unquote
+@implicit_unquote
+pub meta fun println(const fmt_str: Text, args_expr: Expr) -> Expr do
+    let fmt_block = print(fmt_str, args_expr)
+    quote do
+        do
+            #{fmt_block}
+            var out2 = stdout()
+            let nl: [Byte; 1] = [10 as Byte]
+            handle do
+                out2.write(nl[0..1])
+            end do
+                case _ => panic "IOError during println"
+            end
+            Void
+        end
+    end
+end
+
+// ============================================================================
+// 8. Input & Reading Functions
+// ============================================================================
+
+/// Reads a line from Stdin and returns an allocated String
+pub fun readln() -> String raises IOError do
+    var sin = stdin()
+    try sin.read_line()
+end

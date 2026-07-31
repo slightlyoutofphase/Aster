@@ -1,0 +1,687 @@
+module core.ops.impls
+
+use core.{
+    I8, I16, I32, I64, I128, Isize,
+    U8, U16, U32, U64, U128, Usize,
+    F32, F64, Bool, Char,
+    Add, Sub, Mul, Div, Rem, 
+    WrapAdd, WrapSub, WrapMul, 
+    BitAnd, BitOr, BitXor, Shl, Shr,
+	AddAssign, SubAssign, MulAssign, DivAssign, RemAssign,
+    WrapAddAssign, WrapSubAssign, WrapMulAssign,
+    BitAndAssign, BitOrAssign, BitXorAssign, ShlAssign, ShrAssign,
+	Equatable, Less, Greater, LessEq, GreaterEq
+}
+use core.meta.ast.{Decl, Ident, Expr}
+
+/*
+ * ============================================================================
+ * META GENERATOR: BINARY OPERATIONS
+ * ============================================================================
+ */
+meta fun impl_binary_op(
+    type Target, 
+    type Trait, 
+    const method_name_str: Text, 
+    const op_token: Text
+) -> Decl do
+    let method_name = Ident::new(method_name_str)
+    let op_expr = Expr::from_text(op_token)
+    
+    quote do
+        conform #{Target} to #{Trait}[#{Target}] do
+            type Output = #{Target}
+
+            // The TypeScript C-emitter intercepts this attribute and emits: (self op_token other)
+            @intrinsic(#{op_expr})
+            fun #{method_name}(self: #{Target}, other: #{Target}) -> #{Target} do
+                panic "Compiler failure: Intrinsic was not intercepted by C backend."
+            end
+        end
+    end
+end
+
+/*
+ * ============================================================================
+ * STANDARD ARITHMETIC (+, -, *, /) - ALL NUMERIC TYPES
+ * ============================================================================
+ */
+// I8
+#{impl_binary_op(I8, Add, "add", "+")}
+#{impl_binary_op(I8, Sub, "sub", "-")}
+#{impl_binary_op(I8, Mul, "mul", "*")}
+#{impl_binary_op(I8, Div, "div", "/")}
+
+// I16
+#{impl_binary_op(I16, Add, "add", "+")}
+#{impl_binary_op(I16, Sub, "sub", "-")}
+#{impl_binary_op(I16, Mul, "mul", "*")}
+#{impl_binary_op(I16, Div, "div", "/")}
+
+// I32
+#{impl_binary_op(I32, Add, "add", "+")}
+#{impl_binary_op(I32, Sub, "sub", "-")}
+#{impl_binary_op(I32, Mul, "mul", "*")}
+#{impl_binary_op(I32, Div, "div", "/")}
+
+// I64
+#{impl_binary_op(I64, Add, "add", "+")}
+#{impl_binary_op(I64, Sub, "sub", "-")}
+#{impl_binary_op(I64, Mul, "mul", "*")}
+#{impl_binary_op(I64, Div, "div", "/")}
+
+// I128
+#{impl_binary_op(I128, Add, "add", "+")}
+#{impl_binary_op(I128, Sub, "sub", "-")}
+#{impl_binary_op(I128, Mul, "mul", "*")}
+#{impl_binary_op(I128, Div, "div", "/")}
+
+// Isize
+#{impl_binary_op(Isize, Add, "add", "+")}
+#{impl_binary_op(Isize, Sub, "sub", "-")}
+#{impl_binary_op(Isize, Mul, "mul", "*")}
+#{impl_binary_op(Isize, Div, "div", "/")}
+
+// U8
+#{impl_binary_op(U8, Add, "add", "+")}
+#{impl_binary_op(U8, Sub, "sub", "-")}
+#{impl_binary_op(U8, Mul, "mul", "*")}
+#{impl_binary_op(U8, Div, "div", "/")}
+
+// U16
+#{impl_binary_op(U16, Add, "add", "+")}
+#{impl_binary_op(U16, Sub, "sub", "-")}
+#{impl_binary_op(U16, Mul, "mul", "*")}
+#{impl_binary_op(U16, Div, "div", "/")}
+
+// U32
+#{impl_binary_op(U32, Add, "add", "+")}
+#{impl_binary_op(U32, Sub, "sub", "-")}
+#{impl_binary_op(U32, Mul, "mul", "*")}
+#{impl_binary_op(U32, Div, "div", "/")}
+
+// U64
+#{impl_binary_op(U64, Add, "add", "+")}
+#{impl_binary_op(U64, Sub, "sub", "-")}
+#{impl_binary_op(U64, Mul, "mul", "*")}
+#{impl_binary_op(U64, Div, "div", "/")}
+
+// U128
+#{impl_binary_op(U128, Add, "add", "+")}
+#{impl_binary_op(U128, Sub, "sub", "-")}
+#{impl_binary_op(U128, Mul, "mul", "*")}
+#{impl_binary_op(U128, Div, "div", "/")}
+
+// Usize
+#{impl_binary_op(Usize, Add, "add", "+")}
+#{impl_binary_op(Usize, Sub, "sub", "-")}
+#{impl_binary_op(Usize, Mul, "mul", "*")}
+#{impl_binary_op(Usize, Div, "div", "/")}
+
+// F32
+#{impl_binary_op(F32, Add, "add", "+")}
+#{impl_binary_op(F32, Sub, "sub", "-")}
+#{impl_binary_op(F32, Mul, "mul", "*")}
+#{impl_binary_op(F32, Div, "div", "/")}
+
+// F64
+#{impl_binary_op(F64, Add, "add", "+")}
+#{impl_binary_op(F64, Sub, "sub", "-")}
+#{impl_binary_op(F64, Mul, "mul", "*")}
+#{impl_binary_op(F64, Div, "div", "/")}
+
+/*
+ * ============================================================================
+ * REMAINDER (%), WRAPPING (+%, -%, *%), AND BITWISE (&, |, ^, <<, >>)
+ * (STRICTLY INTEGER TYPES ONLY - FLOATS OMITTED)
+ * ============================================================================
+ */
+
+// I8
+#{impl_binary_op(I8, Rem, "rem", "%")}
+#{impl_binary_op(I8, WrapAdd, "wrap_add", "+%")}
+#{impl_binary_op(I8, WrapSub, "wrap_sub", "-%")}
+#{impl_binary_op(I8, WrapMul, "wrap_mul", "*%")}
+#{impl_binary_op(I8, BitAnd, "bit_and", "&")}
+#{impl_binary_op(I8, BitOr, "bit_or", "|")}
+#{impl_binary_op(I8, BitXor, "bit_xor", "^")}
+#{impl_binary_op(I8, Shl, "shl", "<<")}
+#{impl_binary_op(I8, Shr, "shr", ">>")}
+
+// I16
+#{impl_binary_op(I16, Rem, "rem", "%")}
+#{impl_binary_op(I16, WrapAdd, "wrap_add", "+%")}
+#{impl_binary_op(I16, WrapSub, "wrap_sub", "-%")}
+#{impl_binary_op(I16, WrapMul, "wrap_mul", "*%")}
+#{impl_binary_op(I16, BitAnd, "bit_and", "&")}
+#{impl_binary_op(I16, BitOr, "bit_or", "|")}
+#{impl_binary_op(I16, BitXor, "bit_xor", "^")}
+#{impl_binary_op(I16, Shl, "shl", "<<")}
+#{impl_binary_op(I16, Shr, "shr", ">>")}
+
+// I32
+#{impl_binary_op(I32, Rem, "rem", "%")}
+#{impl_binary_op(I32, WrapAdd, "wrap_add", "+%")}
+#{impl_binary_op(I32, WrapSub, "wrap_sub", "-%")}
+#{impl_binary_op(I32, WrapMul, "wrap_mul", "*%")}
+#{impl_binary_op(I32, BitAnd, "bit_and", "&")}
+#{impl_binary_op(I32, BitOr, "bit_or", "|")}
+#{impl_binary_op(I32, BitXor, "bit_xor", "^")}
+#{impl_binary_op(I32, Shl, "shl", "<<")}
+#{impl_binary_op(I32, Shr, "shr", ">>")}
+
+// I64
+#{impl_binary_op(I64, Rem, "rem", "%")}
+#{impl_binary_op(I64, WrapAdd, "wrap_add", "+%")}
+#{impl_binary_op(I64, WrapSub, "wrap_sub", "-%")}
+#{impl_binary_op(I64, WrapMul, "wrap_mul", "*%")}
+#{impl_binary_op(I64, BitAnd, "bit_and", "&")}
+#{impl_binary_op(I64, BitOr, "bit_or", "|")}
+#{impl_binary_op(I64, BitXor, "bit_xor", "^")}
+#{impl_binary_op(I64, Shl, "shl", "<<")}
+#{impl_binary_op(I64, Shr, "shr", ">>")}
+
+// I128
+#{impl_binary_op(I128, Rem, "rem", "%")}
+#{impl_binary_op(I128, WrapAdd, "wrap_add", "+%")}
+#{impl_binary_op(I128, WrapSub, "wrap_sub", "-%")}
+#{impl_binary_op(I128, WrapMul, "wrap_mul", "*%")}
+#{impl_binary_op(I128, BitAnd, "bit_and", "&")}
+#{impl_binary_op(I128, BitOr, "bit_or", "|")}
+#{impl_binary_op(I128, BitXor, "bit_xor", "^")}
+#{impl_binary_op(I128, Shl, "shl", "<<")}
+#{impl_binary_op(I128, Shr, "shr", ">>")}
+
+// Isize
+#{impl_binary_op(Isize, Rem, "rem", "%")}
+#{impl_binary_op(Isize, WrapAdd, "wrap_add", "+%")}
+#{impl_binary_op(Isize, WrapSub, "wrap_sub", "-%")}
+#{impl_binary_op(Isize, WrapMul, "wrap_mul", "*%")}
+#{impl_binary_op(Isize, BitAnd, "bit_and", "&")}
+#{impl_binary_op(Isize, BitOr, "bit_or", "|")}
+#{impl_binary_op(Isize, BitXor, "bit_xor", "^")}
+#{impl_binary_op(Isize, Shl, "shl", "<<")}
+#{impl_binary_op(Isize, Shr, "shr", ">>")}
+
+// U8
+#{impl_binary_op(U8, Rem, "rem", "%")}
+#{impl_binary_op(U8, WrapAdd, "wrap_add", "+%")}
+#{impl_binary_op(U8, WrapSub, "wrap_sub", "-%")}
+#{impl_binary_op(U8, WrapMul, "wrap_mul", "*%")}
+#{impl_binary_op(U8, BitAnd, "bit_and", "&")}
+#{impl_binary_op(U8, BitOr, "bit_or", "|")}
+#{impl_binary_op(U8, BitXor, "bit_xor", "^")}
+#{impl_binary_op(U8, Shl, "shl", "<<")}
+#{impl_binary_op(U8, Shr, "shr", ">>")}
+
+// U16
+#{impl_binary_op(U16, Rem, "rem", "%")}
+#{impl_binary_op(U16, WrapAdd, "wrap_add", "+%")}
+#{impl_binary_op(U16, WrapSub, "wrap_sub", "-%")}
+#{impl_binary_op(U16, WrapMul, "wrap_mul", "*%")}
+#{impl_binary_op(U16, BitAnd, "bit_and", "&")}
+#{impl_binary_op(U16, BitOr, "bit_or", "|")}
+#{impl_binary_op(U16, BitXor, "bit_xor", "^")}
+#{impl_binary_op(U16, Shl, "shl", "<<")}
+#{impl_binary_op(U16, Shr, "shr", ">>")}
+
+// U32
+#{impl_binary_op(U32, Rem, "rem", "%")}
+#{impl_binary_op(U32, WrapAdd, "wrap_add", "+%")}
+#{impl_binary_op(U32, WrapSub, "wrap_sub", "-%")}
+#{impl_binary_op(U32, WrapMul, "wrap_mul", "*%")}
+#{impl_binary_op(U32, BitAnd, "bit_and", "&")}
+#{impl_binary_op(U32, BitOr, "bit_or", "|")}
+#{impl_binary_op(U32, BitXor, "bit_xor", "^")}
+#{impl_binary_op(U32, Shl, "shl", "<<")}
+#{impl_binary_op(U32, Shr, "shr", ">>")}
+
+// U64
+#{impl_binary_op(U64, Rem, "rem", "%")}
+#{impl_binary_op(U64, WrapAdd, "wrap_add", "+%")}
+#{impl_binary_op(U64, WrapSub, "wrap_sub", "-%")}
+#{impl_binary_op(U64, WrapMul, "wrap_mul", "*%")}
+#{impl_binary_op(U64, BitAnd, "bit_and", "&")}
+#{impl_binary_op(U64, BitOr, "bit_or", "|")}
+#{impl_binary_op(U64, BitXor, "bit_xor", "^")}
+#{impl_binary_op(U64, Shl, "shl", "<<")}
+#{impl_binary_op(U64, Shr, "shr", ">>")}
+
+// U128
+#{impl_binary_op(U128, Rem, "rem", "%")}
+#{impl_binary_op(U128, WrapAdd, "wrap_add", "+%")}
+#{impl_binary_op(U128, WrapSub, "wrap_sub", "-%")}
+#{impl_binary_op(U128, WrapMul, "wrap_mul", "*%")}
+#{impl_binary_op(U128, BitAnd, "bit_and", "&")}
+#{impl_binary_op(U128, BitOr, "bit_or", "|")}
+#{impl_binary_op(U128, BitXor, "bit_xor", "^")}
+#{impl_binary_op(U128, Shl, "shl", "<<")}
+#{impl_binary_op(U128, Shr, "shr", ">>")}
+
+// Usize
+#{impl_binary_op(Usize, Rem, "rem", "%")}
+#{impl_binary_op(Usize, WrapAdd, "wrap_add", "+%")}
+#{impl_binary_op(Usize, WrapSub, "wrap_sub", "-%")}
+#{impl_binary_op(Usize, WrapMul, "wrap_mul", "*%")}
+#{impl_binary_op(Usize, BitAnd, "bit_and", "&")}
+#{impl_binary_op(Usize, BitOr, "bit_or", "|")}
+#{impl_binary_op(Usize, BitXor, "bit_xor", "^")}
+#{impl_binary_op(Usize, Shl, "shl", "<<")}
+#{impl_binary_op(Usize, Shr, "shr", ">>")}
+
+
+/*
+ * ============================================================================
+ * META GENERATOR: COMPOUND ASSIGNMENT OPERATIONS
+ * ============================================================================
+ */
+meta fun impl_assign_op(
+    type Target, 
+    type Trait, 
+    const method_name_str: Text, 
+    const op_token: Text
+) -> Decl do
+    let method_name = Ident::new(method_name_str)
+    let op_expr = Expr::from_text(op_token)
+    
+    quote do
+        conform #{Target} to #{Trait}[#{Target}] do
+            // Notice: `self` is a mutable borrow!
+            @intrinsic(#{op_expr})
+            @borrowstrip
+            fun #{method_name}(self: mut #{Target}, other: #{Target}) do
+                panic "Compiler failure: Assignment intrinsic was not intercepted."
+            end
+        end
+    end
+end
+
+/*
+ * ============================================================================
+ * STANDARD ARITHMETIC ASSIGNMENTS (+=, -=, *=, /=) - ALL NUMERIC TYPES
+ * ============================================================================
+ */
+// I8
+#{impl_assign_op(I8, AddAssign, "add_assign", "+=")}
+#{impl_assign_op(I8, SubAssign, "sub_assign", "-=")}
+#{impl_assign_op(I8, MulAssign, "mul_assign", "*=")}
+#{impl_assign_op(I8, DivAssign, "div_assign", "/=")}
+
+// I16
+#{impl_assign_op(I16, AddAssign, "add_assign", "+=")}
+#{impl_assign_op(I16, SubAssign, "sub_assign", "-=")}
+#{impl_assign_op(I16, MulAssign, "mul_assign", "*=")}
+#{impl_assign_op(I16, DivAssign, "div_assign", "/=")}
+
+// I32
+#{impl_assign_op(I32, AddAssign, "add_assign", "+=")}
+#{impl_assign_op(I32, SubAssign, "sub_assign", "-=")}
+#{impl_assign_op(I32, MulAssign, "mul_assign", "*=")}
+#{impl_assign_op(I32, DivAssign, "div_assign", "/=")}
+
+// I64
+#{impl_assign_op(I64, AddAssign, "add_assign", "+=")}
+#{impl_assign_op(I64, SubAssign, "sub_assign", "-=")}
+#{impl_assign_op(I64, MulAssign, "mul_assign", "*=")}
+#{impl_assign_op(I64, DivAssign, "div_assign", "/=")}
+
+// I128
+#{impl_assign_op(I128, AddAssign, "add_assign", "+=")}
+#{impl_assign_op(I128, SubAssign, "sub_assign", "-=")}
+#{impl_assign_op(I128, MulAssign, "mul_assign", "*=")}
+#{impl_assign_op(I128, DivAssign, "div_assign", "/=")}
+
+// Isize
+#{impl_assign_op(Isize, AddAssign, "add_assign", "+=")}
+#{impl_assign_op(Isize, SubAssign, "sub_assign", "-=")}
+#{impl_assign_op(Isize, MulAssign, "mul_assign", "*=")}
+#{impl_assign_op(Isize, DivAssign, "div_assign", "/=")}
+
+// U8
+#{impl_assign_op(U8, AddAssign, "add_assign", "+=")}
+#{impl_assign_op(U8, SubAssign, "sub_assign", "-=")}
+#{impl_assign_op(U8, MulAssign, "mul_assign", "*=")}
+#{impl_assign_op(U8, DivAssign, "div_assign", "/=")}
+
+// U16
+#{impl_assign_op(U16, AddAssign, "add_assign", "+=")}
+#{impl_assign_op(U16, SubAssign, "sub_assign", "-=")}
+#{impl_assign_op(U16, MulAssign, "mul_assign", "*=")}
+#{impl_assign_op(U16, DivAssign, "div_assign", "/=")}
+
+// U32
+#{impl_assign_op(U32, AddAssign, "add_assign", "+=")}
+#{impl_assign_op(U32, SubAssign, "sub_assign", "-=")}
+#{impl_assign_op(U32, MulAssign, "mul_assign", "*=")}
+#{impl_assign_op(U32, DivAssign, "div_assign", "/=")}
+
+// U64
+#{impl_assign_op(U64, AddAssign, "add_assign", "+=")}
+#{impl_assign_op(U64, SubAssign, "sub_assign", "-=")}
+#{impl_assign_op(U64, MulAssign, "mul_assign", "*=")}
+#{impl_assign_op(U64, DivAssign, "div_assign", "/=")}
+
+// U128
+#{impl_assign_op(U128, AddAssign, "add_assign", "+=")}
+#{impl_assign_op(U128, SubAssign, "sub_assign", "-=")}
+#{impl_assign_op(U128, MulAssign, "mul_assign", "*=")}
+#{impl_assign_op(U128, DivAssign, "div_assign", "/=")}
+
+// Usize
+#{impl_assign_op(Usize, AddAssign, "add_assign", "+=")}
+#{impl_assign_op(Usize, SubAssign, "sub_assign", "-=")}
+#{impl_assign_op(Usize, MulAssign, "mul_assign", "*=")}
+#{impl_assign_op(Usize, DivAssign, "div_assign", "/=")}
+
+// F32
+#{impl_assign_op(F32, AddAssign, "add_assign", "+=")}
+#{impl_assign_op(F32, SubAssign, "sub_assign", "-=")}
+#{impl_assign_op(F32, MulAssign, "mul_assign", "*=")}
+#{impl_assign_op(F32, DivAssign, "div_assign", "/=")}
+
+// F64
+#{impl_assign_op(F64, AddAssign, "add_assign", "+=")}
+#{impl_assign_op(F64, SubAssign, "sub_assign", "-=")}
+#{impl_assign_op(F64, MulAssign, "mul_assign", "*=")}
+#{impl_assign_op(F64, DivAssign, "div_assign", "/=")}
+
+
+/*
+ * ============================================================================
+ * REMAINDER (%=), WRAPPING (+%=, -%=, *%=), AND BITWISE (&=, |=, ^=, <<=, >>=)
+ * (STRICTLY INTEGER TYPES ONLY - FLOATS OMITTED)
+ * ============================================================================
+ */
+
+// I8
+#{impl_assign_op(I8, RemAssign, "rem_assign", "%=")}
+#{impl_assign_op(I8, WrapAddAssign, "wrap_add_assign", "+%=")}
+#{impl_assign_op(I8, WrapSubAssign, "wrap_sub_assign", "-%=")}
+#{impl_assign_op(I8, WrapMulAssign, "wrap_mul_assign", "*%=")}
+#{impl_assign_op(I8, BitAndAssign, "bit_and_assign", "&=")}
+#{impl_assign_op(I8, BitOrAssign, "bit_or_assign", "|=")}
+#{impl_assign_op(I8, BitXorAssign, "bit_xor_assign", "^=")}
+#{impl_assign_op(I8, ShlAssign, "shl_assign", "<<=")}
+#{impl_assign_op(I8, ShrAssign, "shr_assign", ">>=")}
+
+// I16
+#{impl_assign_op(I16, RemAssign, "rem_assign", "%=")}
+#{impl_assign_op(I16, WrapAddAssign, "wrap_add_assign", "+%=")}
+#{impl_assign_op(I16, WrapSubAssign, "wrap_sub_assign", "-%=")}
+#{impl_assign_op(I16, WrapMulAssign, "wrap_mul_assign", "*%=")}
+#{impl_assign_op(I16, BitAndAssign, "bit_and_assign", "&=")}
+#{impl_assign_op(I16, BitOrAssign, "bit_or_assign", "|=")}
+#{impl_assign_op(I16, BitXorAssign, "bit_xor_assign", "^=")}
+#{impl_assign_op(I16, ShlAssign, "shl_assign", "<<=")}
+#{impl_assign_op(I16, ShrAssign, "shr_assign", ">>=")}
+
+// I32
+#{impl_assign_op(I32, RemAssign, "rem_assign", "%=")}
+#{impl_assign_op(I32, WrapAddAssign, "wrap_add_assign", "+%=")}
+#{impl_assign_op(I32, WrapSubAssign, "wrap_sub_assign", "-%=")}
+#{impl_assign_op(I32, WrapMulAssign, "wrap_mul_assign", "*%=")}
+#{impl_assign_op(I32, BitAndAssign, "bit_and_assign", "&=")}
+#{impl_assign_op(I32, BitOrAssign, "bit_or_assign", "|=")}
+#{impl_assign_op(I32, BitXorAssign, "bit_xor_assign", "^=")}
+#{impl_assign_op(I32, ShlAssign, "shl_assign", "<<=")}
+#{impl_assign_op(I32, ShrAssign, "shr_assign", ">>=")}
+
+// I64
+#{impl_assign_op(I64, RemAssign, "rem_assign", "%=")}
+#{impl_assign_op(I64, WrapAddAssign, "wrap_add_assign", "+%=")}
+#{impl_assign_op(I64, WrapSubAssign, "wrap_sub_assign", "-%=")}
+#{impl_assign_op(I64, WrapMulAssign, "wrap_mul_assign", "*%=")}
+#{impl_assign_op(I64, BitAndAssign, "bit_and_assign", "&=")}
+#{impl_assign_op(I64, BitOrAssign, "bit_or_assign", "|=")}
+#{impl_assign_op(I64, BitXorAssign, "bit_xor_assign", "^=")}
+#{impl_assign_op(I64, ShlAssign, "shl_assign", "<<=")}
+#{impl_assign_op(I64, ShrAssign, "shr_assign", ">>=")}
+
+// I128
+#{impl_assign_op(I128, RemAssign, "rem_assign", "%=")}
+#{impl_assign_op(I128, WrapAddAssign, "wrap_add_assign", "+%=")}
+#{impl_assign_op(I128, WrapSubAssign, "wrap_sub_assign", "-%=")}
+#{impl_assign_op(I128, WrapMulAssign, "wrap_mul_assign", "*%=")}
+#{impl_assign_op(I128, BitAndAssign, "bit_and_assign", "&=")}
+#{impl_assign_op(I128, BitOrAssign, "bit_or_assign", "|=")}
+#{impl_assign_op(I128, BitXorAssign, "bit_xor_assign", "^=")}
+#{impl_assign_op(I128, ShlAssign, "shl_assign", "<<=")}
+#{impl_assign_op(I128, ShrAssign, "shr_assign", ">>=")}
+
+// Isize
+#{impl_assign_op(Isize, RemAssign, "rem_assign", "%=")}
+#{impl_assign_op(Isize, WrapAddAssign, "wrap_add_assign", "+%=")}
+#{impl_assign_op(Isize, WrapSubAssign, "wrap_sub_assign", "-%=")}
+#{impl_assign_op(Isize, WrapMulAssign, "wrap_mul_assign", "*%=")}
+#{impl_assign_op(Isize, BitAndAssign, "bit_and_assign", "&=")}
+#{impl_assign_op(Isize, BitOrAssign, "bit_or_assign", "|=")}
+#{impl_assign_op(Isize, BitXorAssign, "bit_xor_assign", "^=")}
+#{impl_assign_op(Isize, ShlAssign, "shl_assign", "<<=")}
+#{impl_assign_op(Isize, ShrAssign, "shr_assign", ">>=")}
+
+// U8
+#{impl_assign_op(U8, RemAssign, "rem_assign", "%=")}
+#{impl_assign_op(U8, WrapAddAssign, "wrap_add_assign", "+%=")}
+#{impl_assign_op(U8, WrapSubAssign, "wrap_sub_assign", "-%=")}
+#{impl_assign_op(U8, WrapMulAssign, "wrap_mul_assign", "*%=")}
+#{impl_assign_op(U8, BitAndAssign, "bit_and_assign", "&=")}
+#{impl_assign_op(U8, BitOrAssign, "bit_or_assign", "|=")}
+#{impl_assign_op(U8, BitXorAssign, "bit_xor_assign", "^=")}
+#{impl_assign_op(U8, ShlAssign, "shl_assign", "<<=")}
+#{impl_assign_op(U8, ShrAssign, "shr_assign", ">>=")}
+
+// U16
+#{impl_assign_op(U16, RemAssign, "rem_assign", "%=")}
+#{impl_assign_op(U16, WrapAddAssign, "wrap_add_assign", "+%=")}
+#{impl_assign_op(U16, WrapSubAssign, "wrap_sub_assign", "-%=")}
+#{impl_assign_op(U16, WrapMulAssign, "wrap_mul_assign", "*%=")}
+#{impl_assign_op(U16, BitAndAssign, "bit_and_assign", "&=")}
+#{impl_assign_op(U16, BitOrAssign, "bit_or_assign", "|=")}
+#{impl_assign_op(U16, BitXorAssign, "bit_xor_assign", "^=")}
+#{impl_assign_op(U16, ShlAssign, "shl_assign", "<<=")}
+#{impl_assign_op(U16, ShrAssign, "shr_assign", ">>=")}
+
+// U32
+#{impl_assign_op(U32, RemAssign, "rem_assign", "%=")}
+#{impl_assign_op(U32, WrapAddAssign, "wrap_add_assign", "+%=")}
+#{impl_assign_op(U32, WrapSubAssign, "wrap_sub_assign", "-%=")}
+#{impl_assign_op(U32, WrapMulAssign, "wrap_mul_assign", "*%=")}
+#{impl_assign_op(U32, BitAndAssign, "bit_and_assign", "&=")}
+#{impl_assign_op(U32, BitOrAssign, "bit_or_assign", "|=")}
+#{impl_assign_op(U32, BitXorAssign, "bit_xor_assign", "^=")}
+#{impl_assign_op(U32, ShlAssign, "shl_assign", "<<=")}
+#{impl_assign_op(U32, ShrAssign, "shr_assign", ">>=")}
+
+// U64
+#{impl_assign_op(U64, RemAssign, "rem_assign", "%=")}
+#{impl_assign_op(U64, WrapAddAssign, "wrap_add_assign", "+%=")}
+#{impl_assign_op(U64, WrapSubAssign, "wrap_sub_assign", "-%=")}
+#{impl_assign_op(U64, WrapMulAssign, "wrap_mul_assign", "*%=")}
+#{impl_assign_op(U64, BitAndAssign, "bit_and_assign", "&=")}
+#{impl_assign_op(U64, BitOrAssign, "bit_or_assign", "|=")}
+#{impl_assign_op(U64, BitXorAssign, "bit_xor_assign", "^=")}
+#{impl_assign_op(U64, ShlAssign, "shl_assign", "<<=")}
+#{impl_assign_op(U64, ShrAssign, "shr_assign", ">>=")}
+
+// U128
+#{impl_assign_op(U128, RemAssign, "rem_assign", "%=")}
+#{impl_assign_op(U128, WrapAddAssign, "wrap_add_assign", "+%=")}
+#{impl_assign_op(U128, WrapSubAssign, "wrap_sub_assign", "-%=")}
+#{impl_assign_op(U128, WrapMulAssign, "wrap_mul_assign", "*%=")}
+#{impl_assign_op(U128, BitAndAssign, "bit_and_assign", "&=")}
+#{impl_assign_op(U128, BitOrAssign, "bit_or_assign", "|=")}
+#{impl_assign_op(U128, BitXorAssign, "bit_xor_assign", "^=")}
+#{impl_assign_op(U128, ShlAssign, "shl_assign", "<<=")}
+#{impl_assign_op(U128, ShrAssign, "shr_assign", ">>=")}
+
+// Usize
+#{impl_assign_op(Usize, RemAssign, "rem_assign", "%=")}
+#{impl_assign_op(Usize, WrapAddAssign, "wrap_add_assign", "+%=")}
+#{impl_assign_op(Usize, WrapSubAssign, "wrap_sub_assign", "-%=")}
+#{impl_assign_op(Usize, WrapMulAssign, "wrap_mul_assign", "*%=")}
+#{impl_assign_op(Usize, BitAndAssign, "bit_and_assign", "&=")}
+#{impl_assign_op(Usize, BitOrAssign, "bit_or_assign", "|=")}
+#{impl_assign_op(Usize, BitXorAssign, "bit_xor_assign", "^=")}
+#{impl_assign_op(Usize, ShlAssign, "shl_assign", "<<=")}
+#{impl_assign_op(Usize, ShrAssign, "shr_assign", ">>=")}
+
+/*
+ * ============================================================================
+ * META GENERATOR: EQUATABLE (==)
+ * ============================================================================
+ */
+meta fun impl_equatable(type Target) -> Decl do
+    quote do
+        conform #{Target} to Equatable do
+            // The C-emitter intercepts this and outputs: (*self == *other)
+            @intrinsic("==")
+			@borrowstrip
+            fun eq(self: ref #{Target}, other: ref #{Target}) -> Bool do
+                panic "Compiler failure: Equatable intrinsic was not intercepted."
+            end
+        end
+    end
+end
+
+/*
+ * ============================================================================
+ * UNIFIED COMPARISON META GENERATOR
+ * ============================================================================
+ */
+meta fun impl_compare_op(
+    type Target, 
+    type Trait, 
+    const method_name_str: Text, 
+    const op_token: Text
+) -> Decl do
+    let method_name = Ident::new(method_name_str)
+    let op_expr = Expr::from_text(op_token)
+    
+    quote do
+        conform #{Target} to #{Trait} do
+            @intrinsic(#{op_expr})
+            @borrowstrip
+            fun #{method_name}(self: ref #{Target}, other: ref #{Target}) -> Bool do
+                panic "Compiler failure: Intrinsic comparison not intercepted."
+            end
+        end
+    end
+end
+
+/*
+ * ============================================================================
+ * EXHAUSTIVE INSTANTIATIONS - ALL 14 TYPES + BOOL + CHAR
+ * ============================================================================
+ */
+
+// I8
+#{impl_compare_op(I8, Equatable, "eq", "==")}
+#{impl_compare_op(I8, Less, "lt", "<")}
+#{impl_compare_op(I8, Greater, "gt", ">")}
+#{impl_compare_op(I8, LessEq, "le", "<=")}
+#{impl_compare_op(I8, GreaterEq, "ge", ">=")}
+
+// I16
+#{impl_compare_op(I16, Equatable, "eq", "==")}
+#{impl_compare_op(I16, Less, "lt", "<")}
+#{impl_compare_op(I16, Greater, "gt", ">")}
+#{impl_compare_op(I16, LessEq, "le", "<=")}
+#{impl_compare_op(I16, GreaterEq, "ge", ">=")}
+
+// I32
+#{impl_compare_op(I32, Equatable, "eq", "==")}
+#{impl_compare_op(I32, Less, "lt", "<")}
+#{impl_compare_op(I32, Greater, "gt", ">")}
+#{impl_compare_op(I32, LessEq, "le", "<=")}
+#{impl_compare_op(I32, GreaterEq, "ge", ">=")}
+
+// I64
+#{impl_compare_op(I64, Equatable, "eq", "==")}
+#{impl_compare_op(I64, Less, "lt", "<")}
+#{impl_compare_op(I64, Greater, "gt", ">")}
+#{impl_compare_op(I64, LessEq, "le", "<=")}
+#{impl_compare_op(I64, GreaterEq, "ge", ">=")}
+
+// I128
+#{impl_compare_op(I128, Equatable, "eq", "==")}
+#{impl_compare_op(I128, Less, "lt", "<")}
+#{impl_compare_op(I128, Greater, "gt", ">")}
+#{impl_compare_op(I128, LessEq, "le", "<=")}
+#{impl_compare_op(I128, GreaterEq, "ge", ">=")}
+
+// Isize
+#{impl_compare_op(Isize, Equatable, "eq", "==")}
+#{impl_compare_op(Isize, Less, "lt", "<")}
+#{impl_compare_op(Isize, Greater, "gt", ">")}
+#{impl_compare_op(Isize, LessEq, "le", "<=")}
+#{impl_compare_op(Isize, GreaterEq, "ge", ">=")}
+
+// U8
+#{impl_compare_op(U8, Equatable, "eq", "==")}
+#{impl_compare_op(U8, Less, "lt", "<")}
+#{impl_compare_op(U8, Greater, "gt", ">")}
+#{impl_compare_op(U8, LessEq, "le", "<=")}
+#{impl_compare_op(U8, GreaterEq, "ge", ">=")}
+
+// U16
+#{impl_compare_op(U16, Equatable, "eq", "==")}
+#{impl_compare_op(U16, Less, "lt", "<")}
+#{impl_compare_op(U16, Greater, "gt", ">")}
+#{impl_compare_op(U16, LessEq, "le", "<=")}
+#{impl_compare_op(U16, GreaterEq, "ge", ">=")}
+
+// U32
+#{impl_compare_op(U32, Equatable, "eq", "==")}
+#{impl_compare_op(U32, Less, "lt", "<")}
+#{impl_compare_op(U32, Greater, "gt", ">")}
+#{impl_compare_op(U32, LessEq, "le", "<=")}
+#{impl_compare_op(U32, GreaterEq, "ge", ">=")}
+
+// U64
+#{impl_compare_op(U64, Equatable, "eq", "==")}
+#{impl_compare_op(U64, Less, "lt", "<")}
+#{impl_compare_op(U64, Greater, "gt", ">")}
+#{impl_compare_op(U64, LessEq, "le", "<=")}
+#{impl_compare_op(U64, GreaterEq, "ge", ">=")}
+
+// U128
+#{impl_compare_op(U128, Equatable, "eq", "==")}
+#{impl_compare_op(U128, Less, "lt", "<")}
+#{impl_compare_op(U128, Greater, "gt", ">")}
+#{impl_compare_op(U128, LessEq, "le", "<=")}
+#{impl_compare_op(U128, GreaterEq, "ge", ">=")}
+
+// Usize
+#{impl_compare_op(Usize, Equatable, "eq", "==")}
+#{impl_compare_op(Usize, Less, "lt", "<")}
+#{impl_compare_op(Usize, Greater, "gt", ">")}
+#{impl_compare_op(Usize, LessEq, "le", "<=")}
+#{impl_compare_op(Usize, GreaterEq, "ge", ">=")}
+
+// F32
+#{impl_compare_op(F32, Equatable, "eq", "==")}
+#{impl_compare_op(F32, Less, "lt", "<")}
+#{impl_compare_op(F32, Greater, "gt", ">")}
+#{impl_compare_op(F32, LessEq, "le", "<=")}
+#{impl_compare_op(F32, GreaterEq, "ge", ">=")}
+
+// F64
+#{impl_compare_op(F64, Equatable, "eq", "==")}
+#{impl_compare_op(F64, Less, "lt", "<")}
+#{impl_compare_op(F64, Greater, "gt", ">")}
+#{impl_compare_op(F64, LessEq, "le", "<=")}
+#{impl_compare_op(F64, GreaterEq, "ge", ">=")}
+
+// Bool
+#{impl_compare_op(Bool, Equatable, "eq", "==")}
+#{impl_compare_op(Bool, Less, "lt", "<")}
+#{impl_compare_op(Bool, Greater, "gt", ">")}
+#{impl_compare_op(Bool, LessEq, "le", "<=")}
+#{impl_compare_op(Bool, GreaterEq, "ge", ">=")}
+
+// Char
+#{impl_compare_op(Char, Equatable, "eq", "==")}
+#{impl_compare_op(Char, Less, "lt", "<")}
+#{impl_compare_op(Char, Greater, "gt", ">")}
+#{impl_compare_op(Char, LessEq, "le", "<=")}
+#{impl_compare_op(Char, GreaterEq, "ge", ">=")}

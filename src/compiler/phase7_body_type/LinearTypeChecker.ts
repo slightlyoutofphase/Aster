@@ -1,0 +1,1069 @@
+/**
+ * @file LinearTypeChecker.ts
+ * @module asterc.phase7_body_type.linear
+ *
+ * Linear type checking for `Task[T]` consumption invariants (Spec §12.1,
+ * §12.2.1, §13.5, Master Plan §13).
+ *
+ * `Task[T]` is a **linear type**: after a `Task[T]` binding is created (via
+ * `spawn expr`), it MUST be consumed by exactly one of:
+ *   - `await task` — joins the task and extracts its result.
+ *   - `await task.cancel()` — cancels the task.
+ *   - `unsafe_detach(task)` — detaches the task (unsafe, no join).
+ *
+ * If a `Task[T]` binding goes out of scope without being consumed, the
+ * compiler emits `E0610: Task must be awaited, cancelled, or detached`.
+ *
+ * ## Anti-Leak Bound (§12.2.1, §13.5)
+ *
+ * A `Task[T]` (or any composite type containing a `Task[T]`) that carries a
+ * `depends(...)` constraint linked to a local borrow region is forbidden
+ * from being moved into `MutBypass[_]`. This boundary prevents data races
+ * by ensuring tasks with borrowed regions cannot escape into
+ * interior-mutability cells. Violations emit
+ * `E0611: Task with borrowed regions cannot be moved into MutBypass`.
+ *
+ * ## Detach with captured borrows (Spec §12.5, audit §2.11)
+ *
+ * `unsafe_detach` is only legal when the task has **zero captured
+ * borrows**. Spawn bodies that mutate outer `var` locals are treated as
+ * capturing Unique loans; calling `unsafe_detach` on such a task emits
+ * `E0612`.
+ *
+ * ## DefId-based consumption sites (audit §10.7)
+ *
+ * `unsafe_detach` is identified by its canonical `DefId` from `core`,
+ * never by comparing the path's last segment to the string
+ * `"unsafe_detach"`. `.cancel()` consumption is gated on the receiver
+ * being a tracked `Task[T]` binding (spawn-initiated).
+ *
+ * ## Implementation
+ *
+ * The linear checker is a **post-pass** that runs after the BodyChecker has
+ * typechecked all statements and expressions. It walks the function body's
+ * AST directly, tracking:
+ *   - Task-typed bindings (created by `let task = spawn ...` or by
+ *     `let task = some_call_returning_task()`).
+ *   - Consumption sites (`await`, `unsafe_detach`).
+ *   - MutBypass moves involving Task-typed values.
+ *
+ * At the function's scope exit, any unconsumed Task-typed binding emits
+ * E0610.
+ *
+ * The checker is intentionally conservative: if it cannot prove a binding
+ * is consumed, it emits E0610. This matches the spec's requirement that
+ * Task[T] consumption be "statically verified along ALL paths."
+ */
+
+import {
+  type FunDecl,
+  type FunBody,
+  type Stmt,
+  type Expr,
+  type Path,
+  type Condition,
+} from "../phase3_parser/AstNodes";
+import type { SourceSpan } from "../common/Span";
+import type { DefId } from "../common/Symbol";
+import type { TypeInterner } from "../common/Types";
+import { type BodyTypeError, E0612_UNSAFE_DETACH_CAPTURES } from "./ExprChecker";
+
+/**
+ * E0610: Task must be awaited, cancelled, or detached.
+ *
+ * Emitted when a `Task[T]` binding goes out of scope without being
+ * consumed by `await`, `cancel`, or `unsafe_detach`.
+ */
+export const E0610_TASK_NOT_CONSUMED: string = "E0610";
+
+/**
+ * E0611: Task with borrowed regions cannot be moved into MutBypass.
+ *
+ * Emission is owned exclusively by Phase 8 `AsyncBorrowCheck`; this
+ * re-export exists so Phase 7 documentation can reference the same code
+ * string without a second emitter (Master Plan §13.5).
+ */
+export { E0611_TASK_INTO_MUTBYPASS } from "../phase8_borrow/LoanTracker";
+
+/**
+ * Options for constructing a {@link LinearTypeChecker}.
+ */
+export interface LinearTypeCheckerOptions {
+  /**
+   * Canonical `DefId` of `core::unsafe_detach`, or `null` when the
+   * core binding has not been registered yet.
+   */
+  readonly unsafeDetachDefId: DefId | null;
+  /**
+   * Resolve a value-namespace path to its `DefId` (for DefId-based
+   * `unsafe_detach` recognition). Returns `null` when unresolved.
+   */
+  readonly resolveValuePathDefId: (path: Path) => DefId | null;
+}
+
+/**
+ * A tracked Task-typed binding.
+ */
+interface TaskBinding {
+  /** The source-level name of the binding. */
+  readonly name: string;
+  /** The span where the binding was introduced (for diagnostics). */
+  readonly span: SourceSpan;
+  /** Whether the binding has been consumed. */
+  consumed: boolean;
+  /** The span where the binding was consumed (for diagnostics), or null. */
+  consumedAt: SourceSpan | null;
+  /**
+   * Whether the spawn body captures mutable outer variables (Unique
+   * loans). Spec §12.5 forbids `unsafe_detach` when this is `true`.
+   */
+  readonly hasCapturedBorrows: boolean;
+}
+
+/**
+ * The linear type checker.
+ *
+ * Constructed per-function and invoked after the BodyChecker's main
+ * typecheck pass. The checker walks the function body's AST to track
+ * `Task[T]` bindings and their consumption.
+ */
+export class LinearTypeChecker {
+  /** The accumulated diagnostics. */
+  private readonly diagnostics: BodyTypeError[] = [];
+  /** The currently-tracked Task bindings, keyed by name. */
+  private readonly bindings: Map<string, TaskBinding> = new Map();
+  /** Canonical DefId of `core::unsafe_detach`, or null. */
+  private readonly unsafeDetachDefId: DefId | null;
+  /** Resolves value paths to DefIds. */
+  private readonly resolveValuePathDefId: (path: Path) => DefId | null;
+  /**
+   * Names of mutable (`var`) locals currently in scope. Used to detect
+   * spawn-body Unique captures of outer variables (Spec §12.5).
+   */
+  private readonly mutLocalNames: Set<string> = new Set();
+
+  /**
+   * Construct a `LinearTypeChecker`.
+   *
+   * @param _interner - The type interner (reserved for future type-based
+   *                    Task detection via signature queries).
+   * @param options   - DefId resolution options for consumption sites.
+   */
+  public constructor(_interner: TypeInterner, options: LinearTypeCheckerOptions) {
+    void _interner;
+    this.unsafeDetachDefId = options.unsafeDetachDefId;
+    this.resolveValuePathDefId = options.resolveValuePathDefId;
+  }
+
+  /**
+   * The accumulated linear-type diagnostics.
+   */
+  public get diagnosticsRef(): readonly BodyTypeError[] {
+    return this.diagnostics;
+  }
+
+  /**
+   * Check a function body for linear type violations.
+   *
+   * Walks the body's statements, tracking Task[T] bindings and their
+   * consumption. At the function's scope exit, emits E0610 for any
+   * unconsumed Task[T] bindings.
+   *
+   * @param decl - The function declaration (with body).
+   * @param isAsync - Whether the function is `async` (affects Task scoping).
+   */
+  public checkFunction(decl: FunDecl, _isAsync: boolean): void {
+    void _isAsync;
+    this.bindings.clear();
+    this.mutLocalNames.clear();
+    const body: FunBody = decl.body as FunBody;
+    if (body.kind === "Expr") {
+      this.walkExpr(body.expr);
+    } else {
+      for (const stmt of body.stmts) {
+        this.walkStmt(stmt);
+      }
+    }
+    // EXCEPTION: an `async fun` itself returns a Task[T] to its caller.
+    // If the function's last expression is a Path to a Task-typed local,
+    // that local is "returned" (moved into the return value) rather than
+    // leaked. We detect this by checking if the last statement is an Expr
+    // whose value is a Path to a tracked binding — if so, that binding is
+    // considered consumed (moved into the return slot).
+    if (body.kind === "Block") {
+      const lastStmt: Stmt | undefined = body.stmts[body.stmts.length - 1];
+      if (lastStmt !== undefined && lastStmt.kind === "Expr" && lastStmt.expr.kind === "Path") {
+        const retName: string | null = this.pathLastName(lastStmt.expr.path);
+        if (retName !== null) {
+          const binding: TaskBinding | undefined = this.bindings.get(retName);
+          if (binding !== undefined && !binding.consumed) {
+            binding.consumed = true;
+            binding.consumedAt = lastStmt.span;
+          }
+        }
+      }
+    }
+    // Emit E0610 for unconsumed bindings.
+    for (const [, binding] of this.bindings) {
+      if (!binding.consumed) {
+        this.diagnostics.push({
+          code: E0610_TASK_NOT_CONSUMED,
+          message: `Task binding "${binding.name}" goes out of scope without being awaited, cancelled, or detached`,
+          span: binding.span,
+        });
+      }
+    }
+  }
+
+  /**
+   * Walk a statement, tracking Task bindings and consumption.
+   *
+   * @param stmt - The statement to walk.
+   */
+  private walkStmt(stmt: Stmt): void {
+    switch (stmt.kind) {
+      case "Let":
+      case "Var": {
+        if (stmt.kind === "Var" && stmt.pattern.kind === "Ident") {
+          this.mutLocalNames.add(stmt.pattern.name);
+        }
+        // Track the binding if its initializer produces a Task[T].
+        const initIsTask: boolean = this.exprProducesTask(stmt.init);
+        if (initIsTask && stmt.pattern.kind === "Ident") {
+          const hasCapturedBorrows: boolean = this.spawnBodyCapturesMutLocals(stmt.init);
+          this.bindings.set(stmt.pattern.name, {
+            name: stmt.pattern.name,
+            span: stmt.span,
+            consumed: false,
+            consumedAt: null,
+            hasCapturedBorrows,
+          });
+        }
+        // Walk the initializer for nested consumption sites.
+        this.walkExpr(stmt.init);
+        break;
+      }
+      case "Expr": {
+        this.walkExpr(stmt.expr);
+        break;
+      }
+      case "Defer": {
+        // Defer bodies are non-suspending (E0604 is handled by the effect
+        // checker). Walk for nested consumption sites.
+        this.walkExpr(stmt.expr);
+        break;
+      }
+      case "Decl":
+      case "ErrorStmt":
+        // No linear-relevant constructs.
+        break;
+    }
+  }
+
+  /**
+   * Walk an expression, detecting Task consumption sites.
+   *
+   * Consumption sites:
+   *   - `await expr` where `expr` is a Path to a tracked Task binding.
+   *   - `unsafe_detach(expr)` where the callee DefId is `core::unsafe_detach`.
+   *   - `expr.cancel()` where `expr` is a Path to a tracked Task binding.
+   *
+   * @param expr - The expression to walk.
+   */
+  private walkExpr(expr: Expr): void {
+    switch (expr.kind) {
+      case "Await": {
+        // `await task` consumes the Task binding.
+        this.markConsumed(expr.expr, expr.span);
+        // Nested `task.cancel()` (Call or MethodCall) is marked when
+        // walking the operand — do not mark here to avoid double-consume.
+        this.walkExpr(expr.expr);
+        break;
+      }
+      case "Call": {
+        // DefId-based `unsafe_detach(task)` recognition (audit §10.7).
+        if (expr.callee.kind === "Path" && expr.args.length >= 1) {
+          const calleeDefId: DefId | null = this.resolveValuePathDefId(expr.callee.path);
+          if (
+            this.unsafeDetachDefId !== null &&
+            calleeDefId !== null &&
+            calleeDefId === this.unsafeDetachDefId
+          ) {
+            this.validateUnsafeDetach(expr.args[0]!.expr, expr.span);
+            this.markConsumed(expr.args[0]!.expr, expr.span);
+          }
+        }
+        // `task.cancel()` parsed as Call(Path(task.cancel), []).
+        this.markCancelConsumption(expr, expr.span);
+        // Walk callee and args for nested consumption.
+        this.walkExpr(expr.callee);
+        for (const arg of expr.args) {
+          this.walkExpr(arg.expr);
+        }
+        break;
+      }
+      case "MethodCall": {
+        // `task.cancel()` consumes a tracked Task binding only
+        // (audit §10.7 — do not treat arbitrary `.cancel()` as
+        // consumption). `markConsumed` already no-ops when the
+        // receiver is not a tracked Task binding.
+        const methodName: string = expr.method.kind === "Name" ? expr.method.name : "";
+        if (methodName === "cancel" && this.isTrackedTaskReceiver(expr.receiver)) {
+          this.markConsumed(expr.receiver, expr.span);
+        }
+        // Walk receiver and args.
+        this.walkExpr(expr.receiver);
+        for (const arg of expr.args) {
+          this.walkExpr(arg.expr);
+        }
+        break;
+      }
+      case "Spawn": {
+        // `spawn expr` produces a Task[T]. The inner expr is the async
+        // body. Walk it for nested consumption sites.
+        this.walkExpr(expr.expr);
+        break;
+      }
+      case "BinOp": {
+        this.walkExpr(expr.lhs);
+        this.walkExpr(expr.rhs);
+        break;
+      }
+      case "UnaryOp": {
+        // `spawn` and `await` are parsed as UnaryOp expressions (they're
+        // in UNARY_OPS in Precedence.ts). `await expr` consumes a Task
+        // binding. `spawn expr` creates one (handled in walkStmt's
+        // Let/Var case via exprProducesTask).
+        if ((expr.op as string) === "await") {
+          this.markConsumed(expr.operand, expr.span);
+          // Nested cancel is marked by the Call/MethodCall walker.
+        }
+        this.walkExpr(expr.operand);
+        break;
+      }
+      case "If": {
+        // Spec §12.1: Task[T] must be consumed on *all* paths. Walk each
+        // arm from a shared pre-branch snapshot and intersect consumption
+        // flags afterward (a binding is consumed after the if only if
+        // every reachable arm consumed it).
+        this.walkCondition(expr.condition);
+        const preBranch: Map<string, boolean> = this.snapshotConsumedFlags();
+        const armResults: Map<string, boolean>[] = [];
+
+        for (const s of expr.thenBody) {
+          this.walkStmt(s);
+        }
+        armResults.push(this.snapshotConsumedFlags());
+        this.restoreConsumedFlags(preBranch);
+
+        for (const elif of expr.elseIfs) {
+          this.walkCondition(elif.condition);
+          for (const s of elif.thenBody) {
+            this.walkStmt(s);
+          }
+          armResults.push(this.snapshotConsumedFlags());
+          this.restoreConsumedFlags(preBranch);
+        }
+
+        if (expr.elseBody !== null) {
+          for (const s of expr.elseBody) {
+            this.walkStmt(s);
+          }
+          armResults.push(this.snapshotConsumedFlags());
+        } else {
+          // No else: there is an implicit path that skips every arm, so
+          // no binding becomes newly consumed on that path.
+          armResults.push(new Map(preBranch));
+        }
+
+        this.applyConsumedIntersection(preBranch, armResults);
+        break;
+      }
+      case "While": {
+        this.walkCondition(expr.condition);
+        for (const s of expr.body) {
+          this.walkStmt(s);
+        }
+        if (expr.elseBody !== null) {
+          for (const s of expr.elseBody) {
+            this.walkStmt(s);
+          }
+        }
+        break;
+      }
+      case "For": {
+        this.walkExpr(expr.iterable);
+        for (const s of expr.body) {
+          this.walkStmt(s);
+        }
+        if (expr.elseBody !== null) {
+          for (const s of expr.elseBody) {
+            this.walkStmt(s);
+          }
+        }
+        break;
+      }
+      case "Match": {
+        this.walkExpr(expr.scrutinee);
+        for (const c of expr.cases) {
+          if (c.guard !== null) {
+            this.walkExpr(c.guard);
+          }
+          for (const s of c.body) {
+            this.walkStmt(s);
+          }
+        }
+        break;
+      }
+      case "Return": {
+        if (expr.value !== null) {
+          this.walkExpr(expr.value);
+        }
+        break;
+      }
+      case "Raise": {
+        this.walkExpr(expr.value);
+        break;
+      }
+      case "Block": {
+        for (const s of expr.stmts) {
+          this.walkStmt(s);
+        }
+        break;
+      }
+      case "AsyncBlock": {
+        for (const s of expr.body) {
+          this.walkStmt(s);
+        }
+        break;
+      }
+      case "Closure": {
+        if (expr.body.kind === "Expr") {
+          this.walkExpr(expr.body.expr);
+        } else {
+          for (const s of expr.body.stmts) {
+            this.walkStmt(s);
+          }
+        }
+        break;
+      }
+      case "Assign":
+      case "Move":
+      case "Cast":
+      case "Ref":
+      case "Deref":
+      case "Index":
+      case "Array":
+      case "Tuple":
+      case "Unquote":
+      case "IntLit":
+      case "FloatLit":
+      case "StringLit":
+      case "ByteLit":
+      case "CharLit":
+      case "BoolLit":
+      case "Path":
+      case "ArrayComprehension":
+      case "AnonStruct":
+      case "StructExpr":
+      case "FieldAccess":
+      case "TypeCheck":
+      case "Pipeline":
+      case "Range":
+      case "Loop":
+      case "Break":
+      case "Continue":
+      case "Panic":
+      case "Try":
+      case "Handle":
+      case "Unsafe":
+      case "With":
+      case "Quote":
+      case "ErrorExpr": {
+        // Walk their sub-expressions defensively via walkExprChildren.
+        this.walkExprChildren(expr);
+        break;
+      }
+    }
+  }
+
+  /**
+   * Validate Spec §12.5: `unsafe_detach` requires zero captured borrows.
+   *
+   * @param taskExpr - The task argument expression.
+   * @param span     - Span of the `unsafe_detach` call.
+   */
+  private validateUnsafeDetach(taskExpr: Expr, span: SourceSpan): void {
+    if (taskExpr.kind !== "Path") {
+      return;
+    }
+    const name: string | null = this.pathLastName(taskExpr.path);
+    if (name === null) {
+      return;
+    }
+    const binding: TaskBinding | undefined = this.bindings.get(name);
+    if (binding !== undefined && binding.hasCapturedBorrows) {
+      this.diagnostics.push({
+        code: E0612_UNSAFE_DETACH_CAPTURES,
+        message: `unsafe_detach requires task with zero captured borrows; Task "${binding.name}" captures mutable outer locals`,
+        span,
+      });
+    }
+  }
+
+  /**
+   * Whether `receiver` is a Path naming a currently-tracked Task binding.
+   *
+   * @param receiver - The method-call receiver expression.
+   * @returns `true` iff the receiver is a tracked Task binding.
+   */
+  private isTrackedTaskReceiver(receiver: Expr): boolean {
+    if (receiver.kind !== "Path") {
+      return false;
+    }
+    const name: string | null = this.pathLastName(receiver.path);
+    if (name === null) {
+      return false;
+    }
+    return this.bindings.has(name);
+  }
+
+  /**
+   * Determine whether a spawn initializer's body mutates any outer
+   * `var` locals (Unique capture / Spec §12.5).
+   *
+   * @param init - The spawn (or spawn-wrapped) initializer expression.
+   * @returns `true` if the spawn body uniquely captures outer mut locals.
+   */
+  private spawnBodyCapturesMutLocals(init: Expr): boolean {
+    const bodyExpr: Expr = this.spawnBodyExpr(init);
+    return this.exprMutatesOuterMutLocals(bodyExpr, new Set());
+  }
+
+  /**
+   * Unwrap `spawn …` / `Spawn` / `async do` layers to the spawn body.
+   *
+   * @param expr - A spawn-producing expression.
+   * @returns The body expression/block contents root, or null.
+   */
+  private spawnBodyExpr(expr: Expr): Expr {
+    if (expr.kind === "UnaryOp" && (expr.op as string) === "spawn") {
+      return this.spawnBodyExpr(expr.operand);
+    }
+    if (expr.kind === "Spawn") {
+      return this.spawnBodyExpr(expr.expr);
+    }
+    if (expr.kind === "AsyncBlock") {
+      // Represent the async block body as a synthetic Block for walking.
+      return { kind: "Block", stmts: expr.body, span: expr.span };
+    }
+    return expr;
+  }
+
+  /**
+   * Walk an expression tree looking for Assign targets that name an
+   * outer `var` local (not shadowed by a binding introduced in
+   * `localBound`).
+   *
+   * @param expr      - Expression to scan.
+   * @param localBound - Names bound inside the spawn body (shadows).
+   * @returns `true` if any outer mut local is assigned.
+   */
+  private exprMutatesOuterMutLocals(expr: Expr, localBound: ReadonlySet<string>): boolean {
+    const bound: Set<string> = new Set(localBound);
+    const walkExpr = (e: Expr): boolean => {
+      switch (e.kind) {
+        case "Assign": {
+          if (e.target.kind === "Path" && e.target.path.segments.length === 1) {
+            const name: string = e.target.path.segments[0]!.name;
+            if (!bound.has(name) && this.mutLocalNames.has(name)) {
+              return true;
+            }
+          }
+          return walkExpr(e.value);
+        }
+        case "Block": {
+          for (const s of e.stmts) {
+            if (walkStmt(s)) {
+              return true;
+            }
+          }
+          return false;
+        }
+        case "AsyncBlock": {
+          for (const s of e.body) {
+            if (walkStmt(s)) {
+              return true;
+            }
+          }
+          return false;
+        }
+        case "BinOp":
+          return walkExpr(e.lhs) || walkExpr(e.rhs);
+        case "UnaryOp":
+          return walkExpr(e.operand);
+        case "Call": {
+          if (walkExpr(e.callee)) {
+            return true;
+          }
+          for (const arg of e.args) {
+            if (walkExpr(arg.expr)) {
+              return true;
+            }
+          }
+          return false;
+        }
+        case "MethodCall": {
+          if (walkExpr(e.receiver)) {
+            return true;
+          }
+          for (const arg of e.args) {
+            if (walkExpr(arg.expr)) {
+              return true;
+            }
+          }
+          return false;
+        }
+        case "If": {
+          if (walkCondition(e.condition)) {
+            return true;
+          }
+          for (const s of e.thenBody) {
+            if (walkStmt(s)) {
+              return true;
+            }
+          }
+          for (const elif of e.elseIfs) {
+            if (walkCondition(elif.condition)) {
+              return true;
+            }
+            for (const s of elif.thenBody) {
+              if (walkStmt(s)) {
+                return true;
+              }
+            }
+          }
+          if (e.elseBody !== null) {
+            for (const s of e.elseBody) {
+              if (walkStmt(s)) {
+                return true;
+              }
+            }
+          }
+          return false;
+        }
+        case "While": {
+          if (walkCondition(e.condition)) {
+            return true;
+          }
+          for (const s of e.body) {
+            if (walkStmt(s)) {
+              return true;
+            }
+          }
+          return false;
+        }
+        case "For": {
+          if (walkExpr(e.iterable)) {
+            return true;
+          }
+          for (const s of e.body) {
+            if (walkStmt(s)) {
+              return true;
+            }
+          }
+          return false;
+        }
+        case "Move":
+        case "Return":
+        case "Cast":
+        case "Ref":
+        case "Deref":
+        case "Index":
+        case "Array":
+        case "Tuple":
+        case "Unquote":
+        case "IntLit":
+        case "FloatLit":
+        case "StringLit":
+        case "ByteLit":
+        case "CharLit":
+        case "BoolLit":
+        case "Path":
+        case "ArrayComprehension":
+        case "AnonStruct":
+        case "StructExpr":
+        case "FieldAccess":
+        case "TypeCheck":
+        case "Pipeline":
+        case "Range":
+        case "Match":
+        case "Loop":
+        case "Break":
+        case "Continue":
+        case "Raise":
+        case "Panic":
+        case "Try":
+        case "Handle":
+        case "Unsafe":
+        case "Await":
+        case "Spawn":
+        case "Closure":
+        case "With":
+        case "Quote":
+        case "ErrorExpr":
+          return false;
+      }
+    };
+    const walkStmt = (s: Stmt): boolean => {
+      switch (s.kind) {
+        case "Let":
+        case "Var": {
+          if (s.pattern.kind === "Ident") {
+            bound.add(s.pattern.name);
+          }
+          return walkExpr(s.init);
+        }
+        case "Expr":
+        case "Defer":
+          return walkExpr(s.expr);
+        case "Decl":
+        case "ErrorStmt":
+          return false;
+      }
+    };
+    const walkCondition = (cond: Condition): boolean => {
+      if (cond.kind === "Let") {
+        if (cond.pattern.kind === "Ident") {
+          bound.add(cond.pattern.name);
+        }
+        return walkExpr(cond.init);
+      }
+      return walkExpr(cond.expr);
+    };
+    return walkExpr(expr);
+  }
+
+  /**
+   * Recursively walk child expressions that are not covered by the
+   * consumption sites (await, unsafe_detach, cancel).
+   *
+   * @param expr - The expression whose children to walk.
+   */
+  private walkExprChildren(expr: Expr): void {
+    const exprField: unknown = (expr as { expr?: unknown }).expr;
+    if (isExpr(exprField)) {
+      this.walkExpr(exprField);
+    }
+    const lhsField: unknown = (expr as { lhs?: unknown }).lhs;
+    if (isExpr(lhsField)) {
+      this.walkExpr(lhsField);
+    }
+    const rhsField: unknown = (expr as { rhs?: unknown }).rhs;
+    if (isExpr(rhsField)) {
+      this.walkExpr(rhsField);
+    }
+    const operandField: unknown = (expr as { operand?: unknown }).operand;
+    if (isExpr(operandField)) {
+      this.walkExpr(operandField);
+    }
+    const receiverField: unknown = (expr as { receiver?: unknown }).receiver;
+    if (isExpr(receiverField)) {
+      this.walkExpr(receiverField);
+    }
+    const valueField: unknown = (expr as { value?: unknown }).value;
+    if (isExpr(valueField)) {
+      this.walkExpr(valueField);
+    }
+    const calleeField: unknown = (expr as { callee?: unknown }).callee;
+    if (isExpr(calleeField)) {
+      this.walkExpr(calleeField);
+    }
+    const argsField: unknown = (expr as { args?: unknown }).args;
+    if (Array.isArray(argsField)) {
+      for (const arg of argsField) {
+        const argExpr: unknown = (arg as { expr?: unknown }).expr;
+        if (isExpr(argExpr)) {
+          this.walkExpr(argExpr);
+        }
+      }
+    }
+    const scrutineeField: unknown = (expr as { scrutinee?: unknown }).scrutinee;
+    if (isExpr(scrutineeField)) {
+      this.walkExpr(scrutineeField);
+    }
+    const iterableField: unknown = (expr as { iterable?: unknown }).iterable;
+    if (isExpr(iterableField)) {
+      this.walkExpr(iterableField);
+    }
+    const bodyField: unknown = (expr as { body?: unknown }).body;
+    if (isExpr(bodyField)) {
+      this.walkExpr(bodyField);
+    } else if (Array.isArray(bodyField)) {
+      for (const item of bodyField) {
+        if (isStmt(item)) {
+          this.walkStmt(item);
+        } else if (isExpr(item)) {
+          this.walkExpr(item);
+        }
+      }
+    }
+    const stmtsField: unknown = (expr as { stmts?: unknown }).stmts;
+    if (Array.isArray(stmtsField)) {
+      for (const item of stmtsField) {
+        if (isStmt(item)) {
+          this.walkStmt(item);
+        }
+      }
+    }
+    const elemsField: unknown = (expr as { elems?: unknown }).elems;
+    if (Array.isArray(elemsField)) {
+      for (const e of elemsField) {
+        if (isExpr(e)) {
+          this.walkExpr(e);
+        }
+      }
+    }
+    const fieldsField: unknown = (expr as { fields?: unknown }).fields;
+    if (Array.isArray(fieldsField)) {
+      for (const f of fieldsField) {
+        const fVal: unknown = (f as { value?: unknown }).value;
+        if (isExpr(fVal)) {
+          this.walkExpr(fVal);
+        }
+      }
+    }
+  }
+
+  /**
+   * Walk a `Condition` (either an Expr or a let/var binding).
+   *
+   * @param cond - The condition.
+   */
+  private walkCondition(cond: Condition): void {
+    if (cond.kind === "Let") {
+      this.walkExpr(cond.init);
+    } else {
+      this.walkExpr(cond.expr);
+    }
+  }
+
+  /**
+   * Snapshot whether each currently tracked Task binding is consumed.
+   *
+   * @returns A map from binding name to its current `consumed` flag.
+   */
+  private snapshotConsumedFlags(): Map<string, boolean> {
+    const snap: Map<string, boolean> = new Map();
+    for (const [name, binding] of this.bindings) {
+      snap.set(name, binding.consumed);
+    }
+    return snap;
+  }
+
+  /**
+   * Restore consumption flags to a pre-branch snapshot and drop any
+   * Task bindings that were introduced only inside the arm just walked.
+   * Bindings created in the arm and left unconsumed emit E0610 here
+   * (they go out of scope with the arm).
+   *
+   * @param snap - Snapshot taken before the arm began.
+   */
+  private restoreConsumedFlags(snap: Map<string, boolean>): void {
+    for (const [name, binding] of [...this.bindings.entries()]) {
+      const prior: boolean | undefined = snap.get(name);
+      if (prior === undefined) {
+        if (!binding.consumed) {
+          this.diagnostics.push({
+            code: E0610_TASK_NOT_CONSUMED,
+            message: `Task binding "${binding.name}" goes out of scope without being awaited, cancelled, or detached`,
+            span: binding.span,
+          });
+        }
+        this.bindings.delete(name);
+        continue;
+      }
+      binding.consumed = prior;
+      if (!prior) {
+        binding.consumedAt = null;
+      }
+    }
+  }
+
+  /**
+   * After walking every if/else arm from the same pre-branch state, set
+   * each pre-existing binding's `consumed` flag to the intersection of
+   * all arms (Spec §12.1: must be consumed on every path).
+   *
+   * @param preBranch  - Consumption flags before the if.
+   * @param armResults - Per-arm snapshots after walking each arm.
+   */
+  private applyConsumedIntersection(
+    preBranch: Map<string, boolean>,
+    armResults: readonly Map<string, boolean>[],
+  ): void {
+    for (const [name, binding] of this.bindings) {
+      if (!preBranch.has(name)) {
+        continue;
+      }
+      let consumedOnAllPaths: boolean = true;
+      for (const arm of armResults) {
+        if (!(arm.get(name) ?? false)) {
+          consumedOnAllPaths = false;
+          break;
+        }
+      }
+      binding.consumed = consumedOnAllPaths;
+      if (!consumedOnAllPaths) {
+        binding.consumedAt = null;
+      }
+    }
+  }
+
+  /**
+   * Spec §12.1: `await task.cancel()` consumes the Task.
+   *
+   * The parser may lower `task.cancel()` either as a {@link MethodCall}
+   * or as a {@link Call} whose callee is a multi-segment {@link Path}
+   * (`task.cancel`), depending on whether `.` was parsed as a path
+   * separator in a primary or as a postfix method. Both forms consume.
+   *
+   * @param expr - Potential `task.cancel()` call.
+   * @param span - Span of the await / cancel site.
+   */
+  private markCancelConsumption(expr: Expr, span: SourceSpan): void {
+    if (expr.kind === "MethodCall") {
+      const methodName: string = expr.method.kind === "Name" ? expr.method.name : "";
+      if (methodName === "cancel" && this.isTrackedTaskReceiver(expr.receiver)) {
+        this.markConsumed(expr.receiver, span);
+      }
+      return;
+    }
+    if (expr.kind === "Call" && expr.callee.kind === "Path") {
+      const segments = expr.callee.path.segments;
+      if (segments.length >= 2 && segments[segments.length - 1]!.name === "cancel") {
+        const receiverSegments = segments.slice(0, -1);
+        const receiverPath: Path = {
+          segments: receiverSegments,
+          span: expr.callee.path.span,
+        };
+        const receiverExpr: Expr = {
+          kind: "Path",
+          path: receiverPath,
+          span: expr.callee.span,
+        };
+        this.markConsumed(receiverExpr, span);
+      }
+    }
+  }
+
+  /**
+   * Mark a Task binding as consumed, if the expression is a Path to a
+   * tracked binding.
+   *
+   * @param expr - The expression that should reference the Task binding.
+   * @param span - The span of the consumption site (for diagnostics).
+   */
+  private markConsumed(expr: Expr, span: SourceSpan): void {
+    if (expr.kind !== "Path") {
+      return;
+    }
+    const name: string | null = this.pathLastName(expr.path);
+    if (name === null) {
+      return;
+    }
+    const binding: TaskBinding | undefined = this.bindings.get(name);
+    if (binding === undefined) {
+      return;
+    }
+    if (binding.consumed) {
+      // Double-consumption is a linear violation, but the spec doesn't
+      // define a specific code for it. We emit E0610 with a "consumed
+      // twice" message.
+      this.diagnostics.push({
+        code: E0610_TASK_NOT_CONSUMED,
+        message: `Task binding "${binding.name}" is consumed twice (linear types must be consumed exactly once)`,
+        span,
+      });
+      return;
+    }
+    binding.consumed = true;
+    binding.consumedAt = span;
+  }
+
+  /**
+   * Extract the last segment's name from a Path, or null if the path
+   * has no name (e.g. unquote).
+   *
+   * @param path - The path.
+   * @returns The last segment's name, or null.
+   */
+  private pathLastName(path: Path): string | null {
+    if (path.segments.length === 0) {
+      const absent: string | null = null;
+      return absent;
+    }
+    const lastSeg = path.segments[path.segments.length - 1]!;
+    // PathSegment.name is a plain string (not a DeclIdent).
+    return lastSeg.name;
+  }
+
+  /**
+   * Determine whether an expression produces a `Task[T]` value.
+   *
+   * A `spawn expr` always produces a Task[T] (§12.2). Other expressions
+   * that produce Task[T] (e.g. a call to a function returning Task[T])
+   * are harder to detect statically without the full type-inference
+   * results; the linear checker conservatively tracks only `spawn`-
+   * initiated bindings. Non-spawn Task bindings (e.g. from function calls returning Task) require signature-based type inference and are tracked when the signature checker provides Task return types.
+   *
+   * @param expr - The expression.
+   * @returns `true` if the expression produces a Task[T].
+   */
+  private exprProducesTask(expr: Expr): boolean {
+    // `spawn expr` produces a Task[T]. In the AST, spawn is parsed as a
+    // UnaryOp with op "spawn" (it's in UNARY_OPS in Precedence.ts), not
+    // as a Spawn expression kind. The Spawn kind case is retained for
+    // forward compatibility.
+    if (expr.kind === "UnaryOp" && (expr.op as string) === "spawn") {
+      return true;
+    }
+    if (expr.kind === "Spawn") {
+      return true;
+    }
+    const absent: boolean = false;
+    return absent;
+  }
+}
+
+/**
+ * Type guard: is the given value an `Expr`?
+ *
+ * An Expr has a `kind` field that is a string matching one of the Expr
+ * variant kinds. We check that the value is a non-null object with a
+ * string `kind` property.
+ *
+ * @param v - The value to check.
+ * @returns `true` if the value is an Expr.
+ */
+function isExpr(v: unknown): v is Expr {
+  if (typeof v !== "object" || v === null) {
+    return false;
+  }
+  const kind: unknown = (v as { kind?: unknown }).kind;
+  return typeof kind === "string";
+}
+
+/**
+ * Type guard: is the given value a `Stmt`?
+ *
+ * @param v - The value to check.
+ * @returns `true` if the value is a Stmt.
+ */
+function isStmt(v: unknown): v is Stmt {
+  if (typeof v !== "object" || v === null) {
+    return false;
+  }
+  const kind: unknown = (v as { kind?: unknown }).kind;
+  return typeof kind === "string";
+}

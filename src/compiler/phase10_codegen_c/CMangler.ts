@@ -1,0 +1,751 @@
+/**
+ * @file CMangler.ts
+ * @module asterc.phase10_codegen_c.cmangler
+ *
+ * Deterministic C identifier mangling (Master Plan §19).
+ *
+ * The mangling scheme produces ASCII C identifiers from Aster's
+ * fully-qualified `DefId`s and their instantiated type arguments. The
+ * format is:
+ *
+ * ```text
+ * _aster_<module_path>__<item_name>[__<type_args>][__W<witness_uuid_short>]
+ * ```
+ *
+ * The mangling is deterministic: identical inputs always produce identical
+ * outputs, so monomorphized instances of the same generic function with the
+ * same type arguments always collide on the same C symbol name (and hence
+ * deduplicate at link time).
+ *
+ * Per §19, all output names are strictly ASCII. Any Aster identifier with
+ * non-ASCII characters is hashed to an ASCII digest using a stable SHA-256
+ * truncation, preserving cross-compilation determinism.
+ *
+ * The mangler does NOT consult the {@link TypeInterner} for `TypeRepr`
+ * fingerprints directly — it accepts pre-computed fingerprint strings so the
+ * Phase 9 monomorphizer and Phase 10 codegen can share the same source of
+ * truth (the `WitnessStamper.fingerprintTypeId` static method).
+ */
+
+import { createHash } from "node:crypto";
+import type { DefId } from "../common/Symbol";
+
+/**
+ * The literal prefix attached to every mangled Aster symbol.
+ *
+ * Per §19, this is `_aster_`. The leading underscore is reserved by C for
+ * file-scope identifiers, which is exactly the namespace Aster symbols
+ * occupy.
+ */
+export const ASTER_SYMBOL_PREFIX: string = "_aster_";
+
+/**
+ * The separator between module-path segments and the item name (§19).
+ *
+ * Module-path separators (`::` or `.`) collapse to a double underscore.
+ */
+export const MODULE_SEPARATOR: string = "__";
+
+/**
+ * The separator prefixing each generic type argument (§19).
+ *
+ * Generic arguments use a single underscore followed by the canonical type
+ * name; multiple arguments are concatenated with the same separator.
+ */
+export const GENERIC_ARG_SEPARATOR: string = "_";
+
+/**
+ * The separator prefixing the witness-UUID suffix (§19).
+ *
+ * Witness UUIDs use a `__W` prefix followed by 8 hex digits (a truncation
+ * of the full SHA-256 witness UUID).
+ */
+export const WITNESS_PREFIX: string = "__W";
+
+/**
+ * The number of hex digits retained from the witness UUID (§19).
+ */
+export const WITNESS_SHORT_HEX_LEN: number = 8;
+
+/**
+ * A pre-resolved module-path / item-name pair suitable for mangling.
+ *
+ * The mangler does not resolve `DefId` → source name itself; the caller
+ * (the codegen orchestrator) resolves that via the {@link DefTable} and
+ * hands the mangler the canonical module path + item name. This keeps the
+ * mangler a pure string-transformation module with no compiler-state
+ * dependencies, making it trivially testable.
+ */
+export interface ManglableName {
+  /** The fully-qualified module path (e.g. `core.maybe` or `test.foo`). */
+  readonly modulePath: string;
+  /** The item's source name (e.g. `Maybe_some`, `add`, `point_x`). */
+  readonly itemName: string;
+  /**
+   * Optional canonical type-argument fingerprints, in declaration order.
+   * Each entry is the result of `WitnessStamper.fingerprintTypeRepr` for
+   * the corresponding generic argument.
+   */
+  readonly typeArgFingerprints: readonly string[];
+  /**
+   * Optional short witness UUID (8 hex chars). `null` for non-interface
+   * instantiations.
+   */
+  readonly witnessShort: string | null;
+}
+
+/**
+ * Test whether a string contains any non-ASCII characters.
+ *
+ * Per §19, non-ASCII identifiers must be hashed to an ASCII digest.
+ *
+ * @param s - The string to test.
+ * @returns `true` iff `s` contains any character with code point > 127.
+ */
+export function hasNonAscii(s: string): boolean {
+  for (let i: number = 0; i < s.length; i += 1) {
+    const code: number = s.charCodeAt(i);
+    if (code > 0x7f) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Test whether a string is a valid C identifier character sequence.
+ *
+ * A valid C identifier starts with `[A-Za-z_]` and continues with
+ * `[A-Za-z0-9_]`. The mangler passes already-clean identifiers through
+ * unchanged; any character outside the valid set triggers hashing.
+ *
+ * @param s - The string to test.
+ * @returns `true` iff `s` is a valid C identifier.
+ */
+export function isValidCIdentifier(s: string): boolean {
+  if (s.length === 0) {
+    return false;
+  }
+  const first: number = s.charCodeAt(0);
+  if (!((first >= 0x41 && first <= 0x5a) || (first >= 0x61 && first <= 0x7a) || first === 0x5f)) {
+    return false;
+  }
+  for (let i: number = 1; i < s.length; i += 1) {
+    const c: number = s.charCodeAt(i);
+    if (!(
+      (c >= 0x41 && c <= 0x5a) ||
+      (c >= 0x61 && c <= 0x7a) ||
+      (c >= 0x30 && c <= 0x39) ||
+      c === 0x5f
+    )) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Sanitize a single path segment into a valid C identifier fragment.
+ *
+ * Per §19, module path separators (`::` or `.`) collapse to a double
+ * underscore. Non-ASCII characters and any character outside the C
+ * identifier charset are hashed to an ASCII digest.
+ *
+ * @param segment - The raw segment string.
+ * @returns A sanitized ASCII fragment.
+ */
+export function sanitizeSegment(segment: string): string {
+  if (segment.length === 0) {
+    return "_";
+  }
+  if (isValidCIdentifier(segment)) {
+    return segment;
+  }
+  // Replace `.` and `::` separators with double underscore; replace any
+  // other non-identifier character with `_`. If non-ASCII characters are
+  // present, hash the entire segment to a stable ASCII digest.
+  if (hasNonAscii(segment)) {
+    const hash: string = createHash("sha256").update(segment, "utf8").digest("hex");
+    return `u${hash.substring(0, 32)}`;
+  }
+  let out: string = "";
+  for (let i: number = 0; i < segment.length; i += 1) {
+    const c: string = segment.charAt(i);
+    if (c === "." || c === ":") {
+      out += "_";
+      continue;
+    }
+    if ((c >= "A" && c <= "Z") || (c >= "a" && c <= "z") || (c >= "0" && c <= "9") || c === "_") {
+      out += c;
+    } else {
+      out += "_";
+    }
+  }
+  if (out.length === 0) {
+    return "_";
+  }
+  // Ensure the first character is a letter or underscore.
+  const first: string = out.charAt(0);
+  if (!((first >= "A" && first <= "Z") || (first >= "a" && first <= "z") || first === "_")) {
+    out = `_${out}`;
+  }
+  return out;
+}
+
+/**
+ * Mangle a single module-path string into the `_aster_<module_path>`
+ * prefix-portrait portion of a full mangled name.
+ *
+ * Per §19, module path separators (`::` or `.`) collapse to a double
+ * underscore. Empty segments are preserved as `_` so the segment count is
+ * unambiguous from the mangled name alone.
+ *
+ * @param modulePath - The fully-qualified module path.
+ * @returns The mangled module-path portion (without the leading prefix).
+ */
+export function mangleModulePath(modulePath: string): string {
+  if (modulePath.length === 0) {
+    return "_";
+  }
+  // Split on either `.` or `::`. The `::` separator must be matched first
+  // to avoid double-splitting on a single `.`.
+  const segments: string[] = modulePath.split(/::|\./);
+  const sanitized: string[] = segments.map((s: string) => sanitizeSegment(s));
+  return sanitized.join(MODULE_SEPARATOR);
+}
+
+/**
+ * Mangle a complete {@link ManglableName} into a C identifier.
+ *
+ * Per §19, the format is:
+ *
+ * ```text
+ * _aster_<module_path>__<item_name>[__<type_args>][__W<witness_uuid_short>]
+ * ```
+ *
+ * Type arguments are joined with `_` (single underscore) and prefixed
+ * collectively by `__` (double underscore) to distinguish them from the
+ * item name. The witness suffix is appended verbatim.
+ *
+ * @param name - The name to mangle.
+ * @returns The mangled C identifier.
+ */
+export function mangleName(name: ManglableName): string {
+  const modulePart: string = mangleModulePath(name.modulePath);
+  const itemPart: string = sanitizeSegment(name.itemName);
+  let result: string = `${ASTER_SYMBOL_PREFIX}${modulePart}${MODULE_SEPARATOR}${itemPart}`;
+  if (name.typeArgFingerprints.length > 0) {
+    const args: string = name.typeArgFingerprints
+      .map((fp: string) => sanitizeSegment(fp))
+      .join(GENERIC_ARG_SEPARATOR);
+    result = `${result}${MODULE_SEPARATOR}${args}`;
+  }
+  if (name.witnessShort !== null) {
+    result = `${result}${WITNESS_PREFIX}${name.witnessShort}`;
+  }
+  return result;
+}
+
+/**
+ * Mangle a struct/enum/union typedef name.
+ *
+ * The naming convention for user-defined aggregate types is
+ * `_aster_<module_path>__<TypeName>_t` (the trailing `_t` is a conventional
+ * C typedef suffix that helps distinguish type names from function names in
+ * the generated source).
+ *
+ * @param modulePath - The type's defining module path.
+ * @param typeName   - The type's source name.
+ * @returns The mangled typedef identifier.
+ */
+export function mangleTypeName(modulePath: string, typeName: string): string {
+  return `${mangleName({ modulePath, itemName: typeName, typeArgFingerprints: [], witnessShort: null })}_t`;
+}
+
+/**
+ * Mangle a top-level constant's C symbol name.
+ *
+ * Top-level Aster `const` declarations compile to `static const` C
+ * declarations (Master Plan §17.18). The C symbol name is mangled using
+ * the standard scheme so the constant can be referenced from any
+ * translation unit that imports it.
+ *
+ * @param modulePath - The constant's defining module path.
+ * @param constName  - The constant's source name.
+ * @returns The mangled C symbol name.
+ */
+export function mangleConstName(modulePath: string, constName: string): string {
+  return mangleName({
+    modulePath,
+    itemName: constName,
+    typeArgFingerprints: [],
+    witnessShort: null,
+  });
+}
+
+/**
+ * Mangle a top-level static variable's C symbol name.
+ *
+ * Per §17.18, Aster `static` declarations compile to C `static` (mutable)
+ * declarations. The mangling distinguishes `static` from `const` so the
+ * link-time symbol table is unambiguous.
+ *
+ * @param modulePath  - The static's defining module path.
+ * @param staticName  - The static's source name.
+ * @returns The mangled C symbol name.
+ */
+export function mangleStaticName(modulePath: string, staticName: string): string {
+  return mangleName({
+    modulePath,
+    itemName: staticName,
+    typeArgFingerprints: [],
+    witnessShort: null,
+  });
+}
+
+/**
+ * Mangle the synthesized `TypeInfo` accessor function name for a type
+ * annotated `@derive(RuntimeInfo)` (Spec §17.3).
+ *
+ * The naming convention is `_aster_<module_path>__<TypeName>__type_info`
+ * — the `__type_info` suffix is appended to the type's mangled name to
+ * form a globally-unique accessor symbol that:
+ *
+ *   1. Is distinct from the type's typedef symbol (`<...>_t`) so the C
+ *      linker never confuses the two.
+ *   2. Is distinct from any user-defined function symbol (which would
+ *      never carry the `__type_info` suffix).
+ *   3. Is deterministic so the CfgBuilder's `extractCalleeDefId` (which
+ *      records the type's DefId as the callee) and the CCodegen's
+ *      `emitTypeInfoVtables` (which emits the accessor function
+ *      definition) agree on the symbol name without needing a shared
+ *      side-table.
+ *
+ * @param modulePath - The type's defining module path.
+ * @param typeName   - The type's source name.
+ * @returns The mangled TypeInfo accessor function symbol.
+ */
+export function mangleTypeInfoAccessorName(modulePath: string, typeName: string): string {
+  return `${mangleName({ modulePath, itemName: typeName, typeArgFingerprints: [], witnessShort: null })}__type_info`;
+}
+
+/**
+ * Mangle a local variable name within a single C function body.
+ *
+ * Local names are not globally unique across the workspace, so they are
+ * prefixed with `_l` and the local index. The original source name is
+ * preserved as a suffix for debugging readability when it is a valid C
+ * identifier.
+ *
+ * @param localIndex - The MIR `LocalId` numeric value.
+ * @param sourceName - The source-level variable name (or `null` for
+ *                     compiler-generated temporaries).
+ * @returns The mangled local-variable name.
+ */
+export function mangleLocalName(localIndex: number, sourceName: string | null): string {
+  if (sourceName !== null && isValidCIdentifier(sourceName)) {
+    return `_l${localIndex}_${sourceName}`;
+  }
+  return `_l${localIndex}`;
+}
+
+/**
+ * Mangle a control-flow block label within a single C function body.
+ *
+ * Per §14.1, MIR control-flow blocks map to C `goto` labels. The label is
+ * prefixed with `bb` and the block index.
+ *
+ * @param blockIndex - The MIR `BlockId` numeric value.
+ * @returns The mangled label name.
+ */
+export function mangleBlockLabel(blockIndex: number): string {
+  return `bb${blockIndex}`;
+}
+
+/**
+ * Mangle a string-literal static-array symbol.
+ *
+ * Per §17.2, Aster string literals compile to `static const uint8_t[]`
+ * arrays in `.rodata`. The mangled name is unique per literal pool entry
+ * so duplicate literals deduplicate at the C compiler level.
+ *
+ * @param literalIndex - The literal pool index.
+ * @returns The mangled literal-array symbol name.
+ */
+export function mangleStringLiteralName(literalIndex: number): string {
+  return `_str_literal_${literalIndex}`;
+}
+
+/**
+ * Mangle a Text-literal struct symbol.
+ *
+ * Per §17.2, Aster `Text` literals compile to `static const aster_text_t`
+ * structs in `.rodata`, wrapping the underlying byte array.
+ *
+ * @param literalIndex - The literal pool index.
+ * @returns The mangled Text-literal struct symbol name.
+ */
+export function mangleTextLiteralName(literalIndex: number): string {
+  return `_text_literal_${literalIndex}`;
+}
+
+/**
+ * Mangle a closure's environment struct typedef name.
+ *
+ * Per §17.7, each closure gets its own environment struct typedef. The
+ * mangled name is unique per closure site so multiple closures in the
+ * same function do not collide.
+ *
+ * @param closureIndex - The per-function closure index.
+ * @returns The mangled closure-env struct name.
+ */
+export function mangleClosureEnvName(closureIndex: number): string {
+  return `_closure_${closureIndex}_env_t`;
+}
+
+/**
+ * Mangle a closure's execution function name.
+ *
+ * Per §17.7, the execution function is a static C function that takes the
+ * opaque `void*` environment pointer plus the closure's declared
+ * parameters and returns the closure's declared return type.
+ *
+ * @param closureIndex - The per-function closure index.
+ * @returns The mangled closure-call function name.
+ */
+export function mangleClosureCallName(closureIndex: number): string {
+  return `_closure_${closureIndex}_call`;
+}
+
+/**
+ * Mangle a closure's full type struct name.
+ *
+ * Per §17.7, the closure type itself is a struct containing the function
+ * pointer and the environment struct.
+ *
+ * @param closureIndex - The per-function closure index.
+ * @returns The mangled closure-type struct name.
+ */
+export function mangleClosureTypeName(closureIndex: number): string {
+  return `_closure_${closureIndex}_t`;
+}
+
+/**
+ * Mangle an async state-machine frame struct name.
+ *
+ * Per §17.13, each async function compiles to a state-machine struct
+ * holding the local variables across yield points.
+ *
+ * @param asyncIndex - The per-module async function index.
+ * @returns The mangled async-state-machine struct name.
+ */
+export function mangleAsyncFrameName(asyncIndex: number): string {
+  return `_SM_${asyncIndex}_t`;
+}
+
+/**
+ * Mangle an async state-machine poll function name.
+ *
+ * Per §17.13, the poll function is the single entry point the executor
+ * calls to advance the coroutine.
+ *
+ * @param asyncIndex - The per-module async function index.
+ * @returns The mangled async-poll function name.
+ */
+export function mangleAsyncPollName(asyncIndex: number): string {
+  return `_SM_${asyncIndex}_poll`;
+}
+
+/**
+ * Mangle an enum's tag typedef name.
+ *
+ * Per §17.4, the enum's tag enum is emitted as a separate typedef so
+ * variant types can reference it.
+ *
+ * @param modulePath - The enum's defining module path.
+ * @param enumName   - The enum's source name.
+ * @returns The mangled enum-tag typedef name.
+ */
+export function mangleEnumTagName(modulePath: string, enumName: string): string {
+  return `${mangleName({ modulePath, itemName: enumName, typeArgFingerprints: [], witnessShort: null })}_tag_t`;
+}
+
+/**
+ * Mangle a single enum variant's tag constant name.
+ *
+ * @param modulePath - The enum's defining module path.
+ * @param enumName   - The enum's source name.
+ * @param variantName - The variant's source name.
+ * @returns The mangled variant tag constant name.
+ */
+export function mangleEnumVariantTag(
+  modulePath: string,
+  enumName: string,
+  variantName: string,
+): string {
+  // Must match CTypeLayout.layoutEnum tag constants:
+  // `${mangleTypeName(modulePath, enumName)}_tag_${variantName}`.
+  return `${mangleTypeName(modulePath, enumName)}_tag_${variantName}`;
+}
+
+/**
+ * Mangle a single enum variant's isolated struct typedef name.
+ *
+ * Per §17.4, each enum variant gets its own untagged struct typedef so
+ * the variant type can be referenced independently.
+ *
+ * @param modulePath - The enum's defining module path.
+ * @param enumName   - The enum's source name.
+ * @param variantName - The variant's source name.
+ * @returns The mangled variant-struct typedef name.
+ */
+export function mangleEnumVariantStructName(
+  modulePath: string,
+  enumName: string,
+  variantName: string,
+): string {
+  return `${mangleName({ modulePath, itemName: enumName, typeArgFingerprints: [], witnessShort: null })}_${variantName}_t`;
+}
+
+/**
+ * Mangle an interface's vtable typedef name.
+ *
+ * Per §17.8, each interface declaration compiles to a static C vtable
+ * struct typedef.
+ *
+ * @param modulePath    - The interface's defining module path.
+ * @param interfaceName - The interface's source name.
+ * @returns The mangled vtable typedef name.
+ */
+export function mangleVtableTypeName(modulePath: string, interfaceName: string): string {
+  return `${mangleName({ modulePath, itemName: interfaceName, typeArgFingerprints: [], witnessShort: null })}_vtable_t`;
+}
+
+/**
+ * Mangle an existential `any Interface` typedef name.
+ *
+ * Per §17.8, existentials compile to 2-word fat pointers (data + vtable).
+ *
+ * @param modulePath    - The interface's defining module path.
+ * @param interfaceName - The interface's source name.
+ * @returns The mangled existential typedef name.
+ */
+export function mangleExistentialTypeName(modulePath: string, interfaceName: string): string {
+  return `${mangleName({ modulePath, itemName: `any_${interfaceName}`, typeArgFingerprints: [], witnessShort: null })}_t`;
+}
+
+/**
+ * Mangle a trampoline function name for a single (Concrete, Interface)
+ * conformance pair.
+ *
+ * Per §17.8, each conformance emits a static trampoline that casts the
+ * erased `void*` back to the known concrete layout and forwards the call.
+ *
+ * @param concreteName - The concrete type's source name.
+ * @param interfaceName - The interface's source name.
+ * @param methodName    - The interface method's source name.
+ * @returns The mangled trampoline function name.
+ */
+export function mangleTrampolineName(
+  concreteName: string,
+  interfaceName: string,
+  methodName: string,
+  interfaceModule: string = "",
+): string {
+  if (interfaceModule.length > 0) {
+    const sanitizedModule: string = interfaceModule.replace(/[.]/g, "_");
+    return `_${concreteName}_${sanitizedModule}__${interfaceName}_${methodName}_trampoline`;
+  }
+  return `_${concreteName}_${interfaceName}_${methodName}_trampoline`;
+}
+
+/**
+ * Mangle a vtable instance name for a single (Concrete, Interface) pair.
+ *
+ * Per §17.8, the vtable instance is emitted into `.rodata` and referenced
+ * by the existential coercion site.
+ *
+ * The instance name includes the interface's module path to avoid
+ * collisions when two different modules define interfaces with the
+ * same source name (e.g. `external_a.ExtService` and
+ * `external_b.ExtService`). Without the module qualifier, both
+ * would produce `_Target_ExtService_vtable` and trigger a
+ * `conflicting types` error in gcc.
+ *
+ * @param concreteName     - The concrete type's source name.
+ * @param interfaceName    - The interface's source name.
+ * @param interfaceModule  - The interface's module namespace path
+ *                           (e.g. `"external_a"`). May be empty for
+ *                           the root module.
+ * @returns The mangled vtable-instance name.
+ */
+export function mangleVtableInstanceName(
+  concreteName: string,
+  interfaceName: string,
+  interfaceModule: string = "",
+): string {
+  if (interfaceModule.length > 0) {
+    const sanitizedModule: string = interfaceModule.replace(/[.]/g, "_");
+    return `_${concreteName}_${sanitizedModule}__${interfaceName}_vtable`;
+  }
+  return `_${concreteName}_${interfaceName}_vtable`;
+}
+
+/**
+ * Mangle a C-level unwind label for a single function's cleanup block.
+ *
+ * Per §17.9, each function with `defer` blocks emits a `_cleanup_<N>`
+ * label that the `setjmp` unwind path jumps to.
+ *
+ * @param cleanupIndex - The per-function cleanup-block index.
+ * @returns The mangled cleanup-label name.
+ */
+export function mangleCleanupLabel(cleanupIndex: number): string {
+  return `_cleanup_${cleanupIndex}`;
+}
+
+/**
+ * Mangle a result-struct typedef name for a `raises` function.
+ *
+ * Per §17.10, `raises` functions return a tagged result struct.
+ *
+ * @param okTypeName  - The Ok payload's C type name.
+ * @param errTypeName - The Err payload's C type name.
+ * @returns The mangled result-struct typedef name.
+ */
+export function mangleResultTypeName(okTypeName: string, errTypeName: string): string {
+  const okSan: string = sanitizeSegment(okTypeName);
+  const errSan: string = sanitizeSegment(errTypeName);
+  return `_result_${okSan}_${errSan}_t`;
+}
+
+/**
+ * Mangle a tuple typedef name.
+ *
+ * Per §17.23, tuples compile to struct typedefs with numerically-indexed
+ * `_0`, `_1`, ... fields.
+ *
+ * @param elemTypeNames - The C type names of the tuple's elements, in order.
+ * @returns The mangled tuple typedef name.
+ */
+export function mangleTupleTypeName(elemTypeNames: readonly string[]): string {
+  const parts: string = elemTypeNames.map((n: string) => sanitizeSegment(n)).join("_");
+  return `_tuple_${parts}_t`;
+}
+
+/**
+ * Mangle a sum-type typedef name (anonymous `A | B | C`).
+ *
+ * Per §17.5, anonymous sum types share the tagged-union layout of enums.
+ * The variant ordering is sorted alphabetically for stable layouts.
+ *
+ * @param armTypeNames - The C type names of the sum's arms, in canonical
+ *                       (alphabetical) order.
+ * @returns The mangled sum-type typedef name.
+ */
+export function mangleSumTypeName(armTypeNames: readonly string[]): string {
+  const parts: string = armTypeNames.map((n: string) => sanitizeSegment(n)).join("_");
+  return `_sum_${parts}_t`;
+}
+
+/**
+ * Mangle a span typedef name.
+ *
+ * Per §17.2, spans compile to a 2-word fat pointer struct (data + length).
+ *
+ * @param elemTypeName - The C type name of the span's element type.
+ * @returns The mangled span typedef name.
+ */
+export function mangleSpanTypeName(elemTypeName: string): string {
+  return `aster_span_${sanitizeSegment(elemTypeName)}_t`;
+}
+
+/**
+ * Mangle an array typedef name.
+ *
+ * Per §17.16, arrays compile to C arrays wrapped in a struct so they
+ * carry their length in the type system.
+ *
+ * @param elemTypeName - The C type name of the array's element type.
+ * @param length       - The array's length (a non-negative integer).
+ * @returns The mangled array typedef name.
+ */
+export function mangleArrayTypeName(elemTypeName: string, length: bigint): string {
+  return `aster_Array_${sanitizeSegment(elemTypeName)}_${length.toString()}_t`;
+}
+
+/**
+ * Mangle a `MutBypass[T]` typedef name.
+ *
+ * Per §17.17, `MutBypass[T]` compiles to a wrapper struct that disables
+ * C's Type-Based Alias Analysis (TBAA) for that specific structure.
+ *
+ * @param innerTypeName - The C type name of the wrapped type.
+ * @returns The mangled MutBypass typedef name.
+ */
+export function mangleMutBypassTypeName(innerTypeName: string): string {
+  return `aster_MutBypass_${sanitizeSegment(innerTypeName)}_t`;
+}
+
+/**
+ * Mangle a `Task[T]` typedef name.
+ *
+ * Per §17.13, `Task[T]` compiles to a fat-pointer struct referencing the
+ * coroutine frame + vtable.
+ *
+ * @param resultTypeName - The C type name of the task's result payload.
+ * @returns The mangled Task typedef name.
+ */
+export function mangleTaskTypeName(resultTypeName: string): string {
+  return `aster_Task_${sanitizeSegment(resultTypeName)}_t`;
+}
+
+/**
+ * Mangle a `Maybe[T]` typedef name.
+ *
+ * Per §17.4, `Maybe[T]` for pointer-typed payloads uses the niche
+ * optimization (NULL sentinel); for non-pointer payloads, it compiles to
+ * the standard tagged-union layout.
+ *
+ * @param innerTypeName - The C type name of the payload type.
+ * @returns The mangled Maybe typedef name.
+ */
+export function mangleMaybeTypeName(innerTypeName: string): string {
+  return `aster_Maybe_${sanitizeSegment(innerTypeName)}_t`;
+}
+
+/**
+ * Mangle an opaque typedef name.
+ *
+ * Per §17.25, opaque types compile to incomplete C structs in external
+ * modules and to complete structs in the defining module.
+ *
+ * @param modulePath - The opaque type's defining module path.
+ * @param typeName   - The opaque type's source name.
+ * @returns The mangled opaque typedef name.
+ */
+export function mangleOpaqueTypeName(modulePath: string, typeName: string): string {
+  return mangleTypeName(modulePath, typeName);
+}
+
+/**
+ * Truncate a full witness UUID (64 hex chars) to the short form (8 hex
+ * chars) used in mangled names per §19.
+ *
+ * @param fullWitnessHex - The full SHA-256 witness UUID hex string.
+ * @returns The 8-char short form.
+ */
+export function truncateWitnessShort(fullWitnessHex: string): string {
+  return fullWitnessHex.substring(0, WITNESS_SHORT_HEX_LEN);
+}
+
+/**
+ * Convert a `DefId` to a stable, mangled "anon" placeholder name used
+ * for synthetic compiler-generated items that have no source name.
+ *
+ * @param defId - The DefId of the synthetic item.
+ * @returns A mangled placeholder name.
+ */
+export function mangleAnonFromDefId(defId: DefId): string {
+  return `anon_${defId as number}`;
+}

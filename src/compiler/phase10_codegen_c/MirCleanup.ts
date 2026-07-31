@@ -1,0 +1,1227 @@
+/**
+ * @file MirCleanup.ts
+ * @module asterc.phase10_codegen_c.mir_cleanup
+ *
+ * Pre-codegen MIR cleanup (copy propagation, dead local elimination,
+ * ZST elision) applied to a **deep clone** of the MirBody about to be
+ * lowered to C.
+ *
+ * This pass must never mutate the MirBody cached by `mir_of` / AMU
+ * Section 5 / MetaVM. Callers clone (via {@link cleanupMirBody}) and
+ * only feed the cleaned body to {@link CStmtLowering}.
+ *
+ * v1 coalescing is restricted to Copy-safe types (primitives, refs,
+ * pointers, Void/Never/ZST, and `@derive(Copy)` nominals). Non-Copy
+ * `Move` instructions are never coalesced.
+ */
+
+import type {
+  BasicBlock,
+  LocalDecl,
+  LocalId,
+  MirBody,
+  MirInstr,
+  Operand,
+  Place,
+  Projection,
+  Rvalue,
+} from "../mir/MirNodes";
+import { makeLocalId } from "../mir/MirNodes";
+import type { TypeId, TypeInterner, TypeRepr } from "../common/Types";
+import type { SignatureChecker } from "../phase5_signature_type/SignatureCheck";
+import type { CTypeLayout } from "./CTypeLayout";
+import { ok, err, type Result } from "../common/Result";
+
+/**
+ * A program point identifying one instruction inside a {@link MirBody}.
+ */
+interface InstrLoc {
+  /** Block index into `body.blocks`. */
+  readonly blockIdx: number;
+  /** Instruction index into that block's `instructions` array. */
+  readonly instrIdx: number;
+}
+
+/**
+ * Deep-clone a {@link MirBody} and run codegen-only cleanup passes.
+ *
+ * The input body is never mutated. The returned body is safe to hand to
+ * C statement lowering; the original remains suitable for AMU / CTFE.
+ *
+ * @param body     - Source MIR body (typically from `mir_of` / mono).
+ * @param interner - Type interner for inspecting local types.
+ * @param layout   - C layout computer (ZST / size queries).
+ * @param checker  - Signature checker (`@derive(Copy)` lookup).
+ * @returns A cleaned clone of `body`.
+ */
+export function cleanupMirBody(
+  body: MirBody,
+  interner: TypeInterner,
+  layout: CTypeLayout,
+  checker: SignatureChecker,
+): MirBody {
+  let cleaned: MirBody = cloneMirBody(body);
+  cleaned = propagateCopies(cleaned, interner, layout, checker);
+  cleaned = eliminateDeadAndZstLocals(cleaned, interner, layout, checker);
+  return cleaned;
+}
+
+/**
+ * Deep-clone a {@link MirBody} (locals, blocks, instructions, places).
+ *
+ * @param body - Source body.
+ * @returns An independent deep copy.
+ */
+export function cloneMirBody(body: MirBody): MirBody {
+  return {
+    argCount: body.argCount,
+    locals: body.locals.map((l: LocalDecl): LocalDecl =>
+      l.span === undefined
+        ? { id: l.id, type: l.type, mutable: l.mutable }
+        : { id: l.id, type: l.type, mutable: l.mutable, span: l.span },
+    ),
+    blocks: body.blocks.map((b: BasicBlock): BasicBlock => ({
+      id: b.id,
+      instructions: b.instructions.map((instr: MirInstr) => cloneInstr(instr)),
+    })),
+  };
+}
+
+/**
+ * Pass 1 — Copy / Use propagation for Copy-safe bare-local transfers.
+ *
+ * @param body     - Cloned body (mutated in place as a working copy).
+ * @param interner - Type interner.
+ * @param layout   - Layout computer.
+ * @param checker  - Signature checker.
+ * @returns Body after propagation (same object, rewritten).
+ */
+function propagateCopies(
+  body: MirBody,
+  interner: TypeInterner,
+  layout: CTypeLayout,
+  checker: SignatureChecker,
+): MirBody {
+  const typeOf: (id: number) => TypeId | undefined = (id: number): TypeId | undefined => {
+    const decl: LocalDecl | undefined = body.locals.find((l: LocalDecl) => (l.id as number) === id);
+    return decl?.type;
+  };
+
+  // Iterate to a fixed point: remapping may expose further copy chains.
+  let changed: boolean = true;
+  let guard: number = 0;
+  while (changed && guard < 64) {
+    guard += 1;
+    changed = false;
+    const defs: Map<number, InstrLoc[]> = collectDefs(body);
+    const uses: Map<number, InstrLoc[]> = collectUses(body);
+
+    const candidates: Array<{ loc: InstrLoc; dest: number; src: number }> = [];
+    for (let bi: number = 0; bi < body.blocks.length; bi += 1) {
+      const block: BasicBlock = body.blocks[bi]!;
+      for (let ii: number = 0; ii < block.instructions.length; ii += 1) {
+        const instr: MirInstr = block.instructions[ii]!;
+        const pair: Result<{ dest: number; src: number }, "NotTransfer"> = copyTransferOf(instr);
+        if (!pair.ok) {
+          continue;
+        }
+        candidates.push({
+          loc: { blockIdx: bi, instrIdx: ii },
+          dest: pair.value.dest,
+          src: pair.value.src,
+        });
+      }
+    }
+
+    for (const cand of candidates) {
+      if (
+        !isPropagatable(
+          body,
+          cand.loc,
+          cand.dest,
+          cand.src,
+          defs,
+          uses,
+          typeOf,
+          interner,
+          layout,
+          checker,
+        )
+      ) {
+        continue;
+      }
+      // Remap every place mentioning `dest` → `src`, then delete the copy.
+      remapLocalInBody(body, cand.dest, cand.src);
+      const block: BasicBlock = body.blocks[cand.loc.blockIdx]!;
+      const nextInstrs: MirInstr[] = block.instructions.filter(
+        (_instr: MirInstr, idx: number) => idx !== cand.loc.instrIdx,
+      );
+      // After remapping, Drop(src) may appear twice; dedupe within each block.
+      (body.blocks as BasicBlock[])[cand.loc.blockIdx] = {
+        id: block.id,
+        instructions: dedupeDrops(nextInstrs),
+      };
+      changed = true;
+      break; // rebuild defs/uses after each successful rewrite
+    }
+  }
+
+  return body;
+}
+
+/**
+ * Passes 2–3 — Remove locals that are never read (and strip pure ZST
+ * noise), keeping params, the return slot, and Call destinations.
+ *
+ * @param body     - Body after copy propagation.
+ * @param interner - Type interner.
+ * @param layout   - Layout computer.
+ * @param checker  - Signature checker (unused; reserved for finalizer checks).
+ * @returns Body with dead / elidable ZST locals removed.
+ */
+function eliminateDeadAndZstLocals(
+  body: MirBody,
+  interner: TypeInterner,
+  layout: CTypeLayout,
+  checker: SignatureChecker,
+): MirBody {
+  // First strip no-op ZST Assign/Copy/Move/Drop so those locals become unread.
+  for (let bi: number = 0; bi < body.blocks.length; bi += 1) {
+    const block: BasicBlock = body.blocks[bi]!;
+    const kept: MirInstr[] = [];
+    for (const instr of block.instructions) {
+      if (isElidableZstNoise(instr, body, interner, layout)) {
+        continue;
+      }
+      kept.push(instr);
+    }
+    (body.blocks as BasicBlock[])[bi] = { id: block.id, instructions: kept };
+  }
+
+  const readLocals: Set<number> = collectReadLocals(body, interner, layout, checker);
+  const callDests: Set<number> = collectCallDests(body);
+  const keep: Set<number> = new Set<number>();
+  // Return slot + params always survive.
+  keep.add(0);
+  for (let p: number = 1; p <= body.argCount; p += 1) {
+    keep.add(p);
+  }
+  for (const id of readLocals) {
+    keep.add(id);
+  }
+  for (const id of callDests) {
+    keep.add(id);
+  }
+
+  // Iterate: deleting a dead Borrow may make its place local unread.
+  let changed: boolean = true;
+  let guard: number = 0;
+  while (changed && guard < 32) {
+    guard += 1;
+    changed = false;
+    const liveReads: Set<number> = collectReadLocals(body, interner, layout, checker);
+    const liveCalls: Set<number> = collectCallDests(body);
+    for (let bi: number = 0; bi < body.blocks.length; bi += 1) {
+      const block: BasicBlock = body.blocks[bi]!;
+      const kept: MirInstr[] = [];
+      for (const instr of block.instructions) {
+        if (isDeadWriter(instr, liveReads, liveCalls, body.argCount)) {
+          changed = true;
+          continue;
+        }
+        kept.push(instr);
+      }
+      (body.blocks as BasicBlock[])[bi] = { id: block.id, instructions: kept };
+    }
+  }
+
+  // Recompute keep from the final instruction stream.
+  const finalReads: Set<number> = collectReadLocals(body, interner, layout, checker);
+  const finalCalls: Set<number> = collectCallDests(body);
+  const finalKeep: Set<number> = new Set<number>([0]);
+  for (let p: number = 1; p <= body.argCount; p += 1) {
+    finalKeep.add(p);
+  }
+  for (const id of finalReads) {
+    finalKeep.add(id);
+  }
+  for (const id of finalCalls) {
+    finalKeep.add(id);
+  }
+  for (const id of collectBorrowDests(body)) {
+    finalKeep.add(id);
+  }
+
+  const newLocals: LocalDecl[] = body.locals.filter((l: LocalDecl) =>
+    finalKeep.has(l.id as number),
+  );
+  return { locals: newLocals, argCount: body.argCount, blocks: body.blocks };
+}
+
+/**
+ * Whether an instruction is a bare-local Copy or Assign(Use) transfer.
+ *
+ * @param instr - Instruction to inspect.
+ * @returns Ok with `{ dest, src }` local ids, or Err `"NotTransfer"`.
+ */
+function copyTransferOf(instr: MirInstr): Result<{ dest: number; src: number }, "NotTransfer"> {
+  if (instr.kind === "Copy") {
+    if (!isBareLocal(instr.dest) || !isBareLocal(instr.src)) {
+      return err("NotTransfer");
+    }
+    return ok({ dest: instr.dest.local, src: instr.src.local });
+  }
+  if (
+    instr.kind === "Assign" &&
+    instr.rvalue.kind === "Use" &&
+    instr.rvalue.operand.kind === "Use"
+  ) {
+    if (!isBareLocal(instr.place) || !isBareLocal(instr.rvalue.operand.place)) {
+      return err("NotTransfer");
+    }
+    return ok({
+      dest: instr.place.local,
+      src: instr.rvalue.operand.place.local,
+    });
+  }
+  // v1: never coalesce Move (non-Copy double-finalize risk).
+  return err("NotTransfer");
+}
+
+/**
+ * Conservative safety check for remapping `dest` → `src` at `loc`.
+ */
+function isPropagatable(
+  body: MirBody,
+  loc: InstrLoc,
+  dest: number,
+  src: number,
+  defs: Map<number, InstrLoc[]>,
+  uses: Map<number, InstrLoc[]>,
+  typeOf: (id: number) => TypeId | undefined,
+  interner: TypeInterner,
+  layout: CTypeLayout,
+  checker: SignatureChecker,
+): boolean {
+  if (dest === src) {
+    return false;
+  }
+  // Never coalesce into / out of the return slot or a parameter as dest.
+  if (dest === 0 || (dest >= 1 && dest <= body.argCount)) {
+    return false;
+  }
+  const destTy: TypeId | undefined = typeOf(dest);
+  const srcTy: TypeId | undefined = typeOf(src);
+  if (destTy === undefined || srcTy === undefined) {
+    return false;
+  }
+  // Never coalesce across distinct TypeIds — that remaps Branch conditions
+  // / returns onto the wrong C type (e.g. Bool temp ← Sum value).
+  if (destTy !== srcTy) {
+    return false;
+  }
+  const destRepr: TypeRepr = interner.resolve(destTy);
+  const srcRepr: TypeRepr = interner.resolve(srcTy);
+  // Error-poisoned locals all share one TypeId but lower to unrelated C
+  // types; coalescing them produces `if (sum_struct)` / wrong returns.
+  if (destRepr.kind === "Error" || srcRepr.kind === "Error") {
+    return false;
+  }
+  // Belt-and-braces: C layouts must agree even when TypeIds match.
+  try {
+    if (layout.layoutOf(destTy).cTypeName !== layout.layoutOf(srcTy).cTypeName) {
+      return false;
+    }
+  } catch {
+    return false;
+  }
+  // `Copy` instructions require a Copy-safe type. Bare `Assign(Use)` is
+  // how CfgBuilder lowers both Copy and move-into-binding; coalescing is
+  // safe for either when unique-def / reachability hold and Drops are
+  // deduped after remap (non-Copy `Move` instrs are never candidates).
+  const instr: MirInstr = body.blocks[loc.blockIdx]!.instructions[loc.instrIdx]!;
+  if (instr.kind === "Copy" && !isCopySafeType(destTy, interner, layout, checker)) {
+    return false;
+  }
+  const destDefs: InstrLoc[] = defs.get(dest) ?? [];
+  if (destDefs.length !== 1) {
+    return false;
+  }
+  if (destDefs[0]!.blockIdx !== loc.blockIdx || destDefs[0]!.instrIdx !== loc.instrIdx) {
+    return false;
+  }
+
+  const srcIsParam: boolean = src >= 1 && src <= body.argCount;
+  const srcDefs: InstrLoc[] = defs.get(src) ?? [];
+  const successors: Map<number, number[]> = buildSuccessors(body);
+
+  if (srcIsParam) {
+    // Param must not be reassigned anywhere.
+    if (srcDefs.length > 0) {
+      return false;
+    }
+  } else if (src === 0) {
+    if (srcDefs.length !== 1) {
+      return false;
+    }
+    if (!defReachesLoc(srcDefs[0]!, loc, successors)) {
+      return false;
+    }
+  } else {
+    if (srcDefs.length !== 1) {
+      return false;
+    }
+    if (!defReachesLoc(srcDefs[0]!, loc, successors)) {
+      return false;
+    }
+  }
+
+  // Reject uses of dest that appear *before* the copy in the same block
+  // (would read dest before it is defined).
+  const destUses: InstrLoc[] = uses.get(dest) ?? [];
+  for (const u of destUses) {
+    if (u.blockIdx === loc.blockIdx && u.instrIdx < loc.instrIdx) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+/**
+ * Build block → successor block indices from terminators.
+ */
+function buildSuccessors(body: MirBody): Map<number, number[]> {
+  const blockIdToIdx: Map<number, number> = new Map();
+  for (let i: number = 0; i < body.blocks.length; i += 1) {
+    blockIdToIdx.set(body.blocks[i]!.id, i);
+  }
+  const succ: Map<number, number[]> = new Map();
+  for (let bi: number = 0; bi < body.blocks.length; bi += 1) {
+    const block: BasicBlock = body.blocks[bi]!;
+    const outs: number[] = [];
+    const term: MirInstr | undefined = block.instructions[block.instructions.length - 1];
+    if (term !== undefined) {
+      switch (term.kind) {
+        case "Goto": {
+          const t: number | undefined = blockIdToIdx.get(term.target);
+          if (t !== undefined) {
+            outs.push(t);
+          }
+          break;
+        }
+        case "Branch": {
+          const t1: number | undefined = blockIdToIdx.get(term.then);
+          const t2: number | undefined = blockIdToIdx.get(term.else);
+          if (t1 !== undefined) {
+            outs.push(t1);
+          }
+          if (t2 !== undefined) {
+            outs.push(t2);
+          }
+          break;
+        }
+        case "Call": {
+          const t: number | undefined = blockIdToIdx.get(term.next);
+          if (t !== undefined) {
+            outs.push(t);
+          }
+          if (term.unwind !== null) {
+            const u: number | undefined = blockIdToIdx.get(term.unwind);
+            if (u !== undefined) {
+              outs.push(u);
+            }
+          }
+          break;
+        }
+        case "Suspend": {
+          const t: number | undefined = blockIdToIdx.get(term.resumeBlock);
+          if (t !== undefined) {
+            outs.push(t);
+          }
+          break;
+        }
+        case "Assign":
+        case "Borrow":
+        case "Move":
+        case "Copy":
+        case "Return":
+        case "Drop":
+          break;
+        default: {
+          const _exhaustive: never = term;
+          void _exhaustive;
+          break;
+        }
+      }
+    }
+    succ.set(bi, outs);
+  }
+  return succ;
+}
+
+/**
+ * Whether definition at `def` reaches `use` (same-block index order, or
+ * def's block can reach use's block without `use` reaching `def` first
+ * in a way that places the def after the use).
+ *
+ * Conservative rule:
+ * - Same block: def.instrIdx < use.instrIdx
+ * - Else: def's block reaches use's block, and use's block does **not**
+ *   reach def's block (acyclic dominance proxy). If both reach each
+ *   other (loop), require same block only — refuse cross-block in loops.
+ */
+function defReachesLoc(def: InstrLoc, use: InstrLoc, successors: Map<number, number[]>): boolean {
+  if (def.blockIdx === use.blockIdx) {
+    return def.instrIdx < use.instrIdx;
+  }
+  const forward: boolean = blockReaches(def.blockIdx, use.blockIdx, successors);
+  if (!forward) {
+    return false;
+  }
+  const backward: boolean = blockReaches(use.blockIdx, def.blockIdx, successors);
+  // Loop involving both blocks: refuse (would need a full domtree).
+  if (backward) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * BFS reachability over block indices.
+ */
+function blockReaches(from: number, to: number, successors: Map<number, number[]>): boolean {
+  if (from === to) {
+    return true;
+  }
+  const seen: Set<number> = new Set([from]);
+  const queue: number[] = [from];
+  while (queue.length > 0) {
+    const cur: number = queue.pop()!;
+    for (const n of successors.get(cur) ?? []) {
+      if (n === to) {
+        return true;
+      }
+      if (!seen.has(n)) {
+        seen.add(n);
+        queue.push(n);
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Whether a type may be bit-copied without Drop / ownership concerns.
+ */
+function isCopySafeType(
+  typeId: TypeId,
+  interner: TypeInterner,
+  layout: CTypeLayout,
+  checker: SignatureChecker,
+): boolean {
+  const repr: TypeRepr = interner.resolve(typeId);
+  if (
+    repr.kind === "Primitive" ||
+    repr.kind === "Void" ||
+    repr.kind === "Never" ||
+    repr.kind === "Ref" ||
+    repr.kind === "Ptr"
+  ) {
+    return true;
+  }
+  if (repr.kind === "Error" || repr.kind === "TypeVar") {
+    return false;
+  }
+  try {
+    if (layout.layoutOf(typeId).isZst) {
+      return true;
+    }
+  } catch {
+    // Layout may throw for incomplete types; treat as non-Copy-safe.
+    return false;
+  }
+  if (
+    repr.kind === "Struct" ||
+    repr.kind === "Enum" ||
+    repr.kind === "Union" ||
+    repr.kind === "Opaque"
+  ) {
+    const sig = checker.signatureOf(repr.defId);
+    for (const attr of sig.attributes) {
+      if (attr.name !== "derive") {
+        continue;
+      }
+      for (const arg of attr.args) {
+        if (arg.kind === "Path" && arg.path.segments[0]?.name === "Copy") {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+  if (repr.kind === "EnumVariant") {
+    const sig = checker.signatureOf(repr.enumDefId);
+    for (const attr of sig.attributes) {
+      if (attr.name !== "derive") {
+        continue;
+      }
+      for (const arg of attr.args) {
+        if (arg.kind === "Path" && arg.path.segments[0]?.name === "Copy") {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+  if (repr.kind === "Tuple") {
+    return repr.elems.every((e: TypeId) => isCopySafeType(e, interner, layout, checker));
+  }
+  if (repr.kind === "Array") {
+    return isCopySafeType(repr.elem, interner, layout, checker);
+  }
+  if (repr.kind === "Span") {
+    // Span is a {ptr,len} pair — bit-copyable like a fat pointer.
+    return true;
+  }
+  if (repr.kind === "Maybe") {
+    return isCopySafeType(repr.inner, interner, layout, checker);
+  }
+  // Fn / Sum / StructRecord / Any / Task / MutBypass — not Copy-safe in v1.
+  return false;
+}
+
+/**
+ * Collect write locations for each local (Assign/Move/Copy/Call/Borrow dest).
+ */
+function collectDefs(body: MirBody): Map<number, InstrLoc[]> {
+  const map: Map<number, InstrLoc[]> = new Map();
+  const add: (id: number, loc: InstrLoc) => void = (id: number, loc: InstrLoc): void => {
+    const list: InstrLoc[] = map.get(id) ?? [];
+    list.push(loc);
+    map.set(id, list);
+  };
+  for (let bi: number = 0; bi < body.blocks.length; bi += 1) {
+    const block: BasicBlock = body.blocks[bi]!;
+    for (let ii: number = 0; ii < block.instructions.length; ii += 1) {
+      const instr: MirInstr = block.instructions[ii]!;
+      const loc: InstrLoc = { blockIdx: bi, instrIdx: ii };
+      switch (instr.kind) {
+        case "Assign":
+          add(instr.place.local, loc);
+          break;
+        case "Move":
+        case "Copy":
+        case "Borrow":
+          add(instr.dest.local, loc);
+          break;
+        case "Call":
+          add(instr.dest.local, loc);
+          break;
+        case "Goto":
+        case "Branch":
+        case "Return":
+        case "Drop":
+        case "Suspend":
+          break;
+        default: {
+          const _exhaustive: never = instr;
+          void _exhaustive;
+          break;
+        }
+      }
+    }
+  }
+  return map;
+}
+
+/**
+ * Collect read / address-taken locations for each local.
+ */
+function collectUses(body: MirBody): Map<number, InstrLoc[]> {
+  const map: Map<number, InstrLoc[]> = new Map();
+  const add: (id: number, loc: InstrLoc) => void = (id: number, loc: InstrLoc): void => {
+    const list: InstrLoc[] = map.get(id) ?? [];
+    list.push(loc);
+    map.set(id, list);
+  };
+  const addPlace: (p: Place, loc: InstrLoc) => void = (p: Place, loc: InstrLoc): void => {
+    add(p.local, loc);
+    for (const proj of p.projections) {
+      walkProjectionOperands(proj, (op: Operand) =>
+        walkOperandLocals(op, (id: number) => add(id, loc)),
+      );
+    }
+  };
+  const addOperand: (op: Operand, loc: InstrLoc) => void = (op: Operand, loc: InstrLoc): void => {
+    walkOperandLocals(op, (id: number) => add(id, loc));
+  };
+
+  for (let bi: number = 0; bi < body.blocks.length; bi += 1) {
+    const block: BasicBlock = body.blocks[bi]!;
+    for (let ii: number = 0; ii < block.instructions.length; ii += 1) {
+      const instr: MirInstr = block.instructions[ii]!;
+      const loc: InstrLoc = { blockIdx: bi, instrIdx: ii };
+      switch (instr.kind) {
+        case "Assign":
+          walkRvalueLocals(instr.rvalue, (id: number) => add(id, loc));
+          // Projected stores still "use" the base for address.
+          if (instr.place.projections.length > 0) {
+            addPlace(instr.place, loc);
+          }
+          break;
+        case "Borrow":
+          addPlace(instr.place, loc);
+          break;
+        case "Move":
+        case "Copy":
+          addPlace(instr.src, loc);
+          if (instr.dest.projections.length > 0) {
+            addPlace(instr.dest, loc);
+          }
+          break;
+        case "Call":
+          addOperand(instr.func, loc);
+          for (const a of instr.args) {
+            addOperand(a, loc);
+          }
+          break;
+        case "Branch":
+          addOperand(instr.cond, loc);
+          break;
+        case "Return":
+          addOperand(instr.value, loc);
+          break;
+        case "Drop":
+          addPlace(instr.place, loc);
+          break;
+        case "Goto":
+        case "Suspend":
+          break;
+        default: {
+          const _exhaustive: never = instr;
+          void _exhaustive;
+          break;
+        }
+      }
+    }
+  }
+  return map;
+}
+
+/**
+ * Locals that are read (or address-taken) by surviving instructions.
+ *
+ * Pure `Drop` of Copy-safe / ZST locals does not count as a read — those
+ * drops lower to comments / no-ops and must not keep the local alive.
+ */
+function collectReadLocals(
+  body: MirBody,
+  interner: TypeInterner,
+  layout: CTypeLayout,
+  checker: SignatureChecker,
+): Set<number> {
+  const reads: Set<number> = new Set();
+  const typeOf: (id: number) => TypeId | undefined = (id: number): TypeId | undefined =>
+    body.locals.find((l: LocalDecl) => (l.id as number) === id)?.type;
+
+  for (let bi: number = 0; bi < body.blocks.length; bi += 1) {
+    const block: BasicBlock = body.blocks[bi]!;
+    for (let ii: number = 0; ii < block.instructions.length; ii += 1) {
+      const instr: MirInstr = block.instructions[ii]!;
+      const loc: InstrLoc = { blockIdx: bi, instrIdx: ii };
+      void loc;
+      if (instr.kind === "Drop" && isBareLocal(instr.place)) {
+        const id: number = instr.place.local;
+        const ty: TypeId | undefined = typeOf(id);
+        if (ty !== undefined && isCopySafeType(ty, interner, layout, checker)) {
+          continue;
+        }
+        reads.add(id);
+        continue;
+      }
+      // Reuse collectUses for this single instruction by scanning via a
+      // temporary one-instruction body view — cheaper to walk directly:
+      const before: number = reads.size;
+      void before;
+      const bump: (id: number) => void = (id: number): void => {
+        reads.add(id);
+      };
+      const bumpPlace: (p: Place) => void = (p: Place): void => {
+        bump(p.local);
+        for (const proj of p.projections) {
+          walkProjectionOperands(proj, (op: Operand) => walkOperandLocals(op, bump));
+        }
+      };
+      switch (instr.kind) {
+        case "Assign":
+          walkRvalueLocals(instr.rvalue, bump);
+          // Projected stores use the base and any Index/Subslice operands.
+          if (instr.place.projections.length > 0) {
+            bumpPlace(instr.place);
+          }
+          break;
+        case "Borrow":
+          bumpPlace(instr.place);
+          break;
+        case "Move":
+        case "Copy":
+          bumpPlace(instr.src);
+          if (instr.dest.projections.length > 0) {
+            bumpPlace(instr.dest);
+          }
+          break;
+        case "Call":
+          walkOperandLocals(instr.func, bump);
+          for (const a of instr.args) {
+            walkOperandLocals(a, bump);
+          }
+          break;
+        case "Branch":
+          walkOperandLocals(instr.cond, bump);
+          break;
+        case "Return":
+          walkOperandLocals(instr.value, bump);
+          break;
+        case "Drop":
+          bumpPlace(instr.place);
+          break;
+        case "Goto":
+        case "Suspend":
+          break;
+        default: {
+          const _exhaustive: never = instr;
+          void _exhaustive;
+          break;
+        }
+      }
+    }
+  }
+  return reads;
+}
+
+/**
+ * Locals that appear as Call destinations (must survive even if unread).
+ */
+function collectCallDests(body: MirBody): Set<number> {
+  const dests: Set<number> = new Set();
+  for (const block of body.blocks) {
+    for (const instr of block.instructions) {
+      if (instr.kind === "Call") {
+        dests.add(instr.dest.local);
+      }
+    }
+  }
+  return dests;
+}
+
+/**
+ * Locals that appear as Borrow destinations (must survive while the
+ * Borrow instruction remains).
+ */
+function collectBorrowDests(body: MirBody): Set<number> {
+  const dests: Set<number> = new Set();
+  for (const block of body.blocks) {
+    for (const instr of block.instructions) {
+      if (instr.kind === "Borrow") {
+        dests.add(instr.dest.local);
+      }
+    }
+  }
+  return dests;
+}
+
+/**
+ * Remap every mention of `from` → `to` inside the body (in place).
+ */
+function remapLocalInBody(body: MirBody, from: number, to: number): void {
+  const fromId: LocalId = makeLocalId(from);
+  const toId: LocalId = makeLocalId(to);
+  for (let bi: number = 0; bi < body.blocks.length; bi += 1) {
+    const block: BasicBlock = body.blocks[bi]!;
+    const remapped: MirInstr[] = block.instructions.map((instr: MirInstr) =>
+      remapInstrLocal(instr, fromId, toId),
+    );
+    (body.blocks as BasicBlock[])[bi] = { id: block.id, instructions: remapped };
+  }
+  // Stamp survivor type from dest when src was Error-poisoned.
+  const fromDecl: LocalDecl | undefined = body.locals.find(
+    (l: LocalDecl) => (l.id as number) === from,
+  );
+  const toDecl: LocalDecl | undefined = body.locals.find((l: LocalDecl) => (l.id as number) === to);
+  if (fromDecl !== undefined && toDecl !== undefined) {
+    // Prefer keeping `to`'s type; nothing to stamp unless we want dest's
+    // more precise type — leave as-is (refineErrorTypedLocals still runs).
+    void fromDecl;
+  }
+}
+
+/**
+ * Remove duplicate `Drop` of the same bare local within one instruction list.
+ */
+function dedupeDrops(instrs: readonly MirInstr[]): MirInstr[] {
+  const seenBareDrops: Set<number> = new Set();
+  const out: MirInstr[] = [];
+  for (const instr of instrs) {
+    if (instr.kind === "Drop" && isBareLocal(instr.place)) {
+      const id: number = instr.place.local;
+      if (seenBareDrops.has(id)) {
+        continue;
+      }
+      seenBareDrops.add(id);
+    }
+    out.push(instr);
+  }
+  return out;
+}
+
+/**
+ * Whether an instruction is pure ZST Assign/Copy/Move/Drop noise.
+ */
+function isElidableZstNoise(
+  instr: MirInstr,
+  body: MirBody,
+  interner: TypeInterner,
+  layout: CTypeLayout,
+): boolean {
+  const localType: (id: number) => TypeId | undefined = (id: number): TypeId | undefined =>
+    body.locals.find((l: LocalDecl) => (l.id as number) === id)?.type;
+
+  const isZstLocal: (id: number) => boolean = (id: number): boolean => {
+    const ty: TypeId | undefined = localType(id);
+    if (ty === undefined) {
+      return false;
+    }
+    const repr: TypeRepr = interner.resolve(ty);
+    if (repr.kind === "Void" || repr.kind === "Never") {
+      return true;
+    }
+    try {
+      return layout.layoutOf(ty).isZst;
+    } catch {
+      return false;
+    }
+  };
+
+  switch (instr.kind) {
+    case "Drop":
+      return isBareLocal(instr.place) && isZstLocal(instr.place.local);
+    case "Copy":
+    case "Move":
+      return (
+        isBareLocal(instr.dest) &&
+        isBareLocal(instr.src) &&
+        isZstLocal(instr.dest.local) &&
+        isZstLocal(instr.src.local)
+      );
+    case "Assign":
+      if (!isBareLocal(instr.place) || !isZstLocal(instr.place.local)) {
+        return false;
+      }
+      // ZST dest: elide Use/Null/Aggregate-empty style assigns.
+      if (instr.rvalue.kind === "Use" || instr.rvalue.kind === "Null") {
+        return true;
+      }
+      if (instr.rvalue.kind === "Aggregate" && instr.rvalue.fields.length === 0) {
+        return true;
+      }
+      return true;
+    case "Borrow":
+    case "Call":
+    case "Goto":
+    case "Branch":
+    case "Return":
+    case "Suspend":
+      return false;
+    default: {
+      const _exhaustive: never = instr;
+      void _exhaustive;
+      return false;
+    }
+  }
+}
+
+/**
+ * Whether an instruction only writes / drops a dead (never-read, non-Call,
+ * non-Borrow-dest) local that is not the return slot or a parameter.
+ */
+function isDeadWriter(
+  instr: MirInstr,
+  readLocals: Set<number>,
+  callDests: Set<number>,
+  argCount: number,
+): boolean {
+  const isUnreadNonEssential: (id: number) => boolean = (id: number): boolean => {
+    if (id === 0 || (id >= 1 && id <= argCount)) {
+      return false;
+    }
+    // Call destinations must survive (side-effecting call still needs a
+    // C destination, or at least the Call instr must remain). Borrow
+    // destinations are NOT protected here — unread Borrow instrs are
+    // deleted wholesale below.
+    return !readLocals.has(id) && !callDests.has(id);
+  };
+
+  switch (instr.kind) {
+    case "Assign":
+      return isBareLocal(instr.place) && isUnreadNonEssential(instr.place.local);
+    case "Copy":
+    case "Move":
+      return isBareLocal(instr.dest) && isUnreadNonEssential(instr.dest.local);
+    case "Borrow":
+      return isBareLocal(instr.dest) && isUnreadNonEssential(instr.dest.local);
+    case "Drop":
+      return isBareLocal(instr.place) && isUnreadNonEssential(instr.place.local);
+    case "Call":
+    case "Goto":
+    case "Branch":
+    case "Return":
+    case "Suspend":
+      return false;
+    default: {
+      const _exhaustive: never = instr;
+      void _exhaustive;
+      return false;
+    }
+  }
+}
+
+function isBareLocal(p: Place): boolean {
+  return p.projections.length === 0;
+}
+
+function walkOperandLocals(op: Operand, visit: (id: number) => void): void {
+  if (op.kind === "Use") {
+    visit(op.place.local);
+    for (const proj of op.place.projections) {
+      walkProjectionOperands(proj, (inner: Operand) => walkOperandLocals(inner, visit));
+    }
+  }
+}
+
+function walkProjectionOperands(proj: Projection, visit: (op: Operand) => void): void {
+  switch (proj.kind) {
+    case "Index":
+      visit(proj.offset);
+      break;
+    case "Subslice":
+      visit(proj.from);
+      visit(proj.to);
+      break;
+    case "Field":
+    case "Deref":
+    case "Downcast":
+      break;
+    default: {
+      const _exhaustive: never = proj;
+      void _exhaustive;
+      break;
+    }
+  }
+}
+
+function walkRvalueLocals(rv: Rvalue, visit: (id: number) => void): void {
+  switch (rv.kind) {
+    case "Use":
+      walkOperandLocals(rv.operand, visit);
+      break;
+    case "BinOp":
+      walkOperandLocals(rv.lhs, visit);
+      walkOperandLocals(rv.rhs, visit);
+      break;
+    case "UnaryOp":
+    case "Cast":
+    case "Len":
+    case "Discriminant":
+      walkOperandLocals(rv.operand, visit);
+      break;
+    case "Ref":
+    case "Ptr":
+      visit(rv.place.local);
+      for (const proj of rv.place.projections) {
+        walkProjectionOperands(proj, (op: Operand) => walkOperandLocals(op, visit));
+      }
+      break;
+    case "Aggregate":
+      for (const f of rv.fields) {
+        walkOperandLocals(f, visit);
+      }
+      break;
+    case "Repeat":
+      walkOperandLocals(rv.operand, visit);
+      break;
+    case "Null":
+      break;
+    default: {
+      const _exhaustive: never = rv;
+      void _exhaustive;
+      break;
+    }
+  }
+}
+
+function cloneInstr(instr: MirInstr): MirInstr {
+  // Structured clone via remap-to-same-ids (allocates new place objects).
+  return remapInstrLocal(instr, makeLocalId(-1), makeLocalId(-1));
+}
+
+/**
+ * Remap `from` → `to` inside one instruction. When `from` is `-1`, this
+ * acts as a deep clone (no id matches).
+ */
+function remapInstrLocal(instr: MirInstr, from: LocalId, to: LocalId): MirInstr {
+  const rp: (p: Place) => Place = (p: Place): Place => remapPlace(p, from, to);
+  const ro: (o: Operand) => Operand = (o: Operand): Operand => remapOperand(o, from, to);
+  const rr: (r: Rvalue) => Rvalue = (r: Rvalue): Rvalue => remapRvalue(r, from, to);
+
+  switch (instr.kind) {
+    case "Assign": {
+      const base = { kind: "Assign" as const, place: rp(instr.place), rvalue: rr(instr.rvalue) };
+      return instr.span === undefined ? base : { ...base, span: instr.span };
+    }
+    case "Borrow": {
+      const base = {
+        kind: "Borrow" as const,
+        dest: rp(instr.dest),
+        place: rp(instr.place),
+        mode: instr.mode,
+      };
+      return instr.span === undefined ? base : { ...base, span: instr.span };
+    }
+    case "Move": {
+      const base = { kind: "Move" as const, dest: rp(instr.dest), src: rp(instr.src) };
+      return instr.span === undefined ? base : { ...base, span: instr.span };
+    }
+    case "Copy": {
+      const base = { kind: "Copy" as const, dest: rp(instr.dest), src: rp(instr.src) };
+      return instr.span === undefined ? base : { ...base, span: instr.span };
+    }
+    case "Call": {
+      const base = {
+        kind: "Call" as const,
+        dest: rp(instr.dest),
+        func: ro(instr.func),
+        args: instr.args.map(ro),
+        next: instr.next,
+        unwind: instr.unwind,
+      };
+      return instr.span === undefined ? base : { ...base, span: instr.span };
+    }
+    case "Goto": {
+      const base = { kind: "Goto" as const, target: instr.target };
+      return instr.span === undefined ? base : { ...base, span: instr.span };
+    }
+    case "Branch": {
+      const base = {
+        kind: "Branch" as const,
+        cond: ro(instr.cond),
+        then: instr.then,
+        else: instr.else,
+      };
+      return instr.span === undefined ? base : { ...base, span: instr.span };
+    }
+    case "Return": {
+      const base = { kind: "Return" as const, value: ro(instr.value) };
+      return instr.span === undefined ? base : { ...base, span: instr.span };
+    }
+    case "Drop": {
+      const base = { kind: "Drop" as const, place: rp(instr.place) };
+      return instr.span === undefined ? base : { ...base, span: instr.span };
+    }
+    case "Suspend": {
+      const base = { kind: "Suspend" as const, resumeBlock: instr.resumeBlock };
+      return instr.span === undefined ? base : { ...base, span: instr.span };
+    }
+    default: {
+      const _exhaustive: never = instr;
+      return _exhaustive;
+    }
+  }
+}
+
+function remapPlace(p: Place, from: LocalId, to: LocalId): Place {
+  const local: LocalId = (p.local as number) === (from as number) ? to : p.local;
+  return {
+    local,
+    projections: p.projections.map((proj: Projection) => remapProjection(proj, from, to)),
+  };
+}
+
+function remapProjection(proj: Projection, from: LocalId, to: LocalId): Projection {
+  switch (proj.kind) {
+    case "Field":
+    case "Deref":
+    case "Downcast":
+      return proj;
+    case "Index":
+      return { kind: "Index", offset: remapOperand(proj.offset, from, to) };
+    case "Subslice":
+      return {
+        kind: "Subslice",
+        from: remapOperand(proj.from, from, to),
+        to: remapOperand(proj.to, from, to),
+      };
+    default: {
+      const _exhaustive: never = proj;
+      return _exhaustive;
+    }
+  }
+}
+
+function remapOperand(op: Operand, from: LocalId, to: LocalId): Operand {
+  if (op.kind === "Const") {
+    return op;
+  }
+  return { kind: "Use", place: remapPlace(op.place, from, to) };
+}
+
+function remapRvalue(rv: Rvalue, from: LocalId, to: LocalId): Rvalue {
+  switch (rv.kind) {
+    case "Use":
+      return { kind: "Use", operand: remapOperand(rv.operand, from, to) };
+    case "BinOp":
+      return {
+        kind: "BinOp",
+        op: rv.op,
+        lhs: remapOperand(rv.lhs, from, to),
+        rhs: remapOperand(rv.rhs, from, to),
+        type: rv.type,
+      };
+    case "UnaryOp":
+      return {
+        kind: "UnaryOp",
+        op: rv.op,
+        operand: remapOperand(rv.operand, from, to),
+        type: rv.type,
+      };
+    case "Cast":
+      return { kind: "Cast", operand: remapOperand(rv.operand, from, to), type: rv.type };
+    case "Ref":
+      return { kind: "Ref", place: remapPlace(rv.place, from, to), mutable: rv.mutable };
+    case "Ptr":
+      return { kind: "Ptr", place: remapPlace(rv.place, from, to) };
+    case "Len":
+      return { kind: "Len", operand: remapOperand(rv.operand, from, to) };
+    case "Discriminant":
+      return { kind: "Discriminant", operand: remapOperand(rv.operand, from, to) };
+    case "Aggregate":
+      return {
+        kind: "Aggregate",
+        ty: rv.ty,
+        fields: rv.fields.map((f: Operand) => remapOperand(f, from, to)),
+      };
+    case "Repeat":
+      return {
+        kind: "Repeat",
+        operand: remapOperand(rv.operand, from, to),
+        count: rv.count,
+        type: rv.type,
+      };
+    case "Null":
+      return rv;
+    default: {
+      const _exhaustive: never = rv;
+      return _exhaustive;
+    }
+  }
+}

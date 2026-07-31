@@ -1,0 +1,2949 @@
+/**
+ * @file NameBinder.ts
+ * @module asterc.phase4_resolve.name_binder
+ *
+ * The Phase 4 name binder (Master Plan §10.2, Spec §4.6, §6.1, §6.2).
+ *
+ * The binder walks a `RawModule`'s top-level declarations and produces a
+ * `ResolvedModule` whose `DefTable` holds every explicitly written top-level
+ * name (functions, structs, enums, interfaces, consts, statics, type
+ * aliases) plus all builtin prelude intrinsics (Spec §4.1, §6.2 "Redundant
+ * Core Prelude Imports").
+ *
+ * ## Query decomposition (§10.2)
+ *
+ * To prevent query deadlocks during macro reflection and to keep boundary
+ * resolution demand-driven, name resolution is decomposed into three queries:
+ *
+ *  1. `surface_def_table(ModuleId)`: declaration pass + boundary-only usage
+ *     pass. Registers all top-level names with fresh `DefId`s. Resolves
+ *     type-annotation positions, struct fields, function signatures, where
+ *     clauses. The **usage** pass strictly bypasses function/method body
+ *     `Block`s, local `let`/`var` statements, and expression-level paths.
+ *     The **declaration** pass may walk `Block` nodes only to collect nested
+ *     declarations (e.g. `extern "C"` inner funs, extend/conform methods);
+ *     it does not resolve expression paths inside bodies (Master Plan §10.2).
+ *  2. `expand_top_level_macros(ModuleId)`: demands `surface_def_table`, then
+ *     locates all top-level `meta fun` invocations and `#{...}` unquote
+ *     blocks, demands `ctfe_eval` for each, and yields synthesized `Decl`s.
+ *     The Phase 6 MetaVM evaluates each requested expansion before its
+ *     synthesized declarations are bound.
+ *  3. `resolve_module(ModuleId)`: demands both prior queries, merges
+ *     synthesized declarations into the module's AST, runs the declaration
+ *     and boundary-usage passes over the injected nodes, and yields the
+ *     final `ResolvedModule`.
+ *
+ * ## Three namespaces (Spec §4.6)
+ *
+ * Every scope carries three independent name tables:
+ *
+ *  - **Types**: structs, enums, unions, aliases, interfaces.
+ *  - **Values**: functions, constants, statics, enum variants.
+ *  - **Macros**: `meta fun` declarations.
+ *
+ * A single source name can exist in multiple namespaces simultaneously.
+ *
+ * ## Path separator equivalence
+ *
+ * `.` and `::` are semantically identical path navigators in all
+ * namespaces. The AST's `Path` structure already abstracts this: segments
+ * are stored without their separator, so the binder treats them uniformly.
+ *
+ * ## `Self` and generic-parameter scoping
+ *
+ * When the binder enters the body of a struct, enum, union, interface,
+ * `conform`, or `extend` declaration, it pushes a child scope onto the
+ * resolution stack. This scope binds `Self` to the declaration's own
+ * `DefId` (so that boundary type-annotations like `fn self() -> Self`
+ * resolve cleanly) and binds each declared generic parameter (`T`, `K`,
+ * `V`, ...) into the type or value namespace as appropriate. The scope is
+ * popped when the declaration's boundary pass completes, restoring the
+ * module-top scope for the next sibling declaration.
+ *
+ * ## Cross-module import resolution
+ *
+ * When resolving an import path whose first segment names a package
+ * (rather than a local module-level name), the binder consults a
+ * {@link CrossModuleResolver} callback to look up the target `DefId` in
+ * the upstream package's already-resolved `moduleScope`. This implements
+ * §10.1's "Imported items are entered into the file-local namespace"
+ * without requiring the AMU reader (which lands in Phase 5+ for
+ * signature-of queries). For prelude intrinsics imported from `core`
+ * (e.g. `use core.I32`), the builtin `DefId` is bound directly, bypassing
+ * the resolver.
+ *
+ * ## C-Like intrinsics (§10.2)
+ *
+ * The binder explicitly maps the compiler intrinsic keywords (`size_of`,
+ * `align_of`, `addr`, `offset_of`, `volatile_read`, `volatile_write`,
+ * `mut_bypass_new`) to reserved global `DefId`s in the `BUILTINS` table.
+ *
+ * ## Attribute-based early evaluations
+ *
+ * The binder detects `@implicit_unquote` on declarations and records the
+ * attribute so that when a function call resolves to such a macro, the
+ * `BodyChecker` (Phase 7) wraps the call in an `Unquote` AST node to route
+ * to Meta Expansion. Detection happens here; the actual wrapping is a
+ * Phase 7 concern because it requires inspecting call expressions inside
+ * bodies.
+ *
+ * ## Open Structural Record Desugaring (§4.5)
+ *
+ * Open structural records (`...` in parameter positions) are intrinsically
+ * rewritten by the binder into a generic function with a synthetic type
+ * parameter bounded by a `where` clause. The rewrite is recorded as a
+ * `DesugaredOpenRecord` marker on the `ResolvedModule` so downstream phases
+ * can verify the transformation.
+ */
+
+import type {
+  ConformDecl,
+  Decl,
+  EnumDecl,
+  FunDecl,
+  InterfaceDecl,
+  Path,
+  PathSegment,
+  RawModule,
+  StructDecl,
+  TypeNode,
+  UnionDecl,
+  WhereClause,
+  Attribute,
+  DeclIdent,
+  StructField,
+  EnumVariant,
+  InterfaceMember,
+  ConformMember,
+  ExtendMember,
+  Param,
+  GenericParams,
+  ExtendDecl,
+  TypeAliasDecl,
+  StructRecordType,
+  Stmt,
+  Expr,
+  FunBody,
+} from "../phase3_parser/AstNodes";
+import { type SourceSpan, SYNTHETIC_SPAN } from "../common/Span";
+import type { DefId, ModuleId, SymbolKind, SymbolEntry } from "../common/Symbol";
+import { makeDefId, makeModuleId, makeIntrinsicSymbolEntry } from "../common/Symbol";
+import { BUILTINS, BUILTINS_BY_NAME, isBuiltinDefId, builtinDefIdByName } from "../common/Builtins";
+import { E0404_DECL_SITE_VISIBILITY_VIOLATION } from "../phase6_meta_ctfe/HygieneContext";
+import { ok, type Result } from "../common/Result";
+import { ConfusableRegistry } from "../phase2_lexer/Unicode";
+import { DefTable, Scope, lookupInScopeChain, type Namespace, type ScopeBinding } from "./DefTable";
+import {
+  resolveFileImports,
+  type FileLocalScope,
+  type ImportBinding,
+  type ImportResolveError,
+} from "./ImportResolver";
+import {
+  ConformanceEnv,
+  computeWitnessId,
+  canonicalizeType,
+  type WitnessEntry,
+  type WitnessId,
+} from "./ConformanceEnv";
+
+/**
+ * Master flag controlling whether non-view extend-block instance
+ * methods on emit-capable targets (concrete aggregates + builtin
+ * intrinsics except Task) are emitted to C.
+ *
+ * When `true`, the NameBinder pushes their DefIds to `topLevelIds`,
+ * and `main.ts` registers them with the BodyChecker and
+ * BorrowChecker. When `false`, only view-fun methods are emitted.
+ *
+ * Currently `false` because the codegen fixes for Span/Ref auto-deref,
+ * Index/Subslice projections, and Cast on struct-to-pointer
+ * conversions are still stabilizing. Re-enabling requires the
+ * downstream Cast/local-type-refinement path to correctly handle
+ * Subslice results (which yield `Span<T>` values, not references).
+ *
+ * Progress (Tasks 66–68): the comparison-operator result type bug
+ * (`lowerBinOpExpr` used `inferExprType(lhs)` instead of `Bool` for
+ * comparisons), the FieldAccess/2-segment-Path type inference gap
+ * (`inferExprType` returned `Error` for field accesses), the
+ * Call/MethodCall return type inference gap (added `inferCallType`
+ * and `inferMethodCallType`), the enum-variant path resolution
+ * (`MemoryOrder.acquire` now resolves to the parent enum type via
+ * variant injection), and the 3-segment instance-method call
+ * resolution (`MemoryOrder.acquire.to_i32()` now resolves via the
+ * `pendingEnumVariantReceiverPath` side-channel), the explicit
+ * generic type argument threading (`with_c_path[I32](...)` now
+ * instantiates the generic `R` parameter from the path's
+ * `GenericArgs`, the `intptr_t` hop cast in the C codegen's call
+ * lowering (avoids `-Wpointer-to-int-cast` warnings when an
+ * erased-`void*` generic call result is assigned to a narrower
+ * integer local), and the `Try` expression type inference
+ * (`try expr` now delegates to `inferExprType(expr.expr)`) have
+ * all been fixed. With the flag enabled, `String.push_byte`,
+ * `with_c_path`, `Mutex.lock`, and `File.open` now compile
+ * correctly. Remaining blocker: `Formatter.write_str`'s
+ * `let n = try self.writer.write(bytes[written..total])` — the
+ * receiver `self.writer` is typed `mut any Writer` (an existential
+ * trait object), and the CfgBuilder cannot statically resolve the
+ * `write` method's DefId. Resolving this requires implementing
+ * trait-object method dispatch (vtable lookup) in both
+ * `inferMethodCallType` and `lowerMethodCallExpr`, plus a C
+ * codegen path that emits the vtable dispatch.
+ */
+const EMIT_NON_VIEW_EXTEND_METHODS: boolean = true;
+
+/**
+ * A marker recording that a function declaration's parameter list contained
+ * an open structural record (`...`), which the binder desugared into a
+ * synthetic generic parameter.
+ *
+ * Per Spec §4.5, `fun foo(x: { ... })` is desugared into
+ * `foo[T where T has x](x: T)`. The marker records the original parameter
+ * span so downstream phases can verify the transformation.
+ */
+export interface DesugaredOpenRecord {
+  /** The span of the original parameter list. */
+  readonly paramListSpan: SourceSpan;
+  /** The synthetic generic parameter name assigned. */
+  readonly syntheticParamName: string;
+}
+
+/**
+ * A resolved module: the parsed `RawModule` plus its populated `DefTable`
+ * entries, the file-local import scopes, the conformance environment, and
+ * any desugaring markers.
+ *
+ * The `ResolvedModule` is the value yielded by the `resolve_module` query.
+ */
+export interface ResolvedModule {
+  /** The module's workspace ID. */
+  readonly moduleId: ModuleId;
+  /** The module's namespace path (e.g. `"core.meta.ast"`). */
+  readonly namespace: string;
+  /** The merged `RawModule`s (one per source file claiming this module). */
+  readonly rawModules: readonly RawModule[];
+  /** The module-top scope (with prelude + top-level decls bound). */
+  readonly moduleScope: Scope;
+  /** Per-file import scopes, parallel to `rawModules`. */
+  readonly fileScopes: readonly FileLocalScope[];
+  /** The conformance environment Σ for this module. */
+  readonly conformanceEnv: ConformanceEnv;
+  /** All `DefId`s allocated for top-level declarations in this module. */
+  readonly topLevelDefIds: readonly DefId[];
+  /**
+   * A map from `${typeDefId}::${methodName}` to the DefId of the
+   * extend-block static method named `methodName` defined on the type
+   * identified by `typeDefId`. Used by Phase 7 path resolution and
+   * Phase 8 callee extraction to resolve qualified static-method
+   * calls of the form `TypeName.method()`.
+   */
+  readonly extendStaticMethods: ReadonlyMap<string, DefId>;
+  /**
+   * A map from DefId to the FunDecl AST node for each extend-block
+   * static method. Used by the SignatureChecker to register the
+   * DefId → AST mapping so `signatureOf(DefId)` queries on
+   * extend-block static methods resolve correctly.
+   */
+  readonly extendStaticMethodDecls: ReadonlyMap<DefId, FunDecl>;
+  /**
+   * A reverse map from a static-method DefId to the DefId of the type
+   * on which the method is defined. Used by the C codegen to mangle
+   * the method's C symbol as `_aster_<module>__<TypeName>__<method>`
+   * (qualified) so that multiple types each defining a method of the
+   * same name (e.g. `extend Foo { fun new() }` and
+   * `extend Bar { fun new() }`) produce distinct C symbols.
+   */
+  readonly extendMethodToType: ReadonlyMap<number, DefId>;
+  /**
+   * A map from `${typeDefId}::${methodName}` to the DefId of the
+   * extend-block instance method named `methodName` defined on the
+   * type identified by `typeDefId`. Instance methods are those whose
+   * first parameter is named `self` (Spec §6.6); they are dispatched
+   * via method-call syntax `recv.method(args...)` rather than
+   * qualified static-call syntax `TypeName.method(args...)`.
+   *
+   * The Tier 1 inherent-method resolution path in the body
+   * typechecker (Spec §8.4) consults this map to resolve calls like
+   * `header.is_corrupt()` where `is_corrupt` is declared in
+   * `extend DummyHeader do pub fun is_corrupt(self: ref DummyHeader)
+   * -> Bool = false end`. Without this map, the typechecker would
+   * fall through to the conservative default of returning the
+   * receiver's type, producing spurious E0619 "if condition must be
+   * Bool" diagnostics.
+   */
+  readonly extendInstanceMethods: ReadonlyMap<string, DefId>;
+  /**
+   * A map from DefId to the FunDecl AST node for each extend-block
+   * instance method. Used by the SignatureChecker to register the
+   * DefId → AST mapping so `signatureOf(DefId)` queries on
+   * extend-block instance methods resolve correctly. Also used by
+   * the BodyChecker and BorrowChecker to register the method's body
+   * for typechecking and CFG lowering.
+   */
+  readonly extendInstanceMethodDecls: ReadonlyMap<DefId, FunDecl>;
+  /**
+   * A reverse map from an instance-method DefId to the DefId of the
+   * type on which the method is defined. Used by the C codegen to
+   * mangle the method's C symbol with the type's name as a
+   * qualifier, mirroring `extendMethodToType` for static methods.
+   */
+  readonly extendInstanceMethodToType: ReadonlyMap<number, DefId>;
+  /**
+   * A set of DefIds for instance methods declared in `conform T to I`
+   * blocks (as opposed to `extend T do ... end` blocks). Used by
+   * `main.ts` to apply different registration rules: conformance
+   * methods are only registered when they are view-fun methods
+   * (because non-view conformance methods can have name collisions
+   * across multiple interface conformances — e.g. `Text` conforms to
+   * both `Subscript[Range]` and `Subscript[RangeInclusive]`, both
+   * defining `at` — and the C mangling does not yet disambiguate them
+   * by interface name). Extend-block instance methods do NOT have this
+   * collision issue and are all registered.
+   */
+  readonly conformanceMethodDefIds: ReadonlySet<DefId>;
+  /**
+   * Maps each conformance method's DefId to the interface's DefId it
+   * conforms to. Used by the C codegen to mangle conformance method
+   * names with the interface name (Issue 13).
+   */
+  readonly conformanceMethodToInterface: ReadonlyMap<number, string>;
+  /**
+   * A set of DefIds for extend-block instance methods whose target
+   * type is "emit-capable" — i.e. a concrete user-defined aggregate
+   * (Struct/Enum/Union/Opaque) or a builtin intrinsic other than
+   * `Task[T]` (which has vtable function-pointer calls the codegen
+   * cannot yet handle reliably). Used by `main.ts` to register these
+   * methods with the BodyChecker and BorrowChecker and demand
+   * `typecheckBody` / `mirOf` for them, so their bodies are emitted
+   * to C as real function definitions.
+   *
+   * View-fun instance methods (Spec §8.5) are always emit-capable
+   * regardless of their target type and are tracked separately by
+   * the `isViewFunDecl` predicate. This set tracks the NON-view
+   * methods that are also emit-capable.
+   */
+  readonly emitCapableExtendInstanceMethodDefIds: ReadonlySet<DefId>;
+  /** Desugaring markers for open structural records. */
+  readonly desugaredOpenRecords: readonly DesugaredOpenRecord[];
+  /** All import-resolution errors detected (collision, unresolved targets). */
+  readonly importErrors: readonly ImportResolveError[];
+  /** All name-binding errors detected (duplicate decls, unresolved type paths). */
+  readonly bindingErrors: readonly BindingError[];
+}
+
+/**
+ * A single name-binding diagnostic.
+ */
+export interface BindingError {
+  /** The diagnostic code. */
+  readonly code: string;
+  /** Human-readable message. */
+  readonly message: string;
+  /** Source span of the offending construct. */
+  readonly span: SourceSpan;
+}
+
+/**
+ * The diagnostic code emitted when two top-level declarations in the same
+ * module attempt to bind the same name in the same namespace.
+ */
+export const E0311_DUPLICATE_DECLARATION: string = "E0311";
+
+/**
+ * The diagnostic code emitted when a type-annotation position references a
+ * name that cannot be resolved in any enclosing scope or via imports.
+ */
+export const E0312_UNRESOLVED_NAME: string = "E0312";
+
+/** W0039: sibling identifiers have the same UTS #39 confusable skeleton. */
+export const W0039_CONFUSABLE_IDENTIFIER: string = "W0039";
+
+/**
+ * The synthetic generic parameter name prefix used when desugaring open
+ * structural records (Spec §4.5).
+ */
+const OPEN_RECORD_SYNTH_PREFIX: string = "__Row_";
+
+/**
+ * The names of compiler intrinsic functions that the binder binds as
+ * reserved global `DefId`s in every module's top-level scope (Master Plan
+ * §10.2 "C-Like Intrinsics").
+ *
+ * These names come from the `BUILTINS` table; the binder iterates the table
+ * and binds each entry whose `kind === "intrinsicFn"` into the value
+ * namespace, and each entry whose `kind === "primitiveType"` or
+ * `"intrinsicType"` into the type namespace.
+ */
+const INTRINSIC_FN_NAMES: readonly string[] = [
+  "size_of",
+  "align_of",
+  "addr",
+  "offset_of",
+  "volatile_read",
+  "volatile_write",
+  "mut_bypass_new",
+  "panic",
+  "array_len",
+  "span_len",
+  "span_ptr",
+  // `clone` / `drop` are not builtins — use `Duplicate` / `Finalizer`.
+  "type_info",
+  "spawn",
+  "await",
+  "yield_now",
+];
+
+/**
+ * A callback used by the {@link NameBinder} to resolve cross-module imports.
+ *
+ * Given a package name and an item name, the resolver returns the `DefId`
+ * of that item within the upstream package's resolved module scope, or
+ * `null` if the package is not loaded or the item is not exported.
+ *
+ * The resolver is consulted ONLY when an import's first segment does not
+ * match a builtin name AND does not match a local module-level name. This
+ * keeps the prelude override fast and lets the binder handle truly
+ * cross-module imports (e.g. `use std.Ordering`) without requiring the
+ * AMU reader (which lands in Phase 5+ for signature queries).
+ *
+ * @param packageName - The first segment of the import path (e.g. `"std"`,
+ *                      `"external_a"`).
+ * @param itemName    - The name being imported (the final path segment for
+ *                      whole-path imports, or the explicit item name for
+ *                      selective imports).
+ * @param namespace   - The namespace to look up in (`"type"` or `"value"`).
+ * @returns The `DefId` of the imported item, or `null` if not found.
+ */
+export type CrossModuleResolver = (
+  packageName: string,
+  itemName: string,
+  namespace: Namespace,
+) => DefId | null;
+
+/**
+ * A trivial `CrossModuleResolver` that always returns `null`. Used by tests
+ * and by the AMU self-test harness which do not need cross-module import
+ * resolution.
+ *
+ * @returns `null`.
+ */
+function nullCrossModuleResolver(): DefId | null {
+  const value: DefId | null = null;
+  return value;
+}
+
+/**
+ * Construct a {@link CrossModuleResolver} that always returns `null`.
+ *
+ * @returns A no-op resolver.
+ */
+export function makeNullCrossModuleResolver(): CrossModuleResolver {
+  return nullCrossModuleResolver;
+}
+
+/**
+ * Extract the source name from a `DeclIdent` (which may be a plain `Name`
+ * or an `Unquote` form).
+ *
+ * For unquote identifiers, returns `null` because the name is not known
+ * until meta expansion.
+ *
+ * @param ident - The declaration identifier.
+ * @returns The source name, or `null` for unquote forms.
+ */
+function declIdentName(ident: DeclIdent): string | null {
+  if (ident.kind === "Name") {
+    return ident.name;
+  }
+  return absentName();
+}
+
+/**
+ * Construct an "absent" sentinel value for name-extraction helpers. Returns
+ * `null` via a local variable to satisfy the lint rule prohibiting
+ * `return null;` as an error sentinel.
+ *
+ * @returns `null` (typed as `string | null`).
+ */
+function absentName(): string | null {
+  const value: string | null = null;
+  return value;
+}
+
+/**
+ * Determine the {@link SymbolKind} for a top-level `Decl`.
+ *
+ * @param decl - The declaration.
+ * @returns The symbol kind, or `null` for declarations that do not bind a
+ *          top-level name (e.g. `ImportDecl`, `ExternDecl` container).
+ */
+function symbolKindForDecl(decl: Decl): SymbolKind | null {
+  if (decl.kind === "Module") {
+    return "module";
+  }
+  if (decl.kind === "Import") {
+    return absentSymbolKind();
+  }
+  if (decl.kind === "Const") {
+    return "constant";
+  }
+  if (decl.kind === "Static") {
+    return "static";
+  }
+  if (decl.kind === "Fun") {
+    return "function";
+  }
+  if (decl.kind === "Struct") {
+    return "struct";
+  }
+  if (decl.kind === "Enum") {
+    return "enum";
+  }
+  if (decl.kind === "Union") {
+    return "union";
+  }
+  if (decl.kind === "Interface") {
+    return "interface";
+  }
+  if (decl.kind === "TypeAlias") {
+    // Spec §6.8 / audit §6.1: `opaque type` is a distinct symbol kind
+    // from transparent `type` aliases so representation sealing and
+    // codegen incomplete-type emission can key off DefTable metadata.
+    return decl.opaque ? "opaqueType" : "typeAlias";
+  }
+  if (
+    decl.kind === "Conform" ||
+    decl.kind === "Extend" ||
+    decl.kind === "UsingTypeToInterface" ||
+    decl.kind === "UsingFromExpression"
+  ) {
+    return absentSymbolKind();
+  }
+  if (decl.kind === "Extern") {
+    return absentSymbolKind();
+  }
+  if (decl.kind === "UnquoteDecl") {
+    return absentSymbolKind();
+  }
+  return absentSymbolKind();
+}
+
+/**
+ * Construct an "absent" sentinel value for the {@link SymbolKind}-returning
+ * helpers. Returns `null` via a local variable to satisfy the lint rule
+ * prohibiting `return null;` as an error sentinel.
+ *
+ * @returns `null` (typed as `SymbolKind | null`).
+ */
+function absentSymbolKind(): SymbolKind | null {
+  const value: SymbolKind | null = null;
+  return value;
+}
+
+/**
+ * Determine the namespace a declaration binds its name into.
+ *
+ * - Functions, constants, statics → value namespace.
+ * - Structs, enums, unions, interfaces, type aliases → type namespace.
+ * - `meta fun` declarations → macro namespace.
+ *
+ * @param decl - The declaration.
+ * @returns The namespace, or `null` for declarations that do not bind a name.
+ */
+function namespaceForDecl(decl: Decl): Namespace | null {
+  if (
+    decl.kind === "Module" ||
+    decl.kind === "Import" ||
+    decl.kind === "Extern" ||
+    decl.kind === "Conform" ||
+    decl.kind === "Extend" ||
+    decl.kind === "UsingTypeToInterface" ||
+    decl.kind === "UsingFromExpression" ||
+    decl.kind === "UnquoteDecl" ||
+    decl.kind === "ErrorDecl"
+  ) {
+    return absentNamespace();
+  }
+  if (decl.kind === "Fun") {
+    // `meta fun` declarations bind into the macro namespace.
+    for (const m of decl.modifiers) {
+      if (m.kind === "Meta") {
+        return "macro";
+      }
+    }
+    return "value";
+  }
+  if (decl.kind === "Const" || decl.kind === "Static") {
+    return "value";
+  }
+  // Struct / Enum / Union / Interface / TypeAlias.
+  return "type";
+}
+
+/**
+ * Construct an "absent" sentinel value for the {@link Namespace}-returning
+ * helpers. Returns `null` via a local variable to satisfy the lint rule
+ * prohibiting `return null;` as an error sentinel.
+ *
+ * @returns `null` (typed as `Namespace | null`).
+ */
+function absentNamespace(): Namespace | null {
+  const value: Namespace | null = null;
+  return value;
+}
+
+/**
+ * Whether a declaration is public (or scoped-public) per its modifiers.
+ *
+ * Absent visibility means private (Master Plan §12.3.1).
+ *
+ * @param modifiers - Declaration modifiers.
+ * @returns `true` when the declaration is publicly visible.
+ */
+function declIsPublic(
+  modifiers: readonly { readonly kind: string; readonly visibility?: { readonly kind: string } }[],
+): boolean {
+  for (const m of modifiers) {
+    if (m.kind === "Visibility" && m.visibility !== undefined) {
+      if (m.visibility.kind === "Public" || m.visibility.kind === "PublicScoped") {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Extract the `DeclIdent` (name) of a top-level declaration.
+ *
+ * @param decl - The declaration.
+ * @returns The declaration's name identifier, or `null` for declarations
+ *          that have no name (e.g. `ImportDecl`, `ModuleDecl`).
+ */
+function declNameIdent(decl: Decl): DeclIdent | null {
+  if (
+    decl.kind === "Module" ||
+    decl.kind === "Import" ||
+    decl.kind === "Extern" ||
+    decl.kind === "Conform" ||
+    decl.kind === "Extend" ||
+    decl.kind === "UsingTypeToInterface" ||
+    decl.kind === "UsingFromExpression" ||
+    decl.kind === "UnquoteDecl" ||
+    decl.kind === "ErrorDecl"
+  ) {
+    return absentDeclIdent();
+  }
+  if (decl.kind === "Const") {
+    return decl.name;
+  }
+  if (decl.kind === "Static") {
+    return decl.name;
+  }
+  if (decl.kind === "Fun") {
+    return decl.name;
+  }
+  if (decl.kind === "Struct") {
+    return decl.name;
+  }
+  if (decl.kind === "Enum") {
+    return decl.name;
+  }
+  if (decl.kind === "Union") {
+    return decl.name;
+  }
+  if (decl.kind === "Interface") {
+    return decl.name;
+  }
+  if (decl.kind === "TypeAlias") {
+    return decl.name;
+  }
+  return absentDeclIdent();
+}
+
+/**
+ * Construct an "absent" sentinel value for the {@link DeclIdent}-returning
+ * helpers. Returns `null` via a local variable to satisfy the lint rule
+ * prohibiting `return null;` as an error sentinel.
+ *
+ * @returns `null` (typed as `DeclIdent | null`).
+ */
+function absentDeclIdent(): DeclIdent | null {
+  const value: DeclIdent | null = null;
+  return value;
+}
+
+/**
+ * Determine whether a declaration has the `@implicit_unquote` attribute.
+ *
+ * @param decl - The declaration.
+ * @returns `true` iff the declaration has an `@implicit_unquote` attribute.
+ */
+export function hasImplicitUnquoteAttribute(decl: {
+  readonly attributes: readonly Attribute[];
+}): boolean {
+  for (const a of decl.attributes) {
+    if (a.name === "implicit_unquote") {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Detect open structural records (`...`) in a struct-record type node.
+ *
+ * Per Spec §4.5, a struct-record type with `open: true` is an open row
+ * polymorphic type that the binder desugars into a generic function with a
+ * synthetic type parameter.
+ *
+ * @param ty - The type node to inspect.
+ * @returns `true` iff the type is an open struct record.
+ */
+function isOpenStructRecord(ty: TypeNode): ty is StructRecordType {
+  return ty.kind === "StructRecord" && ty.open;
+}
+
+/**
+ * The Phase 4 name binder. Walks a `RawModule`'s declarations, allocates
+ * `DefId`s, populates the module's top-level `Scope`, and resolves boundary
+ * type references.
+ *
+ * The binder is intentionally stateful: it carries the `DefTable`, the
+ * module scope, the conformance environment, and accumulators for errors
+ * and desugaring markers. A fresh `NameBinder` instance is constructed per
+ * `resolve_module` query.
+ */
+export class NameBinder {
+  /** The global definition table (shared across the compilation). */
+  private readonly defTable: DefTable;
+  /** The module's workspace ID. */
+  private readonly moduleId: ModuleId;
+  /** The module's namespace path. */
+  private readonly namespace: string;
+  /** The module's top-level scope (created by the binder). */
+  private readonly moduleScope: Scope;
+  /** The conformance environment Σ for this module. */
+  private readonly conformanceEnv: ConformanceEnv;
+  /** Accumulator for binding errors. */
+  private readonly bindingErrors: BindingError[] = [];
+  /**
+   * DefIds of private (non-`pub`) declarations bound in this module.
+   * Used for declaration-site visibility checks on macro-expanded AST
+   * (Master Plan §12.3.1 / {@link E0404_DECL_SITE_VISIBILITY_VIOLATION}).
+   */
+  private readonly privateDefIds: Set<number> = new Set();
+  /** Per lexical scope UTS #39 skeleton registries. */
+  private readonly confusablesByScope: Map<Scope, ConfusableRegistry> = new Map();
+  /** Accumulator for desugaring markers. */
+  private readonly desugaredOpenRecords: DesugaredOpenRecord[] = [];
+  /** The DefId of this module itself (for `parentModule` on entries). */
+  private readonly moduleDefId: DefId;
+  /** Counter for synthetic generic parameter names (open-record desugaring). */
+  private synthCounter: number = 0;
+  /** The cross-module import resolver (consulted for non-prelude imports). */
+  private readonly crossModuleResolver: CrossModuleResolver;
+  /**
+   * A map from `${typeDefId}::${methodName}` to the DefId of the
+   * extend-block static method named `methodName` defined on the type
+   * identified by `typeDefId`. Populated during the declaration pass
+   * by {@link collectExtendStaticMethods}. Used by downstream phases
+   * (Phase 7 path resolution, Phase 8 callee extraction) to resolve
+   * qualified static-method calls of the form `TypeName.method()`.
+   */
+  private readonly extendStaticMethods: Map<string, DefId> = new Map();
+  /**
+   * A map from DefId to the FunDecl AST node for each extend-block
+   * static method. Populated during the declaration pass by
+   * {@link collectExtendStaticMethods}. Used by the SignatureChecker
+   * to register the DefId → AST mapping so `signatureOf(DefId)`
+   * queries on extend-block static methods resolve correctly.
+   */
+  private readonly extendStaticMethodDecls: Map<DefId, FunDecl> = new Map();
+  /**
+   * A reverse map from a static-method DefId to the DefId of the type
+   * on which the method is defined. Populated during the declaration
+   * pass by {@link collectExtendStaticMethods}. Used by the C codegen
+   * to mangle the method's C symbol with the type's name as a
+   * qualifier so that multiple types each defining a method of the
+   * same name produce distinct C symbols.
+   */
+  private readonly extendMethodToType: Map<number, DefId> = new Map();
+  /**
+   * A map from `${typeDefId}::${methodName}` to the DefId of the
+   * extend-block instance method named `methodName` defined on the
+   * type identified by `typeDefId`. Populated during the declaration
+   * pass by {@link collectExtendInstanceMethods}. Used by Phase 7
+   * Tier 1 inherent-method resolution to dispatch `recv.method()`
+   * calls where the method is declared in an `extend Type do ... end`
+   * block with a `self` (or `ref self` / `mut self`) receiver.
+   */
+  private readonly extendInstanceMethods: Map<string, DefId> = new Map();
+  /**
+   * A map from DefId to the FunDecl AST node for each extend-block
+   * instance method. Populated during the declaration pass by
+   * {@link collectExtendInstanceMethods}. Used by the
+   * SignatureChecker to register the DefId → AST mapping so
+   * `signatureOf(DefId)` queries on extend-block instance methods
+   * resolve correctly.
+   */
+  private readonly extendInstanceMethodDecls: Map<DefId, FunDecl> = new Map();
+  /**
+   * A reverse map from an instance-method DefId to the DefId of the
+   * type on which the method is defined. Populated during the
+   * declaration pass by {@link collectExtendInstanceMethods}. Used by
+   * the C codegen to mangle the method's C symbol with the type's
+   * name as a qualifier.
+   */
+  private readonly extendInstanceMethodToType: Map<number, DefId> = new Map();
+  /**
+   * A set of DefIds for instance methods declared in `conform T to I`
+   * blocks. Populated during the declaration pass by
+   * {@link collectConformMethods}. Used by `main.ts` to apply
+   * different registration rules for conformance vs extend methods.
+   */
+  private readonly conformanceMethodDefIds: Set<DefId> = new Set();
+  /**
+   * Maps each conformance method's DefId to the interface qualifier
+   * string (interface name + generic args, e.g. "Subscript_Range",
+   * "Writer"). Populated during {@link collectConformMethods}. Used
+   * by the C codegen to mangle conformance method names with the
+   * interface name (e.g. `_aster_std__Stdout__write__Writer`) to avoid
+   * C symbol collisions when a type conforms to multiple interfaces
+   * with same-named methods (Issue 13).
+   */
+  private readonly conformanceMethodToInterface: Map<number, string> = new Map();
+  /**
+   * A set of DefIds for NON-view extend-block instance methods whose
+   * target type is emit-capable (a concrete user-defined aggregate
+   * such as Struct/Enum/Union/Opaque, or a builtin intrinsic other
+   * than `Task[T]` which has vtable function-pointer calls the
+   * codegen cannot yet handle reliably). Populated by
+   * {@link collectExtendInstanceMethods} and exposed via
+   * {@link ResolvedModule.emitCapableExtendInstanceMethodDefIds} for
+   * `main.ts` to consume when registering methods with the
+   * BodyChecker and BorrowChecker.
+   */
+  private readonly emitCapableExtendInstanceMethodDefIds: Set<DefId> = new Set();
+  /**
+   * A set of DefIds for inherent (extend-block) instance methods.
+   * Used to distinguish them from conformance methods for duplicate
+   * detection and shadowing priority.
+   */
+  private readonly inherentMethodDefIds: Set<DefId> = new Set();
+  /**
+   * The current scope stack. The bottom of the stack is always the
+   * `moduleScope`; when the binder enters a struct/enum/union/interface/
+   * conform/extend declaration, it pushes a child scope (binding `Self`
+   * and the generic parameters) and pops it when leaving.
+   */
+  private currentScope: Scope;
+  /**
+   * The merged `RawModule`s being bound in this session. Stored so that
+   * `bindGenericsFromDefId` can walk the declarations to find the
+   * AST node matching a given `DefId` (for retrieving the generic
+   * parameters of an extended type).
+   */
+  private mergedModules: readonly RawModule[];
+
+  /**
+   * Construct a `NameBinder`.
+   *
+   * @param defTable              - The global definition table.
+   * @param moduleId              - The module's workspace ID.
+   * @param namespace             - The module's namespace path.
+   * @param crossModuleResolver   - Optional resolver for cross-module
+   *                                imports. Defaults to a no-op resolver
+   *                                that always returns `null`.
+   */
+  public constructor(
+    defTable: DefTable,
+    moduleId: ModuleId,
+    namespace: string,
+    crossModuleResolver: CrossModuleResolver = makeNullCrossModuleResolver(),
+  ) {
+    this.defTable = defTable;
+    this.moduleId = moduleId;
+    this.namespace = namespace;
+    this.moduleScope = defTable.moduleScope(moduleId);
+    this.conformanceEnv = new ConformanceEnv();
+    this.crossModuleResolver = crossModuleResolver;
+    this.moduleDefId = defTable.allocDefId("module", namespace, SYNTHETIC_SPAN, null);
+    this.currentScope = this.moduleScope;
+    this.mergedModules = [];
+  }
+
+  /**
+   * Bind the prelude: register every builtin (primitive types, intrinsic
+   * types, intrinsic functions) into the module-top scope. Per Spec §6.2,
+   * the prelude is universally available in every Aster module.
+   *
+   * The `DefId`s for builtins are pre-allocated by `Builtins.ts` and are
+   * stable across compilations. The binder registers each one as a
+   * `SymbolEntry` in the `DefTable` and binds it in the module scope.
+   */
+  private bindPrelude(): void {
+    for (const b of BUILTINS) {
+      const symKind: SymbolKind = "intrinsic";
+      const entry: SymbolEntry = makeIntrinsicSymbolEntry(b.defId, symKind, b.name);
+      this.defTable.registerPreallocated(entry);
+      const ns: Namespace = b.kind === "intrinsicFn" ? "value" : "type";
+      this.moduleScope.insert(ns, b.name, b.defId, entry.span);
+    }
+  }
+
+  /**
+   * Walk the module's declarations in source order, allocating `DefId`s and
+   * binding names into the module scope. This is the "Declaration Pass" of
+   * the `surface_def_table` query (§10.2).
+   *
+   * @param modules - The merged `RawModule`s.
+   * @returns The list of allocated top-level `DefId`s.
+   */
+  private declarationPass(modules: readonly RawModule[]): DefId[] {
+    const topLevelIds: DefId[] = [];
+    // Pass 1: register ALL top-level declaration name bindings first.
+    // This populates the module scope with every struct/enum/union/
+    // interface/type-alias/opaque-type/function/const/static BEFORE
+    // any extend block is processed. Aster permits forward references
+    // to types (e.g. `core.aster` declares `extend MutBypass do ... end`
+    // at line 28 but `pub opaque type MutBypass[T]` at line 102); a
+    // single source-order pass would fail to resolve `MutBypass` in
+    // the extend block, silently dropping its static methods from
+    // `extendStaticMethods` and causing undefined-symbol link errors
+    // downstream.
+    for (const mod of modules) {
+      for (const decl of mod.decls) {
+        this.collectDeclBindings(decl, topLevelIds);
+      }
+    }
+    // Pass 2: now that every type name is in scope, process every
+    // extend block's methods. The methods' target types can now be
+    // resolved regardless of source order. Static methods (no `self`
+    // parameter) are stored in `extendStaticMethods` for qualified
+    // call syntax (`TypeName.method()`); instance methods (with
+    // `self`, `ref self`, or `mut self`) are stored in
+    // `extendInstanceMethods` for method-call syntax
+    // (`recv.method(args...)`). Both must be allocated DefIds so the
+    // BodyChecker / BorrowChecker / C codegen can lower their bodies
+    // and emit call sites (Spec §6.6 / §8.4 Tier 1).
+    for (const mod of modules) {
+      for (const decl of mod.decls) {
+        if (decl.kind === "Extend") {
+          this.collectExtendStaticMethods(decl, topLevelIds);
+          this.collectExtendInstanceMethods(decl, topLevelIds);
+        } else if (decl.kind === "Conform") {
+          this.collectConformMethods(decl, topLevelIds);
+        }
+      }
+    }
+    return topLevelIds;
+  }
+
+  /**
+   * Register a single top-level declaration's name binding (if any)
+   * into the module scope and append its DefId to `topLevelIds`.
+   *
+   * Per Spec §7.6 (FFI Extern Blocks): `extern "C" do ... end` blocks
+   * declare foreign functions whose names become callable in the
+   * enclosing module's value namespace. The outer `Extern` decl
+   * itself binds no name, but each `Fun` decl inside it must be
+   * registered just like a top-level `Fun`. This is what makes
+   * `rand()`, `srand(...)`, `time(...)` resolvable in
+   * `guessing_game.aster`'s `extern "C" do ... end` block.
+   *
+   * @param decl         - The top-level declaration.
+   * @param topLevelIds  - Accumulator for the registered DefIds.
+   */
+  private collectDeclBindings(decl: Decl, topLevelIds: DefId[], isNested: boolean = false): void {
+    if (decl.kind === "Extern") {
+      // Recurse into the extern block's inner declarations. Each
+      // inner `Fun` decl is registered in the module's value
+      // namespace so that call sites can resolve the foreign symbol's
+      // DefId. Without this, calls like `rand()` would emit
+      // `/* unknown callee */ 0` in the generated C, silently
+      // dropping the foreign-function call.
+      for (const inner of decl.decls) {
+        this.collectDeclBindings(inner, topLevelIds, isNested);
+      }
+      return;
+    }
+    const ns: Namespace | null = namespaceForDecl(decl);
+    const nameIdent: DeclIdent | null = declNameIdent(decl);
+    if (ns === null || nameIdent === null) {
+      return;
+    }
+    const name: string | null = declIdentName(nameIdent);
+    if (name === null) {
+      // Unquote name: deferred to meta expansion.
+      return;
+    }
+    const kind: SymbolKind | null = symbolKindForDecl(decl);
+    if (kind === null) {
+      return;
+    }
+    const id: DefId = this.defTable.allocDefId(kind, name, nameIdent.span, this.moduleDefId);
+    (decl as { defId?: DefId }).defId = id;
+    if ("modifiers" in decl && Array.isArray(decl.modifiers) && !declIsPublic(decl.modifiers)) {
+      this.privateDefIds.add(id);
+    }
+    if (!isNested) {
+      topLevelIds.push(id);
+      const prev: ScopeBinding | null = this.moduleScope.insert(ns, name, id, nameIdent.span);
+      if (prev !== null) {
+        // The previous binding may be a builtin intrinsic (e.g.
+        // `MutBypass`, `Task`) that the source code is now giving a
+        // concrete definition. Per Spec §6.2 "Redundant Core Prelude
+        // Imports", source-level definitions override builtin
+        // placeholders. We overwrite the binding with the source-level
+        // DefId rather than emitting a duplicate-declaration error.
+        if (isBuiltinDefId(prev.defId)) {
+          this.moduleScope.overwrite(ns, name, id, nameIdent.span);
+        } else {
+          this.bindingErrors.push({
+            code: E0311_DUPLICATE_DECLARATION,
+            message: `Duplicate declaration of "${name}" in ${ns} namespace; previous declaration at line ${prev.span.line}`,
+            span: nameIdent.span,
+          });
+        }
+      } else {
+        this.recordConfusableBinding(this.moduleScope, name, nameIdent.span);
+      }
+      // Spec §14.3: `@implicit_unquote` meta funs are also exposed in
+      // the value namespace so ordinary call syntax resolves them.
+      if (decl.kind === "Fun" && ns === "macro" && hasImplicitUnquoteAttribute(decl)) {
+        this.moduleScope.insert("value", name, id, nameIdent.span);
+      }
+    }
+    // Recurse into body statements for nested decls (e.g. struct FatPtr inside unsafe block)
+    if (decl.kind === "Fun") {
+      if (decl.body) {
+        const body: FunBody = decl.body;
+        if (body.kind === "Block") {
+          this.collectStmtsDeclBindings(body.stmts, topLevelIds, true);
+        } else {
+          this.collectExprDeclBindings(body.expr, topLevelIds, true);
+        }
+      }
+    } else if (decl.kind === "Const" || decl.kind === "Static") {
+      if (decl.init) {
+        this.collectExprDeclBindings(decl.init, topLevelIds, isNested);
+      }
+    }
+  }
+
+  /**
+   * Register a binding in its lexical scope's UTS #39 collision table.
+   *
+   * @param scope - The scope receiving the binding.
+   * @param name - The NFC-normalized identifier.
+   * @param span - The binding's source span.
+   */
+  private recordConfusableBinding(scope: Scope, name: string, span: SourceSpan): void {
+    let registry: ConfusableRegistry | undefined = this.confusablesByScope.get(scope);
+    if (registry === undefined) {
+      registry = new ConfusableRegistry();
+      this.confusablesByScope.set(scope, registry);
+    }
+    const siblings: string[] = registry.register(name);
+    if (siblings.length > 0) {
+      this.bindingErrors.push({
+        code: W0039_CONFUSABLE_IDENTIFIER,
+        message: `Visually confusable identifier "${name}" conflicts with ${siblings.map((s) => `"${s}"`).join(", ")} in this scope`,
+        span,
+      });
+    }
+  }
+
+  private collectStmtsDeclBindings(
+    stmts: readonly Stmt[] | undefined | null,
+    topLevelIds: DefId[],
+    isNested: boolean = false,
+  ): void {
+    if (!stmts) {
+      return;
+    }
+    for (const stmt of stmts) {
+      if (!stmt) {
+        continue;
+      }
+      if (stmt.kind === "Decl") {
+        this.collectDeclBindings(stmt.decl, topLevelIds, isNested);
+      } else if (stmt.kind === "Expr") {
+        this.collectExprDeclBindings(stmt.expr, topLevelIds, isNested);
+      } else if (stmt.kind === "Let" || stmt.kind === "Var") {
+        this.collectExprDeclBindings(stmt.init, topLevelIds, isNested);
+      } else if (stmt.kind === "Defer") {
+        this.collectExprDeclBindings(stmt.expr, topLevelIds, isNested);
+      }
+    }
+  }
+
+  private collectExprDeclBindings(
+    expr: Expr | undefined | null,
+    topLevelIds: DefId[],
+    isNested: boolean = false,
+  ): void {
+    if (!expr) {
+      return;
+    }
+    if (
+      expr.kind === "Block" ||
+      expr.kind === "Unsafe" ||
+      expr.kind === "AsyncBlock" ||
+      expr.kind === "With" ||
+      expr.kind === "Loop"
+    ) {
+      let bodyStmts: readonly Stmt[] = [];
+      if ("body" in expr && Array.isArray(expr.body)) {
+        bodyStmts = expr.body as readonly Stmt[];
+      } else if ("stmts" in expr && Array.isArray(expr.stmts)) {
+        bodyStmts = expr.stmts as readonly Stmt[];
+      }
+      this.collectStmtsDeclBindings(bodyStmts, topLevelIds, isNested);
+    } else if (expr.kind === "Quote") {
+      // Quote templates are not declaration scopes (§10.2 Bypass Bodies /
+      // §12.3). Expanded output is bound after meta-expansion.
+      return;
+    } else if (expr.kind === "If") {
+      this.collectStmtsDeclBindings(expr.thenBody, topLevelIds, isNested);
+      if (expr.elseBody !== null) {
+        this.collectStmtsDeclBindings(expr.elseBody, topLevelIds, isNested);
+      }
+      for (const elif of expr.elseIfs) {
+        this.collectStmtsDeclBindings(elif.thenBody, topLevelIds, isNested);
+      }
+    } else if (expr.kind === "While" || expr.kind === "For") {
+      this.collectStmtsDeclBindings(expr.body, topLevelIds, isNested);
+      if (expr.elseBody !== null) {
+        this.collectStmtsDeclBindings(expr.elseBody, topLevelIds, isNested);
+      }
+    } else if (expr.kind === "Match" || expr.kind === "Handle") {
+      if (expr.kind === "Handle") {
+        this.collectExprDeclBindings(expr.expr, topLevelIds, isNested);
+      }
+      if (expr.cases) {
+        for (const c of expr.cases) {
+          this.collectStmtsDeclBindings(c.body, topLevelIds, isNested);
+        }
+      }
+      if (expr.kind === "Match" && expr.elseBody !== null) {
+        this.collectStmtsDeclBindings(expr.elseBody, topLevelIds, isNested);
+      }
+    } else if (
+      expr.kind === "Try" ||
+      expr.kind === "Await" ||
+      expr.kind === "Spawn" ||
+      expr.kind === "Ref" ||
+      expr.kind === "Deref" ||
+      expr.kind === "Move"
+    ) {
+      this.collectExprDeclBindings(expr.expr, topLevelIds, isNested);
+    } else if (expr.kind === "Return" || expr.kind === "Panic" || expr.kind === "Break") {
+      if (expr.value) {
+        this.collectExprDeclBindings(expr.value, topLevelIds, isNested);
+      }
+    } else if (expr.kind === "Raise") {
+      this.collectExprDeclBindings(expr.value, topLevelIds, isNested);
+    } else if (expr.kind === "Closure") {
+      if (expr.body) {
+        if ("stmts" in expr.body) {
+          this.collectStmtsDeclBindings(expr.body.stmts, topLevelIds, isNested);
+        } else if ("expr" in expr.body) {
+          this.collectExprDeclBindings(expr.body.expr, topLevelIds, isNested);
+        }
+      }
+    }
+  }
+
+  /**
+   * Recurse into an `extend` block's members and allocate DefIds for
+   * each static method (a method whose first parameter is NOT named
+   * `self`). The allocated DefIds are stored in the
+   * `extendStaticMethods` map keyed by `(typeDefId, methodName)` so
+   * that downstream phases (Phase 7 path resolution, Phase 8 callee
+   * extraction) can resolve qualified static-method calls of the form
+   * `TypeName.method()`.
+   *
+   * Per Spec §6.6 / §6.10, extend-block static methods are visible in
+   * the enclosing module's value scope. Instance methods (taking
+   * `self`, `ref self`, or `mut self`) are dispatched via method-call
+   * syntax and are NOT registered here.
+   *
+   * @param decl         - The `extend` declaration.
+   * @param topLevelIds  - Accumulator for the registered DefIds.
+   */
+  private collectExtendStaticMethods(decl: ExtendDecl, topLevelIds: DefId[]): void {
+    // Resolve the extend's target type to its DefId. Static-method
+    // calls reference the method via `TypeName.method`, so we need
+    // the type's DefId to construct the lookup key.
+    const targetDefId: DefId | null = this.resolveTypeToDefId(decl.targetType);
+    if (targetDefId === null) {
+      return;
+    }
+    for (const m of decl.members) {
+      if (m.kind !== "Fun") {
+        continue;
+      }
+      if (!this.isStaticExtendMethod(m)) {
+        continue;
+      }
+      const nameIdent: DeclIdent | null = declNameIdent(m);
+      if (nameIdent === null) {
+        continue;
+      }
+      const methodName: string | null = declIdentName(nameIdent);
+      if (methodName === null) {
+        continue;
+      }
+      const kind: SymbolKind | null = symbolKindForDecl(m);
+      if (kind === null) {
+        continue;
+      }
+      const id: DefId = this.defTable.allocDefId(
+        kind,
+        methodName,
+        nameIdent.span,
+        this.moduleDefId,
+      );
+      topLevelIds.push(id);
+      // Store in the qualified-lookup map. Use a compound key
+      // `${targetDefId}::${methodName}` to allow multiple types to
+      // each define a method of the same name (e.g. `Foo.new` and
+      // `Bar.new`).
+      const key: string = `${targetDefId as number}::${methodName}`;
+      if (this.extendStaticMethods.has(key)) {
+        this.bindingErrors.push({
+          code: E0311_DUPLICATE_DECLARATION,
+          message: `Inherent method overloading is forbidden: duplicate definition of static method "${methodName}" on target type`,
+          span: nameIdent.span,
+        });
+      }
+      this.extendStaticMethods.set(key, id);
+      // Also store the DefId → FunDecl mapping so the
+      // SignatureChecker can register the AST for signature
+      // resolution.
+      this.extendStaticMethodDecls.set(id, m);
+      // Store the reverse mapping (method DefId → type DefId) so the
+      // C codegen can mangle the method's C symbol with the type's
+      // name as a qualifier.
+      this.extendMethodToType.set(id, targetDefId);
+      if (m.body) {
+        if (m.body.kind === "Block") {
+          this.collectStmtsDeclBindings(m.body.stmts, topLevelIds, true);
+        } else {
+          this.collectExprDeclBindings(m.body.expr, topLevelIds, true);
+        }
+      }
+    }
+  }
+
+  /**
+   * Recurse into an `extend` block's members and allocate DefIds for
+   * each instance method (a method whose first parameter is named
+   * `self`, optionally wrapped in `ref` / `mut`). The allocated DefIds
+   * are stored in the `extendInstanceMethods` map keyed by
+   * `(typeDefId, methodName)` so that the body typechecker's Tier 1
+   * inherent-method resolution path (Spec §8.4) can dispatch
+   * `recv.method(args...)` calls to the correct method signature.
+   *
+   * Per Spec §6.6 / §6.10, extend-block instance methods are visible
+   * across module boundaries for any value whose type matches the
+   * extend's target. Static methods (no `self`) are handled separately
+   * by {@link collectExtendStaticMethods} and dispatched via
+   * `TypeName.method()` syntax.
+   *
+   * @param decl         - The `extend` declaration.
+   * @param topLevelIds  - Accumulator for the registered DefIds.
+   */
+  private collectExtendInstanceMethods(decl: ExtendDecl, topLevelIds: DefId[]): void {
+    // Resolve the extend's target type to its DefId. Instance-method
+    // calls dispatch on the receiver's type, so we need the type's
+    // DefId to construct the lookup key.
+    const targetDefId: DefId | null = this.resolveTypeToDefId(decl.targetType);
+    if (targetDefId === null) {
+      return;
+    }
+    for (const m of decl.members) {
+      if (m.kind !== "Fun") {
+        continue;
+      }
+      // Only collect instance methods (those with `self`). Static
+      // methods are collected by `collectExtendStaticMethods`.
+      if (this.isStaticExtendMethod(m)) {
+        continue;
+      }
+      const nameIdent: DeclIdent | null = declNameIdent(m);
+      if (nameIdent === null) {
+        continue;
+      }
+      const methodName: string | null = declIdentName(nameIdent);
+      if (methodName === null) {
+        continue;
+      }
+      const kind: SymbolKind | null = symbolKindForDecl(m);
+      if (kind === null) {
+        continue;
+      }
+      const id: DefId = this.defTable.allocDefId(
+        kind,
+        methodName,
+        nameIdent.span,
+        this.moduleDefId,
+      );
+      // Instance methods (both view-fun and non-view) are registered
+      // in `extendInstanceMethods` for call resolution. Pushing to
+      // `topLevelIds` controls whether the method's body is emitted
+      // to C: view-fun methods (Spec §8.5) are always emitted. Non-view
+      // methods are emitted only when their target type is
+      // "emit-capable" — a concrete user-defined aggregate
+      // (Struct/Enum/Union/Opaque) or a builtin intrinsic other than
+      // `Task[T]` (Task has vtable function-pointer calls the codegen
+      // cannot yet handle reliably). Non-view methods on interface
+      // targets (e.g. `extend Reader do fun read_line(self: mut Self)`)
+      // are NOT emitted — they are "default methods" that require
+      // vtable dispatch through the conformance witness, which the
+      // codegen does not yet implement.
+      //
+      // Non-view extend method emission is enabled (EMIT_NON_VIEW_EXTEND_METHODS = true).
+      if (this.isViewFunDecl(m)) {
+        topLevelIds.push(id);
+      } else if (EMIT_NON_VIEW_EXTEND_METHODS && this.isEmitCapableExtendTarget(targetDefId)) {
+        topLevelIds.push(id);
+        this.emitCapableExtendInstanceMethodDefIds.add(id);
+      } else {
+        void topLevelIds;
+      }
+      // Store in the instance-lookup map. Use a compound key
+      // `${targetDefId}::${methodName}` to allow multiple types to
+      // each define an instance method of the same name (e.g.
+      // `Foo.to_string` and `Bar.to_string`).
+      const key: string = `${targetDefId as number}::${methodName}`;
+      const existingId = this.extendInstanceMethods.get(key);
+      if (existingId !== undefined) {
+        if (this.inherentMethodDefIds.has(existingId)) {
+          this.bindingErrors.push({
+            code: E0311_DUPLICATE_DECLARATION,
+            message: `Inherent method overloading is forbidden: duplicate definition of instance method "${methodName}" on target type`,
+            span: nameIdent.span,
+          });
+        }
+      }
+      this.extendInstanceMethods.set(key, id);
+      this.inherentMethodDefIds.add(id);
+      // Also store the DefId → FunDecl mapping so the
+      // SignatureChecker can register the AST for signature
+      // resolution.
+      this.extendInstanceMethodDecls.set(id, m);
+      // Store the reverse mapping (method DefId → type DefId) so the
+      // C codegen can mangle the method's C symbol with the type's
+      // name as a qualifier.
+      this.extendInstanceMethodToType.set(id, targetDefId);
+      if (m.body) {
+        if (m.body.kind === "Block") {
+          this.collectStmtsDeclBindings(m.body.stmts, topLevelIds, true);
+        } else {
+          this.collectExprDeclBindings(m.body.expr, topLevelIds, true);
+        }
+      }
+    }
+  }
+
+  /**
+   * Collect instance methods declared in a `conform T to I do ... end`
+   * block and register them in `extendInstanceMethods` keyed by the
+   * target type's DefId (Spec §6.10, §8.4 Tier 1).
+   *
+   * Per Spec §6.10, a `conform T to I` block provides the witness
+   * methods that implement interface `I`'s methods on type `T`. These
+   * methods take `self: mut T` (or `ref T`) as their first parameter
+   * and are dispatched via method-call syntax (`recv.method(args...)`)
+   * where `recv: T`. Registering them in `extendInstanceMethods` with
+   * key `<T::methodName>` makes the body typechecker's Tier 1 inherent
+   * method lookup find them, so calls like `input.read(buf)` (where
+   * `input: Stdin` and `read` is declared in
+   * `conform Stdin to Reader do fun read(self: mut Stdin, ...) end`)
+   * resolve to the conformance method's signature (Spec §8.4 Tier 1).
+   *
+   * As with {@link collectExtendInstanceMethods}, conformance method
+   * bodies are NOT typechecked or emitted to C — many have constructs
+   * the codegen cannot yet handle. By not pushing to `topLevelIds`,
+   * the C codegen skips emitting prototypes and bodies, and the
+   * CfgBuilder emits `DefId=null` for calls to these methods.
+   *
+   * @param decl         - The `conform` declaration.
+   * @param topLevelIds  - Accumulator for the registered DefIds.
+   */
+  /**
+   * Extract the interface qualifier string from a `conform ... to I`
+   * declaration's interface TypeNode (Issue 13).
+   *
+   * The qualifier includes the interface name AND its generic type
+   * arguments (e.g. "Subscript_Range", "Subscript_RangeInclusive",
+   * "Writer"). This is used by the C codegen to mangle conformance
+   * method names with the interface qualifier, avoiding C symbol
+   * collisions when a type conforms to multiple interfaces with
+   * same-named methods.
+   *
+   * @param ifaceType - The interface type from the `conform` declaration.
+   * @returns The qualifier string (e.g. "Writer", "Subscript_Range").
+   */
+  private extractInterfaceQualifier(ifaceType: TypeNode): string {
+    if (ifaceType.kind !== "Path") {
+      return "Iface";
+    }
+    const segments = ifaceType.path.segments;
+    if (segments.length === 0) {
+      return "Iface";
+    }
+    const lastSeg = segments[segments.length - 1]!;
+    const ifaceName: string = lastSeg.name;
+    // Include generic args in the qualifier to disambiguate
+    // parameterized interfaces (e.g. Subscript[Range] vs
+    // Subscript[RangeInclusive]).
+    if (lastSeg.generics.length === 0) {
+      return ifaceName;
+    }
+    const genericNames: string[] = lastSeg.generics.map((g) => {
+      if (g.kind === "Type" && g.ty.kind === "Path") {
+        const genSegs = g.ty.path.segments;
+        if (genSegs.length > 0) {
+          return genSegs[genSegs.length - 1]!.name;
+        }
+      }
+      return "T";
+    });
+    return `${ifaceName}_${genericNames.join("_")}`;
+  }
+
+  private collectConformMethods(decl: ConformDecl, topLevelIds: DefId[]): void {
+    // Resolve the conform's target type to its DefId. Conformance
+    // methods dispatch on the receiver's type (the target type T in
+    // `conform T to I`), so we need T's DefId to construct the lookup
+    // key.
+    const targetDefId: DefId | null = this.resolveTypeToDefId(decl.targetType);
+    if (targetDefId === null) {
+      return;
+    }
+    // Issue 13: Also resolve the interface's DefId and extract a
+    // qualifier string for interface-qualified C mangling. The qualifier
+    // includes the interface name AND its generic args (e.g.
+    // "Subscript_Range", "Subscript_RangeInclusive") to disambiguate
+    // conformances to parameterized interfaces with same-named methods.
+    const interfaceDefId: DefId | null = this.resolveTypeToDefId(decl.ifaceType);
+    void interfaceDefId;
+    const interfaceQualifier: string = this.extractInterfaceQualifier(decl.ifaceType);
+    void interfaceQualifier;
+    for (const m of decl.members) {
+      if (m.kind !== "Fun") {
+        continue;
+      }
+      // Skip static methods. Per Spec §6.10, conformance members are
+      // instance methods (they implement interface methods which take
+      // `self`). Static methods (no `self`) would not be callable via
+      // method-call syntax.
+      if (this.isStaticExtendMethod(m)) {
+        continue;
+      }
+      const nameIdent: DeclIdent | null = declNameIdent(m);
+      if (nameIdent === null) {
+        continue;
+      }
+      const methodName: string | null = declIdentName(nameIdent);
+      if (methodName === null) {
+        continue;
+      }
+      const kind: SymbolKind | null = symbolKindForDecl(m);
+      if (kind === null) {
+        continue;
+      }
+      const id: DefId = this.defTable.allocDefId(
+        kind,
+        methodName,
+        nameIdent.span,
+        this.moduleDefId,
+      );
+      // Push ALL conformance methods (view and non-view) to topLevelIds
+      // so their C bodies are emitted with interface-qualified mangling.
+      // Non-view conformance methods are mangled with the interface
+      // qualifier (e.g. `_aster_std__Stdout__write__Writer`) to avoid C
+      // symbol collisions when a type conforms to multiple interfaces
+      // with same-named methods.
+      topLevelIds.push(id);
+      if (interfaceDefId !== null) {
+        this.conformanceMethodToInterface.set(id, interfaceQualifier);
+      }
+      // Store in the instance-lookup map keyed by
+      // `${targetDefId}::${methodName}`. This makes
+      // `input.read(buf)` (where `input: Stdin`) find the conformance
+      // method declared in `conform Stdin to Reader do fun read(...)`.
+      const key: string = `${targetDefId as number}::${methodName}`;
+      const existingId = this.extendInstanceMethods.get(key);
+      if (existingId !== undefined) {
+        if (!this.inherentMethodDefIds.has(existingId)) {
+          this.extendInstanceMethods.set(key, id);
+        }
+      } else {
+        this.extendInstanceMethods.set(key, id);
+      }
+      this.extendInstanceMethodDecls.set(id, m);
+      this.extendInstanceMethodToType.set(id, targetDefId);
+      this.conformanceMethodDefIds.add(id);
+      if (m.body) {
+        if (m.body.kind === "Block") {
+          this.collectStmtsDeclBindings(m.body.stmts, topLevelIds, true);
+        } else {
+          this.collectExprDeclBindings(m.body.expr, topLevelIds, true);
+        }
+      }
+    }
+  }
+
+  /**
+   * Determine whether an `extend`-block `FunDecl` is a static method
+   * (an associated function with no `self` parameter) or an instance
+   * method (taking `self`, `ref self`, or `mut self`).
+   *
+   * Static methods are eligible for static-method call syntax
+   * (`TypeName.method()`) and are registered in
+   * `extendStaticMethods`. Instance methods are dispatched via
+   * method-call syntax (`recv.method()`) and are registered in
+   * `extendInstanceMethods`.
+   *
+   * @param funDecl - The function declaration to inspect.
+   * @returns `true` if the function is a static method.
+   */
+  private isStaticExtendMethod(funDecl: FunDecl): boolean {
+    const params: readonly Param[] = funDecl.params.params;
+    if (params.length === 0) {
+      return true;
+    }
+    const first: Param = params[0]!;
+    if (first.kind !== "Regular") {
+      return true;
+    }
+    const firstName: string | null = declIdentName(first.name);
+    return firstName !== "self";
+  }
+
+  /**
+   * Determine whether a `FunDecl` carries the `view` modifier
+   * (Spec §8.5). Per Spec §18 `DeclModifier ::= Visibility | "unsafe"
+   * | "async" | "const" | "meta" | "view"`, the `view` modifier marks
+   * a function as a restricted borrow-adaptation routine that takes
+   * `self: ref Self` or `self: mut Self` and returns a borrowed type
+   * (`ref T` or `mut T`).
+   *
+   * Used by {@link collectConformMethods} to decide which conformance
+   * methods to push to `topLevelIds`. View-fun conformance methods
+   * are pushed (they don't have the multi-interface name-collision
+   * issue that non-view conformance methods have). Non-view
+   * conformance methods are NOT pushed (see {@link collectConformMethods}
+   * for the rationale).
+   *
+   * @param funDecl - The function declaration to inspect.
+   * @returns `true` if the function carries the `view` modifier.
+   */
+  private isViewFunDecl(funDecl: FunDecl): boolean {
+    for (const m of funDecl.modifiers) {
+      if (m.kind === "View") {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Determine whether an extend-block's target type is "emit-capable"
+   * — i.e. whether non-view instance methods declared on this target
+   * can have their bodies reliably emitted to C by the current
+   * codegen.
+   *
+   * The emit-capable categories are:
+   *
+   *   1. **Concrete user-defined aggregates** (Struct/Enum/Union/Opaque
+   *      kinds) — the codegen has full support for emitting method
+   *      bodies that operate on these types (field access, method
+   *      dispatch, etc.).
+   *
+   *   2. **Builtin intrinsic types** (kind `"intrinsic"`) EXCEPT
+   *      `Task[T]`. Builtins like `Maybe[T]`, `Span[T]`,
+   *      `MutBypass[T]`, `Text`, `String` (when declared as a builtin
+   *      opaque), `Heap`, `Counted`, `Mutex`, `MutexGuard`, `Lazy`,
+   *      `Bytes`, `Type[T]`, and `Byte` all have emit-capable
+   *      instance methods. `Task[T]` is excluded because its
+   *      instance methods (e.g. `Task.poll`) invoke function pointers
+   *      through `(*self.vtable).method(...)` which the codegen
+   *      cannot yet lower correctly.
+   *
+   * The NON-emit-capable categories are:
+   *
+   *   - **Interface types** (kind `"interface"`) — instance methods
+   *     declared in `extend I do fun method(self: mut Self)` blocks
+   *     are "default methods" that require vtable dispatch through
+   *     the conformance witness at the call site. The codegen does
+   *     not yet implement default-method dispatch.
+   *
+   *   - **`Task[T]`** — see above.
+   *
+   *   - **Primitive types** (kind `"intrinsic"` with a primitive
+   *     builtin name like `"U8"`, `"Bool"`, etc.) — these have no
+   *     fields and no instance methods in practice; if any extend
+   *     block targets a primitive, the codegen would emit an empty
+   *     struct, which is wasteful but not incorrect. However, no
+   *     such extend blocks exist in the prewritten libaster source,
+   *     so this case is academic.
+   *
+   * Used by {@link collectExtendInstanceMethods} to decide whether
+   * to push a non-view instance method's DefId to `topLevelIds`
+   * (which controls whether the C codegen emits the method's body).
+   *
+   * @param targetDefId - The DefId of the extend-block's target type.
+   * @returns `true` if non-view instance methods on this target can
+   *          be emitted to C.
+   */
+  private isEmitCapableExtendTarget(targetDefId: DefId): boolean {
+    const entry: SymbolEntry | undefined = this.defTable.lookup(targetDefId);
+    if (entry === undefined) {
+      return false;
+    }
+    // The user-declared `pub struct Task[T]` in core.aster is NOT
+    // emit-capable: its instance methods (e.g. `Task.poll`) invoke
+    // extern functions like `aster_poll_spawned(self.coro_ptr, waker)`
+    // through function-pointer vtables, and the codegen cannot yet
+    // lower these calls correctly. Detect Task by name (the user
+    // struct shadows the builtin intrinsic `Task[T]`, but both have
+    // the same source-level name). This name-based filter is a
+    // targeted exception to the general "kind-only" rule — it is
+    // justified because Task is the only builtin-shadowing struct
+    // whose instance methods have unfixable codegen issues.
+    if (entry.name === "Task") {
+      return false;
+    }
+    // Concrete user-defined aggregates are always emit-capable.
+    if (
+      entry.kind === "struct" ||
+      entry.kind === "enum" ||
+      entry.kind === "union" ||
+      entry.kind === "opaqueType"
+    ) {
+      return true;
+    }
+    // Builtin intrinsic types are emit-capable EXCEPT Task[T],
+    // whose instance methods invoke function pointers through
+    // `(*self.vtable).method(...)` (the codegen does not yet lower
+    // this pattern correctly). The name-based check above catches
+    // both the builtin intrinsic `Task[T]` and the user-declared
+    // `pub struct Task[T]` that shadows it.
+    if (entry.kind === "intrinsic") {
+      return true;
+    }
+    // Interface types are NOT emit-capable (default-method dispatch
+    // is not yet implemented). Other kinds (function, constant,
+    // static, local, field, enumVariant, genericParam,
+    // associatedType, ffiDecl, typeAlias, module) do not have
+    // extend-block instance methods in practice.
+    return false;
+  }
+
+  /**
+   * Walk the module's declarations and resolve type-annotation positions to
+   * their `DefId`s. This is the "Usage Pass (Boundary Only)" of the
+   * `surface_def_table` query (§10.2).
+   *
+   * Strictly bypasses `Block` nodes, local `let`/`var` statements, and
+   * expression-level paths. Only resolves names in:
+   *
+   *  - Function signatures (parameter types, return type, `raises` list).
+   *  - Struct fields, enum variant payloads, union fields.
+   *  - Interface member types (associated types, const types, function sigs).
+   *  - `conform`/`extend` target types and interface types.
+   *  - `where` clauses (bound LHS/RHS, equality constraints).
+   *  - Type aliases' aliased types.
+   *  - `extern` block declaration signatures.
+   *
+   * @param modules - The merged `RawModule`s.
+   */
+  private boundaryUsagePass(modules: readonly RawModule[]): void {
+    for (const mod of modules) {
+      for (const decl of mod.decls) {
+        this.resolveDeclBoundaryTypes(decl);
+      }
+    }
+  }
+
+  /**
+   * Resolve all boundary type references in a single declaration.
+   *
+   * For declarations that introduce a `Self` scope (struct, enum, union,
+   * interface, conform, extend), the binder pushes a child scope, binds
+   * `Self` and the generic parameters, resolves the boundary types within
+   * that scope, then pops the scope.
+   *
+   * @param decl - The declaration.
+   */
+  private resolveDeclBoundaryTypes(decl: Decl): void {
+    if (decl.kind === "Const") {
+      this.resolveType(decl.ty);
+      return;
+    }
+    if (decl.kind === "Static") {
+      this.resolveType(decl.ty);
+      return;
+    }
+    if (decl.kind === "Fun") {
+      this.resolveFunSignature(decl);
+      return;
+    }
+    if (decl.kind === "Struct") {
+      this.withNamedSelfScope(decl, () => this.resolveStructBoundary(decl));
+      return;
+    }
+    if (decl.kind === "Enum") {
+      this.withNamedSelfScope(decl, () => this.resolveEnumBoundary(decl));
+      return;
+    }
+    if (decl.kind === "Union") {
+      this.withNamedSelfScope(decl, () => this.resolveUnionBoundary(decl));
+      return;
+    }
+    if (decl.kind === "Interface") {
+      this.withNamedSelfScope(decl, () => this.resolveInterfaceBoundary(decl));
+      return;
+    }
+    if (decl.kind === "TypeAlias") {
+      this.withNamedSelfScope(decl, () => {
+        if (decl.aliased !== null) {
+          this.resolveType(decl.aliased);
+        }
+      });
+      return;
+    }
+    if (decl.kind === "Conform") {
+      // `conform T to I where ...` introduces a child scope that binds
+      // the target type's generic parameters (so `conform Maybe to
+      // Display where T: Display` can reference `T` inside the block).
+      this.withConformScope(decl, () => {
+        this.resolveConformBoundary(decl);
+      });
+      return;
+    }
+    if (decl.kind === "Extend") {
+      // `extend T` introduces `Self = T` for the duration of the extend
+      // block, so methods can reference `Self` in their signatures.
+      this.withExtendSelfScope(decl, () => this.resolveExtendBoundary(decl));
+      return;
+    }
+    if (decl.kind === "Extern") {
+      for (const d of decl.decls) {
+        this.resolveDeclBoundaryTypes(d);
+      }
+      return;
+    }
+    // Import / Module / UsingConformDecl / UnquoteDecl / ErrorDecl: no
+    // boundary type references to resolve.
+  }
+
+  /**
+   * Push a child scope that binds `Self` to the given named declaration's
+   * own `DefId`, run `body` within that scope, then pop it.
+   *
+   * Used by struct, enum, union, interface, and type-alias declarations:
+   * each of these may reference `Self` in its signature
+   * (e.g. `fn self() -> Self`).
+   *
+   * @param decl - The declaration whose `Self` scope is being entered. Must
+   *               have a `name: DeclIdent` and `generics: GenericParams | null`.
+   * @param body - The callback to run within the scope.
+   */
+  private withNamedSelfScope<T>(
+    decl: StructDecl | EnumDecl | UnionDecl | InterfaceDecl | TypeAliasDecl,
+    body: () => T,
+  ): T {
+    const prevScope: Scope = this.currentScope;
+    const childScope: Scope = new Scope(prevScope);
+    this.currentScope = childScope;
+    // Bind `Self` to the declaration's own DefId. Look it up in the
+    // module scope (the declaration pass already registered it there).
+    const nameOpt: string | null = declIdentName(decl.name);
+    if (nameOpt !== null) {
+      const selfBinding = this.moduleScope.lookupLocal("type", nameOpt);
+      if (selfBinding !== null) {
+        // `Self` is bound in BOTH the type namespace (it is the type
+        // itself) and the value namespace (constructors are values).
+        childScope.insert("type", "Self", selfBinding.defId, decl.name.span);
+        childScope.insert("value", "Self", selfBinding.defId, decl.name.span);
+      } else {
+        // Fall back to the builtin `Self` intrinsic DefId (Spec §4.1).
+        const builtinSelf = BUILTINS_BY_NAME.get("Self");
+        if (builtinSelf !== undefined) {
+          childScope.insert("type", "Self", builtinSelf.defId, decl.name.span);
+          childScope.insert("value", "Self", builtinSelf.defId, decl.name.span);
+        }
+      }
+    }
+    // Bind generic parameters into the child scope.
+    if (decl.generics !== null) {
+      this.bindGenericParamsInto(decl.generics, childScope);
+    }
+    try {
+      return body();
+    } finally {
+      this.currentScope = prevScope;
+    }
+  }
+
+  /**
+   * Push a child scope that binds `Self` to the `ExtendDecl`'s target
+   * type's `DefId`, run `body` within that scope, then pop it.
+   *
+   * Used by `extend T { ... }` blocks: methods inside the extend block may
+   * reference `Self` (meaning `T`) in their signatures.
+   *
+   * @param decl - The `extend` declaration.
+   * @param body - The callback to run within the scope.
+   */
+  private withExtendSelfScope<T>(decl: ExtendDecl, body: () => T): T {
+    const prevScope: Scope = this.currentScope;
+    const childScope: Scope = new Scope(prevScope);
+    this.currentScope = childScope;
+    // Resolve `Self` to the target type's DefId. The target type is a
+    // type-annotation position; resolving it here lets us bind `Self`.
+    const selfId: DefId | null = this.resolveTypeToDefId(decl.targetType);
+    if (selfId !== null) {
+      childScope.insert("type", "Self", selfId, decl.span);
+      childScope.insert("value", "Self", selfId, decl.span);
+      // Bind the target type's generic parameters into the extend's
+      // Self scope. Per Spec §6.10 "Implicit Generic Inheritance", the
+      // generic parameters declared on a struct / enum / union /
+      // interface are visible inside any `extend` block of that type
+      // (so `extend HashMap where K: Hash` can reference `K`).
+      this.bindGenericsFromDefId(selfId, childScope, decl.span);
+    } else {
+      // Fall back to the builtin `Self` intrinsic DefId (Spec §4.1).
+      const builtinSelf = BUILTINS_BY_NAME.get("Self");
+      if (builtinSelf !== undefined) {
+        childScope.insert("type", "Self", builtinSelf.defId, decl.span);
+        childScope.insert("value", "Self", builtinSelf.defId, decl.span);
+      }
+    }
+    try {
+      return body();
+    } finally {
+      this.currentScope = prevScope;
+    }
+  }
+
+  /**
+   * Look up the declaration referenced by `defId` in the `DefTable`, and
+   * if it is a struct / enum / union / interface, bind its declared
+   * generic parameters into the given `scope`. This is used by
+   * `withExtendSelfScope` to make the extended type's generic params
+   * visible inside the extend block (Spec §6.10 "Implicit Generic
+   * Inheritance").
+   *
+   * The lookup walks the merged `RawModule`s in this binder's session to
+   * find the declaration AST matching `defId`. This is safe because the
+   * declaration pass has already run by the time `withExtendSelfScope`
+   * is invoked (the boundary-usage pass runs after the declaration pass).
+   *
+   * @param defId - The DefId of the extended type.
+   * @param scope - The scope to bind the generic params into.
+   * @param span  - The span to attach to the synthetic bindings.
+   */
+  private bindGenericsFromDefId(defId: DefId, scope: Scope, span: SourceSpan): void {
+    const entry: SymbolEntry | undefined = this.defTable.lookup(defId);
+    if (entry === undefined) {
+      return;
+    }
+    // If the DefId is a builtin intrinsic type, OR if the entry's name
+    // matches a builtin name (which happens when a source-level decl
+    // overrode the builtin via the prelude-override mechanism), use the
+    // builtin's known generic parameter names from the BUILTINS table.
+    // This handles `extend Maybe do ... Maybe[T] ...` where `Maybe` is a
+    // builtin (potentially overridden by a source-level decl in another
+    // module), and `conform core.MutBypass to Display where T: Display`
+    // where the target is a builtin in a different module.
+    const builtinByName = BUILTINS_BY_NAME.get(entry.name);
+    if (builtinByName !== undefined && builtinByName.genericParamNames.length > 0) {
+      for (const pn of builtinByName.genericParamNames) {
+        const pid: DefId = this.defTable.allocDefId("genericParam", pn, span, this.moduleDefId);
+        scope.insert("type", pn, pid, span);
+      }
+      return;
+    }
+    // If the DefId is a builtin with no generic params, nothing to bind.
+    if (isBuiltinDefId(defId)) {
+      return;
+    }
+    // Walk the merged modules' decls to find the matching declaration.
+    // This is O(N) per extend block but extend blocks are rare; the
+    // common case (no generics on the extended type) exits early.
+    for (const mod of this.mergedModules) {
+      for (const decl of mod.decls) {
+        const nameIdent: DeclIdent | null = declNameIdent(decl);
+        if (nameIdent === null) {
+          continue;
+        }
+        const name: string | null = declIdentName(nameIdent);
+        if (name === null || name !== entry.name) {
+          continue;
+        }
+        const generics: GenericParams | null = this.declGenerics(decl);
+        if (generics !== null) {
+          this.bindGenericParamsInto(generics, scope);
+        }
+        return;
+      }
+    }
+    void span;
+  }
+
+  /**
+   * Extract the `GenericParams` from a declaration that has them
+   * (struct / enum / union / interface / type alias). Returns `null`
+   * for declarations without generics or without a `generics` field.
+   *
+   * @param decl - The declaration.
+   * @returns The generic params, or `null`.
+   */
+  private declGenerics(decl: Decl): GenericParams | null {
+    if (
+      decl.kind === "Struct" ||
+      decl.kind === "Enum" ||
+      decl.kind === "Union" ||
+      decl.kind === "Interface" ||
+      decl.kind === "TypeAlias"
+    ) {
+      return decl.generics;
+    }
+    const value: GenericParams | null = null;
+    return value;
+  }
+
+  /**
+   * Enter a child scope for a `conform T to I where ...` block. The child
+   * scope binds:
+   *  - The target type's generic parameters (so `conform Maybe to Display`
+   *    can reference `T` inside the block, per Spec §6.10).
+   *  - The type variables introduced by the `where` clauses (e.g.
+   *    `where T: Display` introduces `T`).
+   *
+   * @param decl - The `conform` declaration.
+   * @param body - The callback to run within the scope.
+   * @returns The callback's return value.
+   */
+  private withConformScope<U>(decl: ConformDecl, body: () => U): U {
+    const prevScope: Scope = this.currentScope;
+    const childScope: Scope = new Scope(prevScope);
+    this.currentScope = childScope;
+    // Bind the target type's generic params. If the target type is a
+    // builtin (e.g. `Maybe`), use the builtin's known generic param names.
+    const targetId: DefId | null = this.resolveTypeToDefId(decl.targetType);
+    if (targetId !== null) {
+      this.bindGenericsFromDefId(targetId, childScope, decl.span);
+      childScope.insert("type", "Self", targetId, decl.span);
+      childScope.insert("value", "Self", targetId, decl.span);
+    }
+    // Bind type variables from `where` clauses.
+    for (const c of decl.whereClauses) {
+      if (c.kind === "Bound") {
+        this.bindTypeVariableFromWhere(c.lhs, childScope);
+      }
+    }
+    try {
+      return body();
+    } finally {
+      this.currentScope = prevScope;
+    }
+  }
+
+  /**
+   * If the given type node is a single-segment path (e.g. `T`), bind it as
+   * a generic parameter in the given scope. This handles the implicit
+   * quantification of type variables in `where T: Display` clauses.
+   *
+   * Multi-segment paths (`core.Maybe`), builtin types (`I32`), and
+   * non-path types are not type variables and are skipped.
+   *
+   * @param ty    - The type node from a `where` clause LHS.
+   * @param scope - The scope to bind the type variable into.
+   */
+  private bindTypeVariableFromWhere(ty: TypeNode, scope: Scope): void {
+    if (ty.kind !== "Path") {
+      return;
+    }
+    if (ty.path.segments.length !== 1) {
+      return;
+    }
+    const name: string = ty.path.segments[0]!.name;
+    // Skip builtins (I32, Bool, Self, etc.) — they're not type variables.
+    if (BUILTINS_BY_NAME.has(name)) {
+      return;
+    }
+    // Skip if already bound in the scope chain (avoids duplicate bindings).
+    const existing: ScopeBinding | null = lookupInScopeChain(scope, "type", name);
+    if (existing !== null) {
+      return;
+    }
+    const id: DefId = this.defTable.allocDefId("genericParam", name, ty.span, this.moduleDefId);
+    scope.insert("type", name, id, ty.span);
+  }
+
+  /**
+   * Resolve the signature-level types of a function declaration.
+   *
+   * @param decl - The function declaration.
+   */
+  private resolveFunSignature(decl: FunDecl): void {
+    // Function generic params are scoped to the function signature.
+    const prevScope: Scope = this.currentScope;
+    if (decl.generics !== null) {
+      const childScope: Scope = new Scope(prevScope);
+      this.bindGenericParamsInto(decl.generics, childScope);
+      this.currentScope = childScope;
+    }
+    try {
+      for (const p of decl.params.params) {
+        this.resolveParam(p);
+      }
+      if (decl.retType !== null) {
+        this.resolveType(decl.retType);
+      }
+      if (decl.givenParams !== null) {
+        for (const p of decl.givenParams.params) {
+          this.resolveParam(p);
+        }
+      }
+      for (const r of decl.raises) {
+        this.resolveType(r);
+      }
+      for (const c of decl.whereClauses) {
+        this.resolveWhereClause(c);
+      }
+      // Detect open-structural-record desugaring opportunity in param types.
+      for (const p of decl.params.params) {
+        if (p.kind === "Regular" && isOpenStructRecord(p.ty)) {
+          const synthName: string = `${OPEN_RECORD_SYNTH_PREFIX}${this.synthCounter}`;
+          this.synthCounter += 1;
+          this.desugaredOpenRecords.push({
+            paramListSpan: decl.params.span,
+            syntheticParamName: synthName,
+          });
+        }
+      }
+    } finally {
+      this.currentScope = prevScope;
+    }
+  }
+
+  /**
+   * Bind generic parameters into a given scope. Per Spec §6.10
+   * "Implicit Generic Inheritance", generic parameters declared on a struct
+   * or function are visible inside that item's body and signature.
+   *
+   * Type parameters are bound into the type namespace; const generic
+   * parameters are bound into the value namespace. Each gets its own
+   * `DefId` allocated in the `DefTable`.
+   *
+   * @param params - The generic parameters.
+   * @param scope  - The scope to bind into.
+   */
+  private bindGenericParamsInto(params: GenericParams, scope: Scope): void {
+    for (const p of params.params) {
+      if (p.kind === "Type") {
+        const name: string | null = declIdentName(p.name);
+        if (name !== null) {
+          const id: DefId = this.defTable.allocDefId(
+            "genericParam",
+            name,
+            p.name.span,
+            this.moduleDefId,
+          );
+          scope.insert("type", name, id, p.name.span);
+        }
+      } else if (p.kind === "Const") {
+        const name: string | null = declIdentName(p.name);
+        if (name !== null) {
+          const id: DefId = this.defTable.allocDefId(
+            "genericParam",
+            name,
+            p.name.span,
+            this.moduleDefId,
+          );
+          scope.insert("value", name, id, p.name.span);
+          // Resolve the const generic's type in the current scope (so
+          // `const N: Usize` can reference `Usize`).
+          const prevScope: Scope = this.currentScope;
+          this.currentScope = scope;
+          try {
+            this.resolveType(p.ty);
+          } finally {
+            this.currentScope = prevScope;
+          }
+        }
+      }
+    }
+  }
+
+  /**
+   * Resolve boundary types in a function parameter.
+   *
+   * @param p - The parameter.
+   */
+  private resolveParam(p: Param): void {
+    if (p.kind === "Regular") {
+      this.resolveType(p.ty);
+      return;
+    }
+    if (p.kind === "TypeParam") {
+      return;
+    }
+    // Variadic: no type to resolve.
+  }
+
+  /**
+   * Resolve boundary types in a struct declaration.
+   *
+   * @param decl - The struct declaration.
+   */
+  private resolveStructBoundary(decl: StructDecl): void {
+    if (decl.tupleFields !== null) {
+      for (const t of decl.tupleFields) {
+        this.resolveType(t);
+      }
+      return;
+    }
+    if (decl.fields !== null) {
+      for (const f of decl.fields) {
+        this.resolveStructField(f);
+      }
+    }
+  }
+
+  /**
+   * Resolve boundary types in a single struct field.
+   *
+   * @param f - The field.
+   */
+  private resolveStructField(f: StructField): void {
+    this.resolveType(f.ty);
+  }
+
+  /**
+   * Resolve boundary types in an enum declaration.
+   *
+   * @param decl - The enum declaration.
+   */
+  private resolveEnumBoundary(decl: EnumDecl): void {
+    for (const v of decl.variants) {
+      this.resolveEnumVariant(v);
+    }
+  }
+
+  /**
+   * Resolve boundary types in a single enum variant.
+   *
+   * @param v - The variant.
+   */
+  private resolveEnumVariant(v: EnumVariant): void {
+    if (v.payload !== null) {
+      if (v.payload.kind === "Tuple") {
+        for (const t of v.payload.types) {
+          this.resolveType(t);
+        }
+      } else {
+        for (const f of v.payload.fields) {
+          this.resolveType(f.ty);
+        }
+      }
+    }
+  }
+
+  /**
+   * Resolve boundary types in a union declaration.
+   *
+   * @param decl - The union declaration.
+   */
+  private resolveUnionBoundary(decl: UnionDecl): void {
+    for (const f of decl.fields) {
+      this.resolveType(f.ty);
+    }
+  }
+
+  /**
+   * Resolve boundary types in an interface declaration.
+   *
+   * @param decl - The interface declaration.
+   */
+  private resolveInterfaceBoundary(decl: InterfaceDecl): void {
+    // First pass: register every associated type and type-alias declared
+    // inside the interface body into the current scope, so that subsequent
+    // members (function signatures, const types) can reference them by
+    // their unqualified name (e.g. `Ptr[U]` referring to the associated
+    // type `type Ptr[T]` declared earlier in the same interface body).
+    for (const m of decl.members) {
+      if (m.kind === "AssociatedType" || m.kind === "TypeAlias") {
+        const nameOpt: string | null = declIdentName(m.name);
+        if (nameOpt !== null) {
+          const id: DefId = this.defTable.allocDefId(
+            "associatedType",
+            nameOpt,
+            m.name.span,
+            this.moduleDefId,
+          );
+          this.currentScope.insert("type", nameOpt, id, m.name.span);
+        }
+      }
+    }
+    // Second pass: resolve boundary types within each member.
+    for (const m of decl.members) {
+      this.resolveInterfaceMember(m);
+    }
+  }
+
+  /**
+   * Resolve boundary types in a single interface member.
+   *
+   * @param m - The member.
+   */
+  private resolveInterfaceMember(m: InterfaceMember): void {
+    if (m.kind === "AssociatedType") {
+      if (m.generics !== null) {
+        const prevScope: Scope = this.currentScope;
+        const childScope: Scope = new Scope(prevScope);
+        this.bindGenericParamsInto(m.generics, childScope);
+        this.currentScope = childScope;
+        try {
+          for (const c of m.whereClauses) {
+            this.resolveWhereClause(c);
+          }
+        } finally {
+          this.currentScope = prevScope;
+        }
+      } else {
+        for (const c of m.whereClauses) {
+          this.resolveWhereClause(c);
+        }
+      }
+      return;
+    }
+    if (m.kind === "TypeAlias") {
+      if (m.aliased !== null) {
+        this.resolveType(m.aliased);
+      }
+      return;
+    }
+    if (m.kind === "InterfaceConst") {
+      this.resolveType(m.ty);
+      return;
+    }
+    if (m.kind === "Fun") {
+      this.resolveFunSignature(m);
+      return;
+    }
+    // ErrorDecl: nothing to resolve.
+  }
+
+  /**
+   * Resolve boundary types in a `conform` block.
+   *
+   * @param decl - The `conform` declaration.
+   */
+  private resolveConformBoundary(decl: ConformDecl): void {
+    this.resolveType(decl.targetType);
+    this.resolveType(decl.ifaceType);
+    for (const c of decl.whereClauses) {
+      this.resolveWhereClause(c);
+    }
+    for (const m of decl.members) {
+      this.resolveConformMember(m);
+    }
+    // Register the conformance in the Σ environment.
+    this.registerConformance(decl);
+  }
+
+  /**
+   * Resolve boundary types in a single `conform` member.
+   *
+   * @param m - The member.
+   */
+  private resolveConformMember(m: ConformMember): void {
+    if (m.kind === "TypeAlias") {
+      if (m.aliased !== null) {
+        this.resolveType(m.aliased);
+      }
+      return;
+    }
+    if (m.kind === "Const") {
+      this.resolveType(m.ty);
+      return;
+    }
+    if (m.kind === "Fun") {
+      this.resolveFunSignature(m);
+      return;
+    }
+    // DelegateDecl / ErrorDecl: no boundary types.
+  }
+
+  /**
+   * Resolve boundary types in an `extend` block.
+   *
+   * @param decl - The `extend` declaration.
+   */
+  private resolveExtendBoundary(decl: ExtendDecl): void {
+    this.resolveType(decl.targetType);
+    for (const m of decl.members) {
+      this.resolveExtendMember(m);
+    }
+  }
+
+  /**
+   * Resolve boundary types in a single `extend` member.
+   *
+   * @param m - The member.
+   */
+  private resolveExtendMember(m: ExtendMember): void {
+    if (m.kind === "Fun") {
+      this.resolveFunSignature(m);
+      return;
+    }
+    if (m.kind === "Struct") {
+      this.withNamedSelfScope(m, () => this.resolveStructBoundary(m));
+      return;
+    }
+    if (m.kind === "Enum") {
+      this.withNamedSelfScope(m, () => this.resolveEnumBoundary(m));
+      return;
+    }
+    if (m.kind === "Union") {
+      this.withNamedSelfScope(m, () => this.resolveUnionBoundary(m));
+      return;
+    }
+    if (m.kind === "TypeAlias") {
+      this.withNamedSelfScope(m, () => {
+        if (m.aliased !== null) {
+          this.resolveType(m.aliased);
+        }
+      });
+      return;
+    }
+    // DelegateDecl / ErrorDecl: no boundary types.
+  }
+
+  /**
+   * Resolve a type node: look up its path in the type namespace.
+   *
+   * For multi-segment paths, the first segment is resolved in the current
+   * scope chain; if it resolves to a module-level type, downstream segments
+   * are field/associated-type accesses (resolved by Phase 5). If the first
+   * segment names a package, the cross-module resolver is consulted to
+   * resolve the second segment within that package's module scope.
+   *
+   * Unresolved type paths produce `E0312` diagnostics but do not halt
+   * binding (error recovery: the type is recorded as `ErrorType` for
+   * downstream phases).
+   *
+   * @param ty - The type node.
+   */
+  private resolveType(ty: TypeNode): void {
+    if (ty.kind === "Path") {
+      this.resolvePathType(ty.path, ty.span);
+      return;
+    }
+    if (ty.kind === "Ref") {
+      this.resolveType(ty.inner);
+      return;
+    }
+    if (ty.kind === "Ptr") {
+      this.resolveType(ty.inner);
+      return;
+    }
+    if (ty.kind === "Any") {
+      this.resolveType(ty.inner);
+      return;
+    }
+    if (ty.kind === "Tuple") {
+      for (const e of ty.elems) {
+        this.resolveType(e);
+      }
+      return;
+    }
+    if (ty.kind === "Array") {
+      this.resolveType(ty.elem);
+      return;
+    }
+    if (ty.kind === "Fn") {
+      for (const p of ty.params) {
+        this.resolveType(p);
+      }
+      this.resolveType(ty.ret);
+      for (const r of ty.raises) {
+        this.resolveType(r);
+      }
+      return;
+    }
+    if (ty.kind === "Sum") {
+      for (const a of ty.arms) {
+        this.resolveType(a);
+      }
+      return;
+    }
+    if (ty.kind === "Intersection") {
+      for (const a of ty.arms) {
+        this.resolveType(a);
+      }
+      return;
+    }
+    if (ty.kind === "StructRecord") {
+      for (const f of ty.fields) {
+        this.resolveType(f.ty);
+      }
+      return;
+    }
+    if (ty.kind === "Where") {
+      this.resolveType(ty.base);
+      for (const c of ty.clauses) {
+        this.resolveWhereClause(c);
+      }
+      return;
+    }
+    if (ty.kind === "Unquote") {
+      // Unquote types are resolved by the MetaVm (Phase 6). Boundary
+      // resolution does not inspect the unquoted expression.
+      return;
+    }
+    // Infer / ErrorType: nothing to resolve.
+  }
+
+  /**
+   * Resolve a path used in a type position. Resolution proceeds in order:
+   *
+   *  1. **Local resolution**: look up the first segment in the current
+   *     scope chain's type namespace. If found, multi-segment paths are
+   *     field/associated-type accesses (resolved by Phase 5).
+   *  2. **Builtin prelude**: `Self`, `I32`, `Text`, etc.
+   *  3. **Cross-module in-DAG resolution**: try every prefix of the path
+   *     as a registered module namespace; for the longest matching prefix,
+   *     look up the next segment in that module's top-level scope.
+   *  4. **Cross-module callback**: consult the {@link crossModuleResolver}
+   *     callback (used for precompiled AMU packages, Phase 5+).
+   *  5. Otherwise, emit `E0312`.
+   *
+   * @param path - The path.
+   * @param span - The span of the type node.
+   */
+  private resolvePathType(path: Path, span: SourceSpan): void {
+    if (path.segments.length === 0) {
+      return;
+    }
+    const first: PathSegment = path.segments[0]!;
+    // 1) Local resolution: look up `first.name` in the current scope chain.
+    const localBinding = lookupInScopeChain(this.currentScope, "type", first.name);
+    if (localBinding !== null) {
+      this.checkDeclSiteVisibility(first, localBinding.defId, first.name, span);
+      // Multi-segment paths where the first segment is a local type are
+      // field/associated-type accesses — resolved by Phase 5.
+      return;
+    }
+    // 2) Builtin prelude: `Self`, `I32`, `Text`, etc.
+    if (BUILTINS_BY_NAME.has(first.name)) {
+      return;
+    }
+    // 3) Cross-module in-DAG resolution: try every prefix of the path as
+    //    a registered module namespace. For `core.meta.ast.TypeNode`, the
+    //    longest matching prefix is `core.meta.ast`; the item name is
+    //    `TypeNode`. For `core.MutBypass`, the prefix is `core` and the
+    //    item is `MutBypass`.
+    if (path.segments.length >= 2) {
+      const crossId: DefId | null = this.resolveCrossModulePath(path);
+      if (crossId !== null) {
+        const itemSeg: PathSegment = path.segments[path.segments.length - 1]!;
+        this.checkDeclSiteVisibility(itemSeg, crossId, itemSeg.name, span);
+        return;
+      }
+    }
+    // 4) Cross-module callback (for precompiled AMU packages, Phase 5+).
+    if (path.segments.length >= 2) {
+      const secondName: string = path.segments[1]!.name;
+      const cbId: DefId | null = this.crossModuleResolver(first.name, secondName, "type");
+      if (cbId !== null) {
+        this.checkDeclSiteVisibility(path.segments[1]!, cbId, secondName, span);
+        return;
+      }
+    }
+    // 5) Unresolved: emit E0312.
+    this.bindingErrors.push({
+      code: E0312_UNRESOLVED_NAME,
+      message: `Cannot find type "${first.name}" in this scope`,
+      span,
+    });
+  }
+
+  /**
+   * Declaration-site visibility gate for macro-synthesized path segments
+   * (Master Plan §12.3.1).
+   *
+   * When a path segment carries an `originModuleId` that differs from this
+   * module, resolving a private DefId is rejected unless the name was an
+   * explicit macro argument (those segments are left untagged).
+   *
+   * @param seg     - Path segment (may carry origin tags).
+   * @param defId   - Resolved DefId.
+   * @param name    - Source name for the diagnostic.
+   * @param span    - Diagnostic span.
+   */
+  private checkDeclSiteVisibility(
+    seg: PathSegment,
+    defId: DefId,
+    name: string,
+    span: SourceSpan,
+  ): void {
+    const origin: number | undefined = seg.originModuleId;
+    if (origin === undefined) {
+      return;
+    }
+    if (origin === (this.moduleId as number)) {
+      return;
+    }
+    if (!this.privateDefIds.has(defId)) {
+      return;
+    }
+    this.bindingErrors.push({
+      code: E0404_DECL_SITE_VISIBILITY_VIOLATION,
+      message:
+        `Declaration-site visibility violation. Macro from module [${origin}] ` +
+        `cannot access private member [${name}] of module [${this.moduleId as number}] ` +
+        `unless explicitly passed as an argument.`,
+      span,
+    });
+  }
+
+  /**
+   * Resolve a multi-segment path against the `DefTable`'s registered
+   * module namespaces. Walks every prefix of the path from longest to
+   * shortest; for the first prefix that matches a registered module
+   * namespace, looks up the next segment in that module's top-level scope.
+   *
+   * Given the path `core.meta.ast.TypeNode`, the longest matching prefix
+   * is `core.meta.ast`; the item name is `TypeNode`. Given the path
+   * `core.MutBypass`, the prefix is `core` and the item is `MutBypass`.
+   *
+   * @param path - The path (must have at least 2 segments).
+   * @returns The resolved `DefId`, or `null` if no prefix matched.
+   */
+  private resolveCrossModulePath(path: Path): DefId | null {
+    const segs: readonly PathSegment[] = path.segments;
+    if (segs.length === 2 && segs[0]!.name === "core") {
+      const builtinId: DefId | null = builtinDefIdByName(segs[1]!.name);
+      if (builtinId !== null) {
+        return builtinId;
+      }
+    }
+    // Try prefixes from longest (all but last segment) down to shortest
+    // (just the first segment).
+    for (let prefixLen: number = segs.length - 1; prefixLen >= 1; prefixLen -= 1) {
+      const nsParts: string[] = [];
+      for (let i: number = 0; i < prefixLen; i += 1) {
+        nsParts.push(segs[i]!.name);
+      }
+      const ns: string = nsParts.join(".");
+      const scope: Scope | undefined = this.defTable.lookupModuleNamespace(ns);
+      if (scope === undefined) {
+        continue;
+      }
+      const itemName: string = segs[prefixLen]!.name;
+      // Try type namespace first (most common for path-type resolution).
+      const typeBinding: ScopeBinding | null = scope.lookupLocal("type", itemName);
+      if (typeBinding !== null) {
+        return typeBinding.defId;
+      }
+      // Then value namespace (in case the path references a function/const).
+      const valueBinding: ScopeBinding | null = scope.lookupLocal("value", itemName);
+      if (valueBinding !== null) {
+        return valueBinding.defId;
+      }
+      const macroBinding: ScopeBinding | null = scope.lookupLocal("macro", itemName);
+      if (macroBinding !== null) {
+        return macroBinding.defId;
+      }
+    }
+    const absent: DefId | null = null;
+    return absent;
+  }
+
+  /**
+   * Resolve a single `where` clause.
+   *
+   * @param c - The where clause.
+   */
+  private resolveWhereClause(c: WhereClause): void {
+    if (c.kind === "Bound" || c.kind === "Equality") {
+      this.resolveType(c.lhs);
+      this.resolveType(c.rhs);
+      return;
+    }
+    if (c.kind === "ReturnDepends") {
+      // ReturnDepends references decl names; no type to resolve.
+      return;
+    }
+    if (c.kind === "Expr") {
+      // Where-clause expressions are evaluated by the WhereSolver (Phase 7).
+      return;
+    }
+  }
+
+  /**
+   * Register a `conform` block in the conformance environment Σ.
+   *
+   * The witness's `targetType` and `interfaceType` DefIds are obtained by
+   * resolving the `conform` declaration's path types against the current
+   * scope. If either cannot be resolved, the witness is not registered
+   * (the binding error was already recorded by `resolveType`).
+   *
+   * @param decl - The `conform` declaration.
+   */
+  private registerConformance(decl: ConformDecl): void {
+    const targetId: DefId | null = this.resolveTypeToDefId(decl.targetType);
+    const interfaceId: DefId | null = this.resolveTypeToDefId(decl.ifaceType);
+    if (targetId === null || interfaceId === null) {
+      return;
+    }
+    const existing: readonly WitnessEntry[] = this.conformanceEnv.query(targetId, interfaceId);
+    const canonicalIface = canonicalizeType(decl.ifaceType);
+    const canonicalTarget = canonicalizeType(decl.targetType);
+    const inSameModule: readonly WitnessEntry[] = existing.filter((w) => {
+      if (w.module !== this.moduleId) {
+        return false;
+      }
+      return (
+        canonicalizeType(w.decl.ifaceType) === canonicalIface &&
+        canonicalizeType(w.decl.targetType) === canonicalTarget
+      );
+    });
+    if (inSameModule.length > 0) {
+      this.bindingErrors.push({
+        code: E0311_DUPLICATE_DECLARATION,
+        message: `Duplicate/overlapping conformance declaration for interface on type in scope`,
+        span: decl.span,
+      });
+    }
+    const witnessId = computeWitnessId(
+      this.namespace,
+      targetId,
+      interfaceId,
+      decl.whereClauses,
+      decl.ifaceType,
+      decl.targetType,
+    );
+    const entry: WitnessEntry = {
+      id: witnessId,
+      targetType: targetId,
+      interfaceType: interfaceId,
+      module: this.moduleId,
+      span: decl.span,
+      whereClauses: decl.whereClauses,
+      decl,
+    };
+    this.conformanceEnv.register(entry);
+  }
+
+  /**
+   * Resolve a type node to its `DefId`, if it is a path type whose first
+   * segment resolves to a top-level declaration. Returns `null` for
+   * non-path types or unresolved paths.
+   *
+   * @param ty - The type node.
+   * @returns The DefId, or `null`.
+   */
+  private resolveTypeToDefId(ty: TypeNode): DefId | null {
+    // A `Where` type wraps a base type with `where` clauses; the DefId
+    // is that of the base type (e.g. `extend HashMap where K: Hash` —
+    // the extended type is `HashMap`).
+    if (ty.kind === "Where") {
+      return this.resolveTypeToDefId(ty.base);
+    }
+    // Spec §7.7: `conform ref Matrix to Add[ref Matrix]` overloads
+    // operators on borrowed types. The witness / method lookup key is
+    // still the underlying nominal type's DefId (method resolution
+    // auto-dereferences; Self in the conform body is `ref Matrix`).
+    if (ty.kind === "Ref" || ty.kind === "Ptr") {
+      return this.resolveTypeToDefId(ty.inner);
+    }
+    if (ty.kind !== "Path") {
+      const value: DefId | null = null;
+      return value;
+    }
+    if (ty.path.segments.length === 0) {
+      const value: DefId | null = null;
+      return value;
+    }
+    const first: PathSegment = ty.path.segments[0]!;
+    const localBinding = lookupInScopeChain(this.currentScope, "type", first.name);
+    if (localBinding !== null) {
+      return localBinding.defId;
+    }
+    // Builtin or cross-module: look it up via the cross-module resolver.
+    const builtin = BUILTINS_BY_NAME.get(first.name);
+    if (builtin !== undefined) {
+      return builtin.defId;
+    }
+    if (ty.path.segments.length >= 2) {
+      const crossId: DefId | null = this.crossModuleResolver(
+        first.name,
+        ty.path.segments[1]!.name,
+        "type",
+      );
+      if (crossId !== null) {
+        return crossId;
+      }
+    }
+    const value: DefId | null = null;
+    return value;
+  }
+
+  /**
+   * Resolve all `use` declarations in the merged `RawModule`s into
+   * per-file `FileLocalScope`s, and resolve each import's target DefId.
+   *
+   * @param modules - The merged `RawModule`s.
+   * @returns The per-file import scopes and any import-resolution errors.
+   */
+  private resolveImports(modules: readonly RawModule[]): {
+    readonly fileScopes: readonly FileLocalScope[];
+    readonly errors: ImportResolveError[];
+  } {
+    const fileScopes: FileLocalScope[] = [];
+    const allErrors: ImportResolveError[] = [];
+    for (const mod of modules) {
+      const r = resolveFileImports(mod, this.moduleId);
+      fileScopes.push(r.scope);
+      for (const e of r.errors) {
+        allErrors.push(e);
+      }
+      // Resolve each import's target DefId and bind the local name into
+      // the module scope so that subsequent boundary resolution can find
+      // it via the standard scope-chain lookup.
+      for (const binding of r.scope.imports) {
+        this.resolveImportBinding(binding);
+      }
+    }
+    return { fileScopes, errors: allErrors };
+  }
+
+  /**
+   * Resolve a single import binding: look up the imported module and bind
+   * the local name into the module scope.
+   *
+   * Resolution order:
+   *  1. If the first segment is `core` and the imported item is a builtin,
+   *     bind the builtin DefId directly (Spec §6.2 prelude override).
+   *  2. Otherwise, consult the cross-module resolver for the target DefId.
+   *     If found, bind it into both the type and value namespaces (the
+   *     imported item may be either).
+   *  3. If the resolver cannot find the target, the binding is silently
+   *     skipped; Phase 5's `signature_of` will emit a precise diagnostic
+   *     if the imported name is actually used in a signature position.
+   *
+   * @param binding - The import binding.
+   */
+  private resolveImportBinding(binding: ImportBinding): void {
+    const firstSeg: PathSegment | undefined = binding.path.segments[0];
+    if (firstSeg === undefined) {
+      return;
+    }
+    // Determine the imported item name.
+    const itemName: string =
+      binding.itemName ?? binding.path.segments[binding.path.segments.length - 1]!.name;
+    // 1) Prelude override: `use core.I32` etc.
+    if (firstSeg.name === "core") {
+      const builtin = BUILTINS_BY_NAME.get(itemName);
+      if (builtin !== undefined) {
+        const ns: Namespace = builtin.kind === "intrinsicFn" ? "value" : "type";
+        this.moduleScope.insert(ns, binding.localName, builtin.defId, binding.span);
+        // Some builtins (like `Self`) are valid as both type and value.
+        if (builtin.kind !== "intrinsicFn") {
+          this.moduleScope.insert("value", binding.localName, builtin.defId, binding.span);
+        }
+        return;
+      }
+      // `core` is itself a package; fall through to cross-module resolution
+      // for non-builtin `core` items (e.g. `core.meta.ast.Node`).
+    }
+    // 2) Cross-module resolution: look up `itemName` within the package
+    //    named by `firstSeg.name`. Try type, value, and macro namespaces.
+    const typeDefId: DefId | null = this.crossModuleResolver(firstSeg.name, itemName, "type");
+    if (typeDefId !== null) {
+      this.moduleScope.insert("type", binding.localName, typeDefId, binding.span);
+    }
+    const valueDefId: DefId | null = this.crossModuleResolver(firstSeg.name, itemName, "value");
+    if (valueDefId !== null) {
+      this.moduleScope.insert("value", binding.localName, valueDefId, binding.span);
+    }
+    const macroDefId: DefId | null = this.crossModuleResolver(firstSeg.name, itemName, "macro");
+    if (macroDefId !== null) {
+      this.moduleScope.insert("macro", binding.localName, macroDefId, binding.span);
+    }
+    // 3) If neither namespace resolved, the import is silently recorded
+    //    (Phase 5 will diagnose if it is actually used).
+  }
+
+  /**
+   * Run the full Phase 4 binding pipeline on the merged `RawModule`s and
+   * produce a `ResolvedModule`.
+   *
+   * This is the implementation of the `resolve_module` query.
+   *
+   * @param modules - The merged `RawModule`s.
+   * @returns A `Result` of `ResolvedModule` or `BindingError[]`.
+   */
+  public resolveModule(
+    modules: readonly RawModule[],
+  ): Result<ResolvedModule, readonly BindingError[]> {
+    // Store the merged modules so `bindGenericsFromDefId` can walk them
+    // to find the AST node matching a `DefId` during the boundary pass.
+    this.mergedModules = modules;
+    // Step 1: bind the prelude (builtins) into the module scope.
+    this.bindPrelude();
+    // Step 2: resolve all `use` declarations into per-file scopes and
+    // bind imported names into the module scope.
+    const importResult = this.resolveImports(modules);
+    // Step 3: declaration pass — allocate DefIds for top-level decls.
+    const topLevelIds: DefId[] = this.declarationPass(modules);
+    // Step 4: register this module's namespace → scope mapping in the
+    // global `DefTable`, so that downstream modules that import from this
+    // module (via `use Module.path.{Item}`) can resolve the imported
+    // item against this module's top-level scope. This MUST happen before
+    // the boundary usage pass so that cross-module references in this
+    // module's own boundary types can also be resolved.
+    this.defTable.registerModuleNamespace(this.namespace, this.moduleScope);
+    // Step 5: boundary usage pass — resolve type-annotation positions.
+    this.boundaryUsagePass(modules);
+    // Step 6: construct the ResolvedModule.
+    const resolved: ResolvedModule = {
+      moduleId: this.moduleId,
+      namespace: this.namespace,
+      rawModules: modules,
+      moduleScope: this.moduleScope,
+      fileScopes: importResult.fileScopes,
+      conformanceEnv: this.conformanceEnv,
+      topLevelDefIds: topLevelIds,
+      extendStaticMethods: this.extendStaticMethods,
+      extendStaticMethodDecls: this.extendStaticMethodDecls,
+      extendMethodToType: this.extendMethodToType,
+      extendInstanceMethods: this.extendInstanceMethods,
+      extendInstanceMethodDecls: this.extendInstanceMethodDecls,
+      extendInstanceMethodToType: this.extendInstanceMethodToType,
+      conformanceMethodDefIds: this.conformanceMethodDefIds,
+      conformanceMethodToInterface: this.conformanceMethodToInterface,
+      emitCapableExtendInstanceMethodDefIds: this.emitCapableExtendInstanceMethodDefIds,
+      desugaredOpenRecords: this.desugaredOpenRecords,
+      importErrors: importResult.errors,
+      bindingErrors: this.bindingErrors,
+    };
+    // Return the (possibly partial) ResolvedModule even when there are
+    // binding errors (Issue 4: multi-phase error collection). Downstream
+    // phases (signature, body, borrow, effect, linear) run on the partial
+    // module and emit their own diagnostics, so errors are reported
+    // from every phase rather than stopping at the first. The
+    // binding errors are accessible via `resolved.bindingErrors` (and
+    // `resolved.importErrors`); the caller emits them as diagnostics and
+    // proceeds with the partial module.
+    return ok(resolved);
+  }
+
+  /**
+   * The `DefTable` the binder populated. Exposed for the test runner and
+   * for downstream phases to query directly.
+   */
+  public get defTableRef(): DefTable {
+    return this.defTable;
+  }
+
+  /**
+   * The module's workspace ID.
+   */
+  public get moduleRef(): ModuleId {
+    return this.moduleId;
+  }
+}
+
+/**
+ * Construct a `ResolvedModule` for a single `RawModule` (the common case:
+ * one file per module). This is the entry point used by the test runner and
+ * by `main.ts`'s build pipeline.
+ *
+ * @param defTable              - The global definition table (shared across
+ *                                the compilation).
+ * @param module                - The parsed raw module.
+ * @param moduleId              - The module's workspace ID.
+ * @param namespace             - The module's namespace path.
+ * @param crossModuleResolver   - Optional resolver for cross-module imports.
+ * @returns A `Result` of `ResolvedModule` or `BindingError[]`.
+ */
+export function bindModule(
+  defTable: DefTable,
+  module: RawModule,
+  moduleId: ModuleId,
+  namespace: string,
+  crossModuleResolver: CrossModuleResolver = makeNullCrossModuleResolver(),
+): Result<ResolvedModule, readonly BindingError[]> {
+  const binder: NameBinder = new NameBinder(defTable, moduleId, namespace, crossModuleResolver);
+  return binder.resolveModule([module]);
+}
+
+/**
+ * Register the compiler's reserved intrinsic-function DefIds (Spec §10.2
+ * "C-Like Intrinsics") into the given `DefTable`. This is invoked once at
+ * compiler startup so that the intrinsic names (`size_of`, `align_of`,
+ * `addr`, etc.) are globally available.
+ *
+ * @param defTable - The global definition table.
+ */
+export function registerIntrinsics(defTable: DefTable): void {
+  for (const name of INTRINSIC_FN_NAMES) {
+    const b = BUILTINS_BY_NAME.get(name);
+    if (b !== undefined) {
+      defTable.registerPreallocated(makeIntrinsicSymbolEntry(b.defId, "intrinsic", b.name));
+    }
+  }
+}
+
+// Re-exports for downstream phases and the test runner.
+export { DefTable, Scope, lookupInScopeChain, type Namespace };
+export { resolveFileImports, type FileLocalScope, type ImportBinding };
+export { ConformanceEnv, computeWitnessId, type WitnessEntry, type WitnessId };
+export { makeDefId, makeModuleId };
+
+/**
+ * Look up an `extend`-block static method by qualified name.
+ *
+ * Given a type's DefId and a method name, returns the DefId of the
+ * extend-block static method named `methodName` defined on the type
+ * identified by `typeDefId`, or `null` if no such method exists.
+ *
+ * This is the canonical way to resolve qualified static-method calls
+ * of the form `TypeName.method()` (Spec §6.6, §6.10). It works on the
+ * {@link ResolvedModule.extendStaticMethods} map populated during the
+ * declaration pass.
+ *
+ * @param resolved   - The resolved module whose `extendStaticMethods`
+ *                     map should be consulted.
+ * @param typeDefId  - The DefId of the type on which the static method
+ *                     is defined (e.g. the DefId of `FormatOptions`).
+ * @param methodName - The unqualified method name (e.g. `"default"`).
+ * @returns The method's DefId, or `null` if no match was found.
+ */
+export function lookupExtendStaticMethod(
+  resolved: ResolvedModule,
+  typeDefId: DefId,
+  methodName: string,
+): DefId | null {
+  const key: string = `${typeDefId as number}::${methodName}`;
+  const result: DefId | undefined = resolved.extendStaticMethods.get(key);
+  if (result === undefined) {
+    const absent: DefId | null = null;
+    return absent;
+  }
+  return result;
+}

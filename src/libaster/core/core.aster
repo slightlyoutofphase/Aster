@@ -1,0 +1,602 @@
+module core
+
+// Raw System and POSIX Interface
+extern "C" do
+    pub fun malloc(size: Usize) -> ptr Void
+    pub fun free(p: ptr Void) -> Void
+    pub fun memcpy(dest: ptr Void, src: ptr Void, n: Usize) -> ptr Void
+    pub fun open(pathname: ptr Byte, flags: I32, mode: I32) -> I32
+    pub fun close(fd: I32) -> I32
+    pub fun read(fd: I32, buf: ptr Void, count: Usize) -> Isize
+    pub fun write(fd: I32, buf: ptr Void, count: Usize) -> Isize
+end
+
+// Represents the structural output of the `a..b` range operator.
+@derive(Copy)
+pub struct Range do
+    pub start: Usize
+    pub finish: Usize
+end
+
+// Represents the structural output of the `a..=b` inclusive range operator.
+@derive(Copy)
+pub struct RangeInclusive do
+    pub start: Usize
+    pub finish_inclusive: Usize
+end
+
+extend MutBypass do
+    // Compiler intrinsic that bitcasts ownership into the opaque bypass type
+    // natively at the IR level without triggering static drop analysis on the caller.
+    @intrinsic("mut_bypass_new")
+    pub fun new(value: T) -> MutBypass[T] do
+        panic "Compiler Intrinsic: MutBypass creation is evaluated natively by the backend."
+    end
+end
+
+// ============================================================================
+// Core Async Cancellation Shielding
+// ============================================================================
+
+/// An opaque compiler intrinsic representing a cancellation capability.
+pub opaque type CancelShield
+
+/// Generates a shielding context. When injected via a `with` block,
+/// the compiler intrinsically masks cancellation unwinds for all `await` points
+/// strictly within the lexical bounds of the block.
+@intrinsic("aster_cancel_shield")
+pub fun cancel_shield() -> CancelShield do
+    panic "Compiler Intrinsic: Evaluated natively during State Machine generation."
+end
+
+extend Maybe do
+    pub fun is_some(self: ref Maybe[T]) -> Bool do
+        match self do
+            case some(_) => true
+            case none    => false
+        end
+    end
+
+    pub fun is_none(self: ref Maybe[T]) -> Bool = !self.is_some()
+
+    pub fun expect(self: Maybe[T], msg: Text) -> T do
+        match self do
+            case some(val) => val
+            case none      => panic msg
+        end
+    end
+
+    pub fun unwrap_or(self: Maybe[T], default: T) -> T do
+        match self do
+            case some(val) => val
+            case none      => default
+        end
+    end
+end
+
+// Atomic Memory Ordering Model (C11/C++11 compatible)
+@derive(Copy)
+pub enum MemoryOrder do
+    relaxed
+    consume
+    acquire
+    release
+    acq_rel
+    seq_cst
+end
+
+extend MemoryOrder do
+    pub fun to_i32(self: MemoryOrder) -> I32 do
+        match self do
+            case MemoryOrder.relaxed => 0
+            case MemoryOrder.consume => 1
+            case MemoryOrder.acquire => 2
+            case MemoryOrder.release => 3
+            case MemoryOrder.acq_rel => 4
+            case MemoryOrder.seq_cst => 5
+        end
+    end
+end
+
+// Compiler Atomic Intrinsics
+pub opaque type MutBypass[T]
+
+extern "C" do
+    pub fun aster_atomic_load_bool(p: ptr Bool, order: I32) -> Bool
+    pub fun aster_atomic_store_bool(p: ptr Bool, val: Bool, order: I32) -> Void
+    pub fun aster_atomic_exchange_bool(p: ptr Bool, val: Bool, order: I32) -> Bool
+    pub fun aster_atomic_compare_exchange_bool(
+        p: ptr Bool, 
+        expected: ptr Bool, 
+        desired: Bool, 
+        success_order: I32, 
+        failure_order: I32
+    ) -> Bool
+    pub fun aster_atomic_load_usize(p: ptr Usize, order: I32) -> Usize
+    pub fun aster_atomic_store_usize(p: ptr Usize, val: Usize, order: I32) -> Void
+    pub fun aster_atomic_fetch_add_usize(p: ptr Usize, val: Usize, order: I32) -> Usize
+    pub fun aster_atomic_fetch_sub_usize(p: ptr Usize, val: Usize, order: I32) -> Usize
+end
+
+// Equality Interface
+pub interface Equatable do
+    fun eq(self: ref Self, other: ref Self) -> Bool
+end
+
+// Ordering Types and Interface
+pub enum Ordering do
+    less
+    equal
+    greater
+end
+
+pub interface Less do      fun lt(self: ref Self, other: ref Self) -> Bool end
+pub interface Greater do   fun gt(self: ref Self, other: ref Self) -> Bool end
+pub interface LessEq do    fun le(self: ref Self, other: ref Self) -> Bool end
+pub interface GreaterEq do fun ge(self: ref Self, other: ref Self) -> Bool end
+
+// Copying and Duplication
+pub interface Copy do end
+
+pub interface Duplicate do
+    fun duplicate(self: ref Self) -> Self
+end
+
+pub interface Finalizer do
+    fun finalize(self: mut Self)
+end
+
+// Arithmetic and Operator Overloading Interfaces
+// Standard Arithmetic
+pub interface Add[Rhs] do type Output; fun add(self: Self, other: Rhs) -> Output end
+pub interface Sub[Rhs] do type Output; fun sub(self: Self, other: Rhs) -> Output end
+pub interface Mul[Rhs] do type Output; fun mul(self: Self, other: Rhs) -> Output end
+pub interface Div[Rhs] do type Output; fun div(self: Self, other: Rhs) -> Output end
+pub interface Rem[Rhs] do type Output; fun rem(self: Self, other: Rhs) -> Output end
+
+// Explicit Wrapping Arithmetic (Section 7.7)
+pub interface WrapAdd[Rhs] do type Output; fun wrap_add(self: Self, other: Rhs) -> Output end
+pub interface WrapSub[Rhs] do type Output; fun wrap_sub(self: Self, other: Rhs) -> Output end
+pub interface WrapMul[Rhs] do type Output; fun wrap_mul(self: Self, other: Rhs) -> Output end
+
+// Bitwise Operations
+pub interface BitAnd[Rhs] do type Output; fun bit_and(self: Self, other: Rhs) -> Output end
+pub interface BitOr[Rhs] do  type Output; fun bit_or(self: Self, other: Rhs) -> Output end
+pub interface BitXor[Rhs] do type Output; fun bit_xor(self: Self, other: Rhs) -> Output end
+pub interface Shl[Rhs] do    type Output; fun shl(self: Self, other: Rhs) -> Output end
+pub interface Shr[Rhs] do    type Output; fun shr(self: Self, other: Rhs) -> Output end
+
+// Standard Arithmetic Assignments
+pub interface AddAssign[Rhs] do fun add_assign(self: mut Self, other: Rhs) end
+pub interface SubAssign[Rhs] do fun sub_assign(self: mut Self, other: Rhs) end
+pub interface MulAssign[Rhs] do fun mul_assign(self: mut Self, other: Rhs) end
+pub interface DivAssign[Rhs] do fun div_assign(self: mut Self, other: Rhs) end
+pub interface RemAssign[Rhs] do fun rem_assign(self: mut Self, other: Rhs) end
+
+// Wrapping Arithmetic Assignments
+pub interface WrapAddAssign[Rhs] do fun wrap_add_assign(self: mut Self, other: Rhs) end
+pub interface WrapSubAssign[Rhs] do fun wrap_sub_assign(self: mut Self, other: Rhs) end
+pub interface WrapMulAssign[Rhs] do fun wrap_mul_assign(self: mut Self, other: Rhs) end
+
+// Bitwise Assignments
+pub interface BitAndAssign[Rhs] do fun bit_and_assign(self: mut Self, other: Rhs) end
+pub interface BitOrAssign[Rhs]  do fun bit_or_assign(self: mut Self, other: Rhs) end
+pub interface BitXorAssign[Rhs] do fun bit_xor_assign(self: mut Self, other: Rhs) end
+pub interface ShlAssign[Rhs]    do fun shl_assign(self: mut Self, other: Rhs) end
+pub interface ShrAssign[Rhs]    do fun shr_assign(self: mut Self, other: Rhs) end
+
+// Indexing and Slicing Protocol
+pub interface Subscript[Index] do
+    type Output
+    fun at(self: ref Self, index: Index) -> ref Output
+    fun at_mut(self: mut Self, index: Index) -> mut Output
+end
+
+// Iteration Protocol
+pub interface Sequence do
+    type Element
+    fun next(self: mut Self) -> Maybe[Element]
+end
+
+pub interface Iterable do
+    type Iter where Iter: Sequence
+    fun iterate(self: Self) -> Iter
+end
+
+// Streaming Iterators with Borrow Dependencies
+pub interface Stream do
+    type Element
+    fun next(self: mut Self) -> Maybe[Element] where return depends(self)
+end
+
+// Basic Allocator Interface
+pub interface Allocator do
+    type Ptr[T]
+    fun alloc[T](self: mut Self, value: T) -> Ptr[T]
+    fun dealloc[T](self: mut Self, p: Ptr[T])
+end
+
+extend Text do
+    // Safe View Conversion: transmutes the underlying 16-byte object, not the thin reference.
+    pub const view fun as_slice(self: ref Text) -> ref Span[Byte] = unsafe do *(addr(*self) as ptr ref Span[Byte]) end
+
+    // Explicit Checked Promotion
+    pub fun from_bytes(bytes: ref Span[Byte]) -> Maybe[Text] do
+        if is_valid_utf8(bytes) then
+            // Safely transmuting the local 16-byte fat pointer directly into Text
+            Maybe[Text].some(unsafe do *(addr(bytes) as ptr Text) end)
+        else
+            Maybe[Text].none
+        end
+    end
+
+    // Explicit Unchecked Promotion
+    pub unsafe fun from_bytes_unchecked(bytes: ref Span[Byte]) -> Text = unsafe do *(addr(bytes) as ptr Text) end
+end
+
+conform Text to Subscript[Range] do
+    type Output = Span[Byte]
+    
+    fun at(self: ref Text, index: Range) -> ref Span[Byte] do
+        let bytes = self.as_slice()
+        let len = bytes.len
+        
+        if index.start > index.finish or index.finish > len then
+            panic "Text slice index out of bounds"
+        end
+        
+        let new_len = index.finish - index.start
+        if new_len == 0 then
+            // Return an empty span safely without dereferencing index 0
+            return unsafe do
+                @repr(C) struct FatPtr do data_ptr: ptr Byte, len: Usize end
+                let fat = FatPtr { data_ptr: 0 as ptr Byte, len: 0 }
+                *(addr(fat) as ptr ref Span[Byte])
+            end
+        end
+
+        unsafe do
+            @repr(C) struct FatPtr do data_ptr: ptr Byte, len: Usize end
+            // Safely calculate the new pointer offset
+            let start_ptr = (addr(bytes[0]) as Usize + index.start) as ptr Byte
+            let fat = FatPtr { data_ptr: start_ptr, len: new_len }
+            *(addr(fat) as ptr ref Span[Byte])
+        end
+    end
+
+    fun at_mut(self: mut Text, index: Range) -> mut Span[Byte] do
+        panic "Text is fundamentally immutable; cannot be sliced mutably."
+    end
+end
+
+conform Text to Subscript[RangeInclusive] do
+    type Output = Span[Byte]
+    
+    fun at(self: ref Text, index: RangeInclusive) -> ref Span[Byte] do
+        let bytes = self.as_slice()
+        let len = bytes.len
+        
+        // For an inclusive range, the end index must be strictly less than the length.
+        if index.start > index.finish_inclusive or index.finish_inclusive >= len then
+            panic "Text slice index out of bounds"
+        end
+        
+        // Inclusive range length includes the end element
+        let new_len = (index.finish_inclusive - index.start) + 1
+
+        unsafe do
+            @repr(C) struct FatPtr do data_ptr: ptr Byte, len: Usize end
+            // Safely calculate the new pointer offset
+            let start_ptr = (addr(bytes[0]) as Usize + index.start) as ptr Byte
+            let fat = FatPtr { data_ptr: start_ptr, len: new_len }
+            *(addr(fat) as ptr ref Span[Byte])
+        end
+    end
+
+    fun at_mut(self: mut Text, index: RangeInclusive) -> mut Span[Byte] do
+        panic "Text is fundamentally immutable; cannot be sliced mutably."
+    end
+end
+
+// O(N) UTF-8 Validation Routine
+pub fun is_valid_utf8(bytes: ref Span[Byte]) -> Bool do
+    let len = bytes.len
+    var i: Usize = 0
+    
+    while i < len do
+        // Cast to Usize to easily utilize the bitwise ops defined in core.ops
+        let b0 = *bytes[i] as Usize
+        
+        if b0 < 0x80 then
+            // 1-byte ASCII
+            i += 1
+        else if (b0 & 0xE0) == 0xC0 then
+            // 2-byte sequence
+            if i + 1 >= len then return false end
+            let b1 = *bytes[i+1] as Usize
+            if (b1 & 0xC0) != 0x80 then return false end
+            
+            let cp = ((b0 & 0x1F) << 6) | (b1 & 0x3F)
+            if cp < 0x80 then return false end // Overlong encoding check
+            i += 2
+        else if (b0 & 0xF0) == 0xE0 then
+            // 3-byte sequence
+            if i + 2 >= len then return false end
+            let b1 = *bytes[i+1] as Usize
+            let b2 = *bytes[i+2] as Usize
+            if (b1 & 0xC0) != 0x80 or (b2 & 0xC0) != 0x80 then return false end
+            
+            let cp = ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F)
+            // Check for overlong encoding or surrogate halves
+            if cp < 0x800 or (cp >= 0xD800 and cp <= 0xDFFF) then return false end
+            i += 3
+        else if (b0 & 0xF8) == 0xF0 then
+            // 4-byte sequence
+            if i + 3 >= len then return false end
+            let b1 = *bytes[i+1] as Usize
+            let b2 = *bytes[i+2] as Usize
+            let b3 = *bytes[i+3] as Usize
+            if (b1 & 0xC0) != 0x80 or (b2 & 0xC0) != 0x80 or (b3 & 0xC0) != 0x80 then return false end
+            
+            let cp = ((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F)
+            if cp < 0x10000 or cp > 0x10FFFF then return false end
+            i += 4
+        else
+            // Invalid starting byte
+            return false
+        end
+    end
+    
+    true
+end
+
+// ============================================================================
+// 1. Core Async States and VTable
+// ============================================================================
+
+/// Represents the status of a polled asynchronous state machine.
+@repr(C)
+pub enum PollResult[T] do
+    ready(T)
+    pending
+end
+
+/// A Waker allows an asynchronous task to notify the executor when it is ready to be polled again.
+@derive(Copy)
+@repr(C)
+pub struct Waker do
+    task_ptr: ptr Void
+    vtable_ptr: ptr Void
+    is_detached: Bool
+    generation: U64
+    wake_fn: (Waker) -> Void
+end
+
+extend Waker do
+    pub fun wake(self: Waker) do
+        (self.wake_fn)(self)
+    end
+end
+
+/// The C-compatible virtual method table (vtable) representing the
+/// compiler-generated state machine dispatch capabilities.
+@repr(C)
+pub struct TaskVTable[T] do
+    // Polls the state machine. Returns 0 for Ready, 1 for Pending.
+    poll: (ptr Void, Waker) -> I32
+    // Safely extracts the final typed payload from the coroutine frame after completion.
+    get_result: (ptr Void) -> ptr T
+    // Signals a cooperative asynchronous unwind (cancellation).
+    cancel: (ptr Void) -> Void
+    // Destroys the state machine frame and deallocates associated memory.
+    destroy: (ptr Void) -> Void
+end
+
+// ============================================================================
+// 2. Task[T] Core Definition
+// ============================================================================
+
+/// Task[T] is a linear type wrapper representing an active, suspendable state machine.
+/// It must be explicitly consumed via `await`, `cancel`, or `unsafe_detach`.
+@repr(C)
+pub struct Task[T] do
+    coro_ptr: ptr Void
+    vtable: ptr TaskVTable[T]
+    consumed: Bool
+    is_spawned: Bool
+end
+
+// Compiler intrinsic to cooperatively yield execution until a background cancellation 
+// completely unwinds and destroys its state machine frames.
+@intrinsic("aster_await_cancellation")
+pub async fun aster_await_cancellation(coro_ptr: ptr Void) -> Void do
+    panic "Compiler Intrinsic: Evaluated natively by the backend"
+end
+
+// Compiler intrinsic verifying if the current thread's stack is in an unwinding panic state.
+@intrinsic("aster_is_unwinding")
+pub fun aster_is_unwinding() -> Bool do
+    panic "Compiler Intrinsic: Evaluated natively by the backend"
+end
+
+// Safe static function pointer target for synchronous polling blocks
+fun aster_dummy_wake(w: Waker) do end
+
+extend Task do
+    /// Initializes a new task from a compiler-generated raw state machine frame.
+    /// This is primarily invoked by the compiler's code-generation phase.
+    pub fun new(frame: ptr Void, vt: ptr TaskVTable[T]) -> Task[T] do
+	    unsafe do
+            if frame as Usize == 0 or vt as Usize == 0 then
+                panic "Null pointer violation: Attempted to initialize Task with invalid raw frames"
+            end
+		end
+        Task[T] {
+            coro_ptr: frame,
+            vtable: vt,
+            consumed: false,
+            is_spawned: false // True if intrinsically built by the spawn operator
+        }
+    end
+
+    /// Polls the underlying task to completion.
+    /// Returns `PollResult.ready(T)` if the state machine terminates, or `PollResult.pending`.
+    pub fun poll(self: mut Task[T], waker: Waker) -> PollResult[T] do
+        unsafe do
+            if self.coro_ptr as Usize == 0 then
+                panic "Use-after-free violation: Task has already been fully consumed"
+            end
+
+            let result_tag = if self.is_spawned then
+                aster_poll_spawned(self.coro_ptr, waker)
+            else
+                ((*self.vtable).poll)(self.coro_ptr, waker)
+            end
+
+            if result_tag == 0 then
+                // Transition ownership safely. The task is now resolved and consumed.
+                self.consumed = true
+                
+                let val_ptr = ((*self.vtable).get_result)(self.coro_ptr)
+                let val = move *val_ptr
+                
+                ((*self.vtable).destroy)(self.coro_ptr)
+                self.coro_ptr = 0 as ptr Void
+                PollResult[T].ready(val)
+            else
+                PollResult[T].pending
+            end
+        end
+    end
+
+    /// Initiates cooperative asynchronous unwinding of the execution frame.
+    /// Executes all internal `defer` and `finalize` blocks safely.
+    pub async fun cancel(self: mut Task[T]) -> Void do
+        unsafe do
+            if self.coro_ptr as Usize != 0 then
+                if self.is_spawned then
+                    // Safely inject cancellation signal via registry lock
+                    aster_cancel_spawned(self.coro_ptr)
+                    
+                    // Yield suspension to guarantee the C executor finishes the destruction 
+                    // unwind before we resume and drop our parent stack frame.
+                    await aster_await_cancellation(self.coro_ptr)
+                    aster_registry_remove(self.coro_ptr)
+                else
+                    // Inject the cancellation signal directly.
+                    ((*self.vtable).cancel)(self.coro_ptr)
+                    
+                    // Synchronously spin the unwinding state machine to completion to prevent 
+                    // deadlocking while waiting on an executor that doesn't own this task.
+                    var dummy_waker = Waker {
+                        task_ptr: 0 as ptr Void,
+                        vtable_ptr: 0 as ptr Void,
+                        is_detached: false,
+                        generation: 0,
+                        wake_fn: aster_dummy_wake
+                    }
+                    while ((*self.vtable).poll)(self.coro_ptr, dummy_waker) != 0 do
+                    end
+                end
+                
+                self.consumed = true
+                ((*self.vtable).destroy)(self.coro_ptr)
+                self.coro_ptr = 0 as ptr Void
+            end
+        end
+    end
+end
+
+conform Task to Finalizer do
+    /// Finalizes the Task resource.
+    /// Under standard operation, Static Drop Analysis prevents the execution
+    /// flow from reaching a drop point without consuming the Task. If bypassed
+    /// via `unsafe` or during panic stack unwinding, it safely manages state.
+    fun finalize(self: mut Self) do
+        unsafe do
+            if !self.consumed then
+                if aster_is_unwinding() then
+                    // Prevent Double-Panic: If unwinding normally, issue a synchronous 
+                    // cancel signal and clean up to let the process die peacefully.
+                    if self.coro_ptr as Usize != 0 then
+                        if self.is_spawned then
+                            aster_cancel_spawned(self.coro_ptr)
+                            aster_detach_spawned(self.coro_ptr)
+                            // Synchronously block parent stack framework teardown until 
+                            // the background worker safely exits the task's structures.
+                            aster_join_unwinding_spawned(self.coro_ptr)
+                        else
+                            ((*self.vtable).cancel)(self.coro_ptr)
+                            var dummy_waker = Waker {
+                                task_ptr: 0 as ptr Void,
+                                vtable_ptr: 0 as ptr Void,
+                                is_detached: false,
+                                generation: 0,
+                                wake_fn: aster_dummy_wake
+                            }
+                            while ((*self.vtable).poll)(self.coro_ptr, dummy_waker) != 0 do
+                            end
+                            ((*self.vtable).destroy)(self.coro_ptr)
+                        end
+                        self.coro_ptr = 0 as ptr Void
+                    end
+                    return
+                else
+                    // Panic immediately to preserve the linear anti-leak safety boundary
+                    panic "Linearity Violation: Task went out of scope without being awaited, cancelled, or detached"
+                end
+            end
+
+            if self.coro_ptr as Usize != 0 then
+                ((*self.vtable).destroy)(self.coro_ptr)
+                self.coro_ptr = 0 as ptr Void
+            end
+        end
+    end
+end	
+
+// ============================================================================
+// 3. Executor Registration and Detaching Boundary
+// ============================================================================
+
+extern "C" do
+    // Native work-stealing scheduler hooks
+    pub fun aster_register_detached_task(coro_ptr: ptr Void, vtable_ptr: ptr Void) -> Void
+    pub fun aster_spawn_task(coro_ptr: ptr Void, vtable_ptr: ptr Void) -> Void
+    pub fun aster_thread_yield() -> Void
+    
+    // Cross-boundary Join Registry Synchronization
+    pub fun aster_poll_spawned(coro_ptr: ptr Void, waker: Waker) -> I32
+    pub fun aster_registry_remove(coro_ptr: ptr Void) -> Void
+    pub fun aster_detach_spawned(coro_ptr: ptr Void) -> Void
+    pub fun aster_cancel_spawned(coro_ptr: ptr Void) -> Void
+    pub fun aster_join_unwinding_spawned(coro_ptr: ptr Void) -> Void
+end
+
+/// Detaches a task from its local lexical scope.
+/// Safe code strictly permits this only if the compiler proves that the Task
+/// has zero captured borrows (an empty `depends` constraint).
+pub fun unsafe_detach[T](task: Task[T]) -> Void do
+    var m_task = task
+    unsafe do
+        if m_task.coro_ptr as Usize == 0 then
+            panic "Attempted to detach an invalid, empty, or completed Task"
+        end
+
+        let consumed_ptr = addr(m_task.consumed) as ptr Bool
+        *consumed_ptr = true
+
+        if m_task.is_spawned then
+            // If already enqueued by `spawn`, flag the registry to orphan it
+            // avoiding a fatal double-enqueue into the C-scheduler.
+            aster_detach_spawned(m_task.coro_ptr)
+        else
+            // Register the raw execution frame with the host system's executor natively
+            aster_register_detached_task(m_task.coro_ptr, m_task.vtable as ptr Void)
+        end
+
+        // Nullify reference to prevent duplicate cleanup or finalization traps
+        m_task.coro_ptr = 0 as ptr Void
+        let _bypass = MutBypass[Task[T]].new(m_task)
+    end
+end

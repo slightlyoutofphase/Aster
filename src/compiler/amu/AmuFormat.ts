@@ -1,0 +1,481 @@
+/**
+ * @file AmuFormat.ts
+ * @module asterc.amu.format
+ *
+ * Logical schema definitions for the relational 6-section AMU layout.
+ *
+ * Per §18.1, the AMU reader and writer are a completely standalone
+ * serialization layer. They operate strictly on plain TypeScript interface
+ * schemas representing the relational binary structures defined in §18.2. They
+ * do NOT depend on compiler phase states or AST structures.
+ *
+ * This module owns the schema types and the binary-layout constants (magic,
+ * header size, sentinel, section offsets). The {@link AmuReader} and
+ * {@link AmuWriter} modules consume these schemas directly.
+ *
+ * Binary layout (little-endian, §18.2):
+ *  - Section 0: File Header (44 bytes).
+ *  - Section 1: String and Identifier Pool (null-terminated UTF-8, deduped +
+ *    sorted).
+ *  - Section 2: Dependency Manifest (12 bytes/entry).
+ *  - Foreign Symbol Table (8 bytes/entry, adjacent to Section 2).
+ *  - Section 3: Export Interface (25 bytes/entry).
+ *  - Section 4: Conformance Manifest (40 bytes/entry).
+ *  - Section 5: Typed IR Blocks (length-prefixed MIR bytecode).
+ *  - Section 6: Query Dependency Graph (8 bytes/edge).
+ */
+
+/**
+ * The item-kind byte stored in AMU Section 3.
+ *
+ * Matches the declaration categories in Spec §6.
+ */
+export type AmuItemKind =
+  | "function"
+  | "struct"
+  | "enum"
+  | "union"
+  | "interface"
+  | "typeAlias"
+  | "opaqueType"
+  | "constant"
+  | "static"
+  | "ffiDecl";
+
+/**
+ * The numeric byte value for each {@link AmuItemKind}, used when serializing
+ * AMU Section 3.
+ */
+export const AMU_ITEM_KIND_BYTES: ReadonlyMap<AmuItemKind, number> = new Map([
+  ["function", 0x01],
+  ["struct", 0x02],
+  ["enum", 0x03],
+  ["union", 0x04],
+  ["interface", 0x05],
+  ["typeAlias", 0x06],
+  ["opaqueType", 0x07],
+  ["constant", 0x08],
+  ["static", 0x09],
+  ["ffiDecl", 0x0a],
+]);
+
+/**
+ * The {@link AmuItemKind} for a given numeric byte value, used when reading
+ * AMU Section 3.
+ */
+export const AMU_ITEM_KIND_FROM_BYTE: ReadonlyMap<number, AmuItemKind> = (() => {
+  const m: Map<number, AmuItemKind> = new Map();
+  for (const [k, v] of AMU_ITEM_KIND_BYTES) {
+    m.set(v, k);
+  }
+  return m;
+})();
+
+/**
+ * The export-interface entry for a single canonical item (AMU Section 3).
+ *
+ * Per §18.2, each entry is 25 bytes:
+ *   - 0x00 (4 bytes): Canonical ID (`uint32`)
+ *   - 0x04 (1 byte):  Item Kind (`uint8`)
+ *   - 0x05 (4 bytes): Name StringIndex (`uint32`)
+ *   - 0x09 (8 bytes): Signature Hash (`uint64`)
+ *   - 0x11 (4 bytes): Signature Offset (`uint32`, into Section 5)
+ *   - 0x15 (4 bytes): IR Block Offset (`uint32`, into Section 5; `0xFFFFFFFF`
+ *                     sentinel means "no IR block")
+ */
+export interface AmuExportEntry {
+  /** The canonical ID (index into Section 3). */
+  readonly canonicalId: number;
+  /** The item kind byte. */
+  readonly itemKind: AmuItemKind;
+  /** The Name StringIndex. */
+  readonly nameStringIndex: number;
+  /** The 64-bit signature hash. */
+  readonly signatureHash: bigint;
+  /** Offset into Section 5 for the serialized bounds/types contract. */
+  readonly signatureOffset: number;
+  /** Offset into Section 5 for executable MIR, or `0xFFFFFFFF` sentinel. */
+  readonly irBlockOffset: number;
+}
+
+/**
+ * The conformance-manifest entry for a single witness table (AMU Section 4).
+ *
+ * Per §18.2, each entry is 40 bytes:
+ *   - 0x00 (4 bytes):  Target Type ID (`uint32`)
+ *   - 0x04 (4 bytes):  Interface ID (`uint32`)
+ *   - 0x08 (16 bytes): Witness UUID (`uint8[16]`)
+ *   - 0x18 (8 bytes):  IR Hash (`uint64`)
+ *   - 0x20 (4 bytes):  Signature Offset (`uint32`)
+ *   - 0x24 (4 bytes):  IR Block Offset (`uint32`; `0xFFFFFFFF` sentinel)
+ */
+export interface AmuConformanceEntry {
+  /** The Target Type ID. */
+  readonly targetTypeId: number;
+  /** The Interface ID. */
+  readonly interfaceId: number;
+  /** The 16-byte Witness UUID. */
+  readonly witnessUuid: Uint8Array;
+  /** The 64-bit IR hash. */
+  readonly irHash: bigint;
+  /** Offset into Section 5 for the witness signature. */
+  readonly signatureOffset: number;
+  /** Offset into Section 5 for the witness MIR, or `0xFFFFFFFF` sentinel. */
+  readonly irBlockOffset: number;
+}
+
+/**
+ * A dependency-manifest entry (AMU Section 2).
+ *
+ * Per §18.2, each entry is 12 bytes: an 8-byte dependency hash and a 4-byte
+ * path StringIndex.
+ */
+export interface AmuDependencyEntry {
+  /** The 64-bit required SRI lock for this dependency. */
+  readonly hash: bigint;
+  /** The StringIndex of the dependency's path. */
+  readonly pathStringIndex: number;
+}
+
+/**
+ * A foreign-symbol-table entry (adjacent to AMU Section 2).
+ *
+ * Per §18.2, each entry is 8 bytes: a 4-byte dependency manifest index and a
+ * 4-byte remote canonical ID.
+ */
+export interface AmuForeignSymbolEntry {
+  /** The index into the dependency manifest (Section 2). */
+  readonly dependencyIndex: number;
+  /** The remote canonical ID within that dependency. */
+  readonly remoteCanonicalId: number;
+}
+
+/**
+ * A query-dependency-graph edge (AMU Section 6).
+ *
+ * Per §18.5.1, each entry is 8 bytes recording a directed demand edge
+ * `caller -> demanded` for fine-grained incremental invalidation.
+ */
+export interface AmuQueryEdge {
+  /** The caller canonical ID. */
+  readonly callerCanonicalId: number;
+  /** The demanded canonical ID. */
+  readonly demandedCanonicalId: number;
+}
+
+/**
+ * The 4-byte AMU magic: `0x41 0x4D 0x55 0x00` (`"AMU\0"`).
+ *
+ * Per §18.2 Section 0.
+ */
+export const AMU_MAGIC: readonly number[] = [0x41, 0x4d, 0x55, 0x00];
+
+/**
+ * The AMU sentinel value indicating "no IR block" (fully materialized in the
+ * `.o` file). Per §18.2 Section 3.
+ */
+export const AMU_IR_BLOCK_SENTINEL: number = 0xffff_ffff;
+
+/**
+ * The size of the AMU file header (Section 0), in bytes.
+ *
+ * Per §18.2: 4 (magic) + 4 (version) + 8 (module_hash) + 7×4 (section
+ * offsets, including sec2b) = 44 bytes.
+ */
+export const AMU_HEADER_SIZE: number = 44;
+
+/**
+ * The current compiler compatibility version written into AMU Section 0.
+ */
+export const AMU_CURRENT_VERSION: number = 1;
+
+/**
+ * The parsed AMU file header (Section 0).
+ *
+ * Contains the magic, version, module hash, and the seven section offsets.
+ */
+export interface AmuHeader {
+  /** The magic bytes (must equal {@link AMU_MAGIC}). */
+  readonly magic: readonly number[];
+  /** The compiler compatibility version. */
+  readonly version: number;
+  /** The 64-bit Package Identity Hash (Merkle root lock). */
+  readonly moduleHash: bigint;
+  /** Byte offset to Section 1 (String Pool). */
+  readonly sec1Offset: number;
+  /** Byte offset to Section 2 (Dependency Manifest). */
+  readonly sec2Offset: number;
+  /** Byte offset to the Foreign Symbol Table. */
+  readonly sec2bOffset: number;
+  /** Byte offset to Section 3 (Exports). */
+  readonly sec3Offset: number;
+  /** Byte offset to Section 4 (Conformances). */
+  readonly sec4Offset: number;
+  /** Byte offset to Section 5 (Typed IR Blocks). */
+  readonly sec5Offset: number;
+  /** Byte offset to Section 6 (Query Dependency Graph). */
+  readonly sec6Offset: number;
+}
+
+/**
+ * The size of a single AMU Section 3 (Export) entry, in bytes.
+ */
+export const AMU_EXPORT_ENTRY_SIZE: number = 25;
+
+/**
+ * The size of a single AMU Section 4 (Conformance) entry, in bytes.
+ */
+export const AMU_CONFORMANCE_ENTRY_SIZE: number = 40;
+
+/**
+ * The size of a single AMU Section 2 (Dependency) entry, in bytes.
+ */
+export const AMU_DEPENDENCY_ENTRY_SIZE: number = 12;
+
+/**
+ * The size of a single AMU Foreign Symbol Table entry, in bytes.
+ */
+export const AMU_FOREIGN_SYMBOL_ENTRY_SIZE: number = 8;
+
+/**
+ * The size of a single AMU Section 6 (Query Edge) entry, in bytes.
+ */
+export const AMU_QUERY_EDGE_SIZE: number = 8;
+
+/**
+ * Section 5 chunk kind byte: a signature/bounds contract payload
+ * (targeted by Sec3/4 `signatureOffset`).
+ */
+export const AMU_SEC5_KIND_SIGNATURE: number = 0x01;
+
+/**
+ * Section 5 chunk kind byte: an executable MIR block
+ * (targeted by Sec3/4 `irBlockOffset`).
+ */
+export const AMU_SEC5_KIND_MIR: number = 0x02;
+
+/**
+ * Canonical-ID space bit masks for AMU MIR linkage (Spec §14.3.1 Sec5).
+ *
+ * High 2 bits of a Canonical ID encode origin:
+ *  - `00` Intrinsic Space (compiler primitives)
+ *  - `01` Local Space (index into Section 3)
+ *  - `10` Foreign Space (index into Section 2b)
+ */
+export const AMU_CANONICAL_SPACE_MASK: number = 0xc000_0000;
+/** Intrinsic Canonical ID space tag. */
+export const AMU_CANONICAL_INTRINSIC: number = 0x0000_0000;
+/** Local (Section 3) Canonical ID space tag. */
+export const AMU_CANONICAL_LOCAL: number = 0x4000_0000;
+/** Foreign (Section 2b) Canonical ID space tag. */
+export const AMU_CANONICAL_FOREIGN: number = 0x8000_0000;
+/** Mask for the payload bits of a partitioned Canonical ID. */
+export const AMU_CANONICAL_PAYLOAD_MASK: number = 0x3fff_ffff;
+
+/**
+ * Standalone structural type node for AMU signature contracts.
+ *
+ * Lives in the AMU layer only — no Phase5 / TypeInterner imports (§18.1).
+ * The orchestrator maps {@link TypeRepr} ↔ {@link AmuTypeNode} at the boundary.
+ * Nominal forms carry a `name` so cold-boot loads can remap session DefIds.
+ */
+
+/**
+ * A named field inside an AMU structural record type.
+ */
+export interface AmuStructRecordField {
+  /** Field name. */
+  readonly name: string;
+  /** Field type. */
+  readonly ty: AmuTypeNode;
+}
+
+/**
+ * A single interface bound inside an AMU `any` / intersection type.
+ */
+export interface AmuInterfaceBound {
+  /** Session DefId at encode time (hint only; remapped by {@link name} on load). */
+  readonly defId: number;
+  /** Interface name used for cold-boot DefId remapping. */
+  readonly name: string;
+  /** Interface generic arguments. */
+  readonly args: readonly AmuTypeNode[];
+}
+
+export type AmuTypeNode =
+  | { readonly kind: "Primitive"; readonly prim: string }
+  | {
+      readonly kind: "Struct";
+      readonly defId: number;
+      readonly name: string;
+      readonly args: readonly AmuTypeNode[];
+    }
+  | {
+      readonly kind: "Enum";
+      readonly defId: number;
+      readonly name: string;
+      readonly args: readonly AmuTypeNode[];
+    }
+  | {
+      readonly kind: "Union";
+      readonly defId: number;
+      readonly name: string;
+      readonly args: readonly AmuTypeNode[];
+    }
+  | {
+      readonly kind: "Opaque";
+      readonly defId: number;
+      readonly name: string;
+      readonly args: readonly AmuTypeNode[];
+    }
+  | { readonly kind: "Ref"; readonly inner: AmuTypeNode; readonly mutable: boolean }
+  | { readonly kind: "Ptr"; readonly inner: AmuTypeNode }
+  | { readonly kind: "Tuple"; readonly elems: readonly AmuTypeNode[] }
+  | { readonly kind: "Array"; readonly elem: AmuTypeNode; readonly length: bigint }
+  | { readonly kind: "Span"; readonly elem: AmuTypeNode }
+  | {
+      readonly kind: "Fn";
+      readonly params: readonly AmuTypeNode[];
+      readonly ret: AmuTypeNode;
+      readonly raises: readonly AmuTypeNode[];
+    }
+  | { readonly kind: "Sum"; readonly arms: readonly AmuTypeNode[] }
+  | { readonly kind: "Never" }
+  | { readonly kind: "Void" }
+  | { readonly kind: "TypeVar"; readonly id: number; readonly name: string }
+  | { readonly kind: "Task"; readonly result: AmuTypeNode }
+  | { readonly kind: "MutBypass"; readonly inner: AmuTypeNode }
+  | { readonly kind: "Maybe"; readonly inner: AmuTypeNode }
+  | {
+      readonly kind: "EnumVariant";
+      readonly enumDefId: number;
+      readonly variantName: string;
+      readonly args: readonly AmuTypeNode[];
+    }
+  | { readonly kind: "Error" }
+  | { readonly kind: "Any"; readonly interfaces: readonly AmuInterfaceBound[] }
+  | {
+      readonly kind: "StructRecord";
+      readonly fields: readonly AmuStructRecordField[];
+      readonly open: boolean;
+    };
+
+/**
+ * A field entry inside an {@link AmuSignatureContract}.
+ */
+export interface AmuSigField {
+  /** Field name. */
+  readonly name: string;
+  /** Field type. */
+  readonly ty: AmuTypeNode;
+  /** Byte offset within the aggregate. */
+  readonly offset: number;
+  /** Whether the field has a default initializer. */
+  readonly hasDefault: boolean;
+}
+
+/**
+ * A parameter entry inside an {@link AmuSignatureContract}.
+ */
+export interface AmuSigParam {
+  /** Parameter name. */
+  readonly name: string;
+  /** Parameter type. */
+  readonly ty: AmuTypeNode;
+  /** Whether the parameter has a default. */
+  readonly hasDefault: boolean;
+}
+
+/**
+ * Layout metadata inside an {@link AmuSignatureContract}.
+ */
+export interface AmuSigLayout {
+  /** Total size in bytes. */
+  readonly size: number;
+  /** Alignment in bytes. */
+  readonly align: number;
+  /** Layout strategy discriminant string. */
+  readonly reprKind: string;
+  /** Optional align(N) value. */
+  readonly alignN: number;
+}
+
+/**
+ * A where-clause bound stored in an AMU signature contract (resolved types,
+ * never AST — Spec §14.3).
+ */
+export type AmuWhereClause =
+  | { readonly kind: "Bound"; readonly lhs: AmuTypeNode; readonly rhs: AmuTypeNode }
+  | { readonly kind: "Equality"; readonly lhs: AmuTypeNode; readonly rhs: AmuTypeNode }
+  | { readonly kind: "ReturnDepends"; readonly names: readonly string[] };
+
+/**
+ * An attribute entry with string-form arguments (e.g. `@derive(Copy, Clone)` →
+ * name `"derive"`, args `["Copy","Clone"]`).
+ */
+export interface AmuAttributeEntry {
+  /** Attribute name. */
+  readonly name: string;
+  /** String arguments extracted from Path/Ident attribute args. */
+  readonly args: readonly string[];
+}
+
+/**
+ * Lightweight serialized signature/bounds contract stored in Section 5
+ * (Spec §14.3.1 Sec3 Signature Offset target; Plan §18.2).
+ *
+ * Encoded/decoded by {@link encodeAmuSignatureContract} /
+ * {@link decodeAmuSignatureContract} in the writer/reader modules.
+ */
+export interface AmuSignatureContract {
+  /** Canonical ID of the item. */
+  readonly defId: number;
+  /** Item kind (AMU Section 3 byte). */
+  readonly itemKind: AmuItemKind;
+  /**
+   * Exact {@link SignatureKind} string so conform/extend/opaque distinctions
+   * survive round-trip independently of {@link AmuItemKind}.
+   */
+  readonly signatureKind: string;
+  /** Item name (also present in Sec1; duplicated for self-contained blobs). */
+  readonly name: string;
+  /** Self-type of the item. */
+  readonly selfType: AmuTypeNode;
+  /** Aggregate fields. */
+  readonly fields: readonly AmuSigField[];
+  /** Function parameters. */
+  readonly params: readonly AmuSigParam[];
+  /** Return type, or `null`. */
+  readonly returnType: AmuTypeNode | null;
+  /** Raises channel types. */
+  readonly raises: readonly AmuTypeNode[];
+  /**
+   * Generic parameters as `(sessionId, name)` pairs. Names are authoritative
+   * for cold-boot remapping; session IDs are encode-time hints.
+   */
+  readonly genericParams: readonly { readonly id: number; readonly name: string }[];
+  /** Layout metadata, or `null`. */
+  readonly layout: AmuSigLayout | null;
+  /** Where-clause bounds (resolved types). */
+  readonly whereClauses: readonly AmuWhereClause[];
+  /** Attributes with string arguments. */
+  readonly attributes: readonly AmuAttributeEntry[];
+  /**
+   * Whether the function's parameter list ends with C `...` (variadic FFI).
+   * Required so cold-boot `signature_of` intercepts preserve call-site arity
+   * rules for `extern "C"` variadics such as `snprintf`.
+   */
+  readonly isVariadic: boolean;
+}
+
+/**
+ * A signature blob pending Sec5 emission: raw contract bytes paired with the
+ * Canonical ID they describe. The writer places these as Sec5 kind=signature
+ * chunks and patches absolute offsets into Section 3/4.
+ */
+export interface AmuSignatureBlob {
+  /** Canonical ID this blob describes. */
+  readonly canonicalId: number;
+  /** Encoded {@link AmuSignatureContract} bytes (no length prefix). */
+  readonly bytes: Uint8Array;
+}

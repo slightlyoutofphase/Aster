@@ -1,0 +1,138 @@
+module guessing_game
+
+use core.{
+    Text, Byte, Span, Ordering
+}
+
+pub enum IOError do
+    read_error
+end
+
+pub enum ParseError do
+    empty
+    invalid_char
+end
+
+// Internal POSIX helper for random number generation
+extern "C" do
+    fun rand() -> I32
+    fun srand(seed: Usize) -> Void
+    fun time(tloc: ptr Isize) -> Isize
+end
+
+var static RNG_SEEDED: Bool = false
+
+fun rand_u32_range(min: U32, max: U32) -> U32 do
+    let r = unsafe do
+        if !RNG_SEEDED then
+            srand(time(0 as ptr Isize) as Usize)
+            RNG_SEEDED = true
+        end
+        rand()
+    end as U32
+    (r % (max - min + 1_u32)) + min
+end
+
+// Standard helper functions to map the guessing game logic directly to std.aster
+fun println_text(msg: Text) do
+    let bytes = msg.as_slice()
+    var out = std::stdout()
+    let _ = handle out.write(bytes) do case _ => 0 end
+    let nl: [Byte; 1] = [10 as Byte]
+    let _ = handle out.write(nl[0..1]) do case _ => 0 end
+end
+
+fun print_text(msg: Text) do
+    let bytes = msg.as_slice()
+    var out = std::stdout()
+    let _ = handle out.write(bytes) do case _ => 0 end
+end
+
+fun println_u32(val: U32) do
+    var out = std::stdout()
+    var f = std::Formatter.new(mut out)
+    var opts = std::FormatOptions.default()
+    handle std::Display::fmt(ref val, mut f, ref opts) do case _ => do end end
+    let nl: [Byte; 1] = [10 as Byte]
+    let _ = handle out.write(nl[0..1]) do case _ => 0 end
+end
+
+fun compare_u32(a: U32, b: U32) -> Ordering do
+    if a < b then
+        Ordering.less
+    else if a > b then
+        Ordering.greater
+    else
+        Ordering.equal
+    end
+end
+
+fun read_line_from_stdin(buf: mut Span[Byte]) -> Text raises IOError do
+    var input = std::stdin()
+    let bytes_read = handle input.read(buf) do
+        case _ => raise IOError.read_error
+    end
+
+    var len = bytes_read
+    while len > 0 and ((*buf[len - 1]) as U8 == 10 or (*buf[len - 1]) as U8 == 13) do
+        len = len - 1
+    end
+
+    let line_slice = buf[0..len]
+    unsafe do
+        *(addr(line_slice) as ptr Text)
+    end
+end
+
+fun parse_number(data: Text) -> U32 raises ParseError do
+    let bytes = data.as_slice()
+    if bytes.len == 0 then raise ParseError.empty end
+    var val: U32 = 0
+    for ref b in bytes do
+        let byte = *b
+        if byte as U8 < 48 or byte as U8 > 57 then
+            raise ParseError.invalid_char
+        end
+        val = val * 10 + ((byte as U8) - 48) as U32
+    end
+    val
+end
+pub fun main() do
+    println_text("Guess the number!")
+
+    let secret_number = rand_u32_range(1, 100)
+
+    loop do
+        println_text("Please input your guess.")
+
+        var buffer: [Byte; 128] = [0 as Byte for move _ in 0..128]
+        let guess_text = handle read_line_from_stdin(mut buffer[0..128]) do
+            case IOError.read_error => do
+                println_text("Failed to read line.")
+                continue
+            end
+        end
+
+        let guess = handle parse_number(guess_text) do
+            case ParseError.empty => do
+                continue
+            end
+            case ParseError.invalid_char => do
+                continue
+            end
+        end
+
+        print_text("You guessed: ")
+        println_u32(guess)
+
+        let ord = compare_u32(guess, secret_number)
+        match ord do
+            case Ordering.less => println_text("Too small!")
+            case Ordering.greater => println_text("Too big!")
+            case Ordering.equal => do
+                println_text("You win!")
+                break
+            end
+        end
+    end
+end

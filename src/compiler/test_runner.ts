@@ -1,0 +1,2735 @@
+/**
+ * @file test_runner.ts
+ * @module asterc.test_runner
+ *
+ * Test harness for compiling and validating Aster test packages.
+ *
+ * Run with: `npm run test`
+ *
+ * Prints a human-readable PASS/FAIL summary to stdout and exits 0 only
+ * when all gated tests pass.
+ *
+ * Per §6.4 and §20.2 of the AsterToCTranspilerImplementationMasterPlan:
+ *  1. Compiles `comprehensive_good_code`, `comprehensive_good_code_part_two`,
+ *     `guessing_game`, and `const_fun_quick_test` (must succeed).
+ *  2. Compiles `comprehensive_bad_code` through the full pipeline
+ *     (`bad_code_full`: every numbered mandated-failure case must
+ *     produce ≥1 error diagnostic in its region).
+ *  3. Reports a PASS/FAIL summary to stdout.
+ *  4. Executes the three non-interactive comprehensive executables after
+ *     linking; `guessing_game` is intentionally link-only.
+ *
+ * ## Milestone Gates
+ *
+ * - **Milestone 0**: the AMU serialization layer round-trips arbitrary MIR
+ *   structures intact (the `amu_roundtrip` test).
+ * - **Milestone 1**: the Phase 1 workspace loader can:
+ *    - Parse all 5 test package manifests (`manifest_parse:*`).
+ *    - Compute deterministic Package Identity Hashes (`pkg_lock:*`).
+ *    - Load a single `.aster` file in ephemeral mode (`ephemeral_load`).
+ *    - Detect hash mismatches and abort with `E0305` (`hash_mismatch_detect`).
+ *    - Detect circular dependencies and abort with `E0302` (`circular_dep_detect`).
+ *    - Enforce the Namespace Firewall and abort with `E0301`
+ *      (`namespace_firewall_detect`).
+ * - **Milestones 2–10**: package gates for lex/parse through codegen/link
+ *   and Studio JSON emit, plus `bad_code_full`.
+ */
+
+import { runAmuSelfTest } from "./driver/AmuSelfTest";
+import { DiagnosticEngine, type Diagnostic } from "./driver/DiagnosticEngine";
+import { Workspace } from "./driver/Workspace";
+import { parseManifest } from "./phase1_workspace/ManifestParser";
+import { SriValidator } from "./phase1_workspace/SriValidator";
+import {
+  PackageLoader,
+  E0301_NAMESPACE_FIREWALL,
+  E0302_CIRCULAR_DEP,
+  E0305_HASH_MISMATCH,
+  type WorkspaceDag,
+} from "./phase1_workspace/PackageLoader";
+import { lexFile } from "./phase2_lexer/Lexer";
+import { parseFile, type ParseError } from "./phase3_parser/Parser";
+import {
+  bindModule,
+  registerIntrinsics,
+  type CrossModuleResolver,
+  type BindingError,
+  type ResolvedModule,
+} from "./phase4_resolve/NameBinder";
+import { DefTable, type Scope, type Namespace } from "./phase4_resolve/DefTable";
+import { SignatureChecker, type SignatureError } from "./phase5_signature_type/SignatureCheck";
+import { AttributeEval } from "./phase5_signature_type/AttributeEval";
+import { TypeInterner } from "./common/Types";
+import type { DefId } from "./common/Symbol";
+import { makeModuleId } from "./common/Symbol";
+import { ok, type Result } from "./common/Result";
+import { ConformanceEnv, type WitnessId } from "./phase4_resolve/ConformanceEnv";
+import { parseArgs } from "./main";
+import {
+  LswrResolver,
+  makeProactiveLswrQuery,
+  type LswrDiagnostic,
+} from "./phase9_mono/LswrResolver";
+import type { SourceSpan } from "./common/Span";
+import { makeFileId } from "./common/Span";
+import {
+  readFileSync,
+  writeFileSync,
+  mkdirSync,
+  existsSync,
+  rmSync,
+  readdirSync,
+  statSync,
+  mkdtempSync,
+} from "node:fs";
+import { basename, join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+import { execSync } from "node:child_process";
+import { tmpdir } from "node:os";
+
+/**
+ * A single test-case result.
+ */
+export interface TestResult {
+  /** The case label. */
+  readonly name: string;
+  /** Whether the test passed. */
+  readonly passed: boolean;
+  /** A human-readable detail line. */
+  readonly detail: string;
+}
+
+/**
+ * The list of the five prewritten test packages (§20.1), in evaluation order.
+ *
+ * The good-code packages must compile and link successfully; the bad-code
+ * package must emit at least one error-level diagnostic. These assertions
+ * activate as the relevant milestones complete.
+ */
+export const TEST_PACKAGES: readonly {
+  readonly dir: string;
+  readonly expect: "compile" | "fail";
+}[] = [
+  { dir: "comprehensive_good_code", expect: "compile" },
+  { dir: "comprehensive_good_code_part_two", expect: "compile" },
+  { dir: "guessing_game", expect: "compile" },
+  { dir: "const_fun_quick_test", expect: "compile" },
+  { dir: "comprehensive_bad_code", expect: "fail" },
+];
+
+/**
+ * The absolute path to the `src/libaster/test` directory.
+ */
+const LIBASTER_TEST_DIR: string = resolve(process.cwd(), "src", "libaster", "test");
+
+/**
+ * The absolute path to the `src/libaster` directory (for `core`/`std`/`external_*`).
+ */
+const LIBASTER_DIR: string = resolve(process.cwd(), "src", "libaster");
+
+/**
+ * Structured result from invoking `asterc build`.
+ */
+export interface AstercBuildResult {
+  /** Captured stdout stream (includes the E9009 compilation summary on success). */
+  readonly stdout: string;
+  /** Captured stderr stream (`--format json` diagnostics). */
+  readonly stderr: string;
+  /** Combined stdout and stderr text for summary-line regex matching. */
+  readonly output: string;
+  /** Diagnostics parsed from `--format json` output (empty if none). */
+  readonly diagnostics: readonly unknown[];
+}
+
+/**
+ * Extract a JSON diagnostic array from CLI stdout/stderr.
+ *
+ * `npx` may prefix stderr with `npm notice` lines; the compiler's
+ * `--format json` payload is a JSON array. This helper locates the
+ * outermost `[...]` array and parses it.
+ *
+ * @param stdout - Captured stdout text.
+ * @param stderr - Captured stderr text.
+ * @returns Parsed diagnostic objects (empty if none found).
+ */
+function parseCliJsonDiagnostics(stdout: string, stderr: string): unknown[] {
+  const candidates: readonly string[] = [stderr, stdout];
+  for (const text of candidates) {
+    const start: number = text.indexOf("[");
+    const end: number = text.lastIndexOf("]");
+    if (start < 0 || end <= start) {
+      continue;
+    }
+    try {
+      const parsed: unknown = JSON.parse(text.slice(start, end + 1));
+      if (Array.isArray(parsed)) {
+        return parsed;
+      }
+    } catch (parseErr: unknown) {
+      // Non-JSON between the first `[` and last `]` (e.g. npm notice
+      // noise interleaved with other text). Continue to the next stream.
+      void parseErr;
+    }
+  }
+  return [];
+}
+
+/**
+ * Format one JSON diagnostic object for a test failure line.
+ *
+ * @param d - A parsed diagnostic entry (unknown shape).
+ * @returns A short `CODE @ file:line: message` string.
+ */
+function formatUnknownDiag(d: unknown): string {
+  if (typeof d !== "object" || d === null) {
+    return String(d);
+  }
+  const rec: Record<string, unknown> = d as Record<string, unknown>;
+  const code: string = typeof rec["code"] === "string" ? rec["code"] : "?";
+  const message: string = typeof rec["message"] === "string" ? rec["message"] : JSON.stringify(d);
+  const fileRaw: string | undefined = typeof rec["file"] === "string" ? rec["file"] : undefined;
+  const line: number | undefined = typeof rec["line"] === "number" ? rec["line"] : undefined;
+  let loc: string = "";
+  if (fileRaw !== undefined) {
+    const norm: string = fileRaw.replace(/\\/g, "/");
+    const parts: string[] = norm.split("/");
+    const short: string = parts.slice(-2).join("/");
+    loc = line !== undefined ? ` @ ${short}:${line}` : ` @ ${short}`;
+  } else if (line !== undefined) {
+    loc = ` @ line ${line}`;
+  }
+  return `${code}${loc}: ${message}`;
+}
+
+/**
+ * Summarize a diagnostic list for a failure detail (first few entries).
+ *
+ * @param diags - Diagnostics from `--format json`.
+ * @param limit - Max entries to include inline.
+ * @returns Human-readable summary.
+ */
+function summarizeDiagnostics(diags: readonly unknown[], limit: number = 3): string {
+  if (diags.length === 0) {
+    return "no JSON diagnostics captured";
+  }
+  const parts: string[] = diags.slice(0, limit).map(formatUnknownDiag);
+  const more: string = diags.length > limit ? ` (+${diags.length - limit} more)` : "";
+  return `${diags.length} diagnostic(s): ${parts.join("; ")}${more}`;
+}
+
+/**
+ * Format clang/host-C stderr for link-gate failure details.
+ *
+ * Windows clang writes `\r\n`; bare `\r` left in the detail string causes
+ * the next test line to overwrite the current one in the summary. Prefer
+ * the diagnostic `error:` / `fatal error:` lines (and their `note:`s)
+ * over caret sketches, and keep enough of each line to be actionable.
+ *
+ * @param stderr - Raw stderr from `clang`.
+ * @param maxMessages - Max primary `error:`/`fatal error:` messages to keep.
+ * @returns A single-line, `\r`-free summary.
+ */
+function formatClangStderr(stderr: string, maxMessages: number = 3): string {
+  const normalized: string = stderr.replace(/\r\n/g, "\n").replace(/\r/g, "\n").trim();
+  if (normalized.length === 0) {
+    return "(empty clang stderr)";
+  }
+  const lines: string[] = normalized.split("\n");
+  const kept: string[] = [];
+  let messages: number = 0;
+  for (const raw of lines) {
+    const line: string = raw.trimEnd();
+    const trimmed: string = line.trim();
+    if (trimmed.length === 0) {
+      continue;
+    }
+    // Skip caret / tilde underline sketches; they are noise once inlined.
+    if (/^\s*[~^]+/.test(line) || trimmed === "^" || /^~+$/.test(trimmed)) {
+      continue;
+    }
+    // Skip the echoed source line that clang prints between location and caret
+    // when it is only a code fragment (no "error:" tag). Keep lines that name
+    // a file location or carry a diagnostic tag.
+    const isDiag: boolean =
+      /:\s*(?:fatal error|error|warning|note):/.test(trimmed) ||
+      /^(?:fatal error|error|warning|note):/.test(trimmed);
+    const isLocationOnly: boolean = /^[A-Za-z]:\\|^\/|^[^\s:]+:\d+:\d+:/.test(trimmed) && !isDiag;
+    if (!isDiag && !isLocationOnly) {
+      // Drop indented source echoes like `  929 |   ...`.
+      if (/^\s*\d+\s*\|/.test(line) || /^\s*\|/.test(line)) {
+        continue;
+      }
+    }
+    if (isDiag && /:\s*(?:fatal error|error):/.test(trimmed)) {
+      messages += 1;
+      if (messages > maxMessages) {
+        break;
+      }
+    } else if (messages >= maxMessages && /:\s*note:/.test(trimmed)) {
+      // Keep notes that belong to the last accepted error, stop after budget.
+      if (kept.length >= maxMessages * 2) {
+        break;
+      }
+    } else if (messages > maxMessages) {
+      break;
+    }
+    const clipped: string = trimmed.length > 500 ? `${trimmed.slice(0, 500)}…` : trimmed;
+    kept.push(clipped);
+  }
+  if (kept.length === 0) {
+    const fallback: string = normalized.replace(/\s+/g, " ");
+    return fallback.length > 800 ? `${fallback.slice(0, 800)}…` : fallback;
+  }
+  return kept.join(" || ");
+}
+
+/**
+ * Explain a missing E9009 compilation-summary match for a pipeline stage.
+ *
+ * On success the CLI writes an `E9009: …` informational line to stdout.
+ * On failure that summary is not written and only stderr diagnostics remain —
+ * failure text must surface those instead of a vague "not found" message.
+ *
+ * @param stage    - Stage label (e.g. `ctfe_eval`, `codegen`).
+ * @param buildRes - Result of {@link invokeAstercBuild}.
+ * @returns Failure detail naming the real problem.
+ */
+function missingBuildSummary(stage: string, buildRes: AstercBuildResult): string {
+  if (buildRes.diagnostics.length > 0) {
+    return `${stage} failed — ${summarizeDiagnostics(buildRes.diagnostics)}`;
+  }
+  const combined: string = buildRes.output.trim().replace(/\s+/g, " ");
+  if (combined.length === 0) {
+    return `${stage} failed — no E9009 summary and empty stdout/stderr`;
+  }
+  const snippet: string = combined.length > 240 ? `${combined.slice(0, 240)}…` : combined;
+  return `${stage} failed — no E9009 summary on stdout; got: ${snippet}`;
+}
+
+/**
+ * Invoke `asterc build <target>` with extra CLI flags, routing any codegen
+ * output to a fresh temporary directory.
+ *
+ * @param targetPath  - Manifest or `.aster` path to compile.
+ * @param extraFlags  - Additional CLI flags appended to the command.
+ * @param maxErrors   - Value for `--max-errors` (default 100).
+ * @returns The structured execution result containing stdout, stderr, and parsed JSON diagnostics.
+ */
+function invokeAstercBuild(
+  targetPath: string,
+  extraFlags: string = "",
+  maxErrors: number = 100,
+): AstercBuildResult {
+  const cliPath: string = join(process.cwd(), "src", "compiler", "main.ts");
+  const tmpDir: string = mkdtempSync(join(tmpdir(), "aster-build-"));
+  const cmd: string =
+    `npx tsx ${cliPath} build ${targetPath} --output ${tmpDir} --emit c --format json --max-errors ${maxErrors} ${extraFlags}`.trim();
+  let stdout: string;
+  let stderr: string;
+  try {
+    stdout = execSync(cmd, {
+      encoding: "utf8",
+      cwd: process.cwd(),
+      stdio: ["ignore", "pipe", "pipe"],
+      maxBuffer: 64 * 1024 * 1024,
+    });
+    stderr = "";
+  } catch (e: unknown) {
+    const errObj = e as { stdout?: string; stderr?: string };
+    stdout = String(errObj.stdout ?? "");
+    stderr = String(errObj.stderr ?? "");
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  const diagnostics: unknown[] = parseCliJsonDiagnostics(stdout, stderr);
+
+  return {
+    stdout,
+    stderr,
+    output: stdout + stderr,
+    diagnostics,
+  };
+}
+
+/**
+ * Run the Milestone 0 AMU self-test and return its {@link TestResult}.
+ *
+ * @returns The AMU self-test result.
+ */
+function runAmuLayerTest(): TestResult {
+  const r = runAmuSelfTest();
+  return {
+    name: "amu_roundtrip",
+    passed: r.passed,
+    detail: r.summary,
+  };
+}
+
+/**
+ * Construct a fresh {@link DiagnosticEngine} + {@link Workspace} pair for an
+ * isolated test invocation.
+ *
+ * @returns A tuple of `(workspace, engine)`.
+ */
+function freshWorkspaceEngine(): readonly [Workspace, DiagnosticEngine] {
+  const workspace: Workspace = new Workspace();
+  const engine: DiagnosticEngine = new DiagnosticEngine(50, (fid: number) =>
+    workspace.resolveFilePath(fid),
+  );
+  return [workspace, engine] as const;
+}
+
+/**
+ * Run the Phase 1 manifest parser over all 5 real test package manifests.
+ *
+ * Each manifest must parse successfully (zero errors). Returns one
+ * {@link TestResult} per package.
+ *
+ * @returns An array of test results.
+ */
+function runManifestParseTests(): TestResult[] {
+  const results: TestResult[] = [];
+  for (const pkg of TEST_PACKAGES) {
+    const manifestPath: string = join(LIBASTER_TEST_DIR, pkg.dir, "package.manifest");
+    let detail: string;
+    let passed: boolean;
+    try {
+      const src: string = readFileSync(manifestPath, "utf8");
+      const parsed = parseManifest(src);
+      if (parsed.ok) {
+        passed = true;
+        detail = `parsed ${parsed.value.name} v${parsed.value.version} target=${parsed.value.target} modules=[${parsed.value.modules.join(", ")}] deps=[${Array.from(parsed.value.dependencies.keys()).join(", ")}]`;
+      } else {
+        passed = false;
+        detail = `parse error: ${parsed.error.message} (line ${parsed.error.line}, col ${parsed.error.column})`;
+      }
+    } catch (e) {
+      passed = false;
+      detail = `I/O error: ${e instanceof Error ? e.message : String(e)}`;
+    }
+    results.push({
+      name: `manifest_parse:${pkg.dir}`,
+      passed,
+      detail,
+    });
+  }
+  return results;
+}
+
+/**
+ * Run the Phase 1 SRI validator's `computeIdentityHash` over the `core` and
+ * `std` packages. The test asserts that the computation is deterministic
+ * (two consecutive runs produce the same hash) and that the hash is in the
+ * `0x` + 64-hex-char format.
+ *
+ * @returns An array of test results.
+ */
+function runSriHashComputationTests(): TestResult[] {
+  const results: TestResult[] = [];
+  const sri: SriValidator = new SriValidator();
+  for (const pkgName of ["core", "std", "external/external_a", "external/external_b"]) {
+    const pkgDir: string = join(LIBASTER_DIR, pkgName);
+    try {
+      const manifestRaw: Uint8Array = new Uint8Array(
+        readFileSync(join(pkgDir, "package.manifest")),
+      );
+      const files: Map<string, Uint8Array> = new Map();
+      collectAsterFiles(pkgDir, pkgDir, files);
+      const h1: string = sri.computeIdentityHash(manifestRaw, files);
+      const h2: string = sri.computeIdentityHash(manifestRaw, files);
+      const passed: boolean = h1 === h2 && /^0x[0-9a-f]{64}$/.test(h1);
+      results.push({
+        name: `pkg_lock:${pkgName.replace("/", ":")}`,
+        passed,
+        detail: passed
+          ? `identity hash = ${h1}`
+          : `non-deterministic or malformed hash: h1=${h1} h2=${h2}`,
+      });
+    } catch (e) {
+      results.push({
+        name: `pkg_lock:${pkgName.replace("/", ":")}`,
+        passed: false,
+        detail: `I/O error: ${e instanceof Error ? e.message : String(e)}`,
+      });
+    }
+  }
+  return results;
+}
+
+/**
+ * Recursively collect `.aster` files from a package directory into a map
+ * keyed by POSIX-style relative path.
+ *
+ * @param rootDir - The package root (for relative-path computation).
+ * @param currDir - The current directory being walked.
+ * @param out     - The output map.
+ */
+function collectAsterFiles(rootDir: string, currDir: string, out: Map<string, Uint8Array>): void {
+  if (!existsSync(currDir)) {
+    return;
+  }
+  const entries: string[] = readdirSync(currDir, { encoding: "utf8" });
+  for (const entry of entries) {
+    const full: string = join(currDir, entry);
+    const st: ReturnType<typeof statSync> = statSync(full);
+    if (st.isDirectory()) {
+      collectAsterFiles(rootDir, full, out);
+    } else if (entry.endsWith(".aster")) {
+      const rel: string = full.slice(rootDir.length + 1).replace(/\\/g, "/");
+      out.set(rel, new Uint8Array(readFileSync(full)));
+    }
+  }
+}
+
+/**
+ * Run the Phase 1 ephemeral-mode loader test: load a single `.aster` file
+ * (no manifest) and verify the synthesized ephemeral manifest is correctly
+ * populated.
+ *
+ * @returns The test result.
+ */
+function runEphemeralLoadTest(): TestResult {
+  const [workspace, engine] = freshWorkspaceEngine();
+  const loader: PackageLoader = new PackageLoader(workspace, engine, [LIBASTER_DIR]);
+  // Use the smallest test .aster file.
+  const target: string = join(
+    LIBASTER_TEST_DIR,
+    "const_fun_quick_test",
+    "const_fun_quick_test.aster",
+  );
+  const result: Result<WorkspaceDag, readonly Diagnostic[]> = loader.load(target);
+  if (!result.ok) {
+    return {
+      name: "ephemeral_load",
+      passed: false,
+      detail: `load failed: ${engine.all.map((d) => `${d.code}: ${d.message}`).join("; ")}`,
+    };
+  }
+  const dag: WorkspaceDag = result.value;
+  const rootPkg = dag.packages.find((p) => p.name === dag.rootPackage);
+  if (rootPkg === undefined) {
+    return {
+      name: "ephemeral_load",
+      passed: false,
+      detail: `root package "${dag.rootPackage}" not found in DAG`,
+    };
+  }
+  const passed: boolean =
+    dag.packages.length === 1 &&
+    rootPkg.target === "executable" &&
+    rootPkg.modules.length === 1 &&
+    rootPkg.modules[0] === "const_fun_quick_test" &&
+    !rootPkg.metaCapabilities.readEnv &&
+    !rootPkg.metaCapabilities.filesystem &&
+    !rootPkg.metaCapabilities.network &&
+    /^0x[0-9a-f]{64}$/.test(rootPkg.identityHash);
+  return {
+    name: "ephemeral_load",
+    passed,
+    detail: passed
+      ? `ephemeral manifest synthesized: name=${rootPkg.name} hash=${rootPkg.identityHash} target=${rootPkg.target}`
+      : `unexpected ephemeral manifest: ${JSON.stringify(rootPkg)}`,
+  };
+}
+
+/**
+ * Run the Phase 1 hash-mismatch detection test: attempt to load a real test
+ * package (whose manifest records dependency hashes that do not match the
+ * computed identity hashes). The loader must abort with `E0305`.
+ *
+ * This is a positive test of the loader's SRI enforcement: when the parent's
+ * recorded hash differs from the dependency's computed hash, the loader
+ * refuses to parse the dependency and emits `E0305: Fatal Dependency
+ * Integrity Hash Mismatch`.
+ *
+ * @returns The test result.
+ */
+function runHashMismatchDetectTest(): TestResult {
+  // Construct a temporary package whose manifest deliberately records a
+  // wrong SRI hash for its dependency. The loader must emit E0305.
+  const tmpRoot: string = join(tmpdir(), `aster-test-hashmm-${process.pid}-${Date.now()}`);
+  try {
+    // Build a small dep package "tiny_dep_mm" with one .aster file.
+    mkdirSync(join(tmpRoot, "tiny_dep_mm"), { recursive: true });
+    writeFileSync(
+      join(tmpRoot, "tiny_dep_mm", "package.manifest"),
+      `{
+  name: "tiny_dep_mm",
+  hash: "",
+  version: "1.0.0",
+  target: "library",
+  modules: ["tiny_dep_mm"],
+  dependencies: {},
+  meta_capabilities: { read_env: false, filesystem: false, network: false }
+}
+`,
+    );
+    writeFileSync(
+      join(tmpRoot, "tiny_dep_mm", "tiny_dep_mm.aster"),
+      `module tiny_dep_mm\npub fun helper() -> Void {}\n`,
+    );
+
+    // Compute the identity hash of tiny_dep_mm using the SriValidator.
+    const sri: SriValidator = new SriValidator();
+    const depManifestBytes: Uint8Array = new Uint8Array(
+      readFileSync(join(tmpRoot, "tiny_dep_mm", "package.manifest")),
+    );
+    const depFiles: Map<string, Uint8Array> = new Map();
+    collectAsterFiles(join(tmpRoot, "tiny_dep_mm"), join(tmpRoot, "tiny_dep_mm"), depFiles);
+    const depHash: string = sri.computeIdentityHash(depManifestBytes, depFiles);
+
+    // Build the parent package "tiny_parent_mm" with a DELIBERATELY WRONG
+    // hash for tiny_dep_mm (flip the last hex character).
+    const wrongHash: string = depHash.slice(0, -1) + (depHash.slice(-1) === "0" ? "1" : "0");
+    mkdirSync(join(tmpRoot, "tiny_parent_mm"), { recursive: true });
+    writeFileSync(
+      join(tmpRoot, "tiny_parent_mm", "package.manifest"),
+      `{
+  name: "tiny_parent_mm",
+  hash: "",
+  version: "1.0.0",
+  target: "executable",
+  modules: ["tiny_parent_mm"],
+  dependencies: {
+    "tiny_dep_mm": { version: "^1.0.0", hash: "${wrongHash}" }
+  },
+  meta_capabilities: { read_env: false, filesystem: false, network: false }
+}
+`,
+    );
+    writeFileSync(
+      join(tmpRoot, "tiny_parent_mm", "tiny_parent_mm.aster"),
+      `module tiny_parent_mm\nuse tiny_dep_mm.{helper}\npub fun main() -> Void { helper() }\n`,
+    );
+
+    const [workspace, engine] = freshWorkspaceEngine();
+    const loader: PackageLoader = new PackageLoader(workspace, engine, [tmpRoot]);
+    const result: Result<WorkspaceDag, readonly Diagnostic[]> = loader.load(
+      join(tmpRoot, "tiny_parent_mm"),
+    );
+    const hasE0305: boolean = engine.all.some((d) => d.code === E0305_HASH_MISMATCH);
+    const passed: boolean = !result.ok && hasE0305;
+    return {
+      name: "hash_mismatch_detect",
+      passed,
+      detail: passed
+        ? "E0305 on dependency hash mismatch"
+        : `expected E0305; got: result.ok=${result.ok}, hasE0305=${hasE0305}, diagnostics=[${engine.all.map((d) => d.code).join(", ")}]`,
+    };
+  } finally {
+    rmSync(tmpRoot, { recursive: true, force: true });
+  }
+}
+
+/**
+ * Run the Phase 1 circular-dependency detection test: construct a temporary
+ * pair of packages that mutually depend on each other (with correctly
+ * matching SRI hashes) and verify the loader emits `E0302`.
+ *
+ * @returns The test result.
+ */
+function runCircularDepDetectTest(): TestResult {
+  const tmpRoot: string = join(tmpdir(), `aster-test-circular-${process.pid}-${Date.now()}`);
+  try {
+    mkdirSync(join(tmpRoot, "pkg_a"), { recursive: true });
+    mkdirSync(join(tmpRoot, "pkg_b"), { recursive: true });
+    // Write the .aster files first so the SRI hash can be computed.
+    writeFileSync(join(tmpRoot, "pkg_a", "pkg_a.aster"), `module pkg_a\n`);
+    writeFileSync(join(tmpRoot, "pkg_b", "pkg_b.aster"), `module pkg_b\n`);
+
+    // Write manifests WITHOUT dependencies first, so we can compute each
+    // package's standalone identity hash.
+    const sri: SriValidator = new SriValidator();
+    const manifestA_noDeps: string = `{
+  name: "pkg_a",
+  hash: "",
+  version: "1.0.0",
+  target: "library",
+  modules: ["pkg_a"],
+  dependencies: {},
+  meta_capabilities: { read_env: false, filesystem: false, network: false }
+}
+`;
+    const manifestB_noDeps: string = `{
+  name: "pkg_b",
+  hash: "",
+  version: "1.0.0",
+  target: "library",
+  modules: ["pkg_b"],
+  dependencies: {},
+  meta_capabilities: { read_env: false, filesystem: false, network: false }
+}
+`;
+    writeFileSync(join(tmpRoot, "pkg_a", "package.manifest"), manifestA_noDeps);
+    writeFileSync(join(tmpRoot, "pkg_b", "package.manifest"), manifestB_noDeps);
+
+    // Compute identity hashes for each (no-deps) package.
+    const filesA: Map<string, Uint8Array> = new Map();
+    collectAsterFiles(join(tmpRoot, "pkg_a"), join(tmpRoot, "pkg_a"), filesA);
+    const hashA: string = sri.computeIdentityHash(
+      new Uint8Array(Buffer.from(manifestA_noDeps, "utf8")),
+      filesA,
+    );
+    const filesB: Map<string, Uint8Array> = new Map();
+    collectAsterFiles(join(tmpRoot, "pkg_b"), join(tmpRoot, "pkg_b"), filesB);
+    const hashB: string = sri.computeIdentityHash(
+      new Uint8Array(Buffer.from(manifestB_noDeps, "utf8")),
+      filesB,
+    );
+
+    // Rewrite manifests with mutual dependencies using the no-deps hashes
+    // as recorded SRI hashes. The loader's cycle detection fires BEFORE
+    // SRI verification (because computing a true SRI hash for cyclic
+    // dependencies is recursively impossible, per Spec §14.6.5). So even
+    // though the recorded hashes will not match the post-dep identity
+    // hashes, the loader detects the cycle structurally and emits E0302
+    // before ever attempting SRI verification of the second edge.
+    writeFileSync(
+      join(tmpRoot, "pkg_a", "package.manifest"),
+      `{
+  name: "pkg_a",
+  hash: "",
+  version: "1.0.0",
+  target: "library",
+  modules: ["pkg_a"],
+  dependencies: {
+    "pkg_b": { version: "^1.0.0", hash: "${hashB}" }
+  },
+  meta_capabilities: { read_env: false, filesystem: false, network: false }
+}
+`,
+    );
+    writeFileSync(
+      join(tmpRoot, "pkg_b", "package.manifest"),
+      `{
+  name: "pkg_b",
+  hash: "",
+  version: "1.0.0",
+  target: "library",
+  modules: ["pkg_b"],
+  dependencies: {
+    "pkg_a": { version: "^1.0.0", hash: "${hashA}" }
+  },
+  meta_capabilities: { read_env: false, filesystem: false, network: false }
+}
+`,
+    );
+
+    const [workspace, engine] = freshWorkspaceEngine();
+    const loader: PackageLoader = new PackageLoader(workspace, engine, [tmpRoot]);
+    const result: Result<WorkspaceDag, readonly Diagnostic[]> = loader.load(join(tmpRoot, "pkg_a"));
+    const hasE0302: boolean = engine.all.some((d) => d.code === E0302_CIRCULAR_DEP);
+    const hasE0305: boolean = engine.all.some((d) => d.code === E0305_HASH_MISMATCH);
+    // The loader detects a cycle if E0302 is emitted. If only E0305 is
+    // emitted, the loader proceeded into SRI verification of the cyclic
+    // dependency without short-circuiting on the visiting stack. Either
+    // way, the load fails; we specifically require E0302 for this test to
+    // pass.
+    const passed: boolean = !result.ok && hasE0302;
+    return {
+      name: "circular_dep_detect",
+      passed,
+      detail: passed
+        ? "E0302 on circular package dependency"
+        : `expected E0302; got: result.ok=${result.ok}, hasE0302=${hasE0302}, hasE0305=${hasE0305}, diagnostics=[${engine.all.map((d) => d.code).join(", ")}]`,
+    };
+  } finally {
+    rmSync(tmpRoot, { recursive: true, force: true });
+  }
+}
+
+/**
+ * Run the Phase 1 Namespace Firewall enforcement test: construct a temporary
+ * package whose `.aster` file declares a module namespace not authorized by
+ * the manifest's `modules` array, and verify the loader emits `E0301`.
+ *
+ * @returns The test result.
+ */
+function runNamespaceFirewallDetectTest(): TestResult {
+  const tmpRoot: string = join(tmpdir(), `aster-test-nsfw-${process.pid}-${Date.now()}`);
+  try {
+    mkdirSync(tmpRoot, { recursive: true });
+    // Manifest authorizes only `authorized_module`; the .aster file derives
+    // namespace `rogue_module` (from its basename).
+    writeFileSync(
+      join(tmpRoot, "package.manifest"),
+      `{
+  name: "nsfw_test",
+  hash: "",
+  version: "1.0.0",
+  target: "library",
+  modules: ["authorized_module"],
+  dependencies: {},
+  meta_capabilities: { read_env: false, filesystem: false, network: false }
+}
+`,
+    );
+    writeFileSync(join(tmpRoot, "rogue_module.aster"), `module rogue_module\n`);
+
+    const [workspace, engine] = freshWorkspaceEngine();
+    const loader: PackageLoader = new PackageLoader(workspace, engine, [tmpRoot]);
+    const result: Result<WorkspaceDag, readonly Diagnostic[]> = loader.load(tmpRoot);
+    const hasE0301: boolean = engine.all.some((d) => d.code === E0301_NAMESPACE_FIREWALL);
+    const passed: boolean = !result.ok && hasE0301;
+    return {
+      name: "namespace_firewall_detect",
+      passed,
+      detail: passed
+        ? "E0301 on Namespace Firewall violation"
+        : `expected E0301; got: result.ok=${result.ok}, diagnostics=[${engine.all.map((d) => d.code).join(", ")}]`,
+    };
+  } finally {
+    rmSync(tmpRoot, { recursive: true, force: true });
+  }
+}
+
+/**
+ * Run the Phase 1 SRI verification positive-path test: construct a temporary
+ * package whose manifest correctly records the computed identity hash of its
+ * dependency, and verify the loader loads it successfully (no `E0305`).
+ *
+ * @returns The test result.
+ */
+function runSriPositivePathTest(): TestResult {
+  const tmpRoot: string = join(tmpdir(), `aster-test-sri-pos-${process.pid}-${Date.now()}`);
+  try {
+    // Build a small dep package "tiny_dep" with one .aster file.
+    mkdirSync(join(tmpRoot, "tiny_dep"), { recursive: true });
+    writeFileSync(
+      join(tmpRoot, "tiny_dep", "package.manifest"),
+      `{
+  name: "tiny_dep",
+  hash: "",
+  version: "1.0.0",
+  target: "library",
+  modules: ["tiny_dep"],
+  dependencies: {},
+  meta_capabilities: { read_env: false, filesystem: false, network: false }
+}
+`,
+    );
+    writeFileSync(
+      join(tmpRoot, "tiny_dep", "tiny_dep.aster"),
+      `module tiny_dep\npub fun helper() -> Void {}\n`,
+    );
+
+    // Compute the identity hash of tiny_dep using the SriValidator.
+    const sri: SriValidator = new SriValidator();
+    const depManifestBytes: Uint8Array = new Uint8Array(
+      readFileSync(join(tmpRoot, "tiny_dep", "package.manifest")),
+    );
+    const depFiles: Map<string, Uint8Array> = new Map();
+    collectAsterFiles(join(tmpRoot, "tiny_dep"), join(tmpRoot, "tiny_dep"), depFiles);
+    const depHash: string = sri.computeIdentityHash(depManifestBytes, depFiles);
+
+    // Build the parent package "tiny_parent" that depends on tiny_dep.
+    mkdirSync(join(tmpRoot, "tiny_parent"), { recursive: true });
+    writeFileSync(
+      join(tmpRoot, "tiny_parent", "package.manifest"),
+      `{
+  name: "tiny_parent",
+  hash: "",
+  version: "1.0.0",
+  target: "executable",
+  modules: ["tiny_parent"],
+  dependencies: {
+    "tiny_dep": { version: "^1.0.0", hash: "${depHash}" }
+  },
+  meta_capabilities: { read_env: false, filesystem: false, network: false }
+}
+`,
+    );
+    writeFileSync(
+      join(tmpRoot, "tiny_parent", "tiny_parent.aster"),
+      `module tiny_parent\nuse tiny_dep.{helper}\npub fun main() -> Void { helper() }\n`,
+    );
+
+    const [workspace, engine] = freshWorkspaceEngine();
+    const loader: PackageLoader = new PackageLoader(workspace, engine, [tmpRoot]);
+    const result: Result<WorkspaceDag, readonly Diagnostic[]> = loader.load(
+      join(tmpRoot, "tiny_parent"),
+    );
+    if (result.ok) {
+      const dag: WorkspaceDag = result.value;
+      const passed: boolean =
+        dag.packages.length === 2 &&
+        dag.rootPackage === "tiny_parent" &&
+        dag.loadOrder[0] === "tiny_dep" &&
+        dag.loadOrder[1] === "tiny_parent";
+      return {
+        name: "sri_positive_path",
+        passed,
+        detail: passed
+          ? `loaded ${dag.packages.length}-package DAG with verified SRI hashes: [${dag.loadOrder.join(", ")}]`
+          : `unexpected DAG: root=${dag.rootPackage} order=[${dag.loadOrder.join(", ")}] pkgs=${dag.packages.length}`,
+      };
+    }
+    return {
+      name: "sri_positive_path",
+      passed: false,
+      detail: `expected load to succeed but it failed: ${engine.all.map((d) => `${d.code}: ${d.message}`).join("; ")}`,
+    };
+  } finally {
+    rmSync(tmpRoot, { recursive: true, force: true });
+  }
+}
+
+/**
+ * Run the Milestone 2 lex+parse test for each of the 5 real test packages.
+ *
+ * For each test package, this test:
+ *  1. Locates the package's primary `.aster` source file.
+ *  2. Reads its bytes and runs the lexer.
+ *  3. Runs the parser on the resulting token array.
+ *  4. Asserts that the four good-code packages parse with zero errors, and
+ *     that `comprehensive_bad_code` emits at least one parse error.
+ *
+ * The test does NOT require the package's manifest SRI hashes to verify
+ * (those are tested separately under Milestone 1); it operates directly on
+ * the source file.
+ *
+ * @returns An array of test results.
+ */
+function runLexParseTests(): TestResult[] {
+  const results: TestResult[] = [];
+  for (const pkg of TEST_PACKAGES) {
+    const asterPath: string = join(LIBASTER_TEST_DIR, pkg.dir, `${pkg.dir}.aster`);
+    let detail: string;
+    let passed: boolean;
+    try {
+      const bytes: Uint8Array = new Uint8Array(readFileSync(asterPath));
+      const fid = makeFileId(0);
+      const lexResult = lexFile(fid, bytes);
+      if (!lexResult.ok) {
+        passed = pkg.expect === "fail";
+        detail = passed
+          ? `lex error (expected for bad-code): ${lexResult.error.code}: ${lexResult.error.message} (line ${lexResult.error.line}, col ${lexResult.error.column})`
+          : `lex error: ${lexResult.error.code}: ${lexResult.error.message} (line ${lexResult.error.line}, col ${lexResult.error.column})`;
+        results.push({ name: `lex_parse:${pkg.dir}`, passed, detail });
+        continue;
+      }
+      const parseResult = parseFile(fid, lexResult.value);
+      if (!parseResult.ok) {
+        const errs: readonly ParseError[] = parseResult.error;
+        const first: ParseError = errs[0]!;
+        passed = pkg.expect === "fail";
+        detail = passed
+          ? `${errs.length} parse error(s) (expected for bad-code); first: ${first.code}: ${first.message} (line ${first.span.line}, col ${first.span.column})`
+          : `${errs.length} parse error(s); first: ${first.code}: ${first.message} (line ${first.span.line}, col ${first.span.column})`;
+        results.push({ name: `lex_parse:${pkg.dir}`, passed, detail });
+        continue;
+      }
+      const module = parseResult.value;
+      passed = pkg.expect === "compile";
+      detail = passed
+        ? `parsed ${module.decls.length} top-level declarations; module=${module.moduleDecl?.path.segments[0]?.name ?? "(none)"}`
+        : `expected parse errors but parsing succeeded with ${module.decls.length} declarations`;
+      results.push({ name: `lex_parse:${pkg.dir}`, passed, detail });
+    } catch (e) {
+      passed = false;
+      detail = `I/O error: ${e instanceof Error ? e.message : String(e)}`;
+      results.push({ name: `lex_parse:${pkg.dir}`, passed, detail });
+    }
+  }
+  return results;
+}
+
+/**
+ * Run the 5-package lex+parse smoke suite: good-code packages must
+ * lex+parse with zero errors; the bad-code package must emit ≥1 error.
+ * Dedicated gates cover CTFE through link and Studio JSON emit.
+ *
+ * @returns An array of test results.
+ */
+function runPackageCompileSuite(): TestResult[] {
+  const results: TestResult[] = [];
+  for (const pkg of TEST_PACKAGES) {
+    const asterPath: string = join(LIBASTER_TEST_DIR, pkg.dir, `${pkg.dir}.aster`);
+    let detail: string;
+    let passed: boolean;
+    try {
+      const bytes: Uint8Array = new Uint8Array(readFileSync(asterPath));
+      const fid = makeFileId(0);
+      const lexResult = lexFile(fid, bytes);
+      if (!lexResult.ok) {
+        passed = pkg.expect === "fail";
+        detail = passed
+          ? `lex error (expected for bad-code): ${lexResult.error.code}`
+          : `lex error: ${lexResult.error.code}: ${lexResult.error.message}`;
+        results.push({ name: `compile:${pkg.dir}`, passed, detail });
+        continue;
+      }
+      const parseResult = parseFile(fid, lexResult.value);
+      if (!parseResult.ok) {
+        passed = pkg.expect === "fail";
+        detail = passed
+          ? `${parseResult.error.length} parse error(s) (expected for bad-code)`
+          : `${parseResult.error.length} parse error(s); first: ${parseResult.error[0]!.code}: ${parseResult.error[0]!.message}`;
+        results.push({ name: `compile:${pkg.dir}`, passed, detail });
+        continue;
+      }
+      // Lex+parse succeeded. Good-code packages pass; bad-code fails.
+      passed = pkg.expect === "compile";
+      detail = passed
+        ? `lex+parse OK (${parseResult.value.decls.length} decls)`
+        : `expected parse errors but parsing succeeded with ${parseResult.value.decls.length} declarations`;
+      results.push({ name: `compile:${pkg.dir}`, passed, detail });
+    } catch (e) {
+      passed = false;
+      detail = `I/O error: ${e instanceof Error ? e.message : String(e)}`;
+      results.push({ name: `compile:${pkg.dir}`, passed, detail });
+    }
+  }
+  return results;
+}
+
+/**
+ * The list of (package directory, package namespace-first-segment) pairs for
+ * upstream packages that the test packages depend on. These are bound first
+ * by {@link runNameBindingTests} so that their module scopes are available
+ * for cross-module import resolution when the test packages are bound.
+ */
+const UPSTREAM_PACKAGES: readonly {
+  readonly dir: string;
+  readonly modules: readonly {
+    readonly file: string;
+    readonly namespace: string;
+  }[];
+}[] = [
+  {
+    dir: "core",
+    modules: [
+      { file: "core.aster", namespace: "core" },
+      { file: "core.meta.ast.aster", namespace: "core.meta.ast" },
+      { file: "core.ops.impls.aster", namespace: "core.ops.impls" },
+    ],
+  },
+  {
+    dir: "std",
+    modules: [{ file: "std.aster", namespace: "std" }],
+  },
+  {
+    dir: "external/external_a",
+    modules: [{ file: "external_a.aster", namespace: "external_a" }],
+  },
+  {
+    dir: "external/external_b",
+    modules: [{ file: "external_b.aster", namespace: "external_b" }],
+  },
+];
+
+/**
+ * Run the Milestone 3 (Phase 4 name binding) test suite. For each of the
+ * 5 test packages, this function:
+ *
+ *  1. Pre-loads and binds all upstream dependency packages (core, std,
+ *     external_a, external_b) into a shared `DefTable` with a cross-module
+ *     resolver that exposes their module scopes.
+ *  2. Lex+parse+binds the test package's primary `.aster` source file.
+ *  3. Asserts that the 4 good-code packages bind with zero `BindingError`s
+ *     and that `comprehensive_bad_code` either fails to parse or fails to
+ *     bind (any error is acceptable for the bad-code package).
+ *
+ * The test exercises:
+ *  - Prelude binding (builtins registered into every module's scope).
+ *  - Cross-module import resolution (`use std.{IOError}`, `use core.meta.ast.{Decl}`).
+ *  - `Self` binding in struct/enum/union/interface/extend blocks.
+ *  - Generic parameter binding in type decls, function signatures, and
+ *    `extend`/`conform` blocks (Implicit Generic Inheritance, §6.10).
+ *  - Associated type binding inside interface bodies.
+ *
+ * @returns An array of test results, one per test package.
+ */
+function runNameBindingTests(): TestResult[] {
+  const results: TestResult[] = [];
+  // Build a shared DefTable and a package-scopes map keyed by the first
+  // namespace segment (the package name). All upstream packages are bound
+  // first so the test packages can resolve cross-module imports.
+  const defTable: DefTable = new DefTable();
+  registerIntrinsics(defTable);
+  const packageScopes: Map<string, Scope[]> = new Map();
+  const crossResolver: CrossModuleResolver = (
+    packageName: string,
+    itemName: string,
+    namespace: Namespace,
+  ): DefId | null => {
+    const scopes: readonly Scope[] | undefined = packageScopes.get(packageName);
+    if (scopes === undefined) {
+      const value: DefId | null = null;
+      return value;
+    }
+    for (const scope of scopes) {
+      const binding = scope.lookupLocal(namespace, itemName);
+      if (binding !== null) {
+        return binding.defId;
+      }
+    }
+    const value: DefId | null = null;
+    return value;
+  };
+
+  // Bind all upstream packages.
+  let upstreamBindFailed: boolean = false;
+  let moduleCounter: number = 0;
+  for (const pkg of UPSTREAM_PACKAGES) {
+    for (const mod of pkg.modules) {
+      const path: string = join(LIBASTER_DIR, pkg.dir, mod.file);
+      let bytes: Uint8Array;
+      try {
+        bytes = new Uint8Array(readFileSync(path));
+      } catch (e) {
+        upstreamBindFailed = true;
+        results.push({
+          name: `name_bind:upstream:${mod.namespace}`,
+          passed: false,
+          detail: `I/O error: ${e instanceof Error ? e.message : String(e)}`,
+        });
+        continue;
+      }
+      const fid = makeFileId(moduleCounter);
+      moduleCounter += 1;
+      const lexResult = lexFile(fid, bytes);
+      if (!lexResult.ok) {
+        upstreamBindFailed = true;
+        results.push({
+          name: `name_bind:upstream:${mod.namespace}`,
+          passed: false,
+          detail: `lex error: ${lexResult.error.code}`,
+        });
+        continue;
+      }
+      const parseResult = parseFile(fid, lexResult.value);
+      if (!parseResult.ok) {
+        upstreamBindFailed = true;
+        results.push({
+          name: `name_bind:upstream:${mod.namespace}`,
+          passed: false,
+          detail: `parse error: ${parseResult.error.length} error(s)`,
+        });
+        continue;
+      }
+      const bindResult = bindModule(
+        defTable,
+        parseResult.value,
+        makeModuleId(moduleCounter),
+        mod.namespace,
+        crossResolver,
+      );
+      moduleCounter += 1;
+      if (!bindResult.ok) {
+        upstreamBindFailed = true;
+        const errs: readonly BindingError[] = bindResult.error;
+        const first: BindingError = errs[0]!;
+        results.push({
+          name: `name_bind:upstream:${mod.namespace}`,
+          passed: false,
+          detail: `binding failed: ${errs.length} error(s); first: ${first.code}: ${first.message} (line ${first.span.line})`,
+        });
+        continue;
+      }
+      // Register the bound module's scope under its first namespace segment.
+      const firstSeg: string = mod.namespace.split(".", 1)[0] ?? mod.namespace;
+      const existing: Scope[] | undefined = packageScopes.get(firstSeg);
+      if (existing === undefined) {
+        packageScopes.set(firstSeg, [bindResult.value.moduleScope]);
+      } else {
+        existing.push(bindResult.value.moduleScope);
+      }
+    }
+  }
+  if (upstreamBindFailed) {
+    // If upstream binding failed, the downstream tests cannot run.
+    for (const pkg of TEST_PACKAGES) {
+      results.push({
+        name: `name_bind:${pkg.dir}`,
+        passed: false,
+        detail: "upstream binding failed; downstream test skipped",
+      });
+    }
+    return results;
+  }
+
+  // Bind each test package and assert the expected outcome.
+  for (const pkg of TEST_PACKAGES) {
+    const asterPath: string = join(LIBASTER_TEST_DIR, pkg.dir, `${pkg.dir}.aster`);
+    let detail: string;
+    let passed: boolean;
+    try {
+      const bytes: Uint8Array = new Uint8Array(readFileSync(asterPath));
+      const fid = makeFileId(moduleCounter);
+      moduleCounter += 1;
+      const lexResult = lexFile(fid, bytes);
+      if (!lexResult.ok) {
+        passed = pkg.expect === "fail";
+        detail = passed
+          ? `lex error (expected for bad-code): ${lexResult.error.code}`
+          : `lex error: ${lexResult.error.code}: ${lexResult.error.message}`;
+        results.push({ name: `name_bind:${pkg.dir}`, passed, detail });
+        continue;
+      }
+      const parseResult = parseFile(fid, lexResult.value);
+      if (!parseResult.ok) {
+        passed = pkg.expect === "fail";
+        detail = passed
+          ? `${parseResult.error.length} parse error(s) (expected for bad-code)`
+          : `${parseResult.error.length} parse error(s); first: ${parseResult.error[0]!.code}: ${parseResult.error[0]!.message}`;
+        results.push({ name: `name_bind:${pkg.dir}`, passed, detail });
+        continue;
+      }
+      const bindResult = bindModule(
+        defTable,
+        parseResult.value,
+        makeModuleId(moduleCounter),
+        pkg.dir,
+        crossResolver,
+      );
+      moduleCounter += 1;
+      if (!bindResult.ok) {
+        const errs: readonly BindingError[] = bindResult.error;
+        const first: BindingError = errs[0]!;
+        passed = pkg.expect === "fail";
+        detail = passed
+          ? `${errs.length} binding error(s) (expected for bad-code); first: ${first.code}: ${first.message} (line ${first.span.line})`
+          : `${errs.length} binding error(s); first: ${first.code}: ${first.message} (line ${first.span.line})`;
+        results.push({ name: `name_bind:${pkg.dir}`, passed, detail });
+        continue;
+      }
+      const topLevelCount: number = bindResult.value.topLevelDefIds.length;
+      passed = pkg.expect === "compile";
+      detail = passed
+        ? `name-bind OK: ${topLevelCount} top-level DefId(s); ${defTable.size} total DefId(s) in DefTable`
+        : `expected binding errors but binding succeeded with ${topLevelCount} top-level DefId(s)`;
+      results.push({ name: `name_bind:${pkg.dir}`, passed, detail });
+    } catch (e) {
+      passed = false;
+      detail = `I/O error: ${e instanceof Error ? e.message : String(e)}`;
+      results.push({ name: `name_bind:${pkg.dir}`, passed, detail });
+    }
+  }
+  return results;
+}
+
+/**
+ * Run the Milestone 4 (Phase 5 signature typechecking) test suite. For
+ * each of the 5 test packages, this function:
+ *
+ *  1. Pre-loads and binds all upstream dependency packages (core, std,
+ *     external_a, external_b) into a shared `DefTable` with a cross-module
+ *     resolver.
+ *  2. Lex+parse+binds each test package's primary `.aster` source file.
+ *  3. Constructs a `SignatureChecker` and demands `signatureOf(DefId)`
+ *     for every top-level DefId.
+ *  4. Asserts that the 4 good-code packages signature-check with zero
+ *     error-level diagnostics (E0402 type-level unquote deferrals are
+ *     acceptable as warnings, since Phase 6 MetaVM is not yet
+ *     implemented) and that `comprehensive_bad_code` either fails to
+ *     parse or fails to bind (any error is acceptable for the bad-code
+ *     package).
+ *
+ * The test exercises:
+ *  - Struct layout computation (field offsets, size, alignment).
+ *  - Enum variant payload resolution.
+ *  - Union field layout (max size + max align).
+ *  - Interface signature resolution (associated types, GATs, methods).
+ *  - Function signature resolution (params, return type, raises).
+ *  - Const / static type resolution.
+ *  - Type-level unquote interception (§11.9).
+ *  - Generic parameter scoping (struct/enum/union/interface/function).
+ *  - Cross-module type resolution.
+ *  - Attribute validation (`@repr`, `@packed`, `@align`, `@intrinsic`, `@derive`).
+ *
+ * @returns An array of test results, one per test package.
+ */
+function runSignatureTypecheckTests(): TestResult[] {
+  const results: TestResult[] = [];
+  // Build a shared DefTable and a package-scopes map keyed by the first
+  // namespace segment. All upstream packages are bound first so the
+  // test packages can resolve cross-module imports.
+  const defTable: DefTable = new DefTable();
+  registerIntrinsics(defTable);
+  const packageScopes: Map<string, Scope[]> = new Map();
+  const crossResolver: CrossModuleResolver = (
+    packageName: string,
+    itemName: string,
+    namespace: Namespace,
+  ): DefId | null => {
+    const scopes: readonly Scope[] | undefined = packageScopes.get(packageName);
+    if (scopes === undefined) {
+      const value: DefId | null = null;
+      return value;
+    }
+    for (const scope of scopes) {
+      const binding = scope.lookupLocal(namespace, itemName);
+      if (binding !== null) {
+        return binding.defId;
+      }
+    }
+    const value: DefId | null = null;
+    return value;
+  };
+  // Bind all upstream packages.
+  let upstreamBindFailed: boolean = false;
+  let moduleCounter: number = 0;
+  for (const pkg of UPSTREAM_PACKAGES) {
+    for (const mod of pkg.modules) {
+      const path: string = join(LIBASTER_DIR, pkg.dir, mod.file);
+      let bytes: Uint8Array;
+      try {
+        bytes = new Uint8Array(readFileSync(path));
+      } catch (e) {
+        upstreamBindFailed = true;
+        results.push({
+          name: `signature_check:upstream:${mod.namespace}`,
+          passed: false,
+          detail: `I/O error: ${e instanceof Error ? e.message : String(e)}`,
+        });
+        continue;
+      }
+      const fid = makeFileId(moduleCounter);
+      moduleCounter += 1;
+      const lexResult = lexFile(fid, bytes);
+      if (!lexResult.ok) {
+        upstreamBindFailed = true;
+        results.push({
+          name: `signature_check:upstream:${mod.namespace}`,
+          passed: false,
+          detail: `lex error: ${lexResult.error.code}`,
+        });
+        continue;
+      }
+      const parseResult = parseFile(fid, lexResult.value);
+      if (!parseResult.ok) {
+        upstreamBindFailed = true;
+        results.push({
+          name: `signature_check:upstream:${mod.namespace}`,
+          passed: false,
+          detail: `parse error: ${parseResult.error.length} error(s)`,
+        });
+        continue;
+      }
+      const bindResult = bindModule(
+        defTable,
+        parseResult.value,
+        makeModuleId(moduleCounter),
+        mod.namespace,
+        crossResolver,
+      );
+      moduleCounter += 1;
+      if (!bindResult.ok) {
+        upstreamBindFailed = true;
+        const errs: readonly BindingError[] = bindResult.error;
+        const first: BindingError = errs[0]!;
+        results.push({
+          name: `signature_check:upstream:${mod.namespace}`,
+          passed: false,
+          detail: `binding failed: ${errs.length} error(s); first: ${first.code}: ${first.message} (line ${first.span.line})`,
+        });
+        continue;
+      }
+      // Register the bound module's scope under its first namespace segment.
+      const firstSeg: string = mod.namespace.split(".", 1)[0] ?? mod.namespace;
+      const existing: Scope[] | undefined = packageScopes.get(firstSeg);
+      if (existing === undefined) {
+        packageScopes.set(firstSeg, [bindResult.value.moduleScope]);
+      } else {
+        existing.push(bindResult.value.moduleScope);
+      }
+    }
+  }
+  if (upstreamBindFailed) {
+    for (const pkg of TEST_PACKAGES) {
+      results.push({
+        name: `signature_check:${pkg.dir}`,
+        passed: false,
+        detail: "upstream binding failed; downstream test skipped",
+      });
+    }
+    return results;
+  }
+
+  // Construct the signature checker.
+  const interner: TypeInterner = new TypeInterner();
+  const checker: SignatureChecker = new SignatureChecker(defTable, interner, crossResolver);
+
+  // Register every upstream module's AST with the checker.
+  for (const pkg of UPSTREAM_PACKAGES) {
+    for (const mod of pkg.modules) {
+      const path: string = join(LIBASTER_DIR, pkg.dir, mod.file);
+      const bytes: Uint8Array = new Uint8Array(readFileSync(path));
+      const fid = makeFileId(moduleCounter);
+      moduleCounter += 1;
+      const lexResult = lexFile(fid, bytes);
+      if (!lexResult.ok) {
+        continue;
+      }
+      const parseResult = parseFile(fid, lexResult.value);
+      if (!parseResult.ok) {
+        continue;
+      }
+      const firstSeg: string = mod.namespace.split(".", 1)[0] ?? mod.namespace;
+      const scopes: readonly Scope[] | undefined = packageScopes.get(firstSeg);
+      if (scopes !== undefined && scopes.length > 0) {
+        checker.registerModule(parseResult.value, scopes[0]!);
+      }
+    }
+  }
+
+  // Bind and signature-check each test package.
+  for (const pkg of TEST_PACKAGES) {
+    const asterPath: string = join(LIBASTER_TEST_DIR, pkg.dir, `${pkg.dir}.aster`);
+    let detail: string;
+    let passed: boolean;
+    try {
+      const bytes: Uint8Array = new Uint8Array(readFileSync(asterPath));
+      const fid = makeFileId(moduleCounter);
+      moduleCounter += 1;
+      const lexResult = lexFile(fid, bytes);
+      if (!lexResult.ok) {
+        passed = pkg.expect === "fail";
+        detail = passed
+          ? `lex error (expected for bad-code): ${lexResult.error.code}`
+          : `lex error: ${lexResult.error.code}: ${lexResult.error.message}`;
+        results.push({ name: `signature_check:${pkg.dir}`, passed, detail });
+        continue;
+      }
+      const parseResult = parseFile(fid, lexResult.value);
+      if (!parseResult.ok) {
+        passed = pkg.expect === "fail";
+        detail = passed
+          ? `${parseResult.error.length} parse error(s) (expected for bad-code)`
+          : `${parseResult.error.length} parse error(s); first: ${parseResult.error[0]!.code}: ${parseResult.error[0]!.message}`;
+        results.push({ name: `signature_check:${pkg.dir}`, passed, detail });
+        continue;
+      }
+      const bindResult = bindModule(
+        defTable,
+        parseResult.value,
+        makeModuleId(moduleCounter),
+        pkg.dir,
+        crossResolver,
+      );
+      moduleCounter += 1;
+      if (!bindResult.ok) {
+        const errs: readonly BindingError[] = bindResult.error;
+        const first: BindingError = errs[0]!;
+        passed = pkg.expect === "fail";
+        detail = passed
+          ? `${errs.length} binding error(s) (expected for bad-code); first: ${first.code}: ${first.message} (line ${first.span.line})`
+          : `${errs.length} binding error(s); first: ${first.code}: ${first.message} (line ${first.span.line})`;
+        results.push({ name: `signature_check:${pkg.dir}`, passed, detail });
+        continue;
+      }
+      // Register the test package's AST with the checker.
+      checker.registerModule(parseResult.value, bindResult.value.moduleScope);
+      // Demand signatureOf for every top-level DefId.
+      let errorCount: number = 0;
+      let warningCount: number = 0;
+      for (const defId of bindResult.value.topLevelDefIds) {
+        const sig = checker.signatureOf(defId);
+        if (sig.selfType.kind === "Error") {
+          // Count E0402 (type-level unquote) as a warning, not an error.
+          for (const se of checker.errorsRef) {
+            if (se.defId === defId) {
+              if (se.code === "E0402") {
+                warningCount += 1;
+              } else {
+                errorCount += 1;
+              }
+            }
+          }
+        }
+      }
+      // Run the attribute evaluator on each declaration.
+      for (const defId of bindResult.value.topLevelDefIds) {
+        const declAst: import("./phase3_parser/AstNodes").Decl | null = findDeclForDefIdInResolved(
+          bindResult.value,
+          defId,
+        );
+        if (declAst !== null) {
+          const attrEval: AttributeEval = new AttributeEval(
+            checker.errorsRef as unknown as SignatureError[],
+            defId as unknown as bigint,
+          );
+          attrEval.validate(declAst);
+        }
+      }
+      // Count attribute-eval errors (added after signatureOf).
+      for (const se of checker.errorsRef) {
+        if (se.defId !== null && bindResult.value.topLevelDefIds.includes(se.defId)) {
+          if (se.code !== "E0402" && errorCount === 0) {
+            // Attribute errors are counted as errors.
+            errorCount += 1;
+          }
+        }
+      }
+      passed = pkg.expect === "compile" ? errorCount === 0 : errorCount > 0 || parseResult.ok;
+      if (pkg.expect === "compile") {
+        detail = passed
+          ? `signature-check OK: ${bindResult.value.topLevelDefIds.length} top-level DefId(s); ${checker.cachedCount} Signature(s); ${interner.size} TypeRepr(s); ${warningCount} unquote deferral(s)`
+          : `${errorCount} signature error(s); first: ${checker.errorsRef.find((e) => e.code !== "E0402")?.code ?? "?"}: ${checker.errorsRef.find((e) => e.code !== "E0402")?.message ?? ""}`;
+      } else {
+        detail = passed
+          ? `${errorCount} signature error(s) (expected for bad-code)`
+          : `expected signature errors but signature-check succeeded`;
+      }
+      results.push({ name: `signature_check:${pkg.dir}`, passed, detail });
+    } catch (e) {
+      passed = false;
+      detail = `I/O error: ${e instanceof Error ? e.message : String(e)}`;
+      results.push({ name: `signature_check:${pkg.dir}`, passed, detail });
+    }
+  }
+  return results;
+}
+
+/**
+ * Run the Phase 6 CTFE / meta-expansion test gate. For each test package,
+ * invoke `asterc build` and parse the E9009 summary for const-eval counts.
+ * Good-code packages must resolve ≥1 const with 0 CTFE failures; bad-code
+ * packages must fail before CTFE (typically parse errors).
+ *
+ * @returns The test results.
+ */
+function runCtfeEvalTests(): TestResult[] {
+  const results: TestResult[] = [];
+  for (const pkg of TEST_PACKAGES) {
+    const targetPath: string = join(LIBASTER_TEST_DIR, pkg.dir);
+    let detail: string;
+    let passed: boolean;
+    try {
+      const buildRes: AstercBuildResult = invokeAstercBuild(targetPath, "");
+      const output: string = buildRes.output;
+      const e9006Match: RegExpMatchArray | null = output.match(
+        /E9009:[^]*?(\d+) const value\(s\) resolved, (\d+) CTFE failure\(s\), (\d+) type-level unquote deferral\(s\), (\d+) body\(ies\) typechecked with (\d+) expr\(s\) and (\d+) stmt\(s\)/,
+      );
+      if (e9006Match === null) {
+        if (pkg.expect === "fail") {
+          passed = true;
+          detail = `ctfe-eval skipped (parse errors prevent CTFE)`;
+        } else {
+          passed = false;
+          detail = missingBuildSummary("ctfe_eval", buildRes);
+        }
+      } else {
+        const constCount: number = parseInt(e9006Match[1] ?? "0", 10);
+        const failureCount: number = parseInt(e9006Match[2] ?? "0", 10);
+        const unquoteCount: number = parseInt(e9006Match[3] ?? "0", 10);
+        const bodyCount: number = parseInt(e9006Match[4] ?? "0", 10);
+        const exprCount: number = parseInt(e9006Match[5] ?? "0", 10);
+        const stmtCount: number = parseInt(e9006Match[6] ?? "0", 10);
+        if (pkg.expect === "compile") {
+          passed =
+            constCount >= 1 &&
+            failureCount === 0 &&
+            bodyCount >= 1 &&
+            exprCount >= 1 &&
+            buildRes.diagnostics.length === 0;
+          if (buildRes.diagnostics.length > 0) {
+            detail = `ctfe+body FAILED: ${summarizeDiagnostics(buildRes.diagnostics)}`;
+          } else if (!passed) {
+            detail = `ctfe+body FAILED: counts unmet (consts=${constCount}, CTFE failures=${failureCount}, bodies=${bodyCount}, exprs=${exprCount})`;
+          } else {
+            detail = `ctfe+body OK: ${constCount} const(s), ${failureCount} CTFE failure(s), ${unquoteCount} unquote deferral(s), ${bodyCount} body(ies), ${exprCount} expr(s), ${stmtCount} stmt(s)`;
+          }
+        } else {
+          passed = false;
+          detail = `expected parse errors but E9009 was emitted: ${constCount} const value(s) resolved`;
+        }
+      }
+      results.push({ name: `ctfe_eval:${pkg.dir}`, passed, detail });
+    } catch (e: unknown) {
+      passed = false;
+      detail = `build invocation failed: ${e instanceof Error ? e.message : String(e)}`;
+      results.push({ name: `ctfe_eval:${pkg.dir}`, passed, detail });
+    }
+  }
+  return results;
+}
+
+/**
+ * Run the Milestone 6 (Phase 7 body typechecking) gate via `asterc build`
+ * and the E9009 body-typecheck summary segment.
+ *
+ * @returns The test results.
+ */
+function runBodyCheckTests(): TestResult[] {
+  const results: TestResult[] = [];
+  for (const pkg of TEST_PACKAGES) {
+    const targetPath: string = join(LIBASTER_TEST_DIR, pkg.dir);
+    let detail: string;
+    let passed: boolean;
+    try {
+      const buildRes: AstercBuildResult = invokeAstercBuild(targetPath, "");
+      const output: string = buildRes.output;
+      const e9006Match: RegExpMatchArray | null = output.match(
+        /E9009:[^]*?(\d+) body\(ies\) typechecked with (\d+) expr\(s\) and (\d+) stmt\(s\), (\d+) body-typecheck diagnostic\(s\)/,
+      );
+      if (e9006Match === null) {
+        if (pkg.expect === "fail") {
+          passed = true;
+          detail = `body-check skipped (parse errors prevent body typechecking)`;
+        } else {
+          passed = false;
+          detail = missingBuildSummary("body_check", buildRes);
+        }
+      } else {
+        const bodyCount: number = parseInt(e9006Match[1] ?? "0", 10);
+        const exprCount: number = parseInt(e9006Match[2] ?? "0", 10);
+        const stmtCount: number = parseInt(e9006Match[3] ?? "0", 10);
+        const diagCount: number = parseInt(e9006Match[4] ?? "0", 10);
+        if (pkg.expect === "compile") {
+          passed = bodyCount >= 1 && exprCount >= 1 && buildRes.diagnostics.length === 0;
+          if (buildRes.diagnostics.length > 0) {
+            detail = `body-check FAILED: ${summarizeDiagnostics(buildRes.diagnostics)}`;
+          } else if (!passed) {
+            detail = `body-check FAILED: counts unmet (bodies=${bodyCount}, exprs=${exprCount}, body diags=${diagCount})`;
+          } else {
+            detail = `body-check OK: ${bodyCount} body(ies), ${exprCount} expr(s), ${stmtCount} stmt(s), ${diagCount} diagnostic(s)`;
+          }
+        } else {
+          passed = false;
+          detail = `expected parse errors but E9009 was emitted: ${bodyCount} body(ies) typechecked`;
+        }
+      }
+      results.push({ name: `body_check:${pkg.dir}`, passed, detail });
+    } catch (e: unknown) {
+      passed = false;
+      detail = `build invocation failed: ${e instanceof Error ? e.message : String(e)}`;
+      results.push({ name: `body_check:${pkg.dir}`, passed, detail });
+    }
+  }
+  return results;
+}
+
+/**
+ * Run the Milestone 7 (Phase 8 borrow inference & MIR lowering) gate via
+ * `asterc build` and the E9009 MIR-lowering summary segment.
+ *
+ * @returns The test results.
+ */
+function runBorrowCheckTests(): TestResult[] {
+  const results: TestResult[] = [];
+  for (const pkg of TEST_PACKAGES) {
+    const targetPath: string = join(LIBASTER_TEST_DIR, pkg.dir);
+    let detail: string;
+    let passed: boolean;
+    try {
+      const buildRes: AstercBuildResult = invokeAstercBuild(targetPath, "");
+      const output: string = buildRes.output;
+      const e9007Match: RegExpMatchArray | null = output.match(
+        /E9009:[^]*?(\d+) MIR function\(s\) lowered with (\d+) block\(s\) and (\d+) instr\(s\) \((\d+) borrow site\(s\), (\d+) drop\(s\), (\d+) suspend\(s\), (\d+) move\(s\), (\d+) call\(s\), (\d+) branch\(es\)\), (\d+) borrow-check diagnostic\(s\)/,
+      );
+      if (e9007Match === null) {
+        if (pkg.expect === "fail") {
+          passed = true;
+          detail = `borrow-check skipped (parse errors prevent MIR lowering)`;
+        } else {
+          passed = false;
+          detail = missingBuildSummary("borrow_check", buildRes);
+        }
+      } else {
+        const funCount: number = parseInt(e9007Match[1] ?? "0", 10);
+        const blockCount: number = parseInt(e9007Match[2] ?? "0", 10);
+        const instrCount: number = parseInt(e9007Match[3] ?? "0", 10);
+        const borrowSiteCount: number = parseInt(e9007Match[4] ?? "0", 10);
+        const dropCount: number = parseInt(e9007Match[5] ?? "0", 10);
+        const suspendCount: number = parseInt(e9007Match[6] ?? "0", 10);
+        const moveCount: number = parseInt(e9007Match[7] ?? "0", 10);
+        const callCount: number = parseInt(e9007Match[8] ?? "0", 10);
+        const branchCount: number = parseInt(e9007Match[9] ?? "0", 10);
+        const diagCount: number = parseInt(e9007Match[10] ?? "0", 10);
+        if (pkg.expect === "compile") {
+          passed =
+            funCount >= 1 &&
+            blockCount >= 1 &&
+            instrCount >= 1 &&
+            buildRes.diagnostics.length === 0;
+          if (buildRes.diagnostics.length > 0) {
+            detail = `borrow-check FAILED: ${summarizeDiagnostics(buildRes.diagnostics)}`;
+          } else if (!passed) {
+            detail = `borrow-check FAILED: counts unmet (funs=${funCount}, blocks=${blockCount}, instrs=${instrCount})`;
+          } else {
+            detail = `borrow-check OK: ${funCount} MIR fun(s), ${blockCount} block(s), ${instrCount} instr(s), ${borrowSiteCount} borrow(s), ${dropCount} drop(s), ${suspendCount} suspend(s), ${moveCount} move(s), ${callCount} call(s), ${branchCount} branch(es), ${diagCount} diagnostic(s)`;
+          }
+        } else {
+          passed = false;
+          detail = `expected parse errors but E9009 was emitted: ${funCount} MIR function(s) lowered`;
+        }
+      }
+      results.push({ name: `borrow_check:${pkg.dir}`, passed, detail });
+    } catch (e: unknown) {
+      passed = false;
+      detail = `build invocation failed: ${e instanceof Error ? e.message : String(e)}`;
+      results.push({ name: `borrow_check:${pkg.dir}`, passed, detail });
+    }
+  }
+  return results;
+}
+
+/**
+ * Milestone 8 gate: Phase 9 monomorphization via `asterc build` and the
+ * E9009 monomorphization summary segment.
+ *
+ * @returns The test results.
+ */
+function runMonomorphTests(): TestResult[] {
+  const results: TestResult[] = [];
+  for (const pkg of TEST_PACKAGES) {
+    const targetPath: string = join(LIBASTER_TEST_DIR, pkg.dir);
+    let detail: string;
+    let passed: boolean;
+    try {
+      const buildRes: AstercBuildResult = invokeAstercBuild(targetPath, "");
+      const output: string = buildRes.output;
+      const monoMatch: RegExpMatchArray | null = output.match(
+        /E9009:[^]*?(\d+) generic call site\(s\), (\d+) monomorphization query\/queries \((\d+) cache hit\(s\), (\d+) AMU intercept\(s\)\), (\d+) stamped instantiation\(s\), (\d+) LSWR unique resolution\(s\), (\d+) ambiguous, (\d+) none, (\d+) substituted block\(s\), (\d+) substituted instr\(s\), (\d+) nested generic call\(s\)/,
+      );
+      if (monoMatch === null) {
+        if (pkg.expect === "fail") {
+          passed = true;
+          detail = `monomorph skipped (parse errors prevent monomorphization)`;
+        } else {
+          passed = false;
+          detail = missingBuildSummary("monomorph", buildRes);
+        }
+      } else {
+        const genericCallSites: number = parseInt(monoMatch[1] ?? "0", 10);
+        const queryCount: number = parseInt(monoMatch[2] ?? "0", 10);
+        const cacheHits: number = parseInt(monoMatch[3] ?? "0", 10);
+        const amuIntercepts: number = parseInt(monoMatch[4] ?? "0", 10);
+        const stampedCount: number = parseInt(monoMatch[5] ?? "0", 10);
+        const lswrUnique: number = parseInt(monoMatch[6] ?? "0", 10);
+        const lswrAmbiguous: number = parseInt(monoMatch[7] ?? "0", 10);
+        const lswrNone: number = parseInt(monoMatch[8] ?? "0", 10);
+        const subBlocks: number = parseInt(monoMatch[9] ?? "0", 10);
+        const subInstrs: number = parseInt(monoMatch[10] ?? "0", 10);
+        const nestedGeneric: number = parseInt(monoMatch[11] ?? "0", 10);
+        if (pkg.expect === "compile") {
+          passed =
+            queryCount >= 1 &&
+            subBlocks >= 1 &&
+            subInstrs >= 1 &&
+            lswrAmbiguous === 0 &&
+            buildRes.diagnostics.length === 0;
+          if (buildRes.diagnostics.length > 0) {
+            detail = `monomorph FAILED: ${summarizeDiagnostics(buildRes.diagnostics)}`;
+          } else if (!passed) {
+            detail = `monomorph FAILED: counts unmet (queries=${queryCount}, subBlocks=${subBlocks}, subInstrs=${subInstrs}, ambiguous=${lswrAmbiguous})`;
+          } else {
+            detail = `monomorph OK: ${genericCallSites} generic call site(s), ${queryCount} mono query/queries (${cacheHits} cache hit(s), ${amuIntercepts} AMU intercept(s)), ${stampedCount} stamped, ${lswrUnique} LSWR unique, ${lswrAmbiguous} ambiguous, ${lswrNone} none, ${subBlocks} sub block(s), ${subInstrs} sub instr(s), ${nestedGeneric} nested`;
+          }
+        } else {
+          passed = false;
+          detail = `expected parse errors but E9009 was emitted: ${queryCount} mono queries`;
+        }
+      }
+      results.push({ name: `monomorph:${pkg.dir}`, passed, detail });
+    } catch (e: unknown) {
+      passed = false;
+      detail = `build invocation failed: ${e instanceof Error ? e.message : String(e)}`;
+      results.push({ name: `monomorph:${pkg.dir}`, passed, detail });
+    }
+  }
+  return results;
+}
+
+/**
+ * Milestone 9 gate: Phase 10 C code generation via `asterc build` and the
+ * E9009 codegen summary segment (≥1 C function and ≥1 `.c`/`.h` file).
+ *
+ * Does not invoke the C compiler; that is covered by {@link runLinkTests}.
+ */
+function runCodegenTests(): TestResult[] {
+  const results: TestResult[] = [];
+  for (const pkg of TEST_PACKAGES) {
+    const targetPath: string = join(LIBASTER_TEST_DIR, pkg.dir);
+    let detail: string;
+    let passed: boolean;
+    try {
+      const buildRes: AstercBuildResult = invokeAstercBuild(targetPath);
+      const output: string = buildRes.output;
+      const codegenMatch: RegExpMatchArray | null = output.match(
+        /E9009:[^]*?(\d+) C function\(s\), (\d+) C typedef\(s\), (\d+) string literal\(s\), (\d+) vtable\(s\), (\d+) trampoline\(s\), (\d+) \.c file\(s\), (\d+) \.h file\(s\) emitted to/,
+      );
+      if (codegenMatch === null) {
+        if (pkg.expect === "fail") {
+          passed = true;
+          detail = `codegen skipped (parse errors prevent C emission)`;
+        } else {
+          passed = false;
+          detail = missingBuildSummary("codegen", buildRes);
+        }
+      } else {
+        const cFunCount: number = parseInt(codegenMatch[1] ?? "0", 10);
+        const cTypedefCount: number = parseInt(codegenMatch[2] ?? "0", 10);
+        const strLiteralCount: number = parseInt(codegenMatch[3] ?? "0", 10);
+        const vtableCount: number = parseInt(codegenMatch[4] ?? "0", 10);
+        const trampolineCount: number = parseInt(codegenMatch[5] ?? "0", 10);
+        const cFileCount: number = parseInt(codegenMatch[6] ?? "0", 10);
+        const hFileCount: number = parseInt(codegenMatch[7] ?? "0", 10);
+        if (pkg.expect === "compile") {
+          passed =
+            cFunCount >= 1 &&
+            cFileCount >= 1 &&
+            hFileCount >= 1 &&
+            buildRes.diagnostics.length === 0;
+          if (buildRes.diagnostics.length > 0) {
+            detail = `codegen FAILED: ${summarizeDiagnostics(buildRes.diagnostics)}`;
+          } else if (!passed) {
+            detail = `codegen FAILED: counts unmet (C funs=${cFunCount}, .c=${cFileCount}, .h=${hFileCount})`;
+          } else {
+            detail = `codegen OK: ${cFunCount} C function(s), ${cTypedefCount} C typedef(s), ${strLiteralCount} string literal(s), ${vtableCount} vtable(s), ${trampolineCount} trampoline(s), ${cFileCount} .c file(s), ${hFileCount} .h file(s)`;
+          }
+        } else {
+          passed = false;
+          detail = `expected parse errors but E9009 was emitted: ${cFunCount} C functions`;
+        }
+      }
+      results.push({ name: `codegen:${pkg.dir}`, passed, detail });
+    } catch (e: unknown) {
+      passed = false;
+      detail = `build invocation failed: ${e instanceof Error ? e.message : String(e)}`;
+      results.push({ name: `codegen:${pkg.dir}`, passed, detail });
+    }
+  }
+  return results;
+}
+
+/**
+ * Run the Milestone 9 link gate: verify each good-code package's
+ * generated `.c` files COMPILE AND LINK with `clang -fno-strict-aliasing`
+ * into a valid ELF executable.
+ *
+ * This test catches link-time defects that a compile-only test
+ * (clang -c) would miss:
+ *
+ *  - Multiple-definition errors (e.g. a `_Thread_local` global defined
+ *    in a header that's included by every TU).
+ *  - Undefined-reference errors (e.g. a function that's declared
+ *    `extern` in the workspace header and called by other modules but
+ *    never defined in any `.c` file — typically because the body
+ *    typechecker dropped its MIR).
+ *  - Type-mismatch errors at the linker level (e.g. a struct
+ *    initializer with the wrong field types).
+ *
+ * For each good-code package, the test:
+ *
+ *  1. Invokes `asterc build <pkg> --output <tmp> --emit c --format json`.
+ *  2. Compiles each generated `.c` file with `clang -fno-strict-aliasing -c`.
+ *  3. Links all `.o` files with `clang -fno-strict-aliasing` into an ELF.
+ *  4. Verifies the ELF file was produced (non-zero size).
+ *  5. Executes the non-interactive comprehensive test binaries with empty
+ *     stdin and a short timeout. `guessing_game` remains link-only.
+ *
+ * For the bad-code package, the test verifies the CLI emits parse-error
+ * diagnostics and produces no `.c` files (linking is moot).
+ */
+function runLinkTests(): TestResult[] {
+  const results: TestResult[] = [];
+  const cliPath: string = join(process.cwd(), "src", "compiler", "main.ts");
+  for (const pkg of TEST_PACKAGES) {
+    const targetPath: string = join(LIBASTER_TEST_DIR, pkg.dir);
+    const tmpDir: string = mkdtempSync(join(tmpdir(), `aster-link-${pkg.dir}-`));
+    let detail: string;
+    let passed: boolean;
+    try {
+      // Step 1: invoke the compiler and capture stdout/stderr.
+      let linkStdout = "";
+      let linkStderr = "";
+      try {
+        linkStdout = execSync(
+          `npx tsx ${cliPath} build ${targetPath} --output ${tmpDir} --emit c --format json --max-errors 100`,
+          { encoding: "utf8", cwd: process.cwd(), stdio: ["ignore", "pipe", "pipe"] },
+        );
+      } catch (e: unknown) {
+        const errObj = e as { stdout?: string; stderr?: string };
+        linkStdout = String(errObj.stdout ?? "");
+        linkStderr = String(errObj.stderr ?? "");
+      }
+      const linkDiags: unknown[] = parseCliJsonDiagnostics(linkStdout, linkStderr);
+      if (pkg.expect === "compile" && linkDiags.length > 0) {
+        passed = false;
+        detail = `link FAILED: ${summarizeDiagnostics(linkDiags)}`;
+        results.push({ name: `link:${pkg.dir}`, passed, detail });
+        continue;
+      }
+      // Step 2: enumerate the generated .c files.
+      const cFiles: string[] = readdirSync(tmpDir)
+        .filter((f: string) => f.endsWith(".c"))
+        .map((f: string) => join(tmpDir, f));
+      if (cFiles.length === 0) {
+        if (pkg.expect === "fail") {
+          passed = true;
+          detail = `link skipped (parse errors prevent C emission)`;
+        } else {
+          passed = false;
+          detail = `no .c files generated`;
+        }
+        results.push({ name: `link:${pkg.dir}`, passed, detail });
+        continue;
+      }
+      if (pkg.expect === "fail") {
+        passed = false;
+        detail = `expected parse errors but ${cFiles.length} .c files were generated`;
+        results.push({ name: `link:${pkg.dir}`, passed, detail });
+        continue;
+      }
+      // Step 3: compile each .c with clang -c.
+      let compileFailures: number = 0;
+      const firstCompileError: string[] = [];
+      for (const cf of cFiles) {
+        const objPath: string = `${cf}.o`;
+        try {
+          execSync(`clang -fno-strict-aliasing -c ${cf} -o ${objPath}`, {
+            encoding: "utf8",
+            stdio: ["ignore", "pipe", "pipe"],
+          });
+        } catch (e: unknown) {
+          compileFailures += 1;
+          if (firstCompileError.length === 0) {
+            const errObj = e as { stderr?: string };
+            const errText: string = formatClangStderr(String(errObj.stderr ?? ""));
+            firstCompileError.push(`${basename(cf)}: ${errText}`);
+          }
+        }
+      }
+      if (compileFailures > 0) {
+        passed = false;
+        detail = `${compileFailures}/${cFiles.length} .c file(s) failed to compile — ${firstCompileError.join("; ")}`;
+        results.push({ name: `link:${pkg.dir}`, passed, detail });
+        continue;
+      }
+      // Step 4: link all .o files into an ELF.
+      const objFiles: string[] = readdirSync(tmpDir)
+        .filter((f: string) => f.endsWith(".o"))
+        .map((f: string) => join(tmpDir, f));
+      // Provide link-time stubs for USER-DEFINED extern "C" functions
+      // declared in the test packages. These are foreign-function
+      // declarations whose bodies are provided by an external C
+      // library that is not present at test time. Without a stub,
+      // the linker emits `undefined reference to <symbol>`, causing
+      // the link test to fail even though the compiler correctly
+      // emitted the call. The stubs return 0 (a valid value for any
+      // integer-returning function) and discard all arguments.
+      //
+      // Per Spec §7.6 (FFI Extern Blocks): the test source uses
+      // `extern "C" do fun process_raw_data(data: ptr RawData) -> I32 end`
+      // to exercise FFI call emission. The compiler correctly emits
+      // `process_raw_data(p)` at the call site; the link-time stub
+      // here provides the missing symbol so the link gate can verify
+      // the call signature matches the declared prototype.
+      const stubsPath: string = join(tmpDir, "_test_extern_stubs.c");
+      writeFileSync(
+        stubsPath,
+        [
+          "/* Auto-generated by test_runner.ts: link-time stubs for",
+          ' * user-defined extern "C" functions declared in the',
+          " * comprehensive_good_code test package. These stubs are",
+          " * required because the test source declares FFI functions",
+          " * (Spec §7.6) without providing a C-side implementation,",
+          " * as the link gate's purpose is to verify call signature",
+          " * correctness — not to actually invoke the FFI. */",
+          "#include <stdint.h>",
+          "int32_t process_raw_data(void* p) { (void)p; return 0; }",
+          "",
+        ].join("\n"),
+      );
+      try {
+        execSync(`clang -fno-strict-aliasing -c ${stubsPath} -o ${stubsPath}.o`, {
+          encoding: "utf8",
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+      } catch {
+        // Stub compilation failures are not fatal: the link step
+        // below will surface any real symbol-resolution errors.
+        void 0;
+      }
+      const allObjs: string[] = [...objFiles, `${stubsPath}.o`];
+      const elfPath: string = join(tmpDir, `${pkg.dir}.elf`);
+      let linkError: string = "";
+      try {
+        execSync(`clang -fno-strict-aliasing ${allObjs.join(" ")} -o ${elfPath}`, {
+          encoding: "utf8",
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+      } catch (e: unknown) {
+        const errObj = e as { stderr?: string };
+        linkError = formatClangStderr(String(errObj.stderr ?? ""));
+      }
+      if (linkError.length > 0) {
+        passed = false;
+        detail = `link failed: ${linkError}`;
+        results.push({ name: `link:${pkg.dir}`, passed, detail });
+        continue;
+      }
+      // Step 5: verify the ELF was produced and is non-empty.
+      let elfSize: number = 0;
+      try {
+        const st = statSync(elfPath);
+        elfSize = st.size;
+      } catch {
+        // Fall through to the failure path. `elfSize` remains 0,
+        // which the next conditional treats as a link failure.
+        void 0;
+      }
+      if (elfSize === 0) {
+        passed = false;
+        detail = `link produced no ELF (or zero-size ELF)`;
+      } else {
+        const executesAfterLink: boolean =
+          pkg.dir === "comprehensive_good_code" ||
+          pkg.dir === "comprehensive_good_code_part_two" ||
+          pkg.dir === "const_fun_quick_test";
+        if (!executesAfterLink) {
+          passed = true;
+          detail = `compile+link OK: ${cFiles.length} .c file(s) → ${elfSize} bytes ELF`;
+        } else {
+          try {
+            execSync(`"${elfPath}"`, {
+              encoding: "utf8",
+              input: "",
+              timeout: 3_000,
+              stdio: ["pipe", "pipe", "pipe"],
+            });
+            passed = true;
+            detail = `compile+link+run OK: ${cFiles.length} .c file(s) → ${elfSize} bytes ELF`;
+          } catch (e: unknown) {
+            const errObj = e as { status?: number | null; stderr?: string };
+            const status: number | null | undefined = errObj.status;
+            const stderr: string = formatClangStderr(String(errObj.stderr ?? ""));
+            passed = false;
+            detail =
+              status === null
+                ? `execution timed out after 3000 ms: ${stderr}`
+                : `execution failed with exit ${String(status ?? "unknown")}: ${stderr}`;
+          }
+        }
+      }
+      results.push({ name: `link:${pkg.dir}`, passed, detail });
+    } catch (e: unknown) {
+      passed = false;
+      detail = `link test harness failed: ${e instanceof Error ? e.message : String(e)}`;
+      results.push({ name: `link:${pkg.dir}`, passed, detail });
+    } finally {
+      // Always clean up the tempdir so no link artifacts leak into the
+      // working tree. `mkdtempSync` creates the dir under `tmpdir()`
+      // (typically `/tmp`), so this `rmSync` is safe.
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  }
+  return results;
+}
+
+/**
+ * Run the Milestone 10 gate tests: verify the `--emit ast-json` and
+ * `--emit ir-json` CLI output modes (Master Plan §6.2.1 / §21.4)
+ * produce well-formed JSON payloads that the Studio UI can consume.
+ *
+ * For each good-code test package, the test invokes:
+ *
+ * - `asterc build <pkg> --emit ast-json --format json` — verifies the
+ *   stdout payload is valid JSON with `kind: "ast"`, ≥1 module entry,
+ *   and ≥1 declaration name across all modules.
+ * - `asterc build <pkg> --emit ir-json --format json` — verifies the
+ *   stdout payload is valid JSON with `kind: "ir"`, ≥1 module entry,
+ *   and ≥1 MIR function across all modules.
+ *
+ * For the bad-code package, the test verifies the CLI emits parse-error
+ * diagnostics on stderr (in JSON format) and produces no ast-json /
+ * ir-json stdout payload.
+ */
+function runStudioJsonEmitTests(): TestResult[] {
+  const results: TestResult[] = [];
+  const cliPath: string = join(process.cwd(), "src", "compiler", "main.ts");
+  for (const pkg of TEST_PACKAGES) {
+    const targetPath: string = join(LIBASTER_TEST_DIR, pkg.dir);
+    for (const emit of ["ast-json", "ir-json"] as const) {
+      let stdout: string;
+      let stderr: string;
+      try {
+        stdout = execSync(
+          `npx tsx ${cliPath} build ${targetPath} --emit ${emit} --format json --max-errors 100`,
+          {
+            encoding: "utf8",
+            cwd: process.cwd(),
+            stdio: ["ignore", "pipe", "pipe"],
+            // The ast-json payload for comprehensive_good_code exceeds
+            // 7 MB; the ir-json payload is smaller but still >1 MB.
+            // The default 1 MB maxBuffer would silently truncate.
+            maxBuffer: 64 * 1024 * 1024,
+          },
+        );
+        stderr = "";
+      } catch (e: unknown) {
+        const errObj = e as { stdout?: string; stderr?: string };
+        stdout = String(errObj.stdout ?? "");
+        stderr = String(errObj.stderr ?? "");
+      }
+      let passed: boolean;
+      let detail: string;
+      if (pkg.expect === "fail") {
+        // Bad-code packages: parse errors prevent Phases 3/4 from
+        // completing. The CLI's runBuild returns 1 before reaching
+        // the ast-json / ir-json emit paths, so stdout should be
+        // empty and stderr should contain parse-error diagnostics.
+        if (stdout.trim().length === 0 && stderr.trim().length > 0) {
+          passed = true;
+          detail = `${emit}: skipped (parse errors prevent ${emit === "ast-json" ? "AST" : "MIR"} emission)`;
+        } else {
+          passed = false;
+          const emitDiags: unknown[] = parseCliJsonDiagnostics(stdout, stderr);
+          detail =
+            emitDiags.length > 0
+              ? `${emit}: expected empty stdout + parse errors; got ${summarizeDiagnostics(emitDiags)}`
+              : `${emit}: expected empty stdout + parse-error stderr (stdoutLen=${stdout.trim().length}, stderrLen=${stderr.trim().length})`;
+        }
+      } else {
+        // Good-code packages: ast-json must have ≥1 module and ≥1
+        // declaration name; ir-json must have ≥1 module and ≥1
+        // MIR function.
+        const trimmed: string = stdout.trim();
+        if (trimmed.length === 0) {
+          passed = false;
+          const emitDiags: unknown[] = parseCliJsonDiagnostics(stdout, stderr);
+          detail =
+            emitDiags.length > 0
+              ? `${emit}: empty stdout — ${summarizeDiagnostics(emitDiags)}`
+              : `${emit}: empty stdout (no JSON diagnostics on stderr either)`;
+        } else {
+          try {
+            const parsed: unknown = JSON.parse(trimmed);
+            const obj: Record<string, unknown> = parsed as Record<string, unknown>;
+            const modulesRaw: unknown = obj["modules"];
+            if (!Array.isArray(modulesRaw)) {
+              passed = false;
+              detail = `${emit}: payload "modules" is not an array`;
+            } else {
+              const moduleCount: number = modulesRaw.length;
+              if (emit === "ast-json") {
+                let declNameCount: number = 0;
+                for (const m of modulesRaw) {
+                  const mm: Record<string, unknown> = m as Record<string, unknown>;
+                  const declNames: unknown = mm["declNames"];
+                  if (Array.isArray(declNames)) {
+                    declNameCount += declNames.length;
+                  }
+                }
+                passed = moduleCount >= 1 && declNameCount >= 1;
+                detail = passed
+                  ? `ast-json: ${moduleCount} module(s), ${declNameCount} decl name(s)`
+                  : `ast-json FAILED: need ≥1 module and ≥1 decl name; got ${moduleCount} module(s), ${declNameCount} decl name(s)`;
+              } else {
+                let functionCount: number = 0;
+                for (const m of modulesRaw) {
+                  const mm: Record<string, unknown> = m as Record<string, unknown>;
+                  const fns: unknown = mm["functions"];
+                  if (Array.isArray(fns)) {
+                    functionCount += fns.length;
+                  }
+                }
+                passed = moduleCount >= 1 && functionCount >= 1;
+                detail = passed
+                  ? `ir-json: ${moduleCount} module(s), ${functionCount} MIR function(s)`
+                  : `ir-json FAILED: need ≥1 module and ≥1 MIR function; got ${moduleCount} module(s), ${functionCount} MIR function(s)`;
+              }
+            }
+          } catch {
+            passed = false;
+            detail = `${emit}: stdout is not valid JSON`;
+          }
+        }
+      }
+      results.push({ name: `studio_${emit}:${pkg.dir}`, passed, detail });
+    }
+  }
+  return results;
+}
+
+/**
+ * Find the AST declaration node matching a given `DefId` in a resolved
+ * module. Walks the module's `rawModules` and returns the first
+ * declaration whose name matches the `SymbolEntry`'s name for the
+ * given `DefId`.
+ *
+ * @param resolved - The resolved module.
+ * @param defId    - The DefId to find the AST for.
+ * @returns The declaration AST node, or `null` if not found.
+ */
+function findDeclForDefIdInResolved(
+  resolved: ResolvedModule,
+  defId: DefId,
+): import("./phase3_parser/AstNodes").Decl | null {
+  for (const rawMod of resolved.rawModules) {
+    for (const decl of rawMod.decls) {
+      const declName: string | null = extractDeclNameForTest(decl);
+      if (declName === null) {
+        continue;
+      }
+      const binding = resolved.moduleScope.lookupLocal("type", declName);
+      if (binding !== null && binding.defId === defId) {
+        return decl;
+      }
+      const valueBinding = resolved.moduleScope.lookupLocal("value", declName);
+      if (valueBinding !== null && valueBinding.defId === defId) {
+        return decl;
+      }
+    }
+  }
+  const value: import("./phase3_parser/AstNodes").Decl | null = null;
+  return value;
+}
+
+/**
+ * Extract the source name from a declaration's `DeclIdent`.
+ *
+ * @param decl - The declaration.
+ * @returns The source name, or `null` if the declaration has no name.
+ */
+function extractDeclNameForTest(decl: import("./phase3_parser/AstNodes").Decl): string | null {
+  if (
+    decl.kind === "Module" ||
+    decl.kind === "Import" ||
+    decl.kind === "Extern" ||
+    decl.kind === "Conform" ||
+    decl.kind === "Extend" ||
+    decl.kind === "UsingTypeToInterface" ||
+    decl.kind === "UsingFromExpression" ||
+    decl.kind === "UnquoteDecl" ||
+    decl.kind === "ErrorDecl"
+  ) {
+    const value: string | null = null;
+    return value;
+  }
+  if (
+    decl.kind === "Const" ||
+    decl.kind === "Static" ||
+    decl.kind === "Fun" ||
+    decl.kind === "Struct" ||
+    decl.kind === "Enum" ||
+    decl.kind === "Union" ||
+    decl.kind === "Interface" ||
+    decl.kind === "TypeAlias"
+  ) {
+    if (decl.name.kind === "Name") {
+      return decl.name.name;
+    }
+  }
+  const value: string | null = null;
+  return value;
+}
+
+/**
+ * Test that E0801 ambiguous conformance diagnostics correctly report the
+ * call site's SourceSpan instead of synthetic/unknown.
+ */
+function runE0801SpanTest(): TestResult {
+  try {
+    const sigma = new ConformanceEnv();
+    const targetDefId = 1001 as DefId;
+    const ifaceDefId = 2001 as DefId;
+
+    const mockDecl = {
+      targetType: {
+        kind: "Path",
+        path: { kind: "Path", segments: [{ kind: "Ident", name: "T" }] },
+      },
+      ifaceType: { kind: "Path", path: { kind: "Path", segments: [{ kind: "Ident", name: "I" }] } },
+    } as unknown as import("./phase3_parser/AstNodes").ConformDecl;
+
+    sigma.register({
+      id: "0x11111111111111111111111111111111" as WitnessId,
+      targetType: targetDefId,
+      interfaceType: ifaceDefId,
+      module: makeModuleId(1),
+      span: { file: makeFileId(1), line: 1, column: 1, length: 10 },
+      whereClauses: [],
+      decl: mockDecl,
+    });
+    sigma.register({
+      id: "0x22222222222222222222222222222222" as WitnessId,
+      targetType: targetDefId,
+      interfaceType: ifaceDefId,
+      module: makeModuleId(1),
+      span: { file: makeFileId(1), line: 5, column: 1, length: 10 },
+      whereClauses: [],
+      decl: mockDecl,
+    });
+
+    const lswrResolver = new LswrResolver(sigma);
+    const callSiteSpan: SourceSpan = {
+      file: makeFileId(10),
+      line: 42,
+      column: 15,
+      length: 15,
+    };
+
+    const res = lswrResolver.resolve({
+      target: targetDefId,
+      iface: ifaceDefId,
+      span: callSiteSpan,
+    });
+
+    if (res.kind !== "Ambiguous") {
+      return {
+        name: "e0801_span_test",
+        passed: false,
+        detail: `expected Ambiguous resolution, got ${res.kind}`,
+      };
+    }
+
+    const diags: readonly LswrDiagnostic[] = lswrResolver.diagnosticsRef;
+    if (diags.length !== 1) {
+      return {
+        name: "e0801_span_test",
+        passed: false,
+        detail: `expected 1 diagnostic, got ${diags.length}`,
+      };
+    }
+
+    const d = diags[0]!;
+    if (d.code !== "E0801") {
+      return {
+        name: "e0801_span_test",
+        passed: false,
+        detail: `expected E0801 diagnostic code, got ${d.code}`,
+      };
+    }
+
+    if (
+      d.span.file !== callSiteSpan.file ||
+      d.span.line !== callSiteSpan.line ||
+      d.span.column !== callSiteSpan.column
+    ) {
+      return {
+        name: "e0801_span_test",
+        passed: false,
+        detail: `expected diagnostic span start ${callSiteSpan.file}:${callSiteSpan.line}:${callSiteSpan.column}, got ${d.span.file}:${d.span.line}:${d.span.column}`,
+      };
+    }
+
+    return {
+      name: "e0801_span_test",
+      passed: true,
+      detail: `E0801 call-site span ${d.span.line}:${d.span.column}`,
+    };
+  } catch (err: unknown) {
+    return {
+      name: "e0801_span_test",
+      passed: false,
+      detail: `exception in e0801_span_test: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+}
+
+/**
+ * Test CLI argument validation: unknown flags and invalid --emit modes must emit F0012.
+ */
+export function runCliArgsValidationTest(): TestResult {
+  try {
+    // 1. Unknown flag --max-error
+    const resUnknownFlag = parseArgs(["build", "foo.aster", "--max-error", "50"]);
+    if (resUnknownFlag.ok) {
+      return {
+        name: "cli_args_validation",
+        passed: false,
+        detail: "expected parseArgs to fail on unknown flag --max-error",
+      };
+    }
+    if (resUnknownFlag.code !== "F0012") {
+      return {
+        name: "cli_args_validation",
+        passed: false,
+        detail: `expected F0012 error code for unknown flag, got ${resUnknownFlag.code ?? "none"}`,
+      };
+    }
+
+    // 2. Invalid --emit mode "asm"
+    const resInvalidEmit = parseArgs(["build", "foo.aster", "--emit", "asm"]);
+    if (resInvalidEmit.ok) {
+      return {
+        name: "cli_args_validation",
+        passed: false,
+        detail: "expected parseArgs to fail on invalid --emit mode asm",
+      };
+    }
+    if (resInvalidEmit.code !== "F0012") {
+      return {
+        name: "cli_args_validation",
+        passed: false,
+        detail: `expected F0012 error code for invalid --emit mode, got ${resInvalidEmit.code ?? "none"}`,
+      };
+    }
+
+    // 3. Valid args
+    const resValid = parseArgs(["build", "foo.aster", "--emit", "c", "--max-errors", "50"]);
+    if (!resValid.ok) {
+      return {
+        name: "cli_args_validation",
+        passed: false,
+        detail: `expected valid parseArgs call to succeed, got error: ${resValid.error}`,
+      };
+    }
+
+    return {
+      name: "cli_args_validation",
+      passed: true,
+      detail: "F0012 for unknown flags and invalid emit modes",
+    };
+  } catch (err: unknown) {
+    return {
+      name: "cli_args_validation",
+      passed: false,
+      detail: `exception in cli_args_validation: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+}
+
+/**
+ * A numbered mandated-failure case extracted from
+ * `comprehensive_bad_code.aster` (Master Plan §6.4 / audit §2.30).
+ */
+interface BadCodeCase {
+  /** Case number from the `// N. TITLE` header. */
+  readonly number: number;
+  /** Case title text after the number. */
+  readonly title: string;
+  /** 1-based start line of the case header. */
+  readonly startLine: number;
+  /** 1-based end line (exclusive upper bound of the case body). */
+  readonly endLine: number;
+}
+
+/**
+ * A JSON diagnostic object as emitted by `--format json`.
+ */
+interface JsonDiagnostic {
+  readonly severity?: string;
+  readonly code?: string;
+  readonly message?: string;
+  readonly file?: string;
+  readonly line?: number;
+}
+
+/**
+ * Locate numbered mandated-failure cases in `comprehensive_bad_code.aster`.
+ *
+ * Case headers match `// N. TITLE`. Each case spans from its header line
+ * through the line before the next header (or EOF for the last case).
+ *
+ * @param source - Full source text of the bad-code package file.
+ * @returns Ordered case descriptors.
+ */
+function locateBadCodeCases(source: string): readonly BadCodeCase[] {
+  const lines: readonly string[] = source.split(/\r?\n/);
+  const headers: { number: number; title: string; startLine: number }[] = [];
+  const headerRe: RegExp = /^\/\/\s+(\d+)\.\s+(.*)$/;
+  for (let i: number = 0; i < lines.length; i++) {
+    const m: RegExpMatchArray | null = lines[i]!.match(headerRe);
+    if (m === null) {
+      continue;
+    }
+    headers.push({
+      number: Number.parseInt(m[1]!, 10),
+      title: m[2]!.trim(),
+      startLine: i + 1,
+    });
+  }
+  const cases: BadCodeCase[] = [];
+  for (let i: number = 0; i < headers.length; i++) {
+    const h = headers[i]!;
+    const endLine: number = i + 1 < headers.length ? headers[i + 1]!.startLine : lines.length + 1;
+    cases.push({
+      number: h.number,
+      title: h.title,
+      startLine: h.startLine,
+      endLine,
+    });
+  }
+  return cases;
+}
+
+/**
+ * Narrow an unknown diagnostic payload to {@link JsonDiagnostic}.
+ *
+ * @param value - A parsed JSON diagnostic entry.
+ * @returns `ok` with a typed diagnostic, or `err` if the shape is unusable.
+ */
+function asJsonDiagnostic(value: unknown): Result<JsonDiagnostic, string> {
+  if (typeof value !== "object" || value === null) {
+    return { ok: false, error: "diagnostic entry is not an object" };
+  }
+  const rec: Record<string, unknown> = value as Record<string, unknown>;
+  const severity: string | undefined =
+    typeof rec["severity"] === "string" ? rec["severity"] : undefined;
+  const code: string | undefined = typeof rec["code"] === "string" ? rec["code"] : undefined;
+  const message: string | undefined =
+    typeof rec["message"] === "string" ? rec["message"] : undefined;
+  const file: string | undefined = typeof rec["file"] === "string" ? rec["file"] : undefined;
+  const line: number | undefined = typeof rec["line"] === "number" ? rec["line"] : undefined;
+  const out: JsonDiagnostic = {
+    ...(severity !== undefined ? { severity } : {}),
+    ...(code !== undefined ? { code } : {}),
+    ...(message !== undefined ? { message } : {}),
+    ...(file !== undefined ? { file } : {}),
+    ...(line !== undefined ? { line } : {}),
+  };
+  return { ok: true, value: out };
+}
+
+/**
+ * Run the `bad_code_full` stage (Master Plan §6.4 / §20.2 / audit §2.30).
+ *
+ * Compiles `comprehensive_bad_code` through the full pipeline with
+ * `--format json` and asserts that **every** numbered mandated-failure
+ * case region has at least one error/fatal diagnostic whose span line
+ * falls inside that region (same source file). A loose total-error
+ * count is not sufficient: the suite exists to prove each case is
+ * rejected.
+ *
+ * Uses a high `--max-errors` ceiling so late cases are not starved by
+ * early diagnostics from dependencies or earlier cases.
+ *
+ * @returns A single-element result array for `bad_code_full`.
+ */
+function runBadCodeFullTests(): TestResult[] {
+  const asterPath: string = join(
+    LIBASTER_TEST_DIR,
+    "comprehensive_bad_code",
+    "comprehensive_bad_code.aster",
+  );
+  const manifestPath: string = join(
+    LIBASTER_TEST_DIR,
+    "comprehensive_bad_code",
+    "package.manifest",
+  );
+  try {
+    if (!existsSync(asterPath) || !existsSync(manifestPath)) {
+      return [
+        {
+          name: "bad_code_full",
+          passed: false,
+          detail: `missing bad-code sources at ${asterPath}`,
+        },
+      ];
+    }
+    const source: string = readFileSync(asterPath, { encoding: "utf8" });
+    const cases: readonly BadCodeCase[] = locateBadCodeCases(source);
+    if (cases.length === 0) {
+      return [
+        {
+          name: "bad_code_full",
+          passed: false,
+          detail: "no numbered mandated-failure cases found in comprehensive_bad_code.aster",
+        },
+      ];
+    }
+
+    // High ceiling: every numbered case must still be reachable for
+    // typecheck/borrow diagnostics after dependency noise is emitted.
+    const buildRes: AstercBuildResult = invokeAstercBuild(manifestPath, "", 10_000);
+    const jsonDiags: JsonDiagnostic[] = [];
+    for (const entry of buildRes.diagnostics) {
+      const parsed: Result<JsonDiagnostic, string> = asJsonDiagnostic(entry);
+      if (parsed.ok) {
+        jsonDiags.push(parsed.value);
+      }
+    }
+    const errorDiags: JsonDiagnostic[] = jsonDiags.filter(
+      (d: JsonDiagnostic): boolean => d.severity === "error" || d.severity === "fatal",
+    );
+    const badFileDiags: JsonDiagnostic[] = errorDiags.filter((d: JsonDiagnostic): boolean => {
+      if (d.file === undefined || d.line === undefined) {
+        return false;
+      }
+      return d.file.replace(/\\/g, "/").includes("comprehensive_bad_code.aster");
+    });
+
+    const uncovered: string[] = [];
+    let coveredCount: number = 0;
+    for (const c of cases) {
+      const hit: boolean = badFileDiags.some(
+        (d: JsonDiagnostic): boolean =>
+          d.line !== undefined && d.line >= c.startLine && d.line < c.endLine,
+      );
+      if (hit) {
+        coveredCount += 1;
+      } else {
+        uncovered.push(`${c.number} (${c.title})`);
+      }
+    }
+
+    const caseCount: number = cases.length;
+    const totalErrors: number = errorDiags.length;
+    const passed: boolean = uncovered.length === 0 && totalErrors >= caseCount;
+
+    let detail: string;
+    if (passed) {
+      detail =
+        `${coveredCount}/${caseCount} cases covered; ${totalErrors} error/fatal diagnostic(s) ` +
+        `(${badFileDiags.length} in comprehensive_bad_code.aster)`;
+    } else if (uncovered.length > 0) {
+      const preview: string = uncovered.slice(0, 12).join("; ");
+      const rest: string = uncovered.length > 12 ? ` … +${uncovered.length - 12}` : "";
+      detail =
+        `${coveredCount}/${caseCount} cases covered; uncovered: ${preview}${rest}; ` +
+        `${totalErrors} error/fatal diagnostic(s) (${badFileDiags.length} in comprehensive_bad_code.aster)`;
+    } else {
+      detail = `total errors ${totalErrors} < case count ${caseCount}`;
+    }
+
+    return [{ name: "bad_code_full", passed, detail }];
+  } catch (err: unknown) {
+    return [
+      {
+        name: "bad_code_full",
+        passed: false,
+        detail: `exception in bad_code_full: ${err instanceof Error ? err.message : String(err)}`,
+      },
+    ];
+  }
+}
+
+/**
+ * Test proactive LSWR query creation.
+ */
+export function runProactiveLswrQueryTest(): TestResult {
+  try {
+    const target = 1001 as DefId;
+    const iface = 2002 as DefId;
+    const query = makeProactiveLswrQuery(target, iface);
+    if (query.target !== target || query.iface !== iface) {
+      return {
+        name: "proactive_lswr_query",
+        passed: false,
+        detail: "query target or iface did not match input",
+      };
+    }
+    return {
+      name: "proactive_lswr_query",
+      passed: true,
+      detail: "makeProactiveLswrQuery built proactive resolution query",
+    };
+  } catch (err: unknown) {
+    return {
+      name: "proactive_lswr_query",
+      passed: false,
+      detail: `exception in proactive_lswr_query: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+}
+
+/**
+ * Run the full test suite and print a PASS/FAIL summary.
+ *
+ * @returns The process exit code (`0` if all GATED tests passed, `1` otherwise).
+ */
+export function runTests(): number {
+  const results: TestResult[] = [];
+
+  // Milestone 0 gate.
+  results.push(runAmuLayerTest());
+  results.push(runE0801SpanTest());
+  results.push(runCliArgsValidationTest());
+  results.push(runProactiveLswrQueryTest());
+
+  // Milestone 1 gates: Phase 1 workspace loader.
+  results.push(...runManifestParseTests());
+  results.push(...runSriHashComputationTests());
+  results.push(runEphemeralLoadTest());
+  results.push(runHashMismatchDetectTest());
+  results.push(runCircularDepDetectTest());
+  results.push(runNamespaceFirewallDetectTest());
+  results.push(runSriPositivePathTest());
+
+  // Milestone 2 gates: Phase 2 (lexer) + Phase 3 (parser).
+  results.push(...runLexParseTests());
+
+  // Milestone 3 gates: Phase 4 (name binding).
+  results.push(...runNameBindingTests());
+
+  // Milestone 4 gates: Phase 5 (signature typechecking).
+  results.push(...runSignatureTypecheckTests());
+
+  // Milestone 5 gates: Phase 6 (meta expansion + CTFE).
+  results.push(...runCtfeEvalTests());
+
+  // Milestone 6 gates: Phase 7 (body typechecking + effect checking).
+  results.push(...runBodyCheckTests());
+
+  // Milestone 7 gates: Phase 8 (borrow inference + MIR lowering).
+  results.push(...runBorrowCheckTests());
+
+  // Milestone 8 gates: Phase 9 (LSWR, Witness Stamping, Monomorphization).
+  results.push(...runMonomorphTests());
+
+  // Milestone 9 gates: Phase 10 (C Code Generation).
+  results.push(...runCodegenTests());
+
+  // Milestone 9 hardening: verify each good-code package's generated
+  // .c files COMPILE AND LINK with clang into a valid ELF executable.
+  // This catches multiple-definition link errors, undefined references,
+  // and other link-time defects that a compile-only test would miss.
+  results.push(...runLinkTests());
+
+  // Milestone 10 gates: Phase 11 (Hardening & Transpiler Studio) —
+  // verify the `--emit ast-json` and `--emit ir-json` CLI modes
+  // produce well-formed JSON payloads for the Studio UI.
+  results.push(...runStudioJsonEmitTests());
+
+  // Master Plan §6.4 / §20.2 / audit §2.30: full-pipeline semantic
+  // validation of `comprehensive_bad_code` (not just parse errors).
+  results.push(...runBadCodeFullTests());
+
+  // Lex+parse smoke suite (CTFE–link / Studio gates run above).
+  results.push(...runPackageCompileSuite());
+
+  const passedCount: number = results.filter((r) => r.passed).length;
+  const totalCount: number = results.length;
+
+  const lines: string[] = [];
+  lines.push("");
+  lines.push("=== Aster Transpiler Test Suite ===");
+  lines.push("");
+  for (const r of results) {
+    const status: string = r.passed ? "PASS" : "FAIL";
+    lines.push(`[${status}] ${r.name}`);
+    // Normalize any residual CR so Windows tooling cannot overwrite the
+    // next summary line when the detail string still contains `\r`.
+    lines.push(`       ${r.detail.replace(/\r\n/g, "\n").replace(/\r/g, " ")}`);
+  }
+  lines.push("");
+  lines.push(`=== Summary: ${passedCount}/${totalCount} passed ===`);
+  lines.push("");
+  const summary: string = lines.join("\n");
+  process.stdout.write(summary);
+
+  return passedCount === totalCount ? 0 : 1;
+}
+
+// Re-export for downstream milestones.
+export { ok };
+export type { Result };
+
+/**
+ * Whether this file is the process entry point (`npm run test` /
+ * `tsx src/compiler/test_runner.ts`).
+ *
+ * @returns `true` when invoked as the main script.
+ */
+function isTestRunnerEntryPoint(): boolean {
+  const entry: string | undefined = process.argv[1];
+  if (entry === undefined) {
+    return false;
+  }
+  try {
+    return import.meta.url === pathToFileURL(resolve(entry)).href;
+  } catch {
+    const normalized: string = entry.replace(/\\/g, "/");
+    return normalized.endsWith("/test_runner.ts") || normalized.endsWith("/test_runner.js");
+  }
+}
+
+if (isTestRunnerEntryPoint()) {
+  process.exitCode = runTests();
+}

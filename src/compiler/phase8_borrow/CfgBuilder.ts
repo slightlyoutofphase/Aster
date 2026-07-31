@@ -1,0 +1,8179 @@
+/**
+ * @file CfgBuilder.ts
+ * @module asterc.phase8_borrow.cfg_builder
+ *
+ * Phase 8 CFG construction: lowers a fully typechecked AST function body
+ * into flat MIR control-flow blocks (Master Plan §14.1).
+ *
+ * ## The Great Lowering (§14.1)
+ *
+ * When the `mir_of(DefId)` query executes, it demands
+ * `typecheck_body(DefId)` (Phase 7) and then performs The Great Lowering:
+ * the AST is completely converted into flat MIR control-flow blocks. The
+ * hierarchical AST is discarded; all subsequent queries
+ * (Monomorphization, AMU emission, C Codegen) strictly consume this MIR.
+ *
+ * ## Output
+ *
+ * The CfgBuilder produces a {@link MirBody} consisting of:
+ *
+ *  - `locals`: a flat array of {@link LocalDecl}s (local 0 is the return
+ *    slot; locals `1..argCount` are parameters; the rest are
+ *    temporaries introduced during lowering).
+ *  - `argCount`: the number of parameter locals.
+ *  - `blocks`: a flat array of {@link BasicBlock}s, each containing a
+ *    sequence of {@link MirInstr}s ending in a single terminator
+ *    (`Goto`, `Branch`, `Return`, `Suspend`, or `Call`).
+ *
+ * ## Scope Tracking
+ *
+ * The CfgBuilder maintains a stack of lexical scopes, each mapping
+ * source-level names to `LocalId`s. When a scope is popped (end of a
+ * block, end of a loop body, end of a match arm), the builder emits
+ * `Drop` instructions for each local that goes out of scope.
+ *
+ * ## Control-Flow Lowering
+ *
+ * All loop structures (`for`, `while`, `loop`), `match` branches, and
+ * nested expressions are flattened into explicit jumps and
+ * SSA-style temporary assignments:
+ *
+ *  - `if cond then A else B` lowers to:
+ *    ```
+ *    Branch cond -> thenBlock, elseBlock
+ *    thenBlock: <lower A>; Goto joinBlock
+ *    elseBlock: <lower B>; Goto joinBlock
+ *    joinBlock: <result phi or void>
+ *    ```
+ *  - `while cond do body end` lowers to:
+ *    ```
+ *    Goto condBlock
+ *    condBlock: <lower cond>; Branch cond -> bodyBlock, exitBlock
+ *    bodyBlock: <lower body>; Goto condBlock
+ *    exitBlock: <result phi or void>
+ *    ```
+ *
+ * ## Borrow Lowering
+ *
+ * `ref x` lowers to a `Borrow` instruction with `mode: "Shared"`.
+ * `mut x` lowers to a `Borrow` instruction with `mode: "Unique"`.
+ * `move x` lowers to a `Move` instruction.
+ * `*x` (deref) is implicit in `Place` projections (`Deref`).
+ */
+
+import type {
+  FunDecl,
+  FunBody,
+  Stmt,
+  Expr,
+  Param,
+  Pattern,
+  TypeNode,
+  Path,
+  PathSegment,
+  GenericArgs,
+  Arg,
+  MatchCase,
+  ElseIf,
+  Condition,
+  BinOp as AstBinOp,
+  UnaryOp as AstUnaryOp,
+  GenericArg,
+  AssignOp,
+} from "../phase3_parser/AstNodes";
+import type { SourceSpan } from "../common/Span";
+import { SYNTHETIC_SPAN } from "../common/Span";
+import type { DefId } from "../common/Symbol";
+import type { TypeId, TypeRepr } from "../common/Types";
+import { TypeInterner, errorType, voidType, neverType, primType } from "../common/Types";
+import { ok, err, type Result } from "../common/Result";
+import { signatureHasDeriveRuntimeInfo } from "../phase5_signature_type/SignatureCheck";
+import type {
+  SignatureChecker,
+  Signature,
+  ParamInfo,
+} from "../phase5_signature_type/SignatureCheck";
+import type { Namespace, Scope, ScopeBinding } from "../phase4_resolve/DefTable";
+import { lookupInScopeChain } from "../phase4_resolve/DefTable";
+import { BUILTINS_BY_NAME, builtinDefIdForPrim, type BuiltinEntry } from "../common/Builtins";
+import type {
+  MirInstr,
+  MirBody,
+  BasicBlock,
+  LocalDecl,
+  LocalId,
+  BlockId,
+  Place,
+  Operand,
+  Constant,
+  Rvalue,
+  BinaryOp,
+  UnaryOp,
+  Projection,
+} from "../mir/MirNodes";
+import { makeBlockId, makeLocalId, place } from "../mir/MirNodes";
+import type { LoanDiagnostic } from "./LoanTracker";
+
+/**
+ * A callback used by the CfgBuilder to resolve cross-module
+ * static-method calls of the form `PackageName.TypeName.method`
+ * (e.g. `core.MutBypass.new(false)`).
+ *
+ * The callback is constructed by the driver (main.ts) using the
+ * workspace's `CrossModuleResolver` (for resolving `PackageName.TypeName`
+ * to its type DefId) and the per-module `extendStaticMethods` maps
+ * (for resolving `TypeName.method` to its method DefId).
+ *
+ * @param packageName - The package name (path segment 0, e.g. `"core"`).
+ * @param typeName    - The type name (path segment 1, e.g. `"MutBypass"`).
+ * @param methodName  - The method name (path segment 2, e.g. `"new"`).
+ * @returns The method's DefId, or `null` if not resolvable.
+ */
+export type CrossModuleStaticMethodResolver = (
+  packageName: string,
+  typeName: string,
+  methodName: string,
+) => DefId | null;
+
+/**
+ * Callback that expands a runtime call targeting an `@implicit_unquote`
+ * meta fun into the spliced runtime {@link Expr} (Spec §14.3 /
+ * Master Plan §10.2). Returns `null` when expansion fails.
+ *
+ * @param call         - The call expression.
+ * @param calleeDefId  - DefId of the `@implicit_unquote` meta fun.
+ * @param contextDefId - Enclosing function DefId.
+ * @returns The expanded Expr, or `null` on failure.
+ */
+export type ImplicitUnquoteExpander = (
+  call: Extract<Expr, { kind: "Call" }>,
+  calleeDefId: DefId,
+  contextDefId: DefId,
+) => Expr | null;
+
+/**
+ * Resolves the enclosing module {@link Scope} for a DefId (the module
+ * that registered the declaration with the BorrowChecker). Used to
+ * apply declaration-site name resolution when lowering AST spliced from
+ * an `@implicit_unquote` meta fun (Spec §11.7 / Master Plan §12.2.2).
+ *
+ * @param defId - A function / meta-fun DefId.
+ * @returns That declaration's module scope, or `undefined` if unknown.
+ */
+export type ModuleScopeOfDef = (defId: DefId) => Scope | undefined;
+
+/**
+ * The reason a projection-type computation was skipped.
+ *
+ * Used by {@link CfgBuilder.projectTypeOfPlace} and
+ * {@link CfgBuilder.projectOneType} as the `Err` payload of a
+ * `Result<TypeId, ProjectionReason>`. Each variant names a specific
+ * failure mode so callers can distinguish "the projection chain
+ * cannot be resolved" from "the projection kind is not supported".
+ */
+export type ProjectionReason =
+  | "BaseLocalMissing"
+  | "IndexOutOfRange"
+  | "FieldMissing"
+  | "NotComposite"
+  | "NotRefOrPtr"
+  | "UnsupportedProjection";
+
+/**
+ * A trivial `CrossModuleStaticMethodResolver` that always returns `null`.
+ * Used as the default when cross-module static-method resolution is not
+ * configured (e.g. tests that bypass main.ts).
+ *
+ * @returns `null`.
+ */
+function nullCrossModuleStaticMethodResolverImpl(): DefId | null {
+  const value: DefId | null = null;
+  return value;
+}
+
+/**
+ * Construct a {@link CrossModuleStaticMethodResolver} that always
+ * returns `null`.
+ *
+ * @returns A no-op resolver.
+ */
+export function nullCrossModuleStaticMethodResolver(): CrossModuleStaticMethodResolver {
+  return nullCrossModuleStaticMethodResolverImpl;
+}
+
+/**
+ * A lexical scope frame: a name-to-LocalId map plus the list of locals
+ * declared in this scope (for `Drop` emission at scope exit).
+ */
+interface CfgScope {
+  /** The enclosing scope, or `null` for the function-body root scope. */
+  readonly parent: CfgScope | null;
+  /** The name-to-LocalId map (value namespace only). */
+  readonly bindings: Map<string, LocalId>;
+  /**
+   * Flow-typing overrides for anonymous-sum locals: maps a storage
+   * LocalId to its currently narrowed TypeId (a smaller Sum or a
+   * concrete arm). The LocalId itself is unchanged so Discriminant
+   * tags stay valid; only the set of still-possible arms shrinks.
+   */
+  readonly flowTypes: Map<LocalId, TypeId>;
+  /** The locals declared in this scope, in declaration order. */
+  readonly declaredLocals: LocalId[];
+  /** Loop-context: the continue-target block ID (or `null` if not in a loop). */
+  readonly continueTarget: BlockId | null;
+  /** Loop-context: the break-target block ID (or `null` if not in a loop). */
+  readonly breakTarget: BlockId | null;
+  /** Loop-context: the label name (or `null` if anonymous). */
+  readonly label: string | null;
+}
+
+/**
+ * Construct a `CfgScope`.
+ *
+ * @param parent         - The enclosing scope, or `null` for the root.
+ * @param continueTarget - The continue-target block ID (or `null`).
+ * @param breakTarget    - The break-target block ID (or `null`).
+ * @param label          - The loop label, or `null`.
+ * @returns A new `CfgScope`.
+ */
+function makeCfgScope(
+  parent: CfgScope | null,
+  continueTarget: BlockId | null,
+  breakTarget: BlockId | null,
+  label: string | null,
+): CfgScope {
+  return {
+    parent,
+    bindings: new Map(),
+    flowTypes: new Map(),
+    declaredLocals: [],
+    continueTarget,
+    breakTarget,
+    label,
+  };
+}
+
+/**
+ * A borrow-site record: where in the CFG a `Borrow` instruction was
+ * emitted, used by the {@link BorrowChecker} to issue loans with proper
+ * source spans.
+ */
+export interface BorrowSite {
+  /** The block where the borrow was issued. */
+  readonly blockId: BlockId;
+  /** The instruction index within the block. */
+  readonly instrIdx: number;
+  /** The borrowed place. */
+  readonly place: Place;
+  /** The loan mode (`"Shared"` for `ref`, `"Unique"` for `mut`). */
+  readonly mode: "Shared" | "Unique";
+  /** The source span of the borrowing expression. */
+  readonly span: SourceSpan;
+  /**
+   * The destination local of the `Borrow` instruction — i.e. the
+   * reference local that carries the issued loan. When this local is
+   * dropped or moved, the loan is killed. Pass `null` only for
+   * compiler-synthesized loans with no originating `Borrow` dest.
+   */
+  readonly holdingLocal: LocalId | null;
+  /**
+   * `true` when this borrow was issued inside a loop body
+   * (Spec §7.3.3 streaming-iterator region).
+   */
+  readonly loopScoped: boolean;
+}
+
+/**
+ * The CfgBuilder: lowers a typechecked AST function body into MIR.
+ *
+ * Constructed once per function. The {@link build} method performs the
+ * lowering and returns a {@link MirBody}.
+ */
+export class CfgBuilder {
+  /** The function declaration (or `null` if building an expression). */
+  private readonly decl: FunDecl | null;
+  /** The type interner. */
+  private readonly interner: TypeInterner;
+  /** The signature checker (for resolving callee types). */
+  private readonly signatureChecker: SignatureChecker;
+  /** The enclosing module scope (for resolving paths to DefIds). */
+  private readonly moduleScope: Scope;
+  /**
+   * The enclosing module's `extendStaticMethods` map. Used by
+   * `extractCalleeDefId` to resolve qualified static-method calls of
+   * the form `TypeName.method()` (e.g. `FormatOptions.default()`).
+   */
+  private readonly extendStaticMethods: ReadonlyMap<string, DefId>;
+  /**
+   * The enclosing module's `extendInstanceMethods` map. Used by
+   * `lowerMethodCallExpr` to resolve Tier 1 inherent-method calls of
+   * the form `recv.method(args...)` (Spec §8.4 Tier 1) where the
+   * method is declared in an
+   * `extend Type do view fun method(self, ...) end` block (Spec §8.5)
+   * or a `conform Type to I do fun method(self, ...) end` block
+   * (Spec §6.10). Keyed by `${typeDefId}::${methodName}` to allow
+   * multiple types to each define an instance method of the same
+   * name. Defaults to an empty map when not provided (e.g. for
+   * tests that bypass main.ts).
+   */
+  private readonly extendInstanceMethods: ReadonlyMap<string, DefId>;
+  /**
+   * A resolver for cross-module static-method calls of the form
+   * `PackageName.TypeName.method` (e.g. `core.MutBypass.new(false)`).
+   * Used by `extractCalleeDefId` when the path has 3+ segments and
+   * the leading segment is a package name (not a local type).
+   */
+  private readonly crossModuleStaticMethodResolver: CrossModuleStaticMethodResolver;
+  /**
+   * Expands runtime calls to `@implicit_unquote` meta funs into spliced
+   * Expr ASTs before MIR lowering (Spec §14.3 / Master Plan §10.2).
+   * `null` when CTFE is not wired (e.g. unit tests).
+   */
+  private readonly implicitUnquoteExpander: ImplicitUnquoteExpander | null;
+  /**
+   * Maps a DefId to its declaring module scope (for hygienic expansion).
+   * `null` when not wired (unit tests).
+   */
+  private readonly moduleScopeOfDef: ModuleScopeOfDef | null;
+  /**
+   * While non-null, module-level Path lookups also consult this scope
+   * (the `@implicit_unquote` meta fun's home module) after the caller's
+   * {@link moduleScope}. Implements Spec §11.7 declaration-site
+   * resolution for quote-synthesized identifiers.
+   */
+  private expansionOriginScope: Scope | null;
+  /**
+   * Side-map recording every `Type::info()` call site resolved by
+   * {@link extractCalleeDefId} as a synthesized TypeInfo accessor
+   * (Spec §17.3). The key is the MIR Call instruction's callee DefId
+   * (which is the TYPE's DefId, not a function DefId); the value is
+   * the type's DefId (identical to the key, but stored explicitly so
+   * downstream phases — the CExprLowering codegen in particular — can
+   * distinguish a synthesized TypeInfo accessor call from a regular
+   * function call without re-deriving the detection logic).
+   *
+   * The codegen consults this map in `lowerCall` to emit a call to the
+   * synthesized `<mangled>__type_info()` function instead of trying to
+   * resolve a function-symbol name (which doesn't exist for the type's
+   * DefId).
+   */
+  private readonly typeInfoAccessorCalls: Set<DefId>;
+  /** The current unwind block ID (for handle expression lowering). */
+  private currentUnwindBlockId: number | null = null;
+  /** The function's DefId. */
+  private readonly defId: DefId | null;
+  /** The expected return type of the function if resolved. */
+  private readonly expectedReturnTypeId: TypeId | undefined;
+  /** The local declarations. */
+  private readonly locals: LocalDecl[];
+  /** The per-block instruction accumulators (indexed by block id). */
+  private readonly blockInstrs: MirInstr[][];
+  /** The finalized control-flow blocks (set by `finalize`). */
+  private finalizedBlocks: BasicBlock[];
+  /** The current block's id. */
+  private currentBlockId: number;
+  /** The instructions accumulated in the current block. */
+  private currentInstrs: MirInstr[];
+  /** The current scope frame. */
+  private currentScope: CfgScope;
+  /** The next local id to allocate. */
+  private nextLocalId: number;
+  /** The next block id to allocate. */
+  private nextBlockId: number;
+  /** The parameter count (excludes the return slot). */
+  private readonly argCount: number;
+  /** The borrow sites recorded during lowering. */
+  private readonly borrowSites: BorrowSite[] = [];
+  /** Diagnostics accumulated during MIR construction (e.g. fatal unexpanded quote/unquote nodes). */
+  private readonly diagnostics: LoanDiagnostic[] = [];
+  /** The number of `Drop` instructions emitted. */
+  private dropCount: number;
+  /** The number of `Suspend` instructions emitted (await points). */
+  private suspendCount: number;
+  /** The number of `Move` instructions emitted. */
+  private moveCount: number;
+  /** The number of `Copy` instructions emitted. */
+  private copyInstrEmittedCount: number;
+  /** The number of `Call` instructions emitted. */
+  private callCount: number;
+  /** The number of `Branch` instructions emitted. */
+  private branchCount: number;
+  /** The source span of the AST statement/expression currently being lowered. */
+  private currentSpan: SourceSpan;
+  /**
+   * Side-channel set by {@link extractCalleeDefId} when a multi-segment
+   * path call resolves to a Tier 1 inherent / interface instance method
+   * (Spec §8.4 Tier 1–2, §8.5) — e.g. `msg.as_slice()` or
+   * `self.writer.write(buf)`. When non-null, {@link lowerCallExpr}
+   * prepends a borrow of this place to the argument list so the C
+   * function receives `self` as its first parameter.
+   *
+   * The place may carry field/deref projections (so `self.writer.write`
+   * borrows the `writer` field, not the bare `self` local).
+   *
+   * Reset to `null` at the start of every `lowerCallExpr` invocation
+   * to prevent state leakage between calls.
+   */
+  private pendingInstanceReceiver: Place | null;
+  /**
+   * Side-channel flag set by {@link extractCalleeDefId} when a 3-segment
+   * path call resolves to an instance method on an enum variant value
+   * (e.g. `MemoryOrder.acquire.to_i32()`). When non-null,
+   * {@link lowerCallExpr} synthesizes a receiver operand by lowering
+   * the path's first two segments (the enum variant constructor) and
+   * prepends it to the argument list.
+   *
+   * The stored `Path` contains the first two segments of the original
+   * callee path (e.g. `MemoryOrder.acquire`), which the receiver-
+   * lowering logic treats as a value expression.
+   *
+   * Reset to `null` at the start of every `lowerCallExpr` invocation
+   * to prevent state leakage between calls.
+   */
+  private pendingEnumVariantReceiverPath: Path | null;
+
+  /**
+   * Construct a `CfgBuilder`.
+   *
+   * @param decl                  - The function declaration.
+   * @param interner              - The type interner.
+   * @param signatureChecker               - The signature checker.
+   * @param moduleScope                    - The enclosing module's top-level scope.
+   * @param extendStaticMethods            - The enclosing module's
+   *                                         `extendStaticMethods` map for resolving
+   *                                         qualified static-method calls of the
+   *                                         form `TypeName.method()`.
+   * @param crossModuleStaticMethodResolver - Resolves `pkg.Type.method`
+   *                                         calls (e.g. `core.MutBypass.new`)
+   *                                         to their method DefId. Defaults to
+   *                                         {@link nullCrossModuleStaticMethodResolver}
+   *                                         when not needed.
+   * @param extendInstanceMethods           - The enclosing module's
+   *                                         `extendInstanceMethods` map for
+   *                                         resolving Tier 1 inherent-method
+   *                                         calls of the form
+   *                                         `recv.method(args...)` (Spec §8.4
+   *                                         Tier 1, §8.5). Defaults to an
+   *                                         empty map when not provided.
+   * @param defId                           - Enclosing function DefId.
+   * @param implicitUnquoteExpander         - `@implicit_unquote` expander.
+   * @param moduleScopeOfDef                - Maps DefIds to declaring
+   *                                         module scopes for hygienic
+   *                                         expansion lowering.
+   */
+  public constructor(
+    decl: FunDecl | null,
+    interner: TypeInterner,
+    signatureChecker: SignatureChecker,
+    moduleScope: Scope,
+    extendStaticMethods: ReadonlyMap<string, DefId>,
+    crossModuleStaticMethodResolver: CrossModuleStaticMethodResolver = nullCrossModuleStaticMethodResolver(),
+    extendInstanceMethods: ReadonlyMap<string, DefId> = new Map<string, DefId>(),
+    defId: DefId | null = null,
+    implicitUnquoteExpander: ImplicitUnquoteExpander | null = null,
+    moduleScopeOfDef: ModuleScopeOfDef | null = null,
+  ) {
+    this.decl = decl;
+    this.interner = interner;
+    this.signatureChecker = signatureChecker;
+    this.moduleScope = moduleScope;
+    this.extendStaticMethods = extendStaticMethods;
+    this.crossModuleStaticMethodResolver = crossModuleStaticMethodResolver;
+    this.extendInstanceMethods = extendInstanceMethods;
+    this.defId = defId;
+    this.implicitUnquoteExpander = implicitUnquoteExpander;
+    this.moduleScopeOfDef = moduleScopeOfDef;
+    this.expansionOriginScope = null;
+    this.expectedReturnTypeId = undefined;
+    if (defId !== null) {
+      const sig = this.signatureChecker.signatureOf(defId);
+      if (sig.returnType !== null) {
+        this.expectedReturnTypeId = this.interner.intern(sig.returnType);
+      }
+    }
+    this.typeInfoAccessorCalls = new Set<DefId>();
+    this.locals = [];
+    this.blockInstrs = [];
+    this.finalizedBlocks = [];
+    this.currentBlockId = 0;
+    this.currentInstrs = [];
+    this.currentScope = makeCfgScope(null, null, null, null);
+    this.nextLocalId = 0;
+    this.nextBlockId = 0;
+    this.dropCount = 0;
+    this.suspendCount = 0;
+    this.moveCount = 0;
+    this.copyInstrEmittedCount = 0;
+    this.callCount = 0;
+    this.branchCount = 0;
+    this.currentSpan = SYNTHETIC_SPAN;
+    this.pendingInstanceReceiver = null;
+    this.pendingEnumVariantReceiverPath = null;
+    // Local 0 is the return slot.  It must carry the declared result
+    // type: downstream MIR consumers use this declaration when a return
+    // value is materialized through the slot.
+    const returnLocal: LocalDecl = {
+      id: makeLocalId(0),
+      type: this.expectedReturnTypeId ?? this.interner.intern(voidType()),
+      mutable: false,
+    };
+    this.locals.push(returnLocal);
+    this.nextLocalId = 1;
+    // Allocate locals for the parameters (if any).
+    if (decl !== null) {
+      this.argCount = decl.params.params.length;
+      for (let i: number = 0; i < this.argCount; i++) {
+        const param: Param = decl.params.params[i]!;
+        const localId: LocalId = makeLocalId(this.nextLocalId);
+        this.nextLocalId += 1;
+        const paramType: TypeId = this.resolveParamType(param, i);
+        this.locals.push({
+          id: localId,
+          type: paramType,
+          mutable: param.kind === "Regular" ? !param.const : false,
+          span: param.span,
+        });
+        // Bind the parameter's name to its local id.
+        if (param.kind === "Regular" && param.name.kind === "Name") {
+          this.currentScope.bindings.set(param.name.name, localId);
+          this.currentScope.declaredLocals.push(localId);
+        }
+      }
+    } else {
+      this.argCount = 0;
+    }
+    // Allocate the entry block.
+    this.currentBlockId = this.allocBlockId();
+  }
+
+  /**
+   * Resolve a parameter's AST type to a canonical `TypeId`.
+   *
+   * When the enclosing function's {@link defId} is known, prefer the
+   * Phase 5 signature's already-resolved parameter type. That path
+   * correctly substitutes path generics such as `Span[Byte]` →
+   * `Span[U8]`. Falling back to {@link resolveTypeNode} alone used to
+   * drop path generics, typing `buf: mut Span[Byte]` as
+   * `Ref[Span[TypeVar]]`, which C laid out as `void** data_ptr` and made
+   * `buf[i]` read pointer-sized words instead of bytes — so newline
+   * stripping failed and `parse_number` always raised `invalid_char`.
+   *
+   * @param param - The parameter.
+   * @param paramIndex - The 0-based index of this parameter in the
+   *                     function's parameter list.
+   * @returns The parameter's `TypeId` (or `Error` if unresolvable).
+   */
+  private resolveParamType(param: Param, paramIndex: number): TypeId {
+    if (param.kind !== "Regular") {
+      return this.interner.intern(voidType());
+    }
+    if (this.defId !== null) {
+      const sig: Signature = this.signatureChecker.signatureOf(this.defId);
+      if (paramIndex >= 0 && paramIndex < sig.params.length) {
+        return this.interner.intern(sig.params[paramIndex]!.ty);
+      }
+    }
+    return this.resolveTypeNode(param.ty);
+  }
+
+  /**
+   * Resolve a `TypeNode` AST to a canonical `TypeId` via the signature
+   * checker's lookup tables. Falls back to `Error` if the type cannot
+   * be resolved.
+   * NOTE: This is the CfgBuilder-local resolver. It handles `Path`
+   * (single-segment, no generic args), empty `Tuple`,
+   * and `Array`. A more complete delegation to
+   * {@link resolveTypeNodeWithScope} was attempted but exposed many
+   * latent codegen bugs (struct-to-pointer casts, Range-as-Index
+   * issues, etc.) that were masked by the void* fallback. The
+   * delegation is deferred until those codegen issues are resolved.
+   * @param node - The type-node AST.
+   * @returns The resolved `TypeId`.
+   */
+  private resolveTypeNode(node: TypeNode): TypeId {
+    // Use the signature checker's signatureOf to resolve type names
+    // against the module scope. This delegates to the same resolution
+    // logic Phase 5 uses for signatures.
+    if (node.kind === "Path") {
+      const lastSegment: PathSegment =
+        node.path.segments.length > 0
+          ? node.path.segments[node.path.segments.length - 1]!
+          : { name: "_", generics: [], span: node.span };
+      const name: string = lastSegment.name;
+      // Resolve explicit path generic args (e.g. the `Byte` in
+      // `Span[Byte]`). Mirrors SignatureCheck.resolvePathTypeRepr.
+      const typeArgs: TypeId[] = [];
+      for (const g of lastSegment.generics) {
+        if (g.kind === "Type") {
+          typeArgs.push(this.resolveTypeNode(g.ty));
+        } else {
+          typeArgs.push(this.interner.intern(errorType()));
+        }
+      }
+      // Check if it's `Self` — for conformance/extend instance methods,
+      // `Self` must resolve to the target type (e.g. `File`), not the
+      // opaque builtin. The SignatureChecker binds `Self` in the
+      // function's declaration scope, but the CfgBuilder only has
+      // access to the module scope. We use the signature checker's
+      // `extendMethodToType` map to find the target type's DefId for
+      // the current function being lowered.
+      if (name === "Self") {
+        if (this.defId !== null) {
+          const targetDefId: DefId | undefined = this.signatureChecker.extendMethodToTypeMap.get(
+            this.defId,
+          );
+          if (targetDefId !== undefined) {
+            const sig: Signature = this.signatureChecker.signatureOf(targetDefId);
+            return this.interner.intern(sig.selfType);
+          }
+        }
+        const declName: string | null =
+          this.decl !== null && this.decl.name.kind === "Name" ? this.decl.name.name : null;
+        if (declName !== null) {
+          const nameBinding = this.lookupModuleScope("value", declName);
+          if (nameBinding !== null) {
+            const targetDefId: DefId | undefined = this.signatureChecker.extendMethodToTypeMap.get(
+              nameBinding.defId,
+            );
+            if (targetDefId !== undefined) {
+              const sig: Signature = this.signatureChecker.signatureOf(targetDefId);
+              return this.interner.intern(sig.selfType);
+            }
+          }
+        }
+      }
+      // Builtin intrinsics that require generic substitution / aliases
+      // (Spec §4.1). Must run before the bare `signatureOf(builtin)`
+      // path, which returns an unsubstituted `Span[TypeVar]` placeholder.
+      if (name === "Byte") {
+        return this.interner.intern(primType("U8"));
+      }
+      if (name === "Text" || name === "Bytes") {
+        return this.interner.intern({
+          kind: "Span",
+          elem: this.interner.intern(primType("U8")),
+        });
+      }
+      if (name === "Span") {
+        const elem: TypeId = typeArgs.length > 0 ? typeArgs[0]! : this.interner.intern(errorType());
+        return this.interner.intern({ kind: "Span", elem });
+      }
+      if (name === "Maybe") {
+        const inner: TypeId =
+          typeArgs.length > 0 ? typeArgs[0]! : this.interner.intern(errorType());
+        return this.interner.intern({ kind: "Maybe", inner });
+      }
+      if (name === "Task") {
+        const result: TypeId =
+          typeArgs.length > 0 ? typeArgs[0]! : this.interner.intern(errorType());
+        return this.interner.intern({ kind: "Task", result });
+      }
+      if (name === "MutBypass") {
+        const inner: TypeId =
+          typeArgs.length > 0 ? typeArgs[0]! : this.interner.intern(errorType());
+        return this.interner.intern({ kind: "MutBypass", inner });
+      }
+      const binding = this.lookupModuleScope("type", name);
+      if (binding !== null) {
+        const sig: Signature = this.signatureChecker.signatureOf(binding.defId);
+        if (typeArgs.length > 0 && sig.genericParams.length > 0) {
+          const substSelf: TypeRepr = this.signatureChecker.substituteTypeVars(
+            sig.selfType,
+            sig.genericParams,
+            typeArgs,
+          );
+          return this.interner.intern(substSelf);
+        }
+        return this.interner.intern(sig.selfType);
+      }
+      // Check if it's a builtin primitive.
+      const builtin = BUILTINS_BY_NAME.get(name);
+      if (builtin !== undefined) {
+        const sig: Signature = this.signatureChecker.signatureOf(builtin.defId);
+        return this.interner.intern(sig.selfType);
+      }
+    }
+    if (node.kind === "Tuple") {
+      if (node.elems.length === 0) {
+        return this.interner.intern(voidType());
+      }
+      const elemTypeIds: TypeId[] = node.elems.map((e: TypeNode): TypeId =>
+        this.resolveTypeNode(e),
+      );
+      return this.interner.intern({
+        kind: "Tuple",
+        elems: elemTypeIds,
+      });
+    }
+    // Array type `[T; N]`. Resolve the element type recursively and
+    // extract the length from the AST's `length` expression (which
+    // must be a compile-time integer literal for fixed-size arrays).
+    // This is critical for `lowerForExpr`'s primitive-iterable
+    // detection: without the correct Array type, the for-loop
+    // lowering falls back to the synthetic const-true condition,
+    // causing infinite loops at runtime.
+    if (node.kind === "Array") {
+      const elemTypeId: TypeId = this.resolveTypeNode(node.elem);
+      // Extract the length. Per Spec §3.4, array lengths must be
+      // compile-time integer literals. The parser represents them
+      // as `IntLit` expressions.
+      let length: bigint = 0n;
+      if (node.length.kind === "IntLit") {
+        length = node.length.value;
+      }
+      return this.interner.intern({
+        kind: "Array",
+        elem: elemTypeId,
+        length,
+      });
+    }
+    // Reference type `ref T` or `mut T` (the latter being shorthand
+    // for `ref mut T`, per Spec §18 `PrefixType ::= ("ref" | "mut" |
+    // "ptr" | "any") PrefixType`). Without this branch, `let r: mut
+    // Node = ...` would fall through to `Error`, causing the local
+    // to be allocated as `void*` in C and breaking all subsequent
+    // field accesses on `r` (e.g. `r.value`, `r.left`). This is the
+    // canonical cause of the bst_insert / bst_find / bst_free
+    // runtime-correctness regression where `r.left` lowered to
+    // `NULL` instead of a Field projection on a `Node_t*` base.
+    if (node.kind === "Ref") {
+      const innerTypeId: TypeId = this.resolveTypeNode(node.inner);
+      return this.interner.intern({
+        kind: "Ref",
+        inner: innerTypeId,
+        mutable: node.mutable,
+      });
+    }
+    // Raw pointer type `ptr T` (Spec §18 `PrefixType ::= "ptr"
+    // PrefixType`). Mirrors the `Ref` branch but produces a `Ptr`
+    // type-repr, which the C codegen lowers to `T*` (an unchecked
+    // raw pointer).
+    if (node.kind === "Ptr") {
+      const innerTypeId: TypeId = this.resolveTypeNode(node.inner);
+      return this.interner.intern({
+        kind: "Ptr",
+        inner: innerTypeId,
+      });
+    }
+    // Function type `(T, T, ...) -> T raises (E, E, ...)`. Resolves
+    // each parameter type, the return type, and the raises types
+    // recursively, then constructs a `Fn` TypeRepr. This is critical
+    // for indirect-call parameter locals: without it, a parameter
+    // like `action: ref (ptr Byte) -> R` resolves its inner `Fn` to
+    // `Error`, causing the local to be laid out as `void**` instead
+    // of `aster_fn_<sig>_t*`. The C codegen's indirect-call lowering
+    // ({@link CExprLowering.lowerCall}) checks for `Ref<Fn>` and
+    // emits `(*local)(args...)`; without the correct `Fn` type, it
+    // falls through to the `unknown callee` placeholder.
+    if (node.kind === "Fn") {
+      const paramTypeIds: TypeId[] = node.params.map((p: TypeNode): TypeId =>
+        this.resolveTypeNode(p),
+      );
+      const retTypeId: TypeId = this.resolveTypeNode(node.ret);
+      const raisesTypeIds: TypeId[] = node.raises.map((r: TypeNode): TypeId =>
+        this.resolveTypeNode(r),
+      );
+      return this.interner.intern({
+        kind: "Fn",
+        params: paramTypeIds,
+        ret: retTypeId,
+        raises: raisesTypeIds,
+      });
+    }
+    if (node.kind === "StructRecord") {
+      const fields: Map<string, TypeId> = new Map();
+      for (const f of node.fields) {
+        if (f.name.kind === "Name") {
+          fields.set(f.name.name, this.resolveTypeNode(f.ty));
+        }
+      }
+      return this.interner.intern({
+        kind: "StructRecord",
+        fields,
+        open: node.open,
+      });
+    }
+    if (node.kind === "Sum") {
+      // Anonymous sums are first-class tagged values. Preserve the
+      // normalized arm list so annotations such as `var value: Text | U32`
+      // keep the declared Sum type through MIR lowering.
+      const arms: TypeId[] = node.arms.map((arm: TypeNode): TypeId => this.resolveTypeNode(arm));
+      const normalizedArms: TypeId[] = [...new Set<TypeId>(arms)].sort(
+        (left: TypeId, right: TypeId): number => (left as number) - (right as number),
+      );
+      return this.interner.intern({ kind: "Sum", arms: normalizedArms });
+    }
+    return this.interner.intern(errorType());
+  }
+
+  /**
+   * The total number of borrow sites recorded during lowering.
+   */
+  public get borrowSiteCount(): number {
+    return this.borrowSites.length;
+  }
+
+  /**
+   * All borrow sites recorded during lowering (used by the BorrowChecker
+   * to issue loans with proper source spans).
+   */
+  public get borrowSitesRef(): readonly BorrowSite[] {
+    return this.borrowSites;
+  }
+
+  /**
+   * All diagnostics emitted during MIR construction (e.g. fatal unexpanded quote/unquote nodes).
+   */
+  public get diagnosticsRef(): readonly LoanDiagnostic[] {
+    return this.diagnostics;
+  }
+
+  /**
+   * The total number of `Drop` instructions emitted.
+   */
+  public get dropInstrCount(): number {
+    return this.dropCount;
+  }
+
+  /**
+   * The total number of `Suspend` instructions emitted (await points).
+   */
+  public get suspendInstrCount(): number {
+    return this.suspendCount;
+  }
+
+  /**
+   * The total number of `Move` instructions emitted.
+   */
+  public get moveInstrCount(): number {
+    return this.moveCount;
+  }
+
+  /**
+   * The total number of `Branch` instructions emitted.
+   */
+  public get branchInstrCount(): number {
+    return this.branchCount;
+  }
+
+  /**
+   * The total number of `Call` instructions emitted.
+   */
+  public get callInstrCount(): number {
+    return this.callCount;
+  }
+
+  /**
+   * The total number of `Copy` instructions emitted (currently zero —
+   * `Copy` instructions are not yet emitted by the CfgBuilder; copies
+   * are lowered as `Assign` with `Rvalue::Use`).
+   */
+  public get copyInstrCount(): number {
+    return this.copyInstrEmittedCount;
+  }
+
+  /**
+   * The set of callee DefIds that were resolved as synthesized
+   * `Type::info()` accessor calls (Spec §17.3). Each entry is a
+   * struct/enum/union DefId whose signature carries the
+   * `@derive(RuntimeInfo)` attribute.
+   *
+   * The C codegen consults this set in `lowerCall` to emit a call to
+   * the synthesized `<mangled>__type_info()` function instead of the
+   * normal function-symbol resolution path (which would fail because
+   * the callee DefId refers to a type, not a function).
+   */
+  public get typeInfoAccessorCallees(): ReadonlySet<DefId> {
+    return this.typeInfoAccessorCalls;
+  }
+
+  /**
+   * Build the `MirBody` from the `FunDecl`.
+   *
+   * Per Spec §5.3 (Function Bodies): a function body in `do ...
+   * end` block form supports a trailing expression whose value
+   * becomes the function's implicit return value (when the function
+   * declares a non-`Void` return type and the trailing expression
+   * is not itself a control-flow keyword such as `return`, `break`,
+   * `continue`, `raise`, or `panic`). This mirrors the semantics of
+   * expression-block bodies in many modern languages (Rust, Swift,
+   * Ruby, etc.) and is what makes constructs like `fun f(x: U32) ->
+   * U32 do x + 1 end` work without an explicit `return` keyword.
+   *
+   * @returns The lowered `MirBody`.
+   */
+  public build(): MirBody {
+    if (this.decl === null) {
+      this.emitReturn(
+        this.makeConstOperand({ kind: "Null", type: this.interner.intern(voidType()) }),
+      );
+      this.finishBlock();
+      return this.finalize();
+    }
+    const body: FunBody | null = this.decl.body;
+    if (body === null) {
+      this.emitReturn(
+        this.makeConstOperand({ kind: "Null", type: this.interner.intern(voidType()) }),
+      );
+      this.finishBlock();
+      return this.finalize();
+    }
+    if (body.kind === "Expr") {
+      const operand: Operand = this.lowerExpr(body.expr, this.expectedReturnTypeId);
+      this.emitReturn(operand);
+      this.finishBlock();
+      return this.finalize();
+    }
+    // Block form. The trailing statement, when it is a bare
+    // expression (Stmt.kind === "Expr") that is NOT a control-flow
+    // keyword expression (return / break / continue / raise / panic),
+    // is the function's implicit return value. We lower all preceding
+    // statements in source order, then lower the trailing expression
+    // and emit an explicit `Return` of its operand. This preserves
+    // the Aster trailing-expression-as-return-value semantics.
+    const stmts: readonly Stmt[] = body.stmts;
+    const lastIdx: number = stmts.length - 1;
+    if (lastIdx >= 0) {
+      const lastStmt: Stmt = stmts[lastIdx]!;
+      if (lastStmt.kind === "Expr") {
+        const lastExpr: Expr = lastStmt.expr;
+        const isControlFlow: boolean =
+          lastExpr.kind === "Return" ||
+          lastExpr.kind === "Break" ||
+          lastExpr.kind === "Continue" ||
+          lastExpr.kind === "Raise" ||
+          lastExpr.kind === "Panic";
+        if (!isControlFlow) {
+          // Lower all preceding statements.
+          for (let i: number = 0; i < lastIdx; i += 1) {
+            this.lowerStmt(stmts[i]!);
+            if (this.isTerminated(this.currentInstrs)) {
+              // If a preceding statement already terminated the block
+              // (e.g. an unconditional `return`), the trailing
+              // expression is unreachable. Bail out — the implicit
+              // return is dead code.
+              return this.finalize();
+            }
+          }
+          // Lower the trailing expression and emit the implicit return.
+          const operand: Operand = this.lowerExpr(lastExpr, this.expectedReturnTypeId);
+          if (!this.isTerminated(this.currentInstrs)) {
+            this.emitReturn(operand, lastExpr.span);
+            this.finishBlock();
+          }
+          return this.finalize();
+        }
+      }
+    }
+    // No trailing expression (or the trailing statement is a
+    // control-flow keyword). Lower all statements in sequence.
+    this.lowerStmts(stmts);
+    // If we reach the end of the block without a Return, emit an
+    // implicit return of Unit.
+    if (!this.isTerminated(this.currentInstrs)) {
+      this.emitReturn(
+        this.makeConstOperand({ kind: "Null", type: this.interner.intern(voidType()) }),
+      );
+      this.finishBlock();
+    }
+    return this.finalize();
+  }
+
+  /**
+   * Allocate a fresh block id and push a placeholder instruction array.
+   *
+   * @returns The new block's ID.
+   */
+  private allocBlockId(): number {
+    const id: number = this.nextBlockId;
+    this.nextBlockId += 1;
+    this.blockInstrs.push([]);
+    return id;
+  }
+
+  /**
+   * Allocate a fresh local id and register it for scope-exit `Drop`
+   * emission (Spec §5.5). Expression temporaries that hold
+   * `Finalizer` values (e.g. the result of `String.new()` before it
+   * is moved into a named binding) must be finalized when the
+   * enclosing scope ends; registering here covers both named
+   * bindings and anonymous temporaries.
+   *
+   * @param typeId - Optional type for the local.
+   * @param span   - Optional source span.
+   * @returns The new `LocalId`.
+   */
+  private allocLocal(typeId?: TypeId, span?: SourceSpan): LocalId {
+    const id: LocalId = makeLocalId(this.nextLocalId);
+    this.nextLocalId += 1;
+    this.locals.push({
+      id,
+      type: typeId ?? this.interner.intern(voidType()),
+      mutable: true,
+      ...(span !== undefined ? { span } : {}),
+    });
+    this.currentScope.declaredLocals.push(id);
+    return id;
+  }
+
+  /**
+   * Finish the current block: the accumulated instructions are flushed
+   * to the per-block array at `currentBlockId`.
+   */
+  private finishBlock(): void {
+    const idx: number = this.currentBlockId;
+    const arr: MirInstr[] | undefined = this.blockInstrs[idx];
+    if (arr !== undefined) {
+      for (const instr of this.currentInstrs) {
+        arr.push(instr);
+      }
+    }
+    this.currentInstrs = [];
+  }
+
+  /**
+   * Determine whether a sequence of instructions ends in a terminator.
+   *
+   * @param instrs - The instructions.
+   * @returns `true` iff the last instruction is a terminator.
+   */
+  private isTerminated(instrs: readonly MirInstr[]): boolean {
+    if (instrs.length === 0) {
+      return false;
+    }
+    const last: MirInstr = instrs[instrs.length - 1]!;
+    return (
+      last.kind === "Goto" ||
+      last.kind === "Branch" ||
+      last.kind === "Return" ||
+      last.kind === "Suspend" ||
+      last.kind === "Call"
+    );
+  }
+
+  /**
+   * Finalize the `MirBody`: collect the locals and blocks into a single
+   * `MirBody` record. The blocks are constructed from the per-block
+   * instruction accumulators.
+   *
+   * @returns The finalized `MirBody`.
+   */
+  private finalize(): MirBody {
+    const blocks: BasicBlock[] = [];
+    for (let i: number = 0; i < this.blockInstrs.length; i++) {
+      const instrs: MirInstr[] = this.blockInstrs[i] ?? [];
+      blocks.push({
+        id: makeBlockId(i),
+        instructions: instrs,
+      });
+    }
+    this.finalizedBlocks = blocks;
+    return {
+      locals: this.locals,
+      argCount: this.argCount,
+      blocks: this.finalizedBlocks,
+    };
+  }
+
+  // ---------------------------------------------------------------------
+  // Statement lowering
+  // ---------------------------------------------------------------------
+
+  /**
+   * Lower a sequence of statements into the current block.
+   *
+   * @param stmts - The statements.
+   */
+  private lowerStmts(stmts: readonly Stmt[]): void {
+    for (const stmt of stmts) {
+      this.lowerStmt(stmt);
+      if (this.isTerminated(this.currentInstrs)) {
+        break;
+      }
+    }
+  }
+
+  /**
+   * Lower a single statement.
+   *
+   * @param stmt - The statement.
+   */
+  private lowerStmt(stmt: Stmt): void {
+    const prevSpan = this.currentSpan;
+    this.currentSpan = stmt.span;
+    try {
+      this.lowerStmtInternal(stmt);
+    } finally {
+      this.currentSpan = prevSpan;
+    }
+  }
+
+  private lowerStmtInternal(stmt: Stmt): void {
+    switch (stmt.kind) {
+      case "Let":
+        this.lowerLetStmt(stmt);
+        break;
+      case "Var":
+        this.lowerVarStmt(stmt);
+        break;
+      case "Expr": {
+        const e: Expr = stmt.expr;
+        if (
+          e.kind === "Return" ||
+          e.kind === "Break" ||
+          e.kind === "Continue" ||
+          e.kind === "Raise" ||
+          e.kind === "Panic"
+        ) {
+          this.lowerExpr(e);
+        } else if (e.kind === "Assign") {
+          this.lowerAssignExpr(e);
+        } else {
+          this.lowerExpr(e);
+        }
+        break;
+      }
+      case "Defer":
+        // Defer cleanup: register the expression for execution at scope
+        // exit. The actual drop-chain emission is the responsibility of
+        // Phase 10's CPanicUnwind. For Phase 8's CFG, we record the
+        // expression by lowering it into a side block that the
+        // drop-chain will invoke.
+        this.lowerDefer(stmt.expr);
+        break;
+      case "Decl":
+        // Nested declarations inside a function body. These do not
+        // contribute to the function's MIR (they are processed by the
+        // name binder / signature checker as separate items).
+        break;
+      case "ErrorStmt":
+        this.emitReturn(
+          this.makeConstOperand({ kind: "Null", type: this.interner.intern(voidType()) }),
+        );
+        this.finishBlock();
+        break;
+    }
+  }
+
+  /**
+   * Lower a `let` statement (immutable binding).
+   *
+   * @param stmt - The `let` statement.
+   */
+  private lowerLetStmt(stmt: {
+    readonly pattern: Pattern;
+    readonly init: Expr;
+    readonly typeAnn: TypeNode | null;
+    readonly moveMode: boolean;
+  }): void {
+    // When the `let` has an explicit type annotation (e.g.
+    // `let nums: [U8; 5] = [1, 2, 3, 4, 5]`), use the annotation's
+    // resolved type for the local. This is critical for downstream
+    // MIR consumers: the C codegen needs the correct Array type to
+    // emit the right C typedef, and `lowerForExpr`'s primitive-
+    // iterable detection needs the correct Array type to lower the
+    // loop as a bounds-checked index loop instead of falling back
+    // to the synthetic const-true condition (which causes infinite
+    // loops at runtime).
+    //
+    // When there is no annotation, fall back to inferring the type
+    // from the initializer expression.
+    const initType: TypeId =
+      stmt.typeAnn !== null ? this.resolveTypeNode(stmt.typeAnn) : this.inferExprType(stmt.init);
+    const initOperandRaw: Operand = this.lowerExpr(stmt.init, initType);
+    // Auto-borrow (Spec §6.6 implicit reference coercion): when the
+    // local's declared type is `ref T` / `mut T` (a `Ref<T>` type)
+    // but the initializer is a non-reference value (e.g. `*root` for
+    // `let r: mut Node = mut *root`), implicitly take the address of
+    // the initializer's place. Without this, the C codegen would emit
+    // an invalid cast from a struct value to a pointer
+    // (`(Node_t*)(*_l1)`), which gcc rejects. The auto-borrow emits
+    // a `Borrow` instruction on the init's place, producing a
+    // `Ref<T>` that can be assigned to the local.
+    const initOperand: Operand = this.autoBorrowIfNeeded(initOperandRaw, initType, stmt.init.span);
+    // Refine the local's type based on the lowered init operand.
+    // `inferExprType` returns Error for several expression kinds
+    // (MethodCall, FieldAccess, Call, BinOp, etc.). When the
+    // lowered operand is a `Use` of a projected place, the
+    // projected type is often more precise than the inferred Error
+    // type. This is critical for chains like
+    // `let fields = AdvancedDataNode::info().fields()` — the init
+    // is a MethodCall that the zero-arg method-call sugar lowers to
+    // a field projection on the TypeInfo StructRecord. Without this
+    // refinement, the `fields` local would be typed as Error, and
+    // the downstream `fields.len` access (a 2-segment Path) would
+    // fail to recognize the Span intrinsic field, silently lowering
+    // to `0` instead of `_lN.len`.
+    const effectiveType: TypeId = this.refineLocalType(initOperand, initType);
+    const localId: LocalId = this.allocLocal(effectiveType, stmt.init.span);
+    // Mark the local as immutable for `let`.
+    const localDecl: LocalDecl | undefined = this.locals[localId as unknown as number];
+    if (localDecl !== undefined) {
+      (localDecl as { mutable: boolean }).mutable = false;
+    }
+    // Emit the init. When `moveMode` is true (Spec §7.2 `let move` /
+    // `var move`), the initializer's place is MOVED into the local
+    // rather than copied. This emits a `Move` MIR instruction, which
+    // the RegionGraph's `validateMove` checks against live loans —
+    // moving a place that has an active borrow emits `E0701` (move
+    // whilst borrowed). Without this, `let move stolen = val` (where
+    // `val` is already borrowed by `ref val`) would silently lower to
+    // a Copy, and the borrow checker would miss the violation.
+    //
+    // When the init operand is not a place (e.g. a literal or a
+    // computed rvalue), `move` has no observable effect — a move of
+    // a temporary is equivalent to a copy — so we fall through to the
+    // regular Assign(Use).
+    if (stmt.moveMode && initOperand.kind === "Use") {
+      this.moveCount += 1;
+      this.pushInstr({
+        kind: "Move",
+        dest: place(localId),
+        src: initOperand.place,
+      });
+      this.removeLocalFromCurrentScopeDrops(initOperand);
+    } else {
+      // Emit the init assign BEFORE bindPattern. When the pattern is a
+      // destructuring binding (e.g. `let MyText(t) = *self`), the
+      // sub-locals are filled by reading Field projections from the
+      // dest local. If bindPattern ran first, the Field projections
+      // would read from the dest local BEFORE it is initialized,
+      // producing garbage values at runtime. Emitting the init assign
+      // first ensures the dest local holds the initialized value when
+      // the destructuring Field projections read from it.
+      this.emitAssign(place(localId), { kind: "Use", operand: initOperand });
+      // Non-Copy values are moved into the binding (Spec §5.5 —
+      // Duplicate is never implicit). Suppress Drop of the init
+      // temporary so Finalizer types are not finalized twice.
+      this.removeLocalFromCurrentScopeDrops(initOperand);
+    }
+    this.bindPattern(stmt.pattern, localId, effectiveType);
+  }
+
+  /**
+   * Implicitly borrow an initializer's place when the local's
+   * declared type is a `Ref<T>` but the initializer's lowered operand
+   * is a non-reference value (Spec §6.6 implicit reference coercion).
+   *
+   * This handles the common Aster pattern
+   * `let r: mut Node = mut *root` (where `root: ptr Node`):
+   *  - The local's declared type is `ref mut Node` (a `Ref<Node>`
+   *    with `mutable: true`), parsed from the `mut Node` type
+   *    annotation (Spec §18 `PrefixType ::= "mut" PrefixType`,
+   *    shorthand for `ref mut T`).
+   *  - The initializer `mut *root` lowers to `Use{place: root[Deref]}`
+   *    (type `Node`, a struct value).
+   *  - Without auto-borrow, the C codegen would emit
+   *    `(Node_t*)(*_l1)` — an invalid cast from a struct to a
+   *    pointer.
+   *  - With auto-borrow, a `Borrow` instruction is emitted on
+   *    `root[Deref]`, producing a `Ref<Node>` that can be assigned
+   *    to the local. The C codegen emits `&_l1` (or `&(*_l1)`),
+   *    which is a valid pointer-to-struct.
+   *
+   * The borrow mode (`Shared` vs `Mut`) is selected based on the
+   * declared `Ref<T>`'s `mutable` flag.
+   *
+   * @param operand        - The lowered initializer operand.
+   * @param declaredTypeId - The local's declared `TypeId`.
+   * @returns The original operand (no borrow needed), or a new
+   *          operand backed by a `Borrow` instruction.
+   */
+  private autoBorrowIfNeeded(
+    operand: Operand,
+    declaredTypeId: TypeId,
+    span: SourceSpan = SYNTHETIC_SPAN,
+  ): Operand {
+    // Only `Use` operands with a place can be borrowed. Constants
+    // and computed rvalues are not lvalues and cannot be borrowed.
+    if (operand.kind !== "Use") {
+      return operand;
+    }
+    const declaredRepr: TypeRepr = this.interner.resolve(declaredTypeId);
+    if (declaredRepr.kind !== "Ref") {
+      // The local is not a reference type — no auto-borrow needed.
+      return operand;
+    }
+    // The local is a `Ref<T>`. Check whether the init operand is
+    // already a reference (in which case no borrow is needed) or a
+    // value (in which case we must borrow).
+    const operandTypeResult: Result<TypeId, ProjectionReason> = this.projectTypeOfPlace(
+      operand.place,
+    );
+    if (!operandTypeResult.ok) {
+      return operand;
+    }
+    const operandType: TypeId = operandTypeResult.value;
+    const operandRepr: TypeRepr = this.interner.resolve(operandType);
+    if (operandRepr.kind === "Ref" || operandRepr.kind === "Ptr") {
+      // The operand is already a reference/pointer — no borrow
+      // needed. The C codegen will emit the operand as-is.
+      return operand;
+    }
+    // The operand is a value of type `T`, and the local is `Ref<T>`.
+    // Emit a Borrow instruction on the operand's place.
+    // The borrow mode is `Unique` for `mut T` (mutable reference)
+    // and `Shared` for `ref T` (immutable reference), per the
+    // `emitBorrow` mode convention.
+    const borrowMode: "Shared" | "Unique" = declaredRepr.mutable ? "Unique" : "Shared";
+    const refTypeId: TypeId = this.interner.intern({
+      kind: "Ref",
+      inner: operandType,
+      mutable: declaredRepr.mutable,
+    });
+    const refLocal: LocalId = this.allocLocal(refTypeId);
+    this.emitBorrow(place(refLocal), operand.place, borrowMode, span);
+    return { kind: "Use", place: place(refLocal) };
+  }
+
+  /**
+   * Lower a `var` statement (mutable binding).
+   *
+   * @param stmt - The `var` statement.
+   */
+  private lowerVarStmt(stmt: {
+    readonly pattern: Pattern;
+    readonly init: Expr;
+    readonly typeAnn: TypeNode | null;
+    readonly moveMode: boolean;
+  }): void {
+    // Prefer the explicit type annotation when available (same
+    // rationale as `lowerLetStmt`).
+    const initType: TypeId =
+      stmt.typeAnn !== null ? this.resolveTypeNode(stmt.typeAnn) : this.inferExprType(stmt.init);
+    const initOperandRaw: Operand = this.lowerExpr(stmt.init, initType);
+    // Auto-borrow when the local's declared type is `Ref<T>` but the
+    // initializer is a non-reference value (same rationale as
+    // `lowerLetStmt` — see {@link autoBorrowIfNeeded}).
+    const initOperand: Operand = this.autoBorrowIfNeeded(initOperandRaw, initType, stmt.init.span);
+    // Refine the local's type based on the lowered init operand
+    // (same rationale as `lowerLetStmt`).
+    const effectiveType: TypeId = this.refineLocalType(initOperand, initType);
+    const localId: LocalId = this.allocLocal(effectiveType, stmt.init.span);
+    // Emit the init. When `moveMode` is true, emit a `Move` instruction
+    // (same rationale as `lowerLetStmt` — see the comment there for
+    // details on `let move` / `var move` and E0701 detection).
+    if (stmt.moveMode && initOperand.kind === "Use") {
+      this.moveCount += 1;
+      this.pushInstr({
+        kind: "Move",
+        dest: place(localId),
+        src: initOperand.place,
+      });
+      this.removeLocalFromCurrentScopeDrops(initOperand);
+    } else {
+      // Emit the init assign BEFORE bindPattern (same rationale as
+      // `lowerLetStmt` — see the comment there for details).
+      this.emitAssign(place(localId), { kind: "Use", operand: initOperand });
+      this.removeLocalFromCurrentScopeDrops(initOperand);
+    }
+    this.bindPattern(stmt.pattern, localId, effectiveType);
+  }
+
+  /**
+   * Bind a pattern's names to a destination local.
+   *
+   * For `Ident` patterns, the name is bound to the local directly. For
+   * tuple / struct patterns, the binding allocates sub-locals for each
+   * field and emits field-access `Assign`s.
+   *
+   * @param pat  - The pattern.
+   * @param dest - The destination local holding the initialized value.
+   * @param type - The type of the initialized value.
+   */
+  private bindPattern(pat: Pattern, dest: LocalId, type: TypeId): void {
+    switch (pat.kind) {
+      case "Wildcard":
+        // No binding; the value is dropped immediately.
+        break;
+      case "Ident":
+        this.currentScope.bindings.set(pat.name, dest);
+        // `dest` was already registered for Drop by {@link allocLocal}
+        // (or by the parameter-binding path for function args).
+        break;
+      case "Tuple": {
+        // Tuple destructuring: allocate a sub-local for each element
+        // pattern, emit a Field projection from the dest local, and
+        // recursively bind each sub-pattern. The tuple's TypeRepr
+        // carries its element TypeIds in order; Phase 5 records the
+        // tuple's `fields` array positionally (no synthetic names
+        // because tuples have no field names).
+        let resolvedType = type;
+        let tupleRepr: TypeRepr = this.interner.resolve(resolvedType);
+        while (tupleRepr.kind === "Ref" || tupleRepr.kind === "Ptr") {
+          resolvedType = tupleRepr.inner;
+          tupleRepr = this.interner.resolve(resolvedType);
+        }
+        if (tupleRepr.kind === "Tuple") {
+          for (let i: number = 0; i < pat.elems.length; i++) {
+            const elemTypeId: TypeId = tupleRepr.elems[i] ?? this.interner.intern(errorType());
+            const subLocal: LocalId = this.allocLocal(elemTypeId);
+            this.emitAssign(place(subLocal), {
+              kind: "Use",
+              operand: { kind: "Use", place: place(dest, [{ kind: "Field", index: i }]) },
+            });
+            this.bindPattern(pat.elems[i]!, subLocal, elemTypeId);
+          }
+        }
+        break;
+      }
+      case "Struct": {
+        // Named-field struct destructuring: allocate a sub-local for
+        // each named field pattern, emit a Field projection from the
+        // dest local, and recursively bind each sub-pattern. Phase 5
+        // records struct fields in the signature's `fields` array
+        // (positional index = field order). For each named field in
+        // the pattern, resolve its index via the signature's
+        // `fields[i].name` lookup.
+        let resolvedType = type;
+        let structRepr: TypeRepr = this.interner.resolve(resolvedType);
+        while (structRepr.kind === "Ref" || structRepr.kind === "Ptr") {
+          resolvedType = structRepr.inner;
+          structRepr = this.interner.resolve(resolvedType);
+        }
+        if (
+          structRepr.kind === "Struct" ||
+          structRepr.kind === "Enum" ||
+          structRepr.kind === "Union" ||
+          structRepr.kind === "Opaque"
+        ) {
+          const sig: Signature = this.signatureChecker.signatureOf(structRepr.defId);
+          for (const pf of pat.fields) {
+            const fieldName: string = pf.name.kind === "Name" ? pf.name.name : "_";
+            const fieldIdx: number = sig.fields.findIndex((fi) => fi.name === fieldName);
+            if (fieldIdx < 0) {
+              continue;
+            }
+            const fieldTypeTid: TypeId = this.interner.intern(sig.fields[fieldIdx]!.ty);
+            const subLocal: LocalId = this.allocLocal(fieldTypeTid);
+            this.emitAssign(place(subLocal), {
+              kind: "Use",
+              operand: { kind: "Use", place: place(dest, [{ kind: "Field", index: fieldIdx }]) },
+            });
+            if (pf.pattern !== null) {
+              this.bindPattern(pf.pattern, subLocal, fieldTypeTid);
+            } else {
+              this.currentScope.bindings.set(fieldName, subLocal);
+            }
+          }
+        }
+        break;
+      }
+      case "Enum": {
+        // The parser produces an `Enum` pattern AST node for any
+        // `Path(p1, p2, ...)` syntax. When the resolved scrutinee
+        // type is a `Struct` (rather than an `Enum` or `Maybe`), the
+        // pattern is actually a tuple-struct destructuring binding
+        // (e.g. `let MyText(t) = *self` destructures the tuple struct
+        // `MyText(Text)` into the local `t`).
+        //
+        // Per Phase 5's `resolveStructSignature`, tuple-struct fields
+        // are recorded in the signature's `fields` list with synthetic
+        // positional names `_0`, `_1`, ... (one per declared
+        // `TypeNode` in `tupleFields`). For each payload sub-pattern,
+        // allocate a sub-local with the field's type, emit a Field
+        // projection from the dest local, and recursively bind the
+        // sub-pattern to the sub-local.
+        let resolvedType = type;
+        let enumRepr: TypeRepr = this.interner.resolve(resolvedType);
+        while (enumRepr.kind === "Ref" || enumRepr.kind === "Ptr") {
+          resolvedType = enumRepr.inner;
+          enumRepr = this.interner.resolve(resolvedType);
+        }
+        if (enumRepr.kind === "Struct") {
+          const structSig: Signature = this.signatureChecker.signatureOf(enumRepr.defId);
+          for (let i: number = 0; i < pat.payload.length; i++) {
+            const fieldName: string = `_${i}`;
+            const fieldIdx: number = structSig.fields.findIndex((fi) => fi.name === fieldName);
+            if (fieldIdx < 0) {
+              // No matching positional field; bind against Error so
+              // subsequent lowering can recover.
+              const errTypeId: TypeId = this.interner.intern(errorType());
+              const subLocal: LocalId = this.allocLocal(errTypeId);
+              this.bindPattern(pat.payload[i]!, subLocal, errTypeId);
+              continue;
+            }
+            const fieldTypeTid: TypeId = this.interner.intern(structSig.fields[fieldIdx]!.ty);
+            const subLocal: LocalId = this.allocLocal(fieldTypeTid);
+            this.emitAssign(place(subLocal), {
+              kind: "Use",
+              operand: { kind: "Use", place: place(dest, [{ kind: "Field", index: fieldIdx }]) },
+            });
+            this.bindPattern(pat.payload[i]!, subLocal, fieldTypeTid);
+          }
+          break;
+        }
+        // Genuine enum / Maybe variant patterns (`Maybe.some(payload)`,
+        // `Result.ok(v)`, …). Bind payload fields from the tagged
+        // layout when the scrutinee is a Maybe (field 1 = `_data` for
+        // non-niche payloads; field 0 = `_ptr` for pointer niches).
+        if (enumRepr.kind === "Maybe" && pat.payload.length > 0) {
+          const payloadPat: Pattern = pat.payload[0]!;
+          // Wildcard payloads (`some(_)`) need no binding.
+          if (payloadPat.kind === "Wildcard") {
+            break;
+          }
+          const innerType: TypeId = enumRepr.inner;
+          const payloadRepr: TypeRepr = this.interner.resolve(innerType);
+          // Niche detection must cover TypeVar/Error (codegen lays them
+          // out as `void*`, which triggers Maybe niche optimization).
+          const niche: boolean =
+            payloadRepr.kind === "Ptr" ||
+            payloadRepr.kind === "Ref" ||
+            payloadRepr.kind === "Error" ||
+            payloadRepr.kind === "TypeVar";
+          const payloadFieldIndex: number = niche ? 0 : 1;
+          const projections: Projection[] = [];
+          // Auto-deref when the scrutinee local is still `ref`/`ptr`
+          // (e.g. `is_some(self: ref Maybe[T])`).
+          let walkType: TypeId = type;
+          let walkRepr: TypeRepr = this.interner.resolve(walkType);
+          while (walkRepr.kind === "Ref" || walkRepr.kind === "Ptr") {
+            projections.push({ kind: "Deref" });
+            walkType = walkRepr.inner;
+            walkRepr = this.interner.resolve(walkType);
+          }
+          projections.push({ kind: "Field", index: payloadFieldIndex });
+          const subLocal: LocalId = this.allocLocal(innerType);
+          this.emitAssign(place(subLocal), {
+            kind: "Use",
+            operand: {
+              kind: "Use",
+              place: { local: dest, projections },
+            },
+          });
+          this.bindPattern(payloadPat, subLocal, innerType);
+        }
+        break;
+      }
+      case "Literal":
+      case "Range":
+      case "Unquote":
+      case "ErrorPattern":
+        // Destination was registered for Drop by {@link allocLocal}.
+        break;
+    }
+    void type;
+  }
+
+  /**
+   * Lower a `defer` expression: register it for execution at scope exit.
+   *
+   * The expression is lowered into a side block (the "defer block"); the
+   * scope's `Drop` chain at scope exit will `Goto` the defer block before
+   * dropping the locals.
+   *
+   * @param expr - The defer expression.
+   */
+  private lowerDefer(expr: Expr): void {
+    // Allocate a side block for the defer body.
+    const deferBlockId: number = this.allocBlockId();
+    const prevBlockId: number = this.currentBlockId;
+    const prevInstrs: MirInstr[] = this.currentInstrs;
+    this.currentBlockId = deferBlockId;
+    this.currentInstrs = [];
+    // Lower the defer expression in the defer block.
+    this.lowerExpr(expr);
+    // The defer block falls through to nothing — it will be invoked
+    // by the drop chain. Emit an implicit Goto to a fresh
+    // "resume" block that subsequent statements will use.
+    const resumeBlockId: number = this.allocBlockId();
+    this.emitGoto(makeBlockId(resumeBlockId));
+    this.finishBlock();
+    // Resume lowering in the resume block.
+    this.currentBlockId = resumeBlockId;
+    this.currentInstrs = [];
+    void prevBlockId;
+    void prevInstrs;
+  }
+
+  // ---------------------------------------------------------------------
+  // Expression lowering
+  // ---------------------------------------------------------------------
+
+  /**
+   * Lower an expression to an `Operand`.
+   *
+   * @param expr - The expression.
+   * @returns The resulting `Operand`.
+   */
+  private lowerExpr(expr: Expr, expectedType?: TypeId): Operand {
+    const prevSpan = this.currentSpan;
+    this.currentSpan = expr.span;
+    try {
+      return this.lowerExprInternal(expr, expectedType);
+    } finally {
+      this.currentSpan = prevSpan;
+    }
+  }
+
+  private lowerExprInternal(expr: Expr, expectedType?: TypeId): Operand {
+    switch (expr.kind) {
+      case "IntLit": {
+        let ty: TypeId = this.inferIntLitType(expr);
+        if (expectedType !== undefined) {
+          const expectedRepr = this.interner.resolve(expectedType);
+          if (expectedRepr.kind === "Primitive") {
+            ty = expectedType;
+          }
+        }
+        return this.makeConstOperand({ kind: "Int", value: expr.value, type: ty });
+      }
+      case "FloatLit": {
+        const n: number = Number.parseFloat(expr.value);
+        let ty: TypeId = this.inferFloatLitType(expr);
+        if (expectedType !== undefined) {
+          const expectedRepr = this.interner.resolve(expectedType);
+          if (expectedRepr.kind === "Primitive") {
+            ty = expectedType;
+          }
+        }
+        return this.makeConstOperand({ kind: "Float", value: n, type: ty });
+      }
+      case "StringLit":
+        return this.makeConstOperand({ kind: "Str", value: expr.value });
+      case "ByteLit":
+        return this.makeConstOperand({ kind: "Bytes", value: expr.value });
+      case "CharLit":
+        return this.makeConstOperand({ kind: "Char", value: expr.codePoint });
+      case "BoolLit":
+        return this.makeConstOperand({ kind: "Bool", value: expr.value });
+      case "Path":
+        return this.lowerPathExpr(expr.path, expr.span);
+      case "BinOp":
+        return this.lowerBinOpExpr(expr, expectedType);
+      case "UnaryOp":
+        return this.lowerUnaryOpExpr(expr);
+      case "Call":
+        return this.lowerCallExpr(expr);
+      case "MethodCall":
+        return this.lowerMethodCallExpr(expr);
+      case "FieldAccess":
+        return this.lowerFieldAccessExpr(expr);
+      case "Index":
+        return this.lowerIndexExpr(expr);
+      case "Assign":
+        return this.lowerAssignExpr(expr);
+      case "If":
+        return this.lowerIfExpr(expr);
+      case "While":
+        return this.lowerWhileExpr(expr);
+      case "For":
+        return this.lowerForExpr(expr);
+      case "Loop":
+        return this.lowerLoopExpr(expr);
+      case "Match":
+        return this.lowerMatchExpr(expr);
+      case "Block":
+        return this.lowerBlockExpr(expr);
+      case "Return":
+        return this.lowerReturnExpr(expr);
+      case "Break":
+        return this.lowerBreakExpr(expr);
+      case "Continue":
+        return this.lowerContinueExpr(expr);
+      case "Raise":
+        return this.lowerRaiseExpr(expr);
+      case "Panic":
+        return this.lowerPanicExpr(expr);
+      case "Try":
+        return this.lowerTryExpr(expr);
+      case "Handle":
+        return this.lowerHandleExpr(expr);
+      case "Unsafe":
+        return this.lowerUnsafeExpr(expr);
+      case "Await":
+        return this.lowerAwaitExpr(expr);
+      case "Spawn":
+        return this.lowerSpawnExpr(expr);
+      case "Closure":
+        return this.lowerClosureExpr(expr);
+      case "AsyncBlock":
+        return this.lowerAsyncBlockExpr(expr);
+      case "With":
+        return this.lowerWithExpr(expr);
+      case "Tuple":
+        return this.lowerTupleExpr(expr, expectedType);
+      case "Array":
+        return this.lowerArrayExpr(expr, expectedType);
+      case "ArrayComprehension":
+        return this.lowerArrayComprehensionExpr(expr, expectedType);
+      case "AnonStruct":
+        return this.lowerAnonStructExpr(expr, expectedType);
+      case "StructExpr":
+        return this.lowerStructExpr(expr);
+      case "Range":
+        return this.lowerRangeExpr(expr);
+      case "Cast":
+        return this.lowerCastExpr(expr);
+      case "TypeCheck":
+        return this.lowerTypeCheckExpr(expr);
+      case "Pipeline":
+        return this.lowerPipelineExpr(expr);
+      case "Ref":
+        return this.lowerRefExpr(expr);
+      case "Deref":
+        return this.lowerDerefExpr(expr);
+      case "Move":
+        return this.lowerMoveExpr(expr);
+      case "Quote":
+      case "Unquote": {
+        // Quote / unquote are macro-system constructs that should have
+        // been expanded by Phase 6. If they reach Phase 8, emit an
+        // explicit fatal diagnostic indicating macro expansion was not performed.
+        const nodeKind: string = expr.kind === "Quote" ? "quote" : "unquote";
+        this.diagnostics.push({
+          code: "E0400",
+          message: `Unexpanded ${nodeKind} AST node reached MIR construction; macro expansion (Phase 6) failed to expand this node`,
+          span: expr.span,
+          trace: `Fatal MIR lowering error: ${nodeKind} expressions cannot be lowered to executable MIR`,
+        });
+        return this.makeConstOperand({ kind: "Null", type: this.interner.intern(errorType()) });
+      }
+      case "ErrorExpr":
+        return this.makeConstOperand({ kind: "Null", type: this.interner.intern(errorType()) });
+    }
+  }
+
+  /**
+   * Infer the `TypeId` of an integer literal based on its suffix.
+   *
+   * @param expr - The integer literal.
+   * @returns The inferred `TypeId`.
+   */
+  private inferIntLitType(expr: {
+    readonly value: bigint;
+    readonly suffix: string | null;
+  }): TypeId {
+    if (expr.suffix !== null) {
+      const suffixMap: ReadonlyMap<string, TypeRepr> = new Map([
+        ["i8", { kind: "Primitive", prim: "I8" }],
+        ["i16", { kind: "Primitive", prim: "I16" }],
+        ["i32", { kind: "Primitive", prim: "I32" }],
+        ["i64", { kind: "Primitive", prim: "I64" }],
+        ["i128", { kind: "Primitive", prim: "I128" }],
+        ["u8", { kind: "Primitive", prim: "U8" }],
+        ["u16", { kind: "Primitive", prim: "U16" }],
+        ["u32", { kind: "Primitive", prim: "U32" }],
+        ["u64", { kind: "Primitive", prim: "U64" }],
+        ["u128", { kind: "Primitive", prim: "U128" }],
+        ["isize", { kind: "Primitive", prim: "Isize" }],
+        ["usize", { kind: "Primitive", prim: "Usize" }],
+        ["nat", { kind: "Opaque", defId: BUILTINS_BY_NAME.get("Nat")!.defId, args: [] }],
+      ]);
+      const t: TypeRepr | undefined = suffixMap.get(expr.suffix.toLowerCase());
+      if (t !== undefined) {
+        return this.interner.intern(t);
+      }
+    }
+    return this.interner.intern({ kind: "Primitive", prim: "I64" });
+  }
+
+  /**
+   * Infer the `TypeId` of a float literal based on its suffix.
+   *
+   * @param expr - The float literal.
+   * @returns The inferred `TypeId`.
+   */
+  private inferFloatLitType(expr: { readonly suffix: string | null }): TypeId {
+    if (expr.suffix !== null && expr.suffix.toLowerCase() === "f32") {
+      return this.interner.intern({ kind: "Primitive", prim: "F32" });
+    }
+    return this.interner.intern({ kind: "Primitive", prim: "F64" });
+  }
+
+  /**
+   * Infer the `TypeId` of an expression. Used to allocate correctly-typed
+   * temporaries without a full bidirectional typechecker pass.
+   *
+   * @param expr - The expression.
+   * @returns The inferred `TypeId` (or `Error` if unresolvable).
+   */
+  private inferExprType(expr: Expr): TypeId {
+    switch (expr.kind) {
+      case "IntLit":
+        return this.inferIntLitType(expr);
+      case "FloatLit":
+        return this.inferFloatLitType(expr);
+      case "StringLit":
+        return this.interner.intern({ kind: "Primitive", prim: "U8" });
+      case "ByteLit":
+        return this.interner.intern({ kind: "Primitive", prim: "U8" });
+      case "CharLit":
+        return this.interner.intern({ kind: "Primitive", prim: "Char" });
+      case "BoolLit":
+        return this.interner.intern({ kind: "Primitive", prim: "Bool" });
+      case "Path":
+        return this.inferPathType(expr.path);
+      case "Ref":
+        return this.interner.intern({
+          kind: "Ref",
+          inner: this.inferExprType(expr.expr),
+          mutable: expr.mutable,
+        });
+      case "Cast":
+        // `expr as TargetType`: the cast's result type is the explicitly
+        // specified target type. Resolve it via `resolveTypeNode`.
+        return this.resolveTypeNode(expr.targetType);
+      case "StructExpr":
+        // `TypeName { field: value, ... }`: the struct literal's type
+        // is the named struct type. Resolve it via `resolvePathTypeId`
+        // (mirrors `lowerStructExpr`'s allocation logic).
+        return this.resolvePathTypeId(expr.path);
+      case "Deref": {
+        const innerType: TypeId = this.inferExprType(expr.expr);
+        const innerRepr: TypeRepr = this.interner.resolve(innerType);
+        if (innerRepr.kind === "Ref" || innerRepr.kind === "Ptr") {
+          return innerRepr.inner;
+        }
+        if (innerRepr.kind === "Fn") {
+          return innerType;
+        }
+        return this.interner.intern(errorType());
+      }
+      case "Move":
+      case "TypeCheck":
+      case "Pipeline":
+        return this.interner.intern(errorType());
+      case "Range": {
+        // Spec §7.8: `a..b` → `Range`, `a..=b` → `RangeInclusive`.
+        const rangeName: string = expr.inclusive ? "RangeInclusive" : "Range";
+        return this.resolveNamedTypeId(rangeName);
+      }
+      case "Array": {
+        // Array literal `[e1, e2, ...]`. Infer the element type from
+        // the first element (Aster arrays are homogeneous) and the
+        // length from `elems.length`. This is critical for
+        // `lowerForExpr`'s primitive-iterable detection: without
+        // the correct Array type, the for-loop lowering falls back
+        // to the synthetic const-true condition, causing infinite
+        // loops at runtime.
+        const elems: readonly Expr[] = expr.elems;
+        if (elems.length === 0) {
+          // Empty array: element type unknown. Return Error.
+          return this.interner.intern(errorType());
+        }
+        const elemType: TypeId = this.inferExprType(elems[0]!);
+        return this.interner.intern({
+          kind: "Array",
+          elem: elemType,
+          length: BigInt(elems.length),
+        });
+      }
+      case "FieldAccess":
+        return this.inferFieldAccessType(expr);
+      case "Call":
+        return this.inferCallType(expr);
+      case "MethodCall":
+        return this.inferMethodCallType(expr);
+      case "Try":
+        // `try expr` (Spec §7.4 error propagation) has the same
+        // surface type as `expr` — the `try` operator affects only
+        // control flow (raising on error), not the value's type.
+        // Delegate to the inner expression's type inference.
+        return this.inferExprType(expr.expr);
+      case "BinOp": {
+        // Arithmetic / bitwise BinOps have the same surface type as
+        // their left operand (Spec §7.7 primitive ops; overloaded ops
+        // are rewritten to Calls before this path). Comparisons and
+        // logical ops yield `Bool`. Returning `Error` here previously
+        // forced `let diff = opts.width - text_len` (and similar) to
+        // allocate Error-typed locals that codegen then "recovered" as
+        // the field-access *base* type (`FormatOptions*`) instead of
+        // the projected field type (`Usize`), producing invalid C such
+        // as pointer division in `Formatter.write_padded`.
+        const mirOp: BinaryOp = astBinOpToMir(expr.op);
+        const isComparison: boolean =
+          mirOp === "Eq" ||
+          mirOp === "Ne" ||
+          mirOp === "Lt" ||
+          mirOp === "Le" ||
+          mirOp === "Gt" ||
+          mirOp === "Ge";
+        const isLogical: boolean = mirOp === "And" || mirOp === "Or";
+        if (isComparison || isLogical) {
+          return this.interner.intern(primType("Bool"));
+        }
+        return this.inferExprType(expr.lhs);
+      }
+      case "UnaryOp": {
+        if (expr.op === "*") {
+          const innerType: TypeId = this.inferExprType(expr.operand);
+          const innerRepr: TypeRepr = this.interner.resolve(innerType);
+          if (innerRepr.kind === "Ref" || innerRepr.kind === "Ptr") {
+            return innerRepr.inner;
+          }
+          if (innerRepr.kind === "Fn") {
+            return innerType;
+          }
+        }
+        // Spec §18: prefix `ref` / `mut` yield reference types.
+        if (expr.op === "ref" || expr.op === "mut") {
+          return this.interner.intern({
+            kind: "Ref",
+            inner: this.inferExprType(expr.operand),
+            mutable: expr.op === "mut",
+          });
+        }
+        return this.interner.intern(errorType());
+      }
+      case "Index":
+      case "Assign":
+      case "If":
+      case "While":
+      case "For":
+      case "Loop":
+      case "Match":
+      case "Block":
+      case "Unsafe":
+      case "Return":
+      case "Break":
+      case "Continue":
+      case "Raise":
+      case "Panic":
+      case "Handle":
+      case "Await":
+      case "Spawn":
+      case "Closure":
+      case "AsyncBlock":
+      case "With":
+      case "ArrayComprehension":
+      case "AnonStruct":
+      case "Quote":
+      case "Unquote":
+      case "ErrorExpr":
+        return this.interner.intern(errorType());
+      case "Tuple": {
+        const elemTypes: TypeId[] = expr.elems.map((e: Expr): TypeId => this.inferExprType(e));
+        return this.interner.intern({
+          kind: "Tuple",
+          elems: elemTypes,
+        });
+      }
+    }
+  }
+
+  /**
+   * Infer the `TypeId` of a path expression.
+   *
+   * @param path - The path.
+   * @returns The inferred `TypeId`.
+   */
+  private inferPathType(path: Path): TypeId {
+    if (path.segments.length === 1) {
+      const name: string = path.segments[0]!.name;
+      const local: LocalId | undefined = this.lookupLocal(name);
+      if (local !== undefined) {
+        const decl: LocalDecl | undefined = this.locals[local as unknown as number];
+        if (decl !== undefined) {
+          let currentType: TypeId = decl.type;
+          const generics: readonly GenericArg[] = path.segments[0]!.generics;
+          if (generics.length > 0) {
+            for (const ga of generics) {
+              let indexExpr: Expr;
+              if (ga.kind === "Type") {
+                indexExpr = {
+                  kind: "Path",
+                  path: ga.ty.kind === "Path" ? ga.ty.path : { segments: [], span: ga.ty.span },
+                  span: ga.ty.span,
+                };
+              } else if (ga.kind === "Expr") {
+                indexExpr = ga.expr;
+              } else {
+                continue;
+              }
+              const isRange: boolean = indexExpr.kind === "Range";
+              let repr: TypeRepr = this.interner.resolve(currentType);
+              let wasPtr = false;
+              while (repr.kind === "Ref" || repr.kind === "Ptr" || repr.kind === "MutBypass") {
+                if (repr.kind === "Ptr") {
+                  wasPtr = true;
+                }
+                repr = this.interner.resolve(repr.inner);
+              }
+              const resolvedRepr = repr;
+              let elemType: TypeId;
+              if (wasPtr) {
+                elemType = this.interner.intern(resolvedRepr);
+              } else if (resolvedRepr.kind === "Array") {
+                elemType = resolvedRepr.elem;
+              } else if (resolvedRepr.kind === "Span") {
+                elemType = resolvedRepr.elem;
+              } else {
+                elemType = this.interner.intern(errorType());
+              }
+
+              if (isRange) {
+                currentType = this.interner.intern({
+                  kind: "Span",
+                  elem: elemType,
+                });
+              } else {
+                currentType = elemType;
+              }
+            }
+          }
+          return currentType;
+        }
+      }
+      // Top-level const/static (and other value bindings). Must match
+      // {@link lowerPathExpr}: without this, `ref T` for a module
+      // `const T: Usize` infers `Ref(Error)`, so Tier-2 `Display::fmt`
+      // cannot resolve `Usize::fmt` after `@implicit_unquote` expansion.
+      const valueBinding = this.lookupModuleScope("value", name);
+      if (valueBinding !== null) {
+        const sig: Signature = this.signatureChecker.signatureOf(valueBinding.defId);
+        if (sig.kind === "const" || sig.kind === "static") {
+          return this.interner.intern(sig.selfType);
+        }
+      }
+    }
+    // 2-segment path: `local.field`. Handle both builtin intrinsic
+    // field access on Span/Bytes (e.g. `bytes.len` → `Usize`) and
+    // user-defined aggregate field access (e.g. `self.cap` → `Usize`
+    // for `String.cap`). Per Spec §4.1, `Span[T]` is a fat-pointer
+    // view `{ data_ptr, len }` and `Bytes` is structurally
+    // `Span[U8]`. The `len` field yields `Usize`. This mirrors the
+    // typechecker's `tryBuiltinIntrinsicField` helper. For struct/
+    // enum/union fields, the field's declared type is recovered via
+    // the signature checker (mirrors `checkFieldAccess` in
+    // ExprChecker.ts and `inferFieldAccessType` above).
+    if (path.segments.length === 2) {
+      const firstName: string = path.segments[0]!.name;
+      const fieldName: string = path.segments[1]!.name;
+      const local: LocalId | undefined = this.lookupLocal(firstName);
+      if (local !== undefined) {
+        const decl: LocalDecl | undefined = this.locals[local as unknown as number];
+        if (decl !== undefined) {
+          let baseRepr: TypeRepr = this.interner.resolve(decl.type);
+          // Strip Ref / Ptr / MutBypass to access the underlying
+          // type's fields (Spec §6.6 auto-deref).
+          while (
+            baseRepr.kind === "Ref" ||
+            baseRepr.kind === "Ptr" ||
+            baseRepr.kind === "MutBypass"
+          ) {
+            baseRepr = this.interner.resolve(baseRepr.inner);
+          }
+          // Span[T] intrinsic field access.
+          if (baseRepr.kind === "Span") {
+            if (fieldName === "len") {
+              return this.interner.intern(primType("Usize"));
+            }
+            if (fieldName === "ptr" || fieldName === "data_ptr") {
+              return this.interner.intern({ kind: "Ptr", inner: baseRepr.elem });
+            }
+            return this.interner.intern(errorType());
+          }
+          // User-defined aggregate field access: Struct / Enum /
+          // Union / Opaque. Look up the field via the signature
+          // checker and substitute generic type arguments.
+          if (
+            baseRepr.kind === "Struct" ||
+            baseRepr.kind === "Enum" ||
+            baseRepr.kind === "Union" ||
+            baseRepr.kind === "Opaque"
+          ) {
+            const sig: Signature = this.signatureChecker.signatureOf(baseRepr.defId);
+            const fieldInfo = sig.fields.find((fi) => fi.name === fieldName);
+            if (fieldInfo !== undefined) {
+              if (baseRepr.args.length > 0 && sig.genericParams.length > 0) {
+                const substRepr: TypeRepr = this.signatureChecker.substituteTypeVars(
+                  fieldInfo.ty,
+                  sig.genericParams,
+                  baseRepr.args,
+                );
+                return this.interner.intern(substRepr);
+              }
+              return this.interner.intern(fieldInfo.ty);
+            }
+          }
+          // StructRecord field access.
+          if (baseRepr.kind === "StructRecord") {
+            const fieldTy: TypeId | undefined = baseRepr.fields.get(fieldName);
+            if (fieldTy !== undefined) {
+              return fieldTy;
+            }
+          }
+        }
+      }
+    }
+    // 2-segment path where the first segment is a TYPE name (not a
+    // local). This covers:
+    //  - Enum variant constructor: `EnumName.variantName` — the
+    //    variant injects to the parent enum type (Spec §8.5 line 696).
+    //  - Static method / associated constant: `TypeName.methodName` —
+    //    looked up via the enclosing module's `extendStaticMethods`
+    //    map (populated during Phase 4) keyed by
+    //    `${typeDefId}::${methodName}`.
+    // Without this, `MemoryOrder.acquire.to_i32()` would fail at the
+    // `MemoryOrder.acquire` step (returning Error), causing the
+    // `to_i32` method resolution to fail and the C codegen to emit
+    // `/* unknown callee */ 0`.
+    if (path.segments.length === 2) {
+      const typeName: string = path.segments[0]!.name;
+      const valueName: string = path.segments[1]!.name;
+      const typeBinding = this.lookupModuleScope("type", typeName);
+      if (typeBinding !== null) {
+        const sig: Signature = this.signatureChecker.signatureOf(typeBinding.defId);
+        if (sig.kind === "enum") {
+          // Enum variant constructor: variant injection applies, so
+          // the value's type is the parent enum type.
+          void valueName;
+          return this.interner.intern(sig.selfType);
+        }
+        // Static method / associated constant on a struct / union.
+        // Look up via the `extendStaticMethods` map.
+        const key: string = `${typeBinding.defId as number}::${valueName}`;
+        const staticMethodDefId: DefId | undefined = this.extendStaticMethods.get(key);
+        if (staticMethodDefId !== undefined) {
+          const methodSig: Signature = this.signatureChecker.signatureOf(staticMethodDefId);
+          if (methodSig.returnType !== null) {
+            return this.interner.intern(methodSig.returnType);
+          }
+        }
+      }
+    }
+    return this.interner.intern(errorType());
+  }
+
+  /**
+   * Infer the type of a `FieldAccess` expression (`expr.field`) for
+   * the purpose of typing BinOp/UnaryOp/let/var result locals.
+   *
+   * This mirrors the body typechecker's `checkFieldAccess`
+   * (ExprChecker.ts) but operates on the MIR builder's local scope
+   * (via {@link inferExprType} for the base expression) rather than
+   * the body typechecker's binding scope.
+   *
+   * The inferred type is used by {@link lowerBinOpExpr} (for
+   * arithmetic/bitwise/shift operator result types) and by
+   * {@link lowerLetStmt}/{@link lowerVarStmt} (for local type
+   * inference when no explicit type annotation is present). Without
+   * this, FieldAccess expressions would fall through to `Error`,
+   * causing the C codegen's `firstConcreteOperandType` recovery to
+   * pick up the BASE local's type (e.g. `String` for `self.len`),
+   * producing wildly incorrect C code (e.g. `String * String` for
+   * `self.cap * 2`).
+   *
+   * Handles the same set of composite types as `checkFieldAccess`:
+   *  - `Struct`/`Enum`/`Union`/`Opaque`: looks up the field via the
+   *    signature checker and substitutes generic type arguments.
+   *  - `Span[T]`: returns `Usize` for `.len`/`.ptr`/`.data_ptr`.
+   *  - `StructRecord`: looks up the field in the inline field map.
+   *  - `Tuple`: returns the element at the numeric index.
+   *
+   * Strips `Ref`/`Ptr`/`MutBypass` wrappers from the base type
+   * before resolving the field, mirroring the auto-deref semantics
+   * of Spec §6.6.
+   *
+   * @param expr - The FieldAccess expression.
+   * @returns The field's type, or `Error` if the base type is not a
+   *          composite or the field doesn't exist.
+   */
+  private inferFieldAccessType(expr: Extract<Expr, { kind: "FieldAccess" }>): TypeId {
+    const baseTypeId: TypeId = this.inferExprType(expr.base);
+    let baseRepr: TypeRepr = this.interner.resolve(baseTypeId);
+    if (baseRepr.kind === "Error") {
+      return baseTypeId;
+    }
+    // Strip Ref / Ptr / MutBypass to reach the underlying composite.
+    // Per Spec §6.6, field access auto-dereferences through references
+    // and mutable bindings.
+    while (baseRepr.kind === "Ref" || baseRepr.kind === "Ptr" || baseRepr.kind === "MutBypass") {
+      baseRepr = this.interner.resolve(baseRepr.inner);
+    }
+    const fieldName: string = expr.field.kind === "Name" ? expr.field.name : "_";
+    // Span[T] intrinsic field access (mirrors `tryBuiltinIntrinsicField`
+    // in ExprChecker.ts and `inferPathType`'s Span handling above).
+    if (baseRepr.kind === "Span") {
+      if (fieldName === "len") {
+        return this.interner.intern(primType("Usize"));
+      }
+      if (fieldName === "ptr" || fieldName === "data_ptr") {
+        // The data pointer has type `T*` (pointer to the element type).
+        return this.interner.intern({ kind: "Ptr", inner: baseRepr.elem });
+      }
+      return this.interner.intern(errorType());
+    }
+    if (
+      baseRepr.kind === "Struct" ||
+      baseRepr.kind === "Enum" ||
+      baseRepr.kind === "Union" ||
+      baseRepr.kind === "Opaque"
+    ) {
+      const sig: Signature = this.signatureChecker.signatureOf(baseRepr.defId);
+      const fieldInfo = sig.fields.find((fi) => fi.name === fieldName);
+      if (fieldInfo === undefined) {
+        return this.interner.intern(errorType());
+      }
+      // Substitute generic type arguments into the field's declared
+      // type (mirrors `checkFieldAccess`'s substitution path).
+      if (baseRepr.args.length > 0 && sig.genericParams.length > 0) {
+        const substRepr: TypeRepr = this.signatureChecker.substituteTypeVars(
+          fieldInfo.ty,
+          sig.genericParams,
+          baseRepr.args,
+        );
+        return this.interner.intern(substRepr);
+      }
+      return this.interner.intern(fieldInfo.ty);
+    }
+    if (baseRepr.kind === "StructRecord") {
+      const fieldTy: TypeId | undefined = baseRepr.fields.get(fieldName);
+      if (fieldTy !== undefined) {
+        return fieldTy;
+      }
+      return this.interner.intern(errorType());
+    }
+    if (baseRepr.kind === "Tuple") {
+      const idx: number = parseInt(fieldName, 10);
+      if (!Number.isNaN(idx) && idx >= 0 && idx < baseRepr.elems.length) {
+        return baseRepr.elems[idx]!;
+      }
+    }
+    return this.interner.intern(errorType());
+  }
+
+  /**
+   * Extract explicit generic type arguments from a Call expression's
+   * callee path (e.g. the `[I32]` in `with_c_path[I32](path, closure)`).
+   *
+   * Per Spec §18 `PathSegment ::= (Identifier | "Self") GenericArgs?`,
+   * a path segment may carry explicit generic arguments. When the
+   * callee is a `Path` whose last segment has `Type`-kind generic
+   * args, those args are the call's explicit type arguments — they
+   * bind positionally to the callee's generic params and override
+   * positional inference from argument types.
+   *
+   * The args are resolved to `TypeId`s via {@link resolveTypeNode}.
+   * `Expr`-kind generic args (const generics) are not yet supported
+   * and contribute an `Error` placeholder.
+   *
+   * @param callee - The Call's callee expression.
+   * @returns An array of explicit `TypeId`s (empty when the callee is
+   *          not a Path or the last segment has no generics).
+   */
+  private extractExplicitCallTypeArgs(callee: Expr): TypeId[] {
+    if (callee.kind !== "Path") {
+      return [];
+    }
+    const path: Path = callee.path;
+    if (path.segments.length === 0) {
+      return [];
+    }
+    const lastSegment: PathSegment = path.segments[path.segments.length - 1]!;
+    if (lastSegment.generics.length === 0) {
+      return [];
+    }
+    const typeArgs: TypeId[] = [];
+    for (const g of lastSegment.generics) {
+      if (g.kind === "Type") {
+        typeArgs.push(this.resolveTypeNode(g.ty));
+      } else {
+        // Expr-kind generic args (const generics) are not yet
+        // supported here. Push an Error placeholder so the count
+        // still matches the explicit-arg count.
+        typeArgs.push(this.interner.intern(errorType()));
+      }
+    }
+    return typeArgs;
+  }
+
+  /**
+   * Resolve the explicit generic type arguments of a `MethodCall`
+   * expression (e.g. the `[I32]` in `recv.method[I32](args)`).
+   *
+   * Per Spec §18, method calls may carry explicit generic arguments
+   * via the `MethodCall.generics` field. When present, the `Type`-
+   * kind args bind positionally to the method's generic params and
+   * override positional inference from argument types.
+   *
+   * @param generics - The MethodCall's `GenericArgs | null`.
+   * @returns An array of explicit `TypeId`s (empty when `generics`
+   *          is null or contains no args).
+   */
+  private extractExplicitMethodCallTypeArgs(generics: GenericArgs | null): TypeId[] {
+    if (generics === null) {
+      return [];
+    }
+    if (generics.args.length === 0) {
+      return [];
+    }
+    const typeArgs: TypeId[] = [];
+    for (const g of generics.args) {
+      if (g.kind === "Type") {
+        typeArgs.push(this.resolveTypeNode(g.ty));
+      } else {
+        typeArgs.push(this.interner.intern(errorType()));
+      }
+    }
+    return typeArgs;
+  }
+
+  /**
+   * Compute the instantiated generic type arguments for a generic
+   * callee, combining explicit type args (from the path's generics
+   * or the MethodCall's `generics` field) with positional inference
+   * from argument types.
+   *
+   * Explicit args override inferred bindings positionally: when
+   * `explicitArgs[i]` is present and not `Error`, it is used in
+   * place of `inferredArgs[i]`. This implements the Spec §6.6
+   * bidirectional inference rule: explicit type annotations take
+   * precedence over inferred types.
+   *
+   * @param calleeSig    - The generic function's signature.
+   * @param argTypeIds   - The inferred TypeIds of the call's arguments
+   *                       (parallel to `calleeSig.params`).
+   * @param explicitArgs - Explicit TypeIds from the path's generics
+   *                       (may be shorter than `calleeSig.genericParams`).
+   * @returns An array of TypeIds parallel to `calleeSig.genericParams`.
+   */
+  private computeGenericTypeArgs(
+    calleeSig: Signature,
+    argTypeIds: readonly TypeId[],
+    explicitArgs: readonly TypeId[],
+  ): TypeId[] {
+    const inferredArgs: TypeId[] = this.inferTypeArgs(calleeSig, argTypeIds);
+    if (explicitArgs.length === 0) {
+      return inferredArgs;
+    }
+    // Override inferred bindings with explicit ones positionally.
+    // Only override when the explicit arg is a real (non-Error) type;
+    // Error explicit args (e.g. from unparseable const generics)
+    // defer to the inferred binding.
+    const combined: TypeId[] = inferredArgs.map((tid: TypeId, idx: number): TypeId => {
+      if (idx < explicitArgs.length) {
+        const explicit: TypeId = explicitArgs[idx]!;
+        const explicitRepr: TypeRepr = this.interner.resolve(explicit);
+        if (explicitRepr.kind !== "Error") {
+          return explicit;
+        }
+      }
+      return tid;
+    });
+    return combined;
+  }
+
+  /**
+   * Infer the result type of a `Call` expression for the purpose of
+   * typing BinOp/let/var result locals.
+   *
+   * This mirrors the result-type computation in {@link lowerCallExpr}
+   * but without the side-effectful lowering (no `pendingInstanceReceiver`
+   * mutation, no Call instruction emission). It resolves the callee's
+   * DefId via {@link extractCalleeDefId} (when the callee is a direct
+   * path call) and queries the signature checker for the declared
+   * return type.
+   *
+   * When the callee is generic, infers the type arguments from the
+   * call's argument types and substitutes them into the declared
+   * return type (mirrors `lowerCallExpr`'s substitution path).
+   *
+   * When the callee is a `@derive(RuntimeInfo)` synthesized
+   * `Type::info()` accessor, returns the synthesized
+   * `StructRecord { fields: Span[U8] }` type.
+   *
+   * @param expr - The Call expression.
+   * @returns The call's result type, or `Error` if the callee cannot
+   *          be statically resolved.
+   */
+  private inferCallType(expr: Extract<Expr, { kind: "Call" }>): TypeId {
+    const savedPending: Place | null = this.pendingInstanceReceiver;
+    const savedEnumPath: Path | null = this.pendingEnumVariantReceiverPath;
+    this.pendingInstanceReceiver = null;
+    this.pendingEnumVariantReceiverPath = null;
+    const calleeDefId: DefId | null = this.extractCalleeDefId(expr.callee);
+    this.pendingInstanceReceiver = savedPending;
+    this.pendingEnumVariantReceiverPath = savedEnumPath;
+    if (calleeDefId === null) {
+      return this.interner.intern(errorType());
+    }
+    if (this.typeInfoAccessorCalls.has(calleeDefId)) {
+      const u8Type: TypeRepr = primType("U8");
+      const spanOfU8: TypeRepr = { kind: "Span", elem: this.interner.intern(u8Type) };
+      const fieldsMap: Map<string, TypeId> = new Map();
+      fieldsMap.set("fields", this.interner.intern(spanOfU8));
+      return this.interner.intern({ kind: "StructRecord", fields: fieldsMap, open: false });
+    }
+    const sig: Signature = this.signatureChecker.signatureOf(calleeDefId);
+    if (sig.returnType === null) {
+      return this.interner.intern(errorType());
+    }
+    let returnType: TypeRepr = sig.returnType;
+    if (sig.genericParams.length > 0) {
+      const argTypeIds: TypeId[] = expr.args.map((arg: Arg): TypeId =>
+        this.inferExprType(arg.expr),
+      );
+      // Combine positional inference with explicit type args from
+      // the callee path's generics (e.g. `with_c_path[I32](...)`).
+      // Explicit args override inferred bindings positionally,
+      // implementing the Spec §6.6 bidirectional inference rule.
+      const explicitArgs: TypeId[] = this.extractExplicitCallTypeArgs(expr.callee);
+      const inferredArgs: TypeId[] = this.computeGenericTypeArgs(sig, argTypeIds, explicitArgs);
+      if (inferredArgs.length > 0) {
+        returnType = this.signatureChecker.substituteTypeVars(
+          sig.returnType,
+          sig.genericParams,
+          inferredArgs,
+        );
+      }
+    }
+    return this.interner.intern(returnType);
+  }
+
+  /**
+   * Infer the result type of a `MethodCall` expression for the
+   * purpose of typing BinOp/let/var result locals.
+   *
+   * This mirrors the result-type computation in
+   * {@link lowerMethodCallExpr} but without the side-effectful
+   * lowering. It resolves the method's DefId via the same Tier 1
+   * hierarchy (inherent instance method → local value-namespace
+   * binding → cross-module static-method resolver) and queries the
+   * signature checker for the declared return type.
+   *
+   * @param expr - The MethodCall expression.
+   * @returns The method call's result type, or `Error` if the method
+   *          cannot be statically resolved.
+   */
+  private inferMethodCallType(expr: Extract<Expr, { kind: "MethodCall" }>): TypeId {
+    const methodName: string = expr.method.kind === "Name" ? expr.method.name : "_";
+    // (a) Inherent instance method (Spec §8.4 Tier 1, §8.5).
+    const calleeDefId: DefId | null = this.resolveInherentInstanceMethod(expr.receiver, methodName);
+    // (b) Local value-namespace binding (top-level function or
+    // extend-block static method).
+    const localBinding: DefId | null =
+      calleeDefId !== null
+        ? calleeDefId
+        : (() => {
+            const binding = this.lookupModuleScope("value", methodName);
+            return binding !== null ? binding.defId : null;
+          })();
+    // (c) Cross-module static-method resolver.
+    const resolvedDefId: DefId | null =
+      localBinding !== null
+        ? localBinding
+        : this.crossModuleStaticMethodResolver("", "", methodName);
+    if (resolvedDefId === null) {
+      return this.interner.intern(errorType());
+    }
+    const sig: Signature = this.signatureChecker.signatureOf(resolvedDefId);
+    if (sig.returnType === null) {
+      return this.interner.intern(errorType());
+    }
+    let returnType: TypeRepr = sig.returnType;
+    if (sig.genericParams.length > 0) {
+      const argTypeIds: TypeId[] = expr.args.map((arg: Arg): TypeId =>
+        this.inferExprType(arg.expr),
+      );
+      // Prepend the receiver's type as the first argument type (the
+      // method's `self` parameter), mirroring `lowerMethodCallExpr`'s
+      // argument list construction.
+      const receiverType: TypeId = this.inferExprType(expr.receiver);
+      argTypeIds.unshift(receiverType);
+      // Combine positional inference with explicit type args from
+      // the MethodCall's `generics` field (e.g.
+      // `recv.method[I32](args)`). Explicit args override inferred
+      // bindings positionally (Spec §6.6 bidirectional inference).
+      const explicitArgs: TypeId[] = this.extractExplicitMethodCallTypeArgs(expr.generics);
+      const inferredArgs: TypeId[] = this.computeGenericTypeArgs(sig, argTypeIds, explicitArgs);
+      if (inferredArgs.length > 0) {
+        returnType = this.signatureChecker.substituteTypeVars(
+          sig.returnType,
+          sig.genericParams,
+          inferredArgs,
+        );
+      }
+    }
+    return this.interner.intern(returnType);
+  }
+
+  /**
+   * Infer the generic type arguments for a generic function call by
+   * unifying each parameter's declared type (which may contain
+   * TypeVars) with the corresponding argument's inferred type.
+   *
+   * This implements positional type inference: for each
+   * (paramType, argType) pair, walk both type representations in
+   * parallel. When the parameter type has a TypeVar at a position
+   * where the argument type has a concrete type, bind that TypeVar
+   * to the concrete type.
+   *
+   * Used by {@link lowerCallExpr} to compute the instantiated return
+   * type of a generic call (e.g. `core.MutBypass.new(false)` returns
+   * `MutBypass[Bool]`, not the uninstantiated `MutBypass[T]`).
+   *
+   * @param calleeSig   - The generic function's signature.
+   * @param argTypeIds  - The inferred TypeIds of the call's arguments
+   *                      (parallel to `calleeSig.params`).
+   * @returns An array of inferred TypeIds, parallel to
+   *          `calleeSig.genericParams`. Entries that could not be
+   *          inferred default to the `Error` type.
+   */
+  private inferTypeArgs(calleeSig: Signature, argTypeIds: readonly TypeId[]): TypeId[] {
+    const genericParams: readonly DefId[] = calleeSig.genericParams;
+    // The binding map: TypeVar id → inferred TypeId.
+    const bindings: Map<number, TypeId> = new Map();
+    const params: readonly ParamInfo[] = calleeSig.params;
+    const argCount: number = Math.min(params.length, argTypeIds.length);
+    for (let i: number = 0; i < argCount; i++) {
+      const paramRepr: TypeRepr = params[i]!.ty;
+      const argTypeId: TypeId = argTypeIds[i]!;
+      this.unifyForInference(paramRepr, argTypeId, genericParams, bindings);
+    }
+    // Build the result array parallel to genericParams. Default to
+    // the Error type for any TypeVar that wasn't bound.
+    const errorTypeId: TypeId = this.interner.intern({ kind: "Error" });
+    const result: TypeId[] = genericParams.map((paramDefId: DefId) => {
+      const bound: TypeId | undefined = bindings.get(paramDefId);
+      return bound ?? errorTypeId;
+    });
+    return result;
+  }
+
+  /**
+   * Recursively unify a parameter's declared TypeRepr with the
+   * argument's TypeId, binding any TypeVars encountered in the
+   * parameter type to the corresponding sub-type of the argument.
+   *
+   * @param paramRepr     - The parameter's declared TypeRepr (may
+   *                        contain TypeVars).
+   * @param argTypeId     - The argument's inferred TypeId.
+   * @param genericParams - The function's generic parameter DefIds
+   *                        (used to identify which TypeVars are
+   *                        inferable).
+   * @param bindings      - The accumulator: TypeVar id → TypeId.
+   */
+  private unifyForInference(
+    paramRepr: TypeRepr,
+    argTypeId: TypeId,
+    genericParams: readonly DefId[],
+    bindings: Map<number, TypeId>,
+  ): void {
+    // If the parameter type is a TypeVar that references one of the
+    // function's generic params, bind it to the argument's type.
+    if (paramRepr.kind === "TypeVar") {
+      const varId: number = paramRepr.id;
+      const isGenericParam: boolean = genericParams.some((p: DefId) => (p as number) === varId);
+      if (isGenericParam) {
+        // Don't overwrite an existing binding (first binding wins).
+        if (!bindings.has(varId)) {
+          bindings.set(varId, argTypeId);
+        }
+      }
+      return;
+    }
+    // For composite types, recurse into the sub-types.
+    const argRepr: TypeRepr = this.interner.resolve(argTypeId);
+    if (paramRepr.kind === "Ref" && argRepr.kind === "Ref") {
+      this.unifyForInference(
+        this.interner.resolve(paramRepr.inner),
+        argRepr.inner,
+        genericParams,
+        bindings,
+      );
+      return;
+    }
+    if (paramRepr.kind === "Ptr" && argRepr.kind === "Ptr") {
+      this.unifyForInference(
+        this.interner.resolve(paramRepr.inner),
+        argRepr.inner,
+        genericParams,
+        bindings,
+      );
+      return;
+    }
+    if (paramRepr.kind === "MutBypass" && argRepr.kind === "MutBypass") {
+      this.unifyForInference(
+        this.interner.resolve(paramRepr.inner),
+        argRepr.inner,
+        genericParams,
+        bindings,
+      );
+      return;
+    }
+    if (paramRepr.kind === "Maybe" && argRepr.kind === "Maybe") {
+      this.unifyForInference(
+        this.interner.resolve(paramRepr.inner),
+        argRepr.inner,
+        genericParams,
+        bindings,
+      );
+      return;
+    }
+    if (paramRepr.kind === "Task" && argRepr.kind === "Task") {
+      this.unifyForInference(
+        this.interner.resolve(paramRepr.result),
+        argRepr.result,
+        genericParams,
+        bindings,
+      );
+      return;
+    }
+    if (paramRepr.kind === "Tuple" && argRepr.kind === "Tuple") {
+      const count: number = Math.min(paramRepr.elems.length, argRepr.elems.length);
+      for (let i: number = 0; i < count; i++) {
+        this.unifyForInference(
+          this.interner.resolve(paramRepr.elems[i]!),
+          argRepr.elems[i]!,
+          genericParams,
+          bindings,
+        );
+      }
+      return;
+    }
+    if (paramRepr.kind === "Array" && argRepr.kind === "Array") {
+      this.unifyForInference(
+        this.interner.resolve(paramRepr.elem),
+        argRepr.elem,
+        genericParams,
+        bindings,
+      );
+      return;
+    }
+    if (paramRepr.kind === "Span" && argRepr.kind === "Span") {
+      this.unifyForInference(
+        this.interner.resolve(paramRepr.elem),
+        argRepr.elem,
+        genericParams,
+        bindings,
+      );
+      return;
+    }
+    // For Struct/Enum/Union/Opaque with generic args, recurse into
+    // the args if the defIds match.
+    if (
+      (paramRepr.kind === "Struct" ||
+        paramRepr.kind === "Enum" ||
+        paramRepr.kind === "Union" ||
+        paramRepr.kind === "Opaque") &&
+      (argRepr.kind === "Struct" ||
+        argRepr.kind === "Enum" ||
+        argRepr.kind === "Union" ||
+        argRepr.kind === "Opaque")
+    ) {
+      if ((paramRepr.defId as number) === (argRepr.defId as number)) {
+        const count: number = Math.min(paramRepr.args.length, argRepr.args.length);
+        for (let i: number = 0; i < count; i++) {
+          this.unifyForInference(
+            this.interner.resolve(paramRepr.args[i]!),
+            argRepr.args[i]!,
+            genericParams,
+            bindings,
+          );
+        }
+      }
+      return;
+    }
+    // Primitive types and mismatched composite kinds: nothing to
+    // unify. The TypeVars in the parameter type remain unbound.
+  }
+
+  /**
+   * Lower a `Path` expression to an operand.
+   *
+   * If the path resolves to a local variable, returns a `Use` operand.
+   * Otherwise, treats it as a function reference (the `Call` lowering
+   * will resolve the callee's DefId from the path).
+   *
+   * @param path - The path.
+   * @param span - The source span (for diagnostics).
+   * @returns The resulting `Operand`.
+   */
+  private lowerPathExpr(path: Path, span: SourceSpan): Operand {
+    void span;
+    if (path.segments.length === 1) {
+      const name: string = path.segments[0]!.name;
+      const local: LocalId | undefined = this.lookupLocal(name);
+      if (local !== undefined) {
+        // The parser greedily consumes `[...]` after a path segment
+        // name as generic args (Spec §18 `PathSegment ::= Ident
+        // GenericArgs?`), even in value-position where `[` should be
+        // the index operator (Spec §3.5 `PostfixExpr ::= PrimaryExpr
+        // ("[" Expr "]")*`). When the segment name is a local
+        // variable (NOT a type), the generic args are semantically
+        // index expressions — `bytes[i]` (where `bytes` is a local)
+        // is an index, not a generic instantiation. Lower each
+        // generic arg as an Index projection on the local's place.
+        //
+        // Without this, `bytes[i]` would be lowered to just `bytes`
+        // (ignoring the generic args), losing the index operation
+        // and producing incorrect C (e.g. casting the span pointer
+        // to an integer instead of indexing into the span's data).
+        //
+        // The generic arg's `ty` field holds the parsed type-node
+        // AST; for `bytes[i]`, the parser produces
+        // `GenericArg { kind: "Type", ty: PathType("i") }`. We
+        // synthesize a Path expression from the type-node's path and
+        // lower it as the index expression.
+        const generics: readonly GenericArg[] = path.segments[0]!.generics;
+        if (generics.length > 0) {
+          // Auto-deref through Ref/Ptr bases (Spec §6.6): when the
+          // local's type is `ref Span[T]` or `ref [T; N]`, indexing
+          // implicitly dereferences the pointer first.
+          let currentPlace: Place = place(local);
+          for (const ga of generics) {
+            // The parser produces two GenericArg kinds for `name[...]`
+            // in value position:
+            //  - `kind: "Type"` for single-identifier indices like
+            //    `bytes[i]` (the parser tries to parse `[i]` as a
+            //    type list and succeeds because `i` is a valid
+            //    PathType).
+            //  - `kind: "Expr"` for complex indices like
+            //    `bytes[i+1]` (the parser falls back to expression
+            //    parsing when the content is not a valid type).
+            // Both kinds represent an index expression in this
+            // context; extract the index expression from either.
+            let indexExpr: Expr;
+            if (ga.kind === "Type") {
+              // Synthesize a Path expression from the type-node's
+              // path so we can lower it as a value expression.
+              indexExpr = {
+                kind: "Path",
+                path: ga.ty.kind === "Path" ? ga.ty.path : { segments: [], span: ga.ty.span },
+                span: ga.ty.span,
+              };
+            } else if (ga.kind === "Expr") {
+              indexExpr = ga.expr;
+            } else {
+              continue;
+            }
+            // Distinguish index from slice: when the index expression
+            // is a Range (`a..b` or `a..=b`), emit a `Subslice`
+            // projection (Spec §7.8 `Subscript[Range]` yields
+            // `Span[T]`). Otherwise emit an `Index` projection
+            // (Spec §7.8 `Subscript[Usize]` yields `T`).
+            // `inferPathType` / `projectOneType` return `Span[T]` for
+            // Subslice results so downstream Cast/codegen stay sound.
+            const isRange: boolean = indexExpr.kind === "Range";
+            if (isRange && indexExpr.kind === "Range") {
+              const fromOperand: Operand = this.lowerExpr(indexExpr.start);
+              const toOperand: Operand = this.lowerRangeExclusiveEnd(
+                indexExpr.finish,
+                indexExpr.inclusive,
+              );
+              const projections: Projection[] = this.withAutoDeref(currentPlace);
+              projections.push({ kind: "Subslice", from: fromOperand, to: toOperand });
+              currentPlace = {
+                local: currentPlace.local,
+                projections,
+              };
+            } else {
+              const indexOperand: Operand = this.lowerExpr(indexExpr);
+              const projections: Projection[] = this.withAutoDeref(currentPlace);
+              projections.push({ kind: "Index", offset: indexOperand });
+              currentPlace = {
+                local: currentPlace.local,
+                projections,
+              };
+            }
+          }
+          return { kind: "Use", place: currentPlace };
+        }
+        return { kind: "Use", place: place(local) };
+      }
+      // Not a local: check if it's a top-level const/static. If so,
+      // emit a GlobalRef constant so the C codegen can reference the
+      // mangled C symbol directly (e.g. `_aster_pkg__T`). This preserves
+      // the runtime value of const references in expressions like
+      // `use_value(T)` or `let x = S + 2`.
+      const valueBinding = this.lookupModuleScope("value", name);
+      if (valueBinding !== null) {
+        const sig: Signature = this.signatureChecker.signatureOf(valueBinding.defId);
+        if (sig.kind === "const" || sig.kind === "static") {
+          const constTypeId: TypeId = this.interner.intern(sig.selfType);
+          return this.makeConstOperand({
+            kind: "GlobalRef",
+            defId: valueBinding.defId,
+            type: constTypeId,
+          });
+        }
+      }
+    }
+    // 2-segment path: `local.field`. The parser produces a 2-segment
+    // Path for `local.field` access in some positions (rather than a
+    // `FieldAccess` AST node), so this handler must cover both builtin
+    // intrinsic fields (Span/Bytes) and user-defined struct/enum/union
+    // fields. Without this, `r.left` (where `r: Node`) would fall
+    // through to the Null constant fallback below, producing `NULL` at
+    // runtime — a silent memory-safety hazard that breaks bst_insert /
+    // bst_find / bst_free.
+    //
+    // Per Spec §6.6, field access auto-dereferences `Ref<T>` and
+    // `Ptr<T>` bases. The Deref projection is emitted before the
+    // Field projection so the C codegen lowers `r.left` (where
+    // `r: ref Node`) to `(*_lN).left` (or equivalently `_lN->left`).
+    if (path.segments.length === 2) {
+      const firstName: string = path.segments[0]!.name;
+      const fieldName: string = path.segments[1]!.name;
+      const local: LocalId | undefined = this.lookupLocal(firstName);
+      if (local !== undefined) {
+        const decl: LocalDecl | undefined = this.locals[local as unknown as number];
+        if (decl !== undefined) {
+          let baseRepr: TypeRepr = this.interner.resolve(decl.type);
+          // Strip Ref/Ptr to access the underlying type's fields.
+          // Track whether an auto-deref projection is required so the
+          // Field projection can be prefixed with a Deref projection
+          // when the base local is a reference or pointer (Spec §6.6).
+          let needsDeref: boolean = false;
+          while (baseRepr.kind === "Ref" || baseRepr.kind === "Ptr") {
+            needsDeref = true;
+            baseRepr = this.interner.resolve(baseRepr.inner);
+          }
+          if (baseRepr.kind === "Span" && fieldName === "len") {
+            // Per Spec §4.1, `Span[T]` is a fat-pointer
+            // `{ data_ptr, len }` and `Bytes` is structurally
+            // `Span[U8]`. The `len` field is lowered to a MIR `Len`
+            // rvalue, which the C codegen lowers via
+            // {@link CExprLowering.lowerLen}. `lowerLen` already
+            // auto-derefs `Ref<Span<T>>` / `Ptr<Span<T>>` bases by
+            // emitting `(${expr}->len)` (arrow access) instead of the
+            // invalid `(${expr}.len)` (dot access on a pointer).
+            // Therefore we must NOT add a `Deref` projection to the
+            // operand place here — doing so would cause `lowerLen` to
+            // see the post-Deref type (`Span<T>`, a struct) and emit
+            // `((*_lN).len)` while the operand expression would be
+            // `(*_lN)`, producing the invalid `((*_lN)->len)` (arrow
+            // access on a struct).
+            //
+            // The auto-deref tracking above is still needed for the
+            // user-defined aggregate Field-projection branch below.
+            const usizeTypeId: TypeId = this.interner.intern(primType("Usize"));
+            const dest: LocalId = this.allocLocal(usizeTypeId);
+            this.emitAssign(place(dest), {
+              kind: "Len",
+              operand: { kind: "Use", place: place(local) },
+            });
+            return { kind: "Use", place: place(dest) };
+          }
+          if (
+            baseRepr.kind === "Struct" ||
+            baseRepr.kind === "Enum" ||
+            baseRepr.kind === "Union" ||
+            baseRepr.kind === "Opaque"
+          ) {
+            // User-defined aggregate field access: emit a Field
+            // projection on the local's place. When the base local
+            // is a `Ref<T>` or `Ptr<T>` to the aggregate, prefix the
+            // projection chain with a Deref projection so the C
+            // codegen emits `(*_lN).field` (or `_lN->field`).
+            //
+            // The field index is resolved via {@link resolveFieldIndex},
+            // which consults the signature checker's `fields` array.
+            // The synthesized DeclIdent mirrors the parser's
+            // `FieldAccess` AST node so the existing resolution path
+            // works unchanged.
+            const fieldIdent: import("../phase3_parser/AstNodes").DeclIdent = {
+              kind: "Name",
+              name: fieldName,
+              span: path.segments[1]!.span,
+            };
+            const fieldIndex: number = this.resolveFieldIndex(
+              this.interner.intern(baseRepr),
+              fieldIdent,
+            );
+            const projections: Projection[] = [];
+            if (needsDeref) {
+              projections.push({ kind: "Deref" });
+            }
+            projections.push({ kind: "Field", index: fieldIndex });
+            const projectedPlace: Place = {
+              local,
+              projections,
+            };
+            return { kind: "Use", place: projectedPlace };
+          }
+        }
+      }
+      // Enum variant constructor: `EnumName.variantName` (Spec §8.5).
+      // Emit an Aggregate typed as EnumVariant so C codegen can stamp
+      // the parent enum's `_tag` (Master Plan §17.4).
+      const typeBinding = this.lookupModuleScope("type", firstName);
+      if (typeBinding !== null) {
+        const typeSig: Signature = this.signatureChecker.signatureOf(typeBinding.defId);
+        if (typeSig.kind === "enum") {
+          const variantIdx: number = typeSig.fields.findIndex((fi) => fi.name === fieldName);
+          if (variantIdx >= 0) {
+            const variantField = typeSig.fields[variantIdx]!;
+            const enumArgs: TypeId[] =
+              typeSig.selfType.kind === "Enum" ? [...typeSig.selfType.args] : [];
+            const variantTypeId: TypeId = this.interner.intern({
+              kind: "EnumVariant",
+              enumDefId: typeBinding.defId,
+              variantName: fieldName,
+              args: enumArgs,
+            });
+            // Unit / ZST payloads: empty Aggregate. Non-ZST construction
+            // goes through Call/StructExpr paths that supply operands.
+            void variantField;
+            const dest: LocalId = this.allocLocal(variantTypeId);
+            this.emitAssign(place(dest), {
+              kind: "Aggregate",
+              ty: variantTypeId,
+              fields: [],
+            });
+            return { kind: "Use", place: place(dest) };
+          }
+        }
+      }
+    }
+    // Not a local, not a const/static: return a null constant. The
+    // Call lowering will resolve the callee's DefId from the path
+    // directly.
+    return this.makeConstOperand({ kind: "Null", type: this.interner.intern(errorType()) });
+  }
+
+  /**
+   * Look up a local variable by name in the current scope chain.
+   *
+   * @param name - The local's name.
+   * @returns The `LocalId`, or `undefined` if not found.
+   */
+  private lookupLocal(name: string): LocalId | undefined {
+    let curr: CfgScope | null = this.currentScope;
+    while (curr !== null) {
+      const local: LocalId | undefined = curr.bindings.get(name);
+      if (local !== undefined) {
+        return local;
+      }
+      curr = curr.parent;
+    }
+    const absent: LocalId | undefined = undefined;
+    return absent;
+  }
+
+  /**
+   * Lower a `BinOp` expression.
+   *
+   * @param expr - The expression.
+   * @returns The resulting `Operand`.
+   */
+  private lowerBinOpExpr(
+    expr: {
+      readonly op: AstBinOp;
+      readonly lhs: Expr;
+      readonly rhs: Expr;
+      readonly span: SourceSpan;
+    },
+    expectedType?: TypeId,
+  ): Operand {
+    const mirOp: BinaryOp = astBinOpToMir(expr.op);
+    const isComparison: boolean =
+      mirOp === "Eq" ||
+      mirOp === "Ne" ||
+      mirOp === "Lt" ||
+      mirOp === "Le" ||
+      mirOp === "Gt" ||
+      mirOp === "Ge";
+    const isLogical: boolean = mirOp === "And" || mirOp === "Or";
+
+    // Master Plan §13.3 / Spec §7.7: non-primitive arithmetic desugars
+    // to an interface method call (`a + b` → `Add::add(a, b)`). Emit a
+    // MIR Call so codegen invokes the conformance method instead of
+    // inventing invalid C pointer/struct arithmetic.
+    if (!isComparison && !isLogical) {
+      const overloaded: Operand | null = this.tryLowerOverloadedBinOp(expr, mirOp);
+      if (overloaded !== null) {
+        return overloaded;
+      }
+    }
+
+    let resultType: TypeId =
+      expectedType !== undefined && !isComparison && !isLogical
+        ? expectedType
+        : isComparison || isLogical
+          ? this.interner.intern(primType("Bool"))
+          : this.inferExprType(expr.lhs);
+
+    // Only pass a concrete expected type down to the operands. Passing
+    // `Error` as expectedType previously poisoned nested lowering
+    // without improving the BinOp result type.
+    const resultReprForExpect: TypeRepr = this.interner.resolve(resultType);
+    const operandExpectedType: TypeId | undefined =
+      !isComparison && !isLogical && resultReprForExpect.kind !== "Error" ? resultType : undefined;
+    const lhs: Operand = this.lowerExpr(expr.lhs, operandExpectedType);
+    const rhs: Operand = this.lowerExpr(expr.rhs, operandExpectedType);
+
+    // When AST-side inference still yields `Error`, or yields a
+    // non-primitive type while the lowered left operand projects to a
+    // primitive (e.g. `opts.width` → `Usize` while inference returned
+    // the base `ref FormatOptions`), adopt the projected operand type.
+    // Without this, `let diff = opts.width - text_len` allocates a
+    // `FormatOptions*` local and codegen emits pointer arithmetic /
+    // division in `Formatter.write_padded`.
+    if (!isComparison && !isLogical) {
+      const lhsTy: TypeId = this.typeOfOperand(lhs);
+      const lhsRepr: TypeRepr = this.interner.resolve(lhsTy);
+      const resultRepr: TypeRepr = this.interner.resolve(resultType);
+      if (lhsRepr.kind === "Primitive") {
+        if (resultRepr.kind === "Error" || resultRepr.kind !== "Primitive") {
+          resultType = lhsTy;
+        }
+      } else if (resultRepr.kind === "Error") {
+        const rhsTy: TypeId = this.typeOfOperand(rhs);
+        const rhsRepr: TypeRepr = this.interner.resolve(rhsTy);
+        if (rhsRepr.kind !== "Error") {
+          resultType = rhsTy;
+        }
+      }
+    }
+
+    const dest: LocalId = this.allocLocal(resultType);
+    const rvalue: Rvalue = {
+      kind: "BinOp",
+      op: mirOp,
+      lhs,
+      rhs,
+      type: resultType,
+    };
+    this.emitAssign(place(dest), rvalue);
+    return { kind: "Use", place: place(dest) };
+  }
+
+  /**
+   * Attempt to lower a binary operator on non-primitive operands to a
+   * conformance method Call (Master Plan §13.3 / Spec §7.7).
+   *
+   * @param expr  - The AST BinOp expression.
+   * @param mirOp - The MIR binary operator kind.
+   * @returns The Call result operand, or `null` when the operands are
+   *          primitive (or no overload method is resolvable).
+   */
+  private tryLowerOverloadedBinOp(
+    expr: {
+      readonly op: AstBinOp;
+      readonly lhs: Expr;
+      readonly rhs: Expr;
+      readonly span: SourceSpan;
+    },
+    mirOp: BinaryOp,
+  ): Operand | null {
+    const methodName: string | null = mirBinOpMethodName(mirOp);
+    if (methodName === null) {
+      const absent: Operand | null = null;
+      return absent;
+    }
+    const lhsType: TypeId = this.inferExprType(expr.lhs);
+    let lhsRepr: TypeRepr = this.interner.resolve(lhsType);
+    // Strip Ref / MutBypass for the numeric-primitive check only;
+    // operands themselves are lowered without stripping so
+    // `conform ref T to Add[ref T]` receives borrowed arguments.
+    while (lhsRepr.kind === "Ref" || lhsRepr.kind === "MutBypass") {
+      lhsRepr = this.interner.resolve(lhsRepr.inner);
+    }
+    if (lhsRepr.kind === "Primitive") {
+      const absent: Operand | null = null;
+      return absent;
+    }
+    const calleeDefId: DefId | null = this.resolveInherentInstanceMethod(expr.lhs, methodName);
+    if (calleeDefId === null) {
+      const absent: Operand | null = null;
+      return absent;
+    }
+    const lhsOperand: Operand = this.lowerExpr(expr.lhs);
+    const rhsOperand: Operand = this.lowerExpr(expr.rhs);
+    const funcOperand: Operand = this.makeConstOperand({
+      kind: "Int",
+      value: calleeDefId as unknown as bigint,
+      type: this.interner.intern(voidType()),
+    });
+    let resultType: TypeRepr = errorType();
+    const sig: Signature = this.signatureChecker.signatureOf(calleeDefId);
+    if (sig.returnType !== null) {
+      resultType = sig.returnType;
+    }
+    const dest: LocalId = this.allocLocal(this.interner.intern(resultType));
+    const nextBlock: number = this.allocBlockId();
+    this.callCount += 1;
+    this.pushInstr({
+      kind: "Call",
+      dest: place(dest),
+      func: funcOperand,
+      args: [lhsOperand, rhsOperand],
+      next: makeBlockId(nextBlock),
+      unwind: this.currentUnwindBlockId !== null ? makeBlockId(this.currentUnwindBlockId) : null,
+      span: expr.span,
+    });
+    this.finishBlock();
+    this.currentBlockId = nextBlock;
+    this.currentInstrs = [];
+    return { kind: "Use", place: place(dest) };
+  }
+
+  /**
+   * Lower a `UnaryOp` expression.
+   *
+   * @param expr - The expression.
+   * @returns The resulting `Operand`.
+   */
+  private lowerUnaryOpExpr(expr: {
+    readonly op: AstUnaryOp;
+    readonly operand: Expr;
+    readonly span: SourceSpan;
+  }): Operand {
+    // `await` and `spawn` are in UNARY_OPS (Precedence.ts), so they're
+    // ALWAYS parsed as UnaryOp expressions, never as Await/Spawn Expr
+    // kinds. Route them to their dedicated lowering methods (Issue 11):
+    // - `await expr` emits a `Suspend` MIR instruction (the await point)
+    // - `spawn expr` allocates a Task[T] local
+    if (expr.op === "await") {
+      return this.lowerAwaitExpr({ expr: expr.operand, span: expr.span });
+    }
+    if (expr.op === "spawn") {
+      return this.lowerSpawnExpr({ expr: expr.operand, span: expr.span });
+    }
+    const operand: Operand = this.lowerExpr(expr.operand);
+    if (expr.op === "move" || expr.op === "try") {
+      // These are handled by their dedicated Expr variants (Move, Try).
+      // The UnaryOp form only reaches here when the parser couldn't
+      // disambiguate; pass through the operand.
+      return operand;
+    }
+    if (expr.op === "mut") {
+      const innerType: TypeId = this.inferExprType(expr.operand);
+      const refType: TypeId = this.interner.intern({
+        kind: "Ref",
+        inner: innerType,
+        mutable: true,
+      });
+      if (operand.kind === "Use") {
+        const refLocal: LocalId = this.allocLocal(refType);
+        this.emitBorrow(place(refLocal), operand.place, "Unique", expr.span);
+        return { kind: "Use", place: place(refLocal) };
+      }
+      const tempLocal: LocalId = this.allocLocal(innerType);
+      this.emitAssign(place(tempLocal), { kind: "Use", operand });
+      const refLocal: LocalId = this.allocLocal(refType);
+      this.emitBorrow(place(refLocal), place(tempLocal), "Unique", expr.span);
+      return { kind: "Use", place: place(refLocal) };
+    }
+    if (expr.op === "ref") {
+      // The parser produces `UnaryOp(op="ref")` for prefix `ref expr`
+      // (Spec §18 `UnaryExpr ::= "ref" UnaryExpr | "mut" UnaryExpr`).
+      // Lower it as a Borrow of the operand's place, mirroring
+      // {@link lowerRefExpr} (which handles the `Ref` Expr variant
+      // produced for `&expr` syntax). When the operand is a `Use` of
+      // a place, emit a `Borrow` instruction directly on that place.
+      // When the operand is not a place, lower it to a temporary and
+      // borrow that.
+      const innerType: TypeId = this.inferExprType(expr.operand);
+      const refType: TypeId = this.interner.intern({
+        kind: "Ref",
+        inner: innerType,
+        mutable: false,
+      });
+      if (operand.kind === "Use") {
+        const refLocal: LocalId = this.allocLocal(refType);
+        this.emitBorrow(place(refLocal), operand.place, "Shared", expr.span);
+        return { kind: "Use", place: place(refLocal) };
+      }
+      const tempLocal: LocalId = this.allocLocal(innerType);
+      this.emitAssign(place(tempLocal), { kind: "Use", operand });
+      const refLocal: LocalId = this.allocLocal(refType);
+      this.emitBorrow(place(refLocal), place(tempLocal), "Shared", expr.span);
+      return { kind: "Use", place: place(refLocal) };
+    }
+    if (expr.op === "*") {
+      // Deref: the parser produces `UnaryOp(op="*")` for prefix `*expr`
+      // (Spec §18 `UnaryExpr ::= "*" UnaryExpr`). Lower it as a Deref
+      // projection on the operand's place. When the operand is a `Use`
+      // of a place, append a `Deref` projection to the place's
+      // projection chain. When the operand is not a place (e.g. a
+      // constant or a computed value), fall back to the operand
+      // itself — the C codegen will treat it as a pass-through.
+      //
+      // This is the canonical path for prefix `*` in Aster. The
+      // separate `Deref` Expr variant exists for surface-syntax
+      // forms the parser disambiguates as deref (e.g. inside
+      // patterns); for value-position `*expr`, the parser produces
+      // `UnaryOp(op="*")` instead.
+      if (operand.kind === "Use") {
+        const projectedPlace: Place = {
+          local: operand.place.local,
+          projections: [...operand.place.projections, { kind: "Deref" }],
+        };
+        return { kind: "Use", place: projectedPlace };
+      }
+      return operand;
+    }
+    // Neg / Not / BitNot produce real UnaryOp rvalues.
+    const mirOp: UnaryOp = astUnaryOpToMir(expr.op);
+    const resultType: TypeId = this.inferExprType(expr.operand);
+    const dest: LocalId = this.allocLocal(resultType);
+    const rvalue: Rvalue = {
+      kind: "UnaryOp",
+      op: mirOp,
+      operand,
+      type: resultType,
+    };
+    this.emitAssign(place(dest), rvalue);
+    return { kind: "Use", place: place(dest) };
+  }
+
+  /**
+   * Lower a `Call` expression.
+   *
+   * @param expr - The expression.
+   * @returns The resulting `Operand`.
+   */
+  private lowerCallExpr(expr: {
+    readonly callee: Expr;
+    readonly args: readonly Arg[];
+    readonly span: SourceSpan;
+  }): Operand {
+    // Spec §14.3 / Master Plan §10.2: runtime calls targeting
+    // `@implicit_unquote` meta funs are expanded via CTFE into the
+    // spliced runtime Expr before MIR lowering. Expansion is fully
+    // attribute-driven — never keyed off individual macro names.
+    this.pendingInstanceReceiver = null;
+    this.pendingEnumVariantReceiverPath = null;
+    const earlyCalleeDefId: DefId | null = this.extractCalleeDefId(expr.callee);
+    if (
+      earlyCalleeDefId !== null &&
+      this.signatureChecker.isImplicitUnquoteFunction(earlyCalleeDefId) &&
+      this.implicitUnquoteExpander !== null &&
+      this.defId !== null
+    ) {
+      const callExpr: Extract<Expr, { kind: "Call" }> = {
+        kind: "Call",
+        callee: expr.callee,
+        args: expr.args,
+        span: expr.span,
+      };
+      const expanded: Expr | null = this.implicitUnquoteExpander(
+        callExpr,
+        earlyCalleeDefId,
+        this.defId,
+      );
+      if (expanded !== null) {
+        const savedOrigin: Scope | null = this.expansionOriginScope;
+        const origin: Scope | undefined = this.moduleScopeOfDef?.(earlyCalleeDefId);
+        this.expansionOriginScope = origin ?? null;
+        try {
+          return this.lowerExpr(expanded);
+        } finally {
+          this.expansionOriginScope = savedOrigin;
+        }
+      }
+      this.diagnostics.push({
+        code: "E0400",
+        message: `Failed to expand @implicit_unquote call during MIR construction`,
+        span: expr.span,
+        trace: `Fatal MIR lowering error: @implicit_unquote meta expansion returned no Expr`,
+      });
+      return this.makeConstOperand({ kind: "Null", type: this.interner.intern(voidType()) });
+    }
+    // 2-segment path callees like `msg.as_slice()` are parsed as
+    // `Call(Path("msg.as_slice"), args)`. When the first segment is a
+    // local variable and the call resolves to a Tier 1 inherent
+    // instance method (Spec §8.4 Tier 1, §8.5), the receiver must be
+    // passed as the first argument to the C function (mirroring
+    // Aster's `self` parameter convention). `extractCalleeDefId`
+    // records the receiver LocalId in {@link pendingInstanceReceiver}
+    // when it resolves such a call; we emit a `Borrow` instruction
+    // below to take the address of the receiver local and pass the
+    // resulting reference (matching the method signature's
+    // `self: ref Self` parameter convention).
+    const argOperands: Operand[] = expr.args.map((arg: Arg): Operand => this.lowerExpr(arg.expr));
+    // Resolve the callee's DefId (if it's a direct path call).
+    // `extractCalleeDefId` may set `pendingInstanceReceiver` as a
+    // side effect when the call resolves to an instance method.
+    this.pendingInstanceReceiver = null;
+    this.pendingEnumVariantReceiverPath = null;
+    let calleeDefId: DefId | null = this.extractCalleeDefId(expr.callee);
+    // Spec §8.4 Tier 2 qualified form: `Interface::method(recv, args…)`
+    // and `Package.Interface::method(recv, args…)`. Resolve the concrete
+    // conformance witness via the first argument's type and the global
+    // `extendInstanceMethods` map (e.g. `std::Display::fmt(ref T, …)` →
+    // `U32::fmt` for `T: U32`).
+    if (
+      calleeDefId === null &&
+      expr.callee.kind === "Path" &&
+      (expr.callee.path.segments.length === 2 || expr.callee.path.segments.length === 3) &&
+      argOperands.length > 0
+    ) {
+      const segs = expr.callee.path.segments;
+      const methodName: string = segs[segs.length - 1]!.name;
+      let isInterfaceMethod: boolean = false;
+      if (segs.length === 2) {
+        const ifaceName: string = segs[0]!.name;
+        const ifaceBinding = this.lookupModuleScope("type", ifaceName);
+        if (ifaceBinding !== null) {
+          const ifaceSig: Signature = this.signatureChecker.signatureOf(ifaceBinding.defId);
+          isInterfaceMethod = ifaceSig.kind === "interface";
+        }
+      } else {
+        // Cross-module `pkg.Interface.method` — treat as Tier 2 when the
+        // static-method resolver did not already bind a concrete method.
+        // The receiver-type lookup below selects the conformance body.
+        isInterfaceMethod = true;
+      }
+      if (isInterfaceMethod) {
+        const recvTypeId: TypeId = this.typeOfOperand(argOperands[0]!);
+        calleeDefId = this.resolveInherentInstanceMethodByType(recvTypeId, methodName);
+      }
+    }
+    if (calleeDefId !== null && this.pendingInstanceReceiver !== null) {
+      // Prepend the receiver as the method's `self` argument. When the
+      // receiver place is already a `ref`/`mut`/`ptr` (e.g. the
+      // `writer: mut any Writer` field in `self.writer.write(...)`),
+      // pass it directly — an extra Borrow would produce a pointer-to-
+      // pointer. When the receiver is a bare value (e.g. `msg` in
+      // `msg.as_slice()`), emit a Borrow so the C callee receives a
+      // pointer matching `ref`/`mut Self`.
+      const receiverPlace: Place = this.pendingInstanceReceiver;
+      const projected: Result<TypeId, ProjectionReason> = this.projectTypeOfPlace(receiverPlace);
+      const receiverType: TypeId = projected.ok
+        ? projected.value
+        : this.interner.intern(errorType());
+      const receiverRepr: TypeRepr = this.interner.resolve(receiverType);
+      if (receiverRepr.kind === "Ref" || receiverRepr.kind === "Ptr") {
+        argOperands.unshift({ kind: "Use", place: receiverPlace });
+      } else {
+        let borrowMode: "Shared" | "Unique" = "Shared";
+        const calleeSig: Signature = this.signatureChecker.signatureOf(calleeDefId);
+        if (calleeSig.params.length > 0) {
+          const selfParam: TypeRepr = calleeSig.params[0]!.ty;
+          if (selfParam.kind === "Ref" && selfParam.mutable) {
+            borrowMode = "Unique";
+          }
+        }
+        const refType: TypeId = this.interner.intern({
+          kind: "Ref",
+          inner: receiverType,
+          mutable: borrowMode === "Unique",
+        });
+        const refLocal: LocalId = this.allocLocal(refType);
+        this.emitBorrow(place(refLocal), receiverPlace, borrowMode, expr.span);
+        argOperands.unshift({ kind: "Use", place: place(refLocal) });
+      }
+    } else if (calleeDefId !== null && this.pendingEnumVariantReceiverPath !== null) {
+      // 3-segment instance-method call on an enum variant value
+      // (e.g. `MemoryOrder.acquire.to_i32()`). The receiver is the
+      // enum variant constructor (a constant value), NOT a local.
+      // Lower the receiver path as a value expression and prepend
+      // it to the argument list. The method's `self` parameter
+      // takes the enum by value (variant injection), so no Borrow
+      // is needed.
+      const receiverPath: Path = this.pendingEnumVariantReceiverPath;
+      const receiverOperand: Operand = this.lowerPathExpr(receiverPath, expr.span);
+      argOperands.unshift(receiverOperand);
+    }
+    const funcOperand: Operand =
+      calleeDefId !== null
+        ? this.makeConstOperand({
+            kind: "Int",
+            value: calleeDefId as unknown as bigint,
+            type: this.interner.intern(voidType()),
+          })
+        : this.lowerExpr(expr.callee);
+    // Allocate a destination local for the call's result. The local's
+    // type is the callee's declared return type, looked up via the
+    // signature checker. This prevents `Error` (poison) from
+    // propagating when the callee is a statically-resolvable function
+    // (the common case). Falls back to `Error` if the callee is
+    // dynamically-typed (e.g. a function pointer or method call).
+    let resultType: TypeRepr = errorType();
+    if (calleeDefId !== null) {
+      // @derive(RuntimeInfo) synthesis (Spec §17.3): when the callee
+      // DefId is the type's DefId (not a function's), and the type's
+      // signature carries `@derive(RuntimeInfo)`, the call is a
+      // synthesized `Type::info()` accessor. The synthesized return
+      // type is a `StructRecord { fields: Span[U8] }` matching the
+      // body typechecker's synthesis in `ExprChecker.checkCall` —
+      // this is the surface type the C codegen lays out as
+      // `aster_TypeInfo_t` (which is exactly `{ aster_bytes_t fields; }`).
+      if (this.typeInfoAccessorCalls.has(calleeDefId)) {
+        const u8Type: TypeRepr = primType("U8");
+        const spanOfU8: TypeRepr = { kind: "Span", elem: this.interner.intern(u8Type) };
+        const fieldsMap: Map<string, TypeId> = new Map();
+        fieldsMap.set("fields", this.interner.intern(spanOfU8));
+        resultType = { kind: "StructRecord", fields: fieldsMap, open: false };
+      } else {
+        // C-like intrinsics with known semantics (Master Plan §16.3.1).
+        // The `addr` builtin takes a place expression of type `T` and
+        // produces `Ptr<T>` (Spec §2.1 line 53). The typechecker
+        // ({@link ExprChecker.typeIntrinsicAddr}) computes this
+        // correctly, but the builtin's synthetic signature (returned
+        // by {@link SignatureCheck.signatureOfBuiltin}) has
+        // `returnType: voidType()` — a generic placeholder that
+        // does not reflect the actual return type. We override the
+        // return type here by inferring the argument's type and
+        // wrapping it in `Ptr`, mirroring the typechecker's logic.
+        const entry: BuiltinEntry | undefined = BUILTINS_BY_NAME.get("addr");
+        const isAddr: boolean = entry !== undefined && entry.defId === calleeDefId;
+        if (isAddr && expr.args.length === 1) {
+          const argTypeId: TypeId = this.inferExprType(expr.args[0]!.expr);
+          resultType = { kind: "Ptr", inner: argTypeId };
+        } else {
+          const sig: Signature = this.signatureChecker.signatureOf(calleeDefId);
+          if (sig.returnType !== null) {
+            // If the callee is generic, infer the type arguments from the
+            // call's argument types and substitute them into the declared
+            // return type. This produces the correct instantiated return
+            // type (e.g. `MutBypass[Bool]` for `core.MutBypass.new(false)`
+            // instead of the uninstantiated `MutBypass[T]`). Explicit
+            // type args from the path's generics (e.g.
+            // `with_c_path[I32](...)`) override inferred bindings
+            // positionally (Spec §6.6 bidirectional inference).
+            let returnType: TypeRepr = sig.returnType;
+            if (sig.genericParams.length > 0) {
+              const argTypeIds: TypeId[] = expr.args.map((arg: Arg): TypeId =>
+                this.inferExprType(arg.expr),
+              );
+              const explicitArgs: TypeId[] = this.extractExplicitCallTypeArgs(expr.callee);
+              const inferredArgs: TypeId[] = this.computeGenericTypeArgs(
+                sig,
+                argTypeIds,
+                explicitArgs,
+              );
+              if (inferredArgs.length > 0) {
+                returnType = this.signatureChecker.substituteTypeVars(
+                  sig.returnType,
+                  sig.genericParams,
+                  inferredArgs,
+                );
+              }
+            }
+            resultType = returnType;
+          }
+        }
+      }
+    } else {
+      // Indirect call through a function-pointer value. The callee
+      // expression's type is a `Fn` TypeRepr (or `Ref<Fn>` for a
+      // `ref (ptr Byte) -> R` parameter). Recover the return type
+      // from the Fn TypeRepr so the dest local is typed correctly
+      // (e.g. `uint32_t` for `apply_twice(f: ref (U32) -> U32, x)`
+      // rather than `void*`). Without this, the call result would
+      // be stored in a `void*` local, and passing it as an argument
+      // to a subsequent call expecting `uint32_t` would fail with
+      // `-Wint-conversion` at C compile time.
+      const calleeTypeId: TypeId = this.inferExprType(expr.callee);
+      const calleeRepr: TypeRepr = this.interner.resolve(calleeTypeId);
+      let fnRepr: TypeRepr | null = null;
+      if (calleeRepr.kind === "Fn") {
+        fnRepr = calleeRepr;
+      } else if (calleeRepr.kind === "Ref" || calleeRepr.kind === "Ptr") {
+        const innerRepr: TypeRepr = this.interner.resolve(calleeRepr.inner);
+        if (innerRepr.kind === "Fn") {
+          fnRepr = innerRepr;
+        }
+      }
+      if (fnRepr !== null && fnRepr.kind === "Fn") {
+        const retRepr: TypeRepr = this.interner.resolve(fnRepr.ret);
+        if (retRepr.kind !== "Error") {
+          resultType = retRepr;
+        }
+      }
+    }
+    const dest: LocalId = this.allocLocal(this.interner.intern(resultType));
+    // The Call instruction's `next` field points to a fresh block that
+    // becomes the new current block after the call returns.
+    const nextBlock: number = this.allocBlockId();
+    this.callCount += 1;
+    this.pushInstr({
+      kind: "Call",
+      dest: place(dest),
+      func: funcOperand,
+      args: argOperands,
+      next: makeBlockId(nextBlock),
+      unwind: this.currentUnwindBlockId !== null ? makeBlockId(this.currentUnwindBlockId) : null,
+      span: expr.span,
+    });
+    this.finishBlock();
+    this.currentBlockId = nextBlock;
+    this.currentInstrs = [];
+    return { kind: "Use", place: place(dest) };
+  }
+
+  /**
+   * Lower a `MethodCall` expression (`receiver.method(args)`).
+   *
+   * Desugars to a direct call on the resolved method's DefId. The
+   * receiver becomes the first argument.
+   *
+   * @param expr - The expression.
+   * @returns The resulting `Operand`.
+   */
+  private lowerMethodCallExpr(expr: {
+    readonly receiver: Expr;
+    readonly method: import("../phase3_parser/AstNodes").DeclIdent;
+    readonly args: readonly Arg[];
+    readonly span: SourceSpan;
+  }): Operand {
+    const receiverOperand: Operand = this.lowerExpr(expr.receiver);
+    // Zero-arg method-call sugar on a synthesized StructRecord: per
+    // Spec §8.5, structural records are pure structural shapes with
+    // no inherent methods. A zero-argument method call
+    // `record.field()` on a StructRecord-typed receiver is therefore
+    // unambiguously a field read — the only operations a structural
+    // record supports are field accesses, so a parenthesized zero-arg
+    // invocation desugars to `record.field`. This handles the
+    // `.fields()` chain on `Type::info()` results (Spec §17.3): the
+    // body typechecker synthesizes a `StructRecord { fields: Span[U8] }`
+    // return type for `Type::info()`, and the downstream `.fields()`
+    // call is the field-read sugar.
+    if (
+      expr.args.length === 0 &&
+      expr.method.kind === "Name" &&
+      receiverOperand.kind === "Use" &&
+      receiverOperand.place.projections.length === 0
+    ) {
+      const receiverLocalId: LocalId = receiverOperand.place.local;
+      const receiverDecl: LocalDecl | undefined = this.locals[receiverLocalId as unknown as number];
+      if (receiverDecl !== undefined) {
+        const receiverRepr: TypeRepr = this.interner.resolve(receiverDecl.type);
+        if (receiverRepr.kind === "StructRecord" && receiverRepr.fields.has(expr.method.name)) {
+          // Lower as a field access on the receiver.
+          const fieldIndex: number = this.resolveFieldIndexByStructRecord(
+            receiverDecl.type,
+            expr.method.name,
+          );
+          if (fieldIndex >= 0) {
+            const projectedPlace: Place = {
+              local: receiverLocalId,
+              projections: [
+                ...receiverOperand.place.projections,
+                { kind: "Field", index: fieldIndex },
+              ],
+            };
+            return { kind: "Use", place: projectedPlace };
+          }
+        }
+      }
+    }
+    const argOperands: Operand[] = expr.args.map((arg: Arg): Operand => this.lowerExpr(arg.expr));
+    // Resolve the method's DefId. The resolution strategy follows
+    // the body typechecker's Tier 1 hierarchy (Spec §8.4):
+    //
+    //   (a) Inherent instance method (Spec §8.4 Tier 1, §8.5):
+    //       Consult `extendInstanceMethods` keyed by
+    //       `${receiverTypeDefId}::${methodName}`. This is the
+    //       canonical resolution path for `recv.method()` calls
+    //       where the method is declared in an
+    //       `extend Type do view fun method(self, ...) end` block
+    //       or a `conform Type to I do fun method(self, ...) end`
+    //       block. Only view-fun instance methods are registered
+    //       with the BorrowChecker (see NameBinder.ts's
+    //       `collectExtendInstanceMethods`), so this path only
+    //       resolves calls to view funs — non-view instance methods
+    //       fall through to (b) and (c).
+    //   (b) Local value-namespace binding (top-level function,
+    //       extend-block static method, or local closure capture):
+    //       `this.lookupModuleScope( "value", methodName)`.
+    //   (c) Cross-module static-method resolver: iterates every
+    //       resolved module's `extendStaticMethods` map and returns
+    //       the first method with the matching name.
+    //
+    // If none of (a)/(b)/(c) match, `calleeDefId` remains `null`
+    // and the codegen emits `/* unknown callee */ 0`.
+    const methodName: string = expr.method.kind === "Name" ? expr.method.name : "_";
+    let calleeDefId: DefId | null = this.resolveInherentInstanceMethod(expr.receiver, methodName);
+    if (calleeDefId === null) {
+      const binding = this.lookupModuleScope("value", methodName);
+      calleeDefId = binding !== null ? binding.defId : null;
+    }
+    if (calleeDefId === null) {
+      // Cross-module static-method resolution. Per Spec §6.6 / §6.10,
+      // `extend Type do fun method(...) end` blocks define static
+      // methods that are visible across module boundaries. When the
+      // current module's value namespace doesn't contain the method
+      // (e.g. `core.MutBypass.new(false)` where `new` is defined in
+      // `core`'s `extend MutBypass[T]` block), fall back to the
+      // cross-module resolver. The resolver iterates every resolved
+      // module's `extendStaticMethods` map and returns the first
+      // method with the matching name. This is imprecise (multiple
+      // types could define methods with the same name) but matches
+      // the body checker's behavior of emitting a warning rather
+      // than rejecting the call.
+      //
+      // NOTE: The cross-module resolver does NOT consult
+      // `extendInstanceMethods` — non-view instance methods' bodies
+      // are not emitted to C, so resolving a call to one would
+      // produce a link error. View-fun instance methods are resolved
+      // by the local `extendInstanceMethods` map (path (a) above);
+      // the cross-module fallback is only for static methods.
+      calleeDefId = this.crossModuleStaticMethodResolver("", "", methodName);
+    }
+    const funcOperand: Operand =
+      calleeDefId !== null
+        ? this.makeConstOperand({
+            kind: "Int",
+            value: calleeDefId as unknown as bigint,
+            type: this.interner.intern(voidType()),
+          })
+        : this.makeConstOperand({ kind: "Null", type: this.interner.intern(errorType()) });
+    // Allocate a destination local for the method call's result.
+    // The local's type is the callee's declared return type when
+    // statically resolvable.
+    let resultType: TypeRepr = errorType();
+    if (calleeDefId !== null) {
+      const sig: Signature = this.signatureChecker.signatureOf(calleeDefId);
+      if (sig.returnType !== null) {
+        resultType = sig.returnType;
+      }
+    }
+    const dest: LocalId = this.allocLocal(this.interner.intern(resultType));
+    const nextBlock: number = this.allocBlockId();
+    this.callCount += 1;
+    this.pushInstr({
+      kind: "Call",
+      dest: place(dest),
+      func: funcOperand,
+      args: [receiverOperand, ...argOperands],
+      next: makeBlockId(nextBlock),
+      unwind: this.currentUnwindBlockId !== null ? makeBlockId(this.currentUnwindBlockId) : null,
+      span: expr.span,
+    });
+    this.finishBlock();
+    this.currentBlockId = nextBlock;
+    this.currentInstrs = [];
+    return { kind: "Use", place: place(dest) };
+  }
+
+  /**
+   * Resolve a Tier 1 inherent instance-method call of the form
+   * `recv.method(args...)` (Spec §8.4 Tier 1, §8.5) by looking up
+   * the method in the enclosing module's `extendInstanceMethods` map,
+   * keyed by `${receiverTypeDefId}::${methodName}`.
+   *
+   * The receiver's type is inferred via {@link inferExprType}. Ref and
+   * MutBypass wrappers are stripped to access the underlying aggregate's
+   * DefId (Spec §6.6: method resolution auto-dereferences through
+   * references). The aggregate is then mapped to its typeDefId via
+   * {@link typeDefIdOfRepr}.
+   *
+   * Only view-fun instance methods are registered with the
+   * BorrowChecker (see `NameBinder.collectExtendInstanceMethods`), so
+   * this method only resolves calls to view funs. Non-view instance
+   * methods are not emitted to C and must fall through to other
+   * resolution paths.
+   *
+   * @param receiverExpr - The method-call receiver expression.
+   * @param methodName   - The method's source-level name.
+   * @returns The method's DefId, or `null` if no inherent instance
+   *          method matches.
+   */
+  private resolveInherentInstanceMethod(receiverExpr: Expr, methodName: string): DefId | null {
+    const recvTypeId: TypeId = this.inferExprType(receiverExpr);
+    return this.resolveInherentInstanceMethodByType(recvTypeId, methodName);
+  }
+
+  /**
+   * Resolve a Tier 1 inherent instance-method call by the receiver's
+   * `TypeId` (Spec §8.4 Tier 1, §8.5). This is the type-based core of
+   * {@link resolveInherentInstanceMethod}, exposed separately so that
+   * callers that already have the receiver's TypeId (e.g. when
+   * resolving a 2-segment `local.method()` path call where the local
+   * is known) can avoid the round-trip through `inferExprType`.
+   *
+   * @param recvTypeId - The receiver's TypeId.
+   * @param methodName - The method's source-level name.
+   * @returns The method's DefId, or `null` if no inherent instance
+   *          method matches.
+   */
+  private resolveInherentInstanceMethodByType(
+    recvTypeId: TypeId,
+    methodName: string,
+  ): DefId | null {
+    let recvRepr: TypeRepr = this.interner.resolve(recvTypeId);
+    // Strip Ref / MutBypass wrappers to access the underlying
+    // aggregate's DefId (Spec §6.6: method resolution auto-dereferences
+    // through references).
+    if (recvRepr.kind === "Ref") {
+      recvRepr = this.interner.resolve(recvRepr.inner);
+    }
+    if (recvRepr.kind === "MutBypass") {
+      recvRepr = this.interner.resolve(recvRepr.inner);
+    }
+    if (recvRepr.kind === "Any") {
+      for (const iface of recvRepr.interfaces) {
+        const methodSigResult = this.signatureChecker.lookupInterfaceMethod(
+          iface.defId,
+          methodName,
+        );
+        if (methodSigResult.ok) {
+          return methodSigResult.value.defId;
+        }
+      }
+    }
+    let targetTypeDefId: DefId | null = this.typeDefIdOfRepr(recvRepr);
+    if (targetTypeDefId === null && recvRepr.kind === "TypeVar") {
+      if (this.defId !== null) {
+        targetTypeDefId = this.signatureChecker.extendMethodToTypeMap.get(this.defId) ?? null;
+      }
+      if (targetTypeDefId === null && this.decl !== null) {
+        const declName: string | null = this.decl.name.kind === "Name" ? this.decl.name.name : null;
+        if (declName !== null) {
+          const nameBinding = this.lookupModuleScope("value", declName);
+          if (nameBinding !== null) {
+            targetTypeDefId =
+              this.signatureChecker.extendMethodToTypeMap.get(nameBinding.defId) ?? null;
+          }
+        }
+      }
+    }
+    if (targetTypeDefId === null) {
+      const absent: DefId | null = null;
+      return absent;
+    }
+    const key: string = `${targetTypeDefId as number}::${methodName}`;
+    const methodDefId: DefId | undefined = this.extendInstanceMethods.get(key);
+    if (methodDefId !== undefined) {
+      return methodDefId;
+    }
+    // Structural-alias fallback (Spec §4.1, §8.5): the receiver's
+    // type may have been canonicalized at signature resolution time,
+    // losing the original source-level type identity. The most
+    // prominent case is `Text`, which per Spec §4.1 is structurally
+    // `Span[U8]` — `SignatureCheck.resolveBuiltinType("Text")`
+    // returns `{ kind: "Span", elem: U8 }`, so any value of type
+    // `Text` has its TypeRepr canonicalized to `Span<U8>`. But
+    // `extend Text do view fun as_slice(self: ref Text) ... end` is
+    // keyed in `extendInstanceMethods` under the **Text** builtin's
+    // DefId (because `NameBinder.resolveTypeToDefId` looks up "Text"
+    // in `BUILTINS_BY_NAME` and returns the Text builtin's DefId,
+    // NOT Span's). Without this fallback, `msg.as_slice()` (where
+    // `msg: Text`) would fail to resolve because the receiver's
+    // typeDefId is Span's, not Text's.
+    //
+    // When the receiver is structurally `Span<U8>` and the primary
+    // lookup failed, retry with the Text builtin's DefId. This is
+    // the canonical structural alias in Aster; no other builtin has
+    // an analogous relationship (Byte→U8 is a primitive alias, not
+    // a structural one, and has no associated extend-block methods).
+    if (recvRepr.kind === "Span") {
+      const elemRepr: TypeRepr = this.interner.resolve(recvRepr.elem);
+      if (elemRepr.kind === "Primitive" && elemRepr.prim === "U8") {
+        const textEntry: BuiltinEntry | undefined = BUILTINS_BY_NAME.get("Text");
+        if (textEntry !== undefined) {
+          const textKey: string = `${textEntry.defId as number}::${methodName}`;
+          const textMethodDefId: DefId | undefined = this.extendInstanceMethods.get(textKey);
+          if (textMethodDefId !== undefined) {
+            return textMethodDefId;
+          }
+        }
+      }
+    }
+    const absent: DefId | null = null;
+    return absent;
+  }
+
+  /**
+   * Map a `TypeRepr` to its corresponding type `DefId` for Tier 1
+   * inherent-method resolution (Spec §8.4).
+   *
+   * For user-defined aggregates (Struct/Enum/Union/Opaque), the DefId
+   * is stored directly on the TypeRepr. For builtin intrinsic types
+   * represented with dedicated TypeRepr variants (Maybe, Span, Task,
+   * MutBypass), the DefId is the builtin's reserved DefId (looked up
+   * by name from `BUILTINS_BY_NAME`). This is what makes
+   * `Maybe[T].is_some()` resolve to the
+   * `extend Maybe do pub fun is_some(self: ref Maybe[T]) -> Bool`
+   * block's `is_some` method (Spec §6.5).
+   *
+   * Mirrors `ExprChecker.typeDefIdOfRepr` in `phase7_body_type`.
+   *
+   * @param repr - The resolved TypeRepr (after stripping Ref/MutBypass).
+   * @returns The type's DefId, or `null` if the TypeRepr has no
+   *          associated DefId (e.g. primitives, tuples, arrays, Fn).
+   */
+  private typeDefIdOfRepr(repr: TypeRepr): DefId | null {
+    if (
+      repr.kind === "Struct" ||
+      repr.kind === "Enum" ||
+      repr.kind === "Union" ||
+      repr.kind === "Opaque"
+    ) {
+      return repr.defId;
+    }
+    if (repr.kind === "Maybe") {
+      const entry: BuiltinEntry | undefined = BUILTINS_BY_NAME.get("Maybe");
+      return entry !== undefined ? entry.defId : null;
+    }
+    if (repr.kind === "Span") {
+      const entry: BuiltinEntry | undefined = BUILTINS_BY_NAME.get("Span");
+      return entry !== undefined ? entry.defId : null;
+    }
+    if (repr.kind === "Task") {
+      const entry: BuiltinEntry | undefined = BUILTINS_BY_NAME.get("Task");
+      return entry !== undefined ? entry.defId : null;
+    }
+    if (repr.kind === "MutBypass") {
+      const entry: BuiltinEntry | undefined = BUILTINS_BY_NAME.get("MutBypass");
+      return entry !== undefined ? entry.defId : null;
+    }
+    // Primitive builtins (Usize, Bool, …) use reserved DefIds so
+    // `conform Usize to Display` / `Display::fmt(ref Usize, …)` resolve
+    // via `extendInstanceMethods` keys `${builtinDefId}::fmt`.
+    if (repr.kind === "Primitive") {
+      return builtinDefIdForPrim(repr.prim);
+    }
+    const absent: DefId | null = null;
+    return absent;
+  }
+
+  /**
+   * Module-level name lookup that honours Spec §11.7 declaration-site
+   * hygiene during `@implicit_unquote` expansion: consult the caller's
+   * {@link moduleScope} first (unquoted splices / imports), then the
+   * meta fun's origin module scope (quote-synthesized identifiers).
+   *
+   * @param ns   - Namespace to search.
+   * @param name - Identifier to look up.
+   * @returns The binding, or `null`.
+   */
+  private lookupModuleScope(ns: Namespace, name: string): ScopeBinding | null {
+    const primary: ScopeBinding | null = lookupInScopeChain(this.moduleScope, ns, name);
+    if (primary !== null) {
+      return primary;
+    }
+    if (this.expansionOriginScope !== null) {
+      return lookupInScopeChain(this.expansionOriginScope, ns, name);
+    }
+    const absent: ScopeBinding | null = null;
+    return absent;
+  }
+
+  /**
+   * Extract a callee's DefId from a path-shaped callee expression.
+   *
+   * @param callee - The callee expression.
+   * @returns The DefId, or `null` if the callee is not a statically-resolvable path.
+   */
+  private extractCalleeDefId(callee: Expr): DefId | null {
+    if (callee.kind !== "Path") {
+      const absent: DefId | null = null;
+      return absent;
+    }
+    const path: Path = callee.path;
+    if (path.segments.length === 1) {
+      const name: string = path.segments[0]!.name;
+      // Check the local scope first (closures capture by name).
+      const local: LocalId | undefined = this.lookupLocal(name);
+      if (local !== undefined) {
+        const absent: DefId | null = null;
+        return absent;
+      }
+      // Check the module scope.
+      const binding = this.lookupModuleScope("value", name);
+      if (binding !== null) {
+        return binding.defId;
+      }
+      // Check the builtins table.
+      const builtin = BUILTINS_BY_NAME.get(name);
+      if (builtin !== undefined) {
+        return builtin.defId;
+      }
+    }
+    // Multi-segment path: try `TypeName.method_name` (static method
+    // on a struct/enum/union, e.g. `FormatOptions.default`). Look up
+    // the second segment via the enclosing module's
+    // `extendStaticMethods` map, keyed by
+    // `${typeDefId}::${methodName}`. This is the canonical way to
+    // resolve qualified static-method calls (Spec §6.6, §6.10).
+    // Falls back to the value-namespace lookup for top-level
+    // functions and constants. Also handles `local.method()` syntax
+    // (instance-method call) by delegating to
+    // {@link resolveInherentInstanceMethod} when the first segment
+    // is a local variable rather than a type name (Spec §8.4 Tier 1,
+    // §8.5).
+    if (path.segments.length === 2) {
+      const typeName: string = path.segments[0]!.name;
+      const methodName: string = path.segments[1]!.name;
+      // Instance-method call via path syntax: `local.method(args)`.
+      // The parser produces `Call(Path("local.method"), args)` for
+      // this, NOT `MethodCall(receiver=Path("local"), method=...)`.
+      // When the first segment is a local variable (not a type
+      // name), the call is an instance-method invocation; resolve
+      // it via the Tier 1 inherent-method lookup. This handles
+      // `msg.as_slice()` (where `msg: Text`) and the recursive
+      // `t.as_slice()` call inside `MyText.as_slice`'s body.
+      const localRecv: LocalId | undefined = this.lookupLocal(typeName);
+      if (localRecv !== undefined) {
+        const localDecl: LocalDecl | undefined = this.locals[localRecv as unknown as number];
+        if (localDecl !== undefined) {
+          const instanceDefId: DefId | null = this.resolveInherentInstanceMethodByType(
+            localDecl.type,
+            methodName,
+          );
+          if (instanceDefId !== null) {
+            // Record the receiver LocalId so {@link lowerCallExpr}
+            // can prepend the receiver operand to the argument
+            // list (Aster's `self` parameter convention).
+            this.pendingInstanceReceiver = place(localRecv);
+            return instanceDefId;
+          }
+        }
+      }
+      const typeBinding = this.lookupModuleScope("type", typeName);
+      if (typeBinding !== null) {
+        // @derive(RuntimeInfo) synthesis (Spec §17.3): when a struct /
+        // enum / union is annotated `@derive(RuntimeInfo)`, the
+        // compiler synthesizes a `Type::info()` static method that
+        // returns the type's reflective metadata vtable. The C codegen
+        // emits the actual `<mangled>__type_info()` accessor function
+        // (and the underlying static `aster_TypeInfo_t` global) during
+        // workspace emission. Here we record the type's DefId in
+        // {@link typeInfoAccessorCalls} so the codegen's `lowerCall`
+        // can recognize the synthesized call site and emit a call to
+        // the synthesized function instead of trying to resolve a
+        // function-symbol name (which doesn't exist for the type's
+        // DefId).
+        if (methodName === "info") {
+          const typeSig: Signature = this.signatureChecker.signatureOf(typeBinding.defId);
+          if (
+            (typeSig.kind === "struct" || typeSig.kind === "enum" || typeSig.kind === "union") &&
+            signatureHasDeriveRuntimeInfo(typeSig)
+          ) {
+            this.typeInfoAccessorCalls.add(typeBinding.defId);
+            return typeBinding.defId;
+          }
+        }
+        const key: string = `${typeBinding.defId as number}::${methodName}`;
+        const staticMethodDefId: DefId | undefined = this.extendStaticMethods.get(key);
+        if (staticMethodDefId !== undefined) {
+          return staticMethodDefId;
+        }
+      }
+      // Fallback: try the value namespace (top-level functions /
+      // constants / statics).
+      const valueBinding = this.lookupModuleScope("value", methodName);
+      if (valueBinding !== null) {
+        return valueBinding.defId;
+      }
+      // Cross-module function call: `pkg.function(...)` where the
+      // first segment is a package name (e.g. `std.stdout()`,
+      // `std.stdin()`). Per Spec §6.2 "Redundant Core Prelude Imports",
+      // the `std` and `core` packages are always implicitly available
+      // without an explicit `use` statement. Resolve via the
+      // cross-module static-method resolver by passing an empty typeName
+      // (which the resolver interprets as "top-level function in the
+      // package, not a static method on a type").
+      const crossFnDefId: DefId | null = this.crossModuleStaticMethodResolver(
+        typeName,
+        "",
+        methodName,
+      );
+      if (crossFnDefId !== null) {
+        return crossFnDefId;
+      }
+    }
+    // Three-or-more-segment path. Three cases:
+    //  (a) `EnumName.variantName.methodName` — a method call on an
+    //      enum variant value (e.g. `MemoryOrder.acquire.to_i32()`).
+    //      The first segment names an enum type; the second segment
+    //      names a variant of that enum; the third segment names an
+    //      inherent instance method on the enum type (variant
+    //      injection: the variant's value type is the parent enum).
+    //  (b) `PackageName.TypeName.methodName` — a cross-module static-
+    //      method call (e.g. `core.MutBypass.new(false)`).
+    //  (c) `local.field….method` — an instance-method call whose
+    //      receiver is a field projection chain on a local (e.g.
+    //      `self.writer.write(buf)`). The parser greedily builds a
+    //      Path for `self.writer.write` before seeing `(`, so this
+    //      arrives as `Call(Path, args)` rather than `MethodCall`.
+    if (path.segments.length >= 3) {
+      // Case (c): local.field….method — try before (a)/(b) so that a
+      // local named like a package (unlikely) still resolves as a
+      // receiver first when it is in scope.
+      const firstSegName: string = path.segments[0]!.name;
+      const localRecv: LocalId | undefined = this.lookupLocal(firstSegName);
+      if (localRecv !== undefined) {
+        const localDecl: LocalDecl | undefined = this.locals[localRecv as unknown as number];
+        if (localDecl !== undefined) {
+          const methodName: string = path.segments[path.segments.length - 1]!.name;
+          // Walk middle segments as field projections to recover the
+          // receiver's type and MIR place.
+          const projections: Projection[] = [];
+          let currentTypeId: TypeId = localDecl.type;
+          let walkOk: boolean = true;
+          for (let i: number = 1; i < path.segments.length - 1; i++) {
+            let curRepr: TypeRepr = this.interner.resolve(currentTypeId);
+            // Auto-deref through Ref/Ptr before each field access
+            // (Spec §6.6), matching lowerFieldAccessExpr.
+            while (curRepr.kind === "Ref" || curRepr.kind === "Ptr") {
+              projections.push({ kind: "Deref" });
+              currentTypeId = curRepr.inner;
+              curRepr = this.interner.resolve(currentTypeId);
+            }
+            const fieldName: string = path.segments[i]!.name;
+            // Confirm the field exists before projecting — resolveFieldIndex
+            // returns 0 for missing fields, which would silently project
+            // the wrong field and break method resolution.
+            let probeRepr: TypeRepr = this.interner.resolve(currentTypeId);
+            while (probeRepr.kind === "Ref" || probeRepr.kind === "Ptr") {
+              probeRepr = this.interner.resolve(probeRepr.inner);
+            }
+            let fieldExists: boolean = false;
+            if (
+              probeRepr.kind === "Struct" ||
+              probeRepr.kind === "Enum" ||
+              probeRepr.kind === "Union" ||
+              probeRepr.kind === "Opaque"
+            ) {
+              const fieldSig: Signature = this.signatureChecker.signatureOf(probeRepr.defId);
+              fieldExists = fieldSig.fields.some((fi) => fi.name === fieldName);
+            } else if (probeRepr.kind === "StructRecord") {
+              fieldExists = probeRepr.fields.has(fieldName);
+            }
+            if (!fieldExists) {
+              walkOk = false;
+              break;
+            }
+            const fieldIndex: number = this.resolveFieldIndex(currentTypeId, {
+              kind: "Name",
+              name: fieldName,
+              span: path.segments[i]!.span,
+            });
+            projections.push({ kind: "Field", index: fieldIndex });
+            const stepped: Result<TypeId, ProjectionReason> = this.projectOneType(currentTypeId, {
+              kind: "Field",
+              index: fieldIndex,
+            });
+            if (!stepped.ok) {
+              walkOk = false;
+              break;
+            }
+            currentTypeId = stepped.value;
+          }
+          if (walkOk) {
+            const instanceDefId: DefId | null = this.resolveInherentInstanceMethodByType(
+              currentTypeId,
+              methodName,
+            );
+            if (instanceDefId !== null) {
+              this.pendingInstanceReceiver = { local: localRecv, projections };
+              return instanceDefId;
+            }
+          }
+        }
+      }
+      // Case (a): check if the first segment is a type name (enum)
+      // and the second segment is a variant of that enum.
+      const enumName: string = path.segments[0]!.name;
+      const methodName: string = path.segments[path.segments.length - 1]!.name;
+      const typeBinding = this.lookupModuleScope("type", enumName);
+      if (typeBinding !== null) {
+        const typeSig: Signature = this.signatureChecker.signatureOf(typeBinding.defId);
+        if (typeSig.kind === "enum") {
+          // Variant injection: the receiver's type is the parent
+          // enum. Resolve the method via the Tier 1 inherent-method
+          // lookup. The receiver is a synthesized Path expression
+          // for the first two segments; we resolve the method by
+          // the enum type's DefId directly.
+          const enumTypeId: TypeId = this.interner.intern(typeSig.selfType);
+          const instanceDefId: DefId | null = this.resolveInherentInstanceMethodByType(
+            enumTypeId,
+            methodName,
+          );
+          if (instanceDefId !== null) {
+            // Record the receiver path (the first two segments) so
+            // `lowerCallExpr` can synthesize a receiver operand by
+            // lowering the enum variant constructor expression and
+            // prepending it to the argument list. The method's `self`
+            // parameter takes the enum by value (variant injection),
+            // so no Borrow is needed — the variant value is passed
+            // directly.
+            this.pendingEnumVariantReceiverPath = {
+              segments: [path.segments[0]!, path.segments[1]!],
+              span: path.span,
+            };
+            return instanceDefId;
+          }
+        }
+      }
+      // Case (b): cross-module static-method call.
+      const packageName: string = path.segments[0]!.name;
+      const typeName: string = path.segments[1]!.name;
+      const crossId: DefId | null = this.crossModuleStaticMethodResolver(
+        packageName,
+        typeName,
+        methodName,
+      );
+      if (crossId !== null) {
+        return crossId;
+      }
+    }
+    const absent: DefId | null = null;
+    return absent;
+  }
+
+  /**
+   * Lower a `FieldAccess` expression (`base.field`).
+   *
+   * @param expr - The expression.
+   * @returns The resulting `Operand`.
+   */
+  private lowerFieldAccessExpr(expr: {
+    readonly base: Expr;
+    readonly field: import("../phase3_parser/AstNodes").DeclIdent;
+    readonly span: SourceSpan;
+  }): Operand {
+    // Spec §8.5 variant injection: `EnumName.Variant` may be parsed as
+    // `FieldAccess(Path(EnumName), Variant)` (e.g. quote splice
+    // `Alignment.#{align_ident}`). Lower as the 2-segment path form.
+    if (expr.base.kind === "Path" && expr.field.kind === "Name") {
+      const typeName: string = expr.base.path.segments[expr.base.path.segments.length - 1]!.name;
+      const typeBinding = this.lookupModuleScope("type", typeName);
+      if (typeBinding !== null) {
+        const typeSig: Signature = this.signatureChecker.signatureOf(typeBinding.defId);
+        if (typeSig.kind === "enum") {
+          const variantPath: Path = {
+            segments: [
+              ...expr.base.path.segments,
+              { name: expr.field.name, generics: [], span: expr.field.span },
+            ],
+            span: expr.span,
+          };
+          return this.lowerPathExpr(variantPath, expr.span);
+        }
+      }
+    }
+    const baseOperand: Operand = this.lowerExpr(expr.base);
+    if (baseOperand.kind !== "Use") {
+      // Field access on a constant: lower to a null placeholder.
+      return this.makeConstOperand({ kind: "Null", type: this.interner.intern(errorType()) });
+    }
+    // Auto-deref (Spec §6.6): when the base local's type is a `Ref`
+    // or `Ptr` to a composite, field access implicitly dereferences
+    // the pointer first. Without this, the C codegen would emit
+    // `_l4.len` (where `_l4` is a `Span<U8>*`), which gcc rejects
+    // with `is a pointer; did you mean to use '->'?`. The MIR
+    // projection chain `Deref → Field` lowers to `(*_l4).len` (or
+    // equivalently `_l4->len`) in C, which is the correct form.
+    const baseLocal: LocalId = baseOperand.place.local;
+    const baseDecl: LocalDecl | undefined = this.locals[baseLocal as unknown as number];
+    const projections: Projection[] = [...baseOperand.place.projections];
+    let currentTypeId: TypeId | undefined = baseDecl?.type;
+    if (baseDecl !== undefined) {
+      let baseRepr: TypeRepr = this.interner.resolve(baseDecl.type);
+      // Walk through existing projections to compute the current
+      // base type at this point in the chain.
+      for (const proj of projections) {
+        const stepped: Result<TypeId, ProjectionReason> = this.projectOneType(
+          this.interner.intern(baseRepr),
+          proj,
+        );
+        if (!stepped.ok) {
+          break;
+        }
+        currentTypeId = stepped.value;
+        baseRepr = this.interner.resolve(stepped.value);
+      }
+      if (baseRepr.kind === "Ref" || baseRepr.kind === "Ptr") {
+        projections.push({ kind: "Deref" });
+        currentTypeId = baseRepr.inner;
+      }
+    }
+    // Resolve the field index by consulting the signature checker.
+    // Look up the base type, then find the field by
+    // name in the type's signature. Strip Ref/Ptr to get to the
+    // underlying struct/enum/union type.
+    const fieldIndex: number =
+      currentTypeId !== undefined ? this.resolveFieldIndex(currentTypeId, expr.field) : 0;
+    const projectedPlace: Place = {
+      local: baseOperand.place.local,
+      projections: [...projections, { kind: "Field", index: fieldIndex }],
+    };
+    return { kind: "Use", place: projectedPlace };
+  }
+
+  /**
+   * Resolve a field's index within its enclosing struct/enum/union,
+   * or — for `Span[T]` — within the synthesized C fat-pointer record.
+   *
+   * Strips any Ref/Ptr indirection, then:
+   *  - For `Span[T]`: dispatches to {@link resolveBuiltinSpanFieldIndex},
+   *    which mirrors the body typechecker's `tryBuiltinIntrinsicField`
+   *    helper (ExprChecker.ts). The C layout (CTypeLayout.layoutSpan)
+   *    emits `{ T* data_ptr; size_t len; }`, so `data_ptr` is index 0
+   *    and `len` is index 1.
+   *  - For `Struct`/`Enum`/`Union`/`Opaque`: queries the signature
+   *    checker for the type's `fields` array and returns the index of
+   *    the field whose name matches.
+   *
+   * Returns `0` as a fallback if the field cannot be resolved (e.g.
+   * the base type is `Error` or the field doesn't exist).
+   *
+   * @param typeId - The target composite's TypeId.
+   * @param field  - The field's DeclIdent.
+   * @returns The field's index in the type's `fields` array.
+   */
+  private resolveFieldIndex(
+    typeId: TypeId,
+    field: import("../phase3_parser/AstNodes").DeclIdent,
+  ): number {
+    const fieldName: string = field.kind === "Name" ? field.name : "_";
+    let repr: TypeRepr = this.interner.resolve(typeId);
+    // Strip Ref/Ptr to get to the underlying struct/enum/union type.
+    while (repr.kind === "Ref" || repr.kind === "Ptr") {
+      repr = this.interner.resolve(repr.inner);
+    }
+    if (repr.kind === "Span") {
+      return this.resolveBuiltinSpanFieldIndex(fieldName);
+    }
+    if (repr.kind === "StructRecord") {
+      const sortedNames: string[] = Array.from(repr.fields.keys()).sort();
+      const idx = sortedNames.indexOf(fieldName);
+      return idx !== -1 ? idx : 0;
+    }
+    if (
+      repr.kind !== "Struct" &&
+      repr.kind !== "Enum" &&
+      repr.kind !== "Union" &&
+      repr.kind !== "Opaque"
+    ) {
+      return 0;
+    }
+    const sig: Signature = this.signatureChecker.signatureOf(repr.defId);
+    for (let i: number = 0; i < sig.fields.length; i++) {
+      if (sig.fields[i]!.name === fieldName) {
+        return i;
+      }
+    }
+    return 0;
+  }
+
+  /**
+   * Resolve a builtin intrinsic field's index within a `Span[T]`
+   * fat-pointer record (Spec §4.1, §17.16).
+   *
+   * The C layout (CTypeLayout.layoutSpan) emits
+   * `struct { T* data_ptr; size_t len; }`, so:
+   *  - `data_ptr` / `ptr` → index 0 (the raw data pointer)
+   *  - `len`              → index 1 (the runtime length)
+   *
+   * This mirrors the body typechecker's `tryBuiltinIntrinsicField`
+   * helper (ExprChecker.ts) — both Aster spellings (`.ptr` and
+   * `.data_ptr`) map to the same underlying field. The body
+   * typechecker accepts both names; the MIR/C codegen must agree on
+   * the same field index for whichever name appeared in source.
+   *
+   * @param fieldName - The source-level field name (`.ptr`, `.data_ptr`,
+   *                    or `.len`).
+   * @returns The 0-based field index in the C struct layout, or `0`
+   *          as a recovery fallback if the name is unrecognized.
+   */
+  private resolveBuiltinSpanFieldIndex(fieldName: string): number {
+    if (fieldName === "len") {
+      return 1;
+    }
+    if (fieldName === "ptr" || fieldName === "data_ptr") {
+      return 0;
+    }
+    return 0;
+  }
+
+  /**
+   * Refine a local's declared type based on its initializing
+   * operand.
+   *
+   * {@link inferExprType} returns `Error` for several expression
+   * kinds (MethodCall, FieldAccess, Call, BinOp, etc.). When the
+   * lowered operand is a `Use` of a projected place, the projected
+   * type is often more precise than the inferred `Error` type. This
+   * helper walks the operand's projections to compute the projected
+   * type, falling back to the inferred type when refinement isn't
+   * possible or doesn't improve on the inferred type.
+   *
+   * This is critical for chains like
+   * `let fields = AdvancedDataNode::info().fields()` — the init is a
+   * MethodCall that the zero-arg method-call sugar lowers to a field
+   * projection on the TypeInfo StructRecord. Without this refinement,
+   * the `fields` local would be typed as `Error`, and the downstream
+   * `fields.len` access (a 2-segment Path) would fail to recognize
+   * the Span intrinsic field, silently lowering to `0` instead of
+   * `_lN.len`.
+   *
+   * @param operand      - The lowered init operand.
+   * @param inferredType - The type inferred by {@link inferExprType}.
+   * @returns The refined `TypeId` (or `inferredType` if no refinement
+   *          is possible or the inferred type is already more precise).
+   */
+  private refineLocalType(operand: Operand, inferredType: TypeId): TypeId {
+    if (operand.kind !== "Use") {
+      return inferredType;
+    }
+    // Only refine when the inferred type is Error. If `inferExprType`
+    // returned a concrete type, trust it — the projected type might
+    // be a recovery fallback that loses generic substitution.
+    const inferredRepr: TypeRepr = this.interner.resolve(inferredType);
+    if (inferredRepr.kind !== "Error") {
+      return inferredType;
+    }
+    // Bare local (no projections): when the inferred type is Error,
+    // recover the concrete type from the operand's local. This handles
+    // `let bytes = path.as_slice()` where `inferExprType(MethodCall)`
+    // returns Error but `lowerMethodCallExpr` allocated the result
+    // local with the callee's declared return type (e.g. `Span<U8>`).
+    // Without this recovery, the `bytes` local would be typed as Error,
+    // and downstream `bytes.len` would fail to project the Span's `len`
+    // field.
+    if (operand.place.projections.length === 0) {
+      const operandLocal: LocalDecl | undefined =
+        this.locals[operand.place.local as unknown as number];
+      if (operandLocal !== undefined) {
+        const localRepr: TypeRepr = this.interner.resolve(operandLocal.type);
+        if (localRepr.kind !== "Error") {
+          return operandLocal.type;
+        }
+      }
+      return inferredType;
+    }
+    const projectedResult: Result<TypeId, ProjectionReason> = this.projectTypeOfPlace(
+      operand.place,
+    );
+    if (!projectedResult.ok) {
+      return inferredType;
+    }
+    const projectedRepr: TypeRepr = this.interner.resolve(projectedResult.value);
+    if (projectedRepr.kind === "Error") {
+      return inferredType;
+    }
+    return projectedResult.value;
+  }
+
+  /**
+   * Compute the projected type of a place by walking its projections.
+   *
+   * Starts from the base local's declared type and applies each
+   * projection in order, computing the resulting type at each step.
+   * Used by {@link refineLocalType} to recover a concrete type from
+   * a projected place when the inferred type was `Error`.
+   *
+   * @param p - The place to project.
+   * @returns `Ok` with the projected `TypeId`, or `Err` with the
+   *          projection-skip reason.
+   */
+  private projectTypeOfPlace(p: Place): Result<TypeId, ProjectionReason> {
+    const baseDecl: LocalDecl | undefined = this.locals[p.local as unknown as number];
+    if (baseDecl === undefined) {
+      return err("BaseLocalMissing");
+    }
+    let currentType: TypeId = baseDecl.type;
+    for (const proj of p.projections) {
+      const nextResult: Result<TypeId, ProjectionReason> = this.projectOneType(currentType, proj);
+      if (!nextResult.ok) {
+        return nextResult;
+      }
+      currentType = nextResult.value;
+    }
+    return ok(currentType);
+  }
+
+  /**
+   * Determine the type of an operand (Use or Constant).
+   */
+  private typeOfOperand(operand: Operand): TypeId {
+    if (operand.kind === "Use") {
+      const res = this.projectTypeOfPlace(operand.place);
+      return res.ok ? res.value : this.interner.intern(errorType());
+    }
+    const c = operand.value;
+    switch (c.kind) {
+      case "Int":
+      case "Float":
+      case "Null":
+      case "GlobalRef":
+        return c.type;
+      case "Bool":
+        return this.interner.intern({ kind: "Primitive", prim: "Bool" });
+      case "Char":
+        return this.interner.intern({ kind: "Primitive", prim: "Char" });
+      case "Str":
+      case "Bytes":
+        return this.interner.intern({
+          kind: "Span",
+          elem: this.interner.intern({ kind: "Primitive", prim: "U8" }),
+        });
+      default: {
+        const _exhaustive: never = c;
+        void _exhaustive;
+        return this.interner.intern(errorType());
+      }
+    }
+  }
+
+  /**
+   * Apply a single projection to a type and return the projected
+   * type. Companion to {@link projectTypeOfPlace}.
+   *
+   * Handles the same set of composite types as
+   * {@link resolveFieldIndex} (Struct/Enum/Union/Opaque via the
+   * signature checker, StructRecord via the inline fields map, and
+   * Span via the synthesized C fat-pointer layout) plus `Ref`/`Ptr`
+   * stripping for the `Deref` projection.
+   *
+   * @param typeId - The current type (before the projection).
+   * @param proj   - The projection to apply.
+   * @returns `Ok` with the projected `TypeId`, or `Err` with the
+   *          projection-skip reason.
+   */
+  private projectOneType(typeId: TypeId, proj: Projection): Result<TypeId, ProjectionReason> {
+    const repr: TypeRepr = this.interner.resolve(typeId);
+    // Strip Ref/Ptr to reach the underlying composite type for
+    // Field projections (mirroring `resolveFieldIndex`).
+    let innerRepr: TypeRepr = repr;
+    while (innerRepr.kind === "Ref" || innerRepr.kind === "Ptr") {
+      innerRepr = this.interner.resolve(innerRepr.inner);
+    }
+    switch (proj.kind) {
+      case "Field": {
+        if (innerRepr.kind === "StructRecord") {
+          const sortedNames: string[] = Array.from(innerRepr.fields.keys()).sort();
+          if (proj.index < 0 || proj.index >= sortedNames.length) {
+            return err("IndexOutOfRange");
+          }
+          const fieldName: string = sortedNames[proj.index]!;
+          const fieldType: TypeId | undefined = innerRepr.fields.get(fieldName);
+          if (fieldType === undefined) {
+            return err("FieldMissing");
+          }
+          return ok(fieldType);
+        }
+        if (innerRepr.kind === "Maybe") {
+          const payloadRepr: TypeRepr = this.interner.resolve(innerRepr.inner);
+          const niche: boolean = payloadRepr.kind === "Ptr" || payloadRepr.kind === "Ref";
+          if (niche) {
+            if (proj.index === 0) {
+              return ok(innerRepr.inner);
+            }
+            return err("IndexOutOfRange");
+          }
+          if (proj.index === 0) {
+            return ok(this.interner.intern(primType("U8")));
+          }
+          if (proj.index === 1) {
+            return ok(innerRepr.inner);
+          }
+          return err("IndexOutOfRange");
+        }
+        if (innerRepr.kind === "Span") {
+          // C layout: `struct { T* data_ptr; size_t len; }` (§17.16).
+          if (proj.index === 0) {
+            return ok(this.interner.intern({ kind: "Ptr", inner: innerRepr.elem }));
+          }
+          if (proj.index === 1) {
+            return ok(this.interner.intern(primType("Usize")));
+          }
+          return err("IndexOutOfRange");
+        }
+        if (
+          innerRepr.kind === "Struct" ||
+          innerRepr.kind === "Enum" ||
+          innerRepr.kind === "Union" ||
+          innerRepr.kind === "Opaque"
+        ) {
+          const sig: Signature = this.signatureChecker.signatureOf(innerRepr.defId);
+          if (proj.index < 0 || proj.index >= sig.fields.length) {
+            return err("IndexOutOfRange");
+          }
+          return ok(this.interner.intern(sig.fields[proj.index]!.ty));
+        }
+        return err("NotComposite");
+      }
+      case "Deref": {
+        if (repr.kind === "Ref" || repr.kind === "Ptr") {
+          return ok(repr.inner);
+        }
+        return err("NotRefOrPtr");
+      }
+      case "Index": {
+        if (innerRepr.kind === "Array") {
+          return ok(innerRepr.elem);
+        }
+        if (innerRepr.kind === "Span") {
+          return ok(innerRepr.elem);
+        }
+        return err("UnsupportedProjection");
+      }
+      case "Subslice": {
+        if (innerRepr.kind === "Array") {
+          return ok(this.interner.intern({ kind: "Span", elem: innerRepr.elem }));
+        }
+        if (innerRepr.kind === "Span") {
+          return ok(this.interner.intern({ kind: "Span", elem: innerRepr.elem }));
+        }
+        return err("UnsupportedProjection");
+      }
+      case "Downcast":
+        return err("UnsupportedProjection");
+    }
+  }
+
+  /**
+   * Resolve a field's index within a synthesized `StructRecord` type
+   * by field name. Companion to {@link resolveFieldIndex}, but for
+   * the synthesized StructRecord type (which has no signature — its
+   * fields are stored inline in the TypeRepr, not in the
+   * signatureChecker's `Signature.fields` array).
+   *
+   * Used by {@link lowerMethodCallExpr} to lower the zero-arg
+   * method-call sugar `record.field()` as a field access when the
+   * receiver's type is a synthesized StructRecord (e.g. the
+   * `StructRecord { fields: Span[U8] }` return type of `Type::info()`
+   * per Spec §17.3).
+   *
+   * @param typeId    - The StructRecord's TypeId.
+   * @param fieldName - The field name to look up.
+   * @returns The 0-based field index, or `-1` if the field is not
+   *          found or the type is not a StructRecord.
+   */
+  private resolveFieldIndexByStructRecord(typeId: TypeId, fieldName: string): number {
+    const repr: TypeRepr = this.interner.resolve(typeId);
+    if (repr.kind !== "StructRecord") {
+      return -1;
+    }
+    // Field indices follow the sorted order of field names (matching
+    // the CTypeLayout's `layoutStructRecord` which sorts field names
+    // alphabetically). This ensures the MIR projection's field index
+    // matches the C struct's field order.
+    const sortedFieldNames: string[] = Array.from(repr.fields.keys()).sort();
+    for (let i: number = 0; i < sortedFieldNames.length; i++) {
+      if (sortedFieldNames[i] === fieldName) {
+        return i;
+      }
+    }
+    return -1;
+  }
+
+  /**
+   * Lower an `Index` expression (`base[index]`).
+   *
+   * @param expr - The expression.
+   * @returns The resulting `Operand`.
+   */
+  private lowerIndexExpr(expr: {
+    readonly base: Expr;
+    readonly index: Expr;
+    readonly span: SourceSpan;
+  }): Operand {
+    const baseOperand: Operand = this.lowerExpr(expr.base);
+    if (baseOperand.kind !== "Use") {
+      return this.makeConstOperand({ kind: "Null", type: this.interner.intern(errorType()) });
+    }
+    // Auto-deref (Spec §6.6): when the base local's type is a `Ref`
+    // or `Ptr` to a composite, index/slice access implicitly
+    // dereferences the pointer first.
+    const projections: Projection[] = this.withAutoDeref(baseOperand.place);
+    if (expr.index.kind === "Range") {
+      // Spec §7.8: range indexing yields a Subslice → Span[T].
+      const fromOperand: Operand = this.lowerExpr(expr.index.start);
+      const toOperand: Operand = this.lowerRangeExclusiveEnd(
+        expr.index.finish,
+        expr.index.inclusive,
+      );
+      projections.push({ kind: "Subslice", from: fromOperand, to: toOperand });
+    } else {
+      const indexOperand: Operand = this.lowerExpr(expr.index);
+      projections.push({ kind: "Index", offset: indexOperand });
+    }
+    const projectedPlace: Place = {
+      local: baseOperand.place.local,
+      projections,
+    };
+    return { kind: "Use", place: projectedPlace };
+  }
+
+  /**
+   * Compute the projection prefix needed to auto-dereference a place
+   * whose base local's type (after walking existing projections) is a
+   * `Ref<T>` or `Ptr<T>`.
+   *
+   * Per Spec §6.6, method resolution and field/index access
+   * auto-dereference through references. The MIR `Deref` projection
+   * lowers to `(*expr)` in C, which is the correct form for accessing
+   * a member through a pointer.
+   *
+   * Returns a new array of projections (a copy of the place's existing
+   * projections, plus a trailing `Deref` if the base type is a
+   * reference or pointer). Callers should push their own projection
+   * (e.g. `Field` or `Index`) onto the returned array.
+   *
+   * @param p - The place to inspect.
+   * @returns A new projections array with an optional trailing `Deref`.
+   */
+  private withAutoDeref(p: Place): Projection[] {
+    const projections: Projection[] = [...p.projections];
+    const baseDecl: LocalDecl | undefined = this.locals[p.local as unknown as number];
+    if (baseDecl === undefined) {
+      return projections;
+    }
+    let baseRepr: TypeRepr = this.interner.resolve(baseDecl.type);
+    // Walk through existing projections to compute the current base
+    // type at this point in the chain.
+    for (const proj of p.projections) {
+      const stepped: Result<TypeId, ProjectionReason> = this.projectOneType(
+        this.interner.intern(baseRepr),
+        proj,
+      );
+      if (!stepped.ok) {
+        break;
+      }
+      baseRepr = this.interner.resolve(stepped.value);
+    }
+    if (baseRepr.kind === "Ref" || baseRepr.kind === "Ptr") {
+      projections.push({ kind: "Deref" });
+    }
+    return projections;
+  }
+
+  /**
+   * Lower an `Assign` expression (`x = expr`, `x += expr`, etc.).
+   *
+   * @param expr - The expression.
+   * @returns The resulting `Operand` (always a null placeholder — assignments produce no value).
+   */
+  private lowerAssignExpr(expr: {
+    readonly target: Expr;
+    readonly op: AssignOp;
+    readonly value: Expr;
+    readonly span: SourceSpan;
+  }): Operand {
+    const targetPlace: Place | null = this.lowerPlace(expr.target);
+    if (targetPlace === null) {
+      return this.makeConstOperand({ kind: "Null", type: this.interner.intern(voidType()) });
+    }
+    const typeRes = this.projectTypeOfPlace(targetPlace);
+    const targetType: TypeId | undefined = typeRes.ok ? typeRes.value : undefined;
+    const valueOperand: Operand = this.lowerExpr(expr.value, targetType);
+    if (expr.op === "=") {
+      this.emitAssign(targetPlace, { kind: "Use", operand: valueOperand });
+      return this.makeConstOperand({ kind: "Null", type: this.interner.intern(voidType()) });
+    }
+    // Compound assignment: desugar to `target = target OP value`.
+    const op: AstBinOp | null = compoundAssignOpToBinOp(expr.op);
+    if (op === null) {
+      return this.makeConstOperand({ kind: "Null", type: this.interner.intern(voidType()) });
+    }
+    const mirOp: BinaryOp = astBinOpToMir(op);
+    const targetOperand: Operand = { kind: "Use", place: targetPlace };
+    const resultType: TypeId = this.inferExprType(expr.target);
+    const rvalue: Rvalue = {
+      kind: "BinOp",
+      op: mirOp,
+      lhs: targetOperand,
+      rhs: valueOperand,
+      type: resultType,
+    };
+    this.emitAssign(targetPlace, rvalue);
+    return this.makeConstOperand({ kind: "Null", type: this.interner.intern(voidType()) });
+  }
+
+  /**
+   * Lower a place-valued expression (Path, FieldAccess, Index, Deref).
+   *
+   * @param expr - The expression.
+   * @returns The `Place`, or `null` if the expression is not a place.
+   */
+  private lowerPlace(expr: Expr): Place | null {
+    switch (expr.kind) {
+      case "Path": {
+        if (expr.path.segments.length !== 1) {
+          const absent: Place | null = null;
+          return absent;
+        }
+        const name: string = expr.path.segments[0]!.name;
+        const local: LocalId | undefined = this.lookupLocal(name);
+        if (local === undefined) {
+          const absent: Place | null = null;
+          return absent;
+        }
+        const generics: readonly GenericArg[] = expr.path.segments[0]!.generics;
+        let currentPlace: Place = place(local);
+        for (const ga of generics) {
+          let indexExpr: Expr;
+          if (ga.kind === "Type") {
+            indexExpr = {
+              kind: "Path",
+              path: ga.ty.kind === "Path" ? ga.ty.path : { segments: [], span: ga.ty.span },
+              span: ga.ty.span,
+            };
+          } else if (ga.kind === "Expr") {
+            indexExpr = ga.expr;
+          } else {
+            continue;
+          }
+          const isRange: boolean = indexExpr.kind === "Range";
+          if (isRange && indexExpr.kind === "Range") {
+            const fromOperand: Operand = this.lowerExpr(indexExpr.start);
+            const toOperand: Operand = this.lowerRangeExclusiveEnd(
+              indexExpr.finish,
+              indexExpr.inclusive,
+            );
+            const projections: Projection[] = this.withAutoDeref(currentPlace);
+            projections.push({ kind: "Subslice", from: fromOperand, to: toOperand });
+            currentPlace = {
+              local: currentPlace.local,
+              projections,
+            };
+          } else {
+            const indexOperand: Operand = this.lowerExpr(indexExpr);
+            const projections: Projection[] = this.withAutoDeref(currentPlace);
+            projections.push({ kind: "Index", offset: indexOperand });
+            currentPlace = {
+              local: currentPlace.local,
+              projections,
+            };
+          }
+        }
+        return currentPlace;
+      }
+      case "FieldAccess": {
+        const base: Place | null = this.lowerPlace(expr.base);
+        if (base === null) {
+          const absent: Place | null = null;
+          return absent;
+        }
+        let baseTypeId: TypeId | undefined = this.locals[base.local as unknown as number]?.type;
+        if (baseTypeId !== undefined) {
+          let baseRepr: TypeRepr = this.interner.resolve(baseTypeId);
+          for (const proj of base.projections) {
+            const stepped = this.projectOneType(this.interner.intern(baseRepr), proj);
+            if (!stepped.ok) break;
+            baseRepr = this.interner.resolve(stepped.value);
+            baseTypeId = stepped.value;
+          }
+        }
+        const fieldIndex: number =
+          baseTypeId !== undefined ? this.resolveFieldIndex(baseTypeId, expr.field) : 0;
+        return {
+          local: base.local,
+          projections: [...base.projections, { kind: "Field", index: fieldIndex }],
+        };
+      }
+      case "Index": {
+        const base: Place | null = this.lowerPlace(expr.base);
+        if (base === null) {
+          const absent: Place | null = null;
+          return absent;
+        }
+        if (expr.index.kind === "Range") {
+          const fromOperand: Operand = this.lowerExpr(expr.index.start);
+          const toOperand: Operand = this.lowerRangeExclusiveEnd(
+            expr.index.finish,
+            expr.index.inclusive,
+          );
+          return {
+            local: base.local,
+            projections: [
+              ...this.withAutoDeref(base),
+              { kind: "Subslice", from: fromOperand, to: toOperand },
+            ],
+          };
+        }
+        const indexOperand: Operand = this.lowerExpr(expr.index);
+        return {
+          local: base.local,
+          projections: [...this.withAutoDeref(base), { kind: "Index", offset: indexOperand }],
+        };
+      }
+      case "Deref": {
+        const base: Place | null = this.lowerPlace(expr.expr);
+        if (base === null) {
+          const absent: Place | null = null;
+          return absent;
+        }
+        return {
+          local: base.local,
+          projections: [...base.projections, { kind: "Deref" }],
+        };
+      }
+      case "IntLit":
+      case "FloatLit":
+      case "StringLit":
+      case "ByteLit":
+      case "CharLit":
+      case "BoolLit":
+      case "Tuple":
+      case "Array":
+      case "ArrayComprehension":
+      case "AnonStruct":
+      case "StructExpr":
+      case "BinOp":
+      case "UnaryOp":
+      case "Call":
+      case "MethodCall":
+      case "Cast":
+      case "TypeCheck":
+      case "Pipeline":
+      case "Range":
+      case "If":
+      case "Match":
+      case "While":
+      case "For":
+      case "Loop":
+      case "Block":
+      case "Return":
+      case "Break":
+      case "Continue":
+      case "Raise":
+      case "Panic":
+      case "Try":
+      case "Handle":
+      case "Unsafe":
+      case "Await":
+      case "Spawn":
+      case "Closure":
+      case "AsyncBlock":
+      case "With":
+      case "Assign":
+      case "Ref":
+      case "Move":
+      case "Quote":
+      case "Unquote":
+      case "ErrorExpr": {
+        const absent: Place | null = null;
+        return absent;
+      }
+    }
+  }
+
+  /**
+   * Lower an `if` expression.
+   *
+   * @param expr - The expression.
+   * @returns The resulting `Operand` (the join-block's result local).
+   */
+  private lowerIfExpr(expr: {
+    readonly condition: Condition;
+    readonly thenBody: readonly Stmt[];
+    readonly elseIfs: readonly ElseIf[];
+    readonly elseBody: readonly Stmt[] | null;
+    readonly span: SourceSpan;
+  }): Operand {
+    // Infer the if-expression result type from the then-branch's
+    // trailing expression (else/else-if arms unify to the same type
+    // after Phase 7). Using Void here previously discarded Ordering
+    // (and other) values from compare-style if-expressions.
+    const resultType: TypeId = this.trailingBlockExprType(expr.thenBody);
+    const resultLocal: LocalId = this.allocLocal(resultType);
+    const joinBlockId: number = this.allocBlockId();
+    // Lower the condition.
+    const condOperand: Operand = this.lowerCondition(expr.condition);
+    // then-block.
+    const thenBlockId: number = this.allocBlockId();
+    // else-block (or else-if chain).
+    const elseBlockId: number = this.allocBlockId();
+    this.branchCount += 1;
+    this.pushInstr({
+      kind: "Branch",
+      cond: condOperand,
+      then: makeBlockId(thenBlockId),
+      else: makeBlockId(elseBlockId),
+    });
+    this.finishBlock();
+    // Lower the then-body in thenBlock, capturing the trailing
+    // expression's value into resultLocal (Aster if-expression
+    // semantics: the if's value is the taken branch's trailing
+    // expression value).
+    this.currentBlockId = thenBlockId;
+    this.currentInstrs = [];
+    this.pushScope(null, null, null);
+    this.bindTypeCheckNarrowing(expr.condition);
+    this.lowerBlockTailIntoLocal(expr.thenBody, resultLocal);
+    this.popScope();
+    if (!this.isTerminated(this.currentInstrs)) {
+      this.emitGoto(makeBlockId(joinBlockId));
+    }
+    this.finishBlock();
+    // Lower else-if chain / else-body in elseBlock.
+    this.currentBlockId = elseBlockId;
+    this.currentInstrs = [];
+    if (expr.elseIfs.length > 0) {
+      const firstElseIf: ElseIf = expr.elseIfs[0]!;
+      const nestedIf: Expr = {
+        kind: "If",
+        condition: firstElseIf.condition,
+        thenBody: firstElseIf.thenBody,
+        elseIfs: expr.elseIfs.slice(1),
+        elseBody: expr.elseBody,
+        span: firstElseIf.span,
+      };
+      // The false edge of an `is` check excludes its tested arm.  Keep
+      // that narrowed sum binding while lowering an else-if chain so a
+      // subsequent check sees only the remaining arms.
+      this.pushScope(null, null, null);
+      this.bindTypeCheckComplement(expr.condition);
+      // The nested if-expression yields its own result local; assign it
+      // into this if's resultLocal so the value propagates to the join.
+      const nestedOperand: Operand = this.lowerExpr(nestedIf);
+      this.hoistOperandToParentScope(nestedOperand);
+      this.popScope();
+      if (!this.isTerminated(this.currentInstrs)) {
+        this.emitAssign(place(resultLocal), { kind: "Use", operand: nestedOperand });
+        this.emitGoto(makeBlockId(joinBlockId));
+      }
+    } else if (expr.elseBody !== null) {
+      this.pushScope(null, null, null);
+      this.bindTypeCheckComplement(expr.condition);
+      this.lowerBlockTailIntoLocal(expr.elseBody, resultLocal);
+      this.popScope();
+      if (!this.isTerminated(this.currentInstrs)) {
+        this.emitGoto(makeBlockId(joinBlockId));
+      }
+    } else {
+      // No else: the else-branch falls through to the join block with
+      // a Void value.
+      this.emitAssign(place(resultLocal), {
+        kind: "Use",
+        operand: this.makeConstOperand({ kind: "Null", type: this.interner.intern(voidType()) }),
+      });
+      this.emitGoto(makeBlockId(joinBlockId));
+    }
+    this.finishBlock();
+    // Resume in the join block.
+    this.currentBlockId = joinBlockId;
+    this.currentInstrs = [];
+    return { kind: "Use", place: place(resultLocal) };
+  }
+
+  /**
+   * Infer the type of a block's trailing expression (or Void when the
+   * block has no value-yielding tail).
+   *
+   * @param stmts - The block statements.
+   * @returns The trailing expression's TypeId.
+   */
+  private trailingBlockExprType(stmts: readonly Stmt[]): TypeId {
+    if (stmts.length === 0) {
+      return this.interner.intern(voidType());
+    }
+    const last: Stmt = stmts[stmts.length - 1]!;
+    if (last.kind === "Expr") {
+      const lastExpr: Expr = last.expr;
+      if (
+        lastExpr.kind === "Return" ||
+        lastExpr.kind === "Break" ||
+        lastExpr.kind === "Continue" ||
+        lastExpr.kind === "Raise" ||
+        lastExpr.kind === "Panic"
+      ) {
+        return this.interner.intern(voidType());
+      }
+      return this.inferExprType(lastExpr);
+    }
+    return this.interner.intern(voidType());
+  }
+
+  /**
+   * Lower a block's trailing expression into a destination local.
+   *
+   * Mirrors the function-body trailing-expression logic (§7.4): all
+   * statements except the last are lowered in source order; the last
+   * statement, when it is a bare non-control-flow expression, is lowered
+   * as an expression and its operand is assigned to `resultLocal`. When
+   * the block has no trailing expression (or the trailing statement is a
+   * control-flow keyword), a `Null` (Void) value is assigned.
+   *
+   * Used by {@link lowerIfExpr} (and other expression-position block
+   * constructs) to capture the branch's value into the if-expression's
+   * result local, which is required for correct const-eval of
+   * if-expressions whose value is consumed (e.g. `compute_fib`).
+   *
+   * @param stmts       - The block's statements.
+   * @param resultLocal - The destination local for the trailing value.
+   */
+  private lowerBlockTailIntoLocal(stmts: readonly Stmt[], resultLocal: LocalId): void {
+    const lastIdx: number = stmts.length - 1;
+    for (let i: number = 0; i < stmts.length; i += 1) {
+      const stmt: Stmt = stmts[i]!;
+      const isLast: boolean = i === lastIdx;
+      if (isLast && stmt.kind === "Expr") {
+        const lastExpr: Expr = stmt.expr;
+        const isControlFlow: boolean =
+          lastExpr.kind === "Return" ||
+          lastExpr.kind === "Break" ||
+          lastExpr.kind === "Continue" ||
+          lastExpr.kind === "Raise" ||
+          lastExpr.kind === "Panic";
+        if (!isControlFlow) {
+          // Trailing non-control-flow expression: lower it and capture
+          // its value into resultLocal (Aster block-tail semantics).
+          const operand: Operand = this.lowerExpr(lastExpr);
+          if (!this.isTerminated(this.currentInstrs)) {
+            this.emitAssign(place(resultLocal), { kind: "Use", operand });
+            // Ownership moved into resultLocal (outer scope); do not
+            // Drop the trailing temporary when the block scope pops.
+            this.removeLocalFromCurrentScopeDrops(operand);
+          }
+          return;
+        }
+        // Control-flow trailing expression (return/break/continue/raise/
+        // panic): fall through to lower it as a statement for its
+        // side effects (terminator emission). Do not assign to
+        // resultLocal — control flow does not yield a value.
+      }
+      this.lowerStmt(stmt);
+      if (this.isTerminated(this.currentInstrs)) {
+        // The block is terminated (e.g. by a `break`/`return`); no
+        // trailing value to capture.
+        return;
+      }
+    }
+    // No trailing expression was captured (empty block, or the last
+    // statement is a non-expression): assign a Void value so resultLocal
+    // is well-defined at the join.
+    if (!this.isTerminated(this.currentInstrs)) {
+      this.emitAssign(place(resultLocal), {
+        kind: "Use",
+        operand: this.makeConstOperand({ kind: "Null", type: this.interner.intern(voidType()) }),
+      });
+    }
+  }
+
+  /**
+   * Lower a `Condition` (either an `Expr` or a `let`/`var` binding).
+   *
+   * Spec §7.1 / §18: `if let Pat = e then …` is a *pattern-match*
+   * condition. The Branch must be driven by a Bool match-test (e.g.
+   * `Maybe.is_some()`), never by the scrutinee value itself — a
+   * `Maybe[T]` / enum / struct is not a C scalar and cannot appear in
+   * `if (…)` (Master Plan §17.24).
+   *
+   * @param cond - The condition.
+   * @returns The condition's Bool `Operand`.
+   */
+  private lowerCondition(cond: Condition): Operand {
+    switch (cond.kind) {
+      case "Expr":
+        return this.lowerExpr(cond.expr);
+      case "Let": {
+        // Lower the scrutinee once into a local, bind the pattern
+        // (payload names for the then-branch), then return a Bool
+        // match predicate.
+        const initType: TypeId =
+          cond.typeAnn !== null
+            ? this.resolveTypeNode(cond.typeAnn)
+            : this.inferExprType(cond.init);
+        const initOperandRaw: Operand = this.lowerExpr(cond.init, initType);
+        const initOperand: Operand = this.autoBorrowIfNeeded(
+          initOperandRaw,
+          initType,
+          cond.init.span,
+        );
+        const effectiveType: TypeId = this.refineLocalType(initOperand, initType);
+        const scrutLocal: LocalId = this.allocLocal(effectiveType, cond.init.span);
+        const localDecl: LocalDecl | undefined = this.locals[scrutLocal as unknown as number];
+        if (localDecl !== undefined) {
+          (localDecl as { mutable: boolean }).mutable = false;
+        }
+        if (cond.moveMode && initOperand.kind === "Use") {
+          this.moveCount += 1;
+          this.pushInstr({
+            kind: "Move",
+            dest: place(scrutLocal),
+            src: initOperand.place,
+          });
+          this.removeLocalFromCurrentScopeDrops(initOperand);
+        } else {
+          this.emitAssign(place(scrutLocal), { kind: "Use", operand: initOperand });
+          this.removeLocalFromCurrentScopeDrops(initOperand);
+        }
+        this.bindPattern(cond.pattern, scrutLocal, effectiveType);
+        return this.lowerPatternMatchPredicate(cond.pattern, scrutLocal, effectiveType, cond.span);
+      }
+    }
+  }
+
+  /**
+   * Build a Bool operand that is true iff {@link pattern} matches the
+   * value in {@link scrutLocal}.
+   *
+   * Handles `Maybe.some` / `Maybe.none` via Discriminant / niche pointer
+   * checks (not via recursive `is_some()` calls), and user enum
+   * variants via Discriminant tag equality (Master Plan §17.24).
+   *
+   * @param pattern    - The pattern being tested.
+   * @param scrutLocal - Local holding the scrutinee.
+   * @param scrutType  - Type of the scrutinee.
+   * @param span       - Diagnostic / synthetic span.
+   * @returns A Bool-typed operand suitable for `Branch`.
+   */
+  private lowerPatternMatchPredicate(
+    pattern: Pattern,
+    scrutLocal: LocalId,
+    scrutType: TypeId,
+    span: SourceSpan,
+  ): Operand {
+    const boolType: TypeId = this.interner.intern(primType("Bool"));
+    let resolved: TypeRepr = this.interner.resolve(scrutType);
+    while (resolved.kind === "Ref" || resolved.kind === "Ptr") {
+      resolved = this.interner.resolve(resolved.inner);
+    }
+    if (pattern.kind === "Enum" && resolved.kind === "Maybe") {
+      const variantName: string =
+        pattern.path.segments.length > 0
+          ? pattern.path.segments[pattern.path.segments.length - 1]!.name
+          : "";
+      // Always use Discriminant (Master Plan §17.24). Codegen lowers
+      // niche Maybe layouts to `(_ptr != NULL)` and tagged layouts to
+      // `._tag`, so MIR must not recurse through `is_some()`.
+      const tagType: TypeId = this.interner.intern(primType("U8"));
+      const discLocal: LocalId = this.allocLocal(tagType, span);
+      this.emitAssign(place(discLocal), {
+        kind: "Discriminant",
+        operand: { kind: "Use", place: place(scrutLocal) },
+      });
+      const expectedTag: number = variantName === "none" ? 0 : 1;
+      const condLocal: LocalId = this.allocLocal(boolType, span);
+      this.emitAssign(place(condLocal), {
+        kind: "BinOp",
+        op: "Eq",
+        lhs: { kind: "Use", place: place(discLocal) },
+        rhs: this.makeConstOperand({
+          kind: "Int",
+          value: BigInt(expectedTag),
+          type: tagType,
+        }),
+        type: boolType,
+      });
+      return { kind: "Use", place: place(condLocal) };
+    }
+    // User enum variant patterns: compare Discriminant to the variant
+    // tag index (Master Plan §17.24 / Spec §7.2).
+    if (pattern.kind === "Enum" && resolved.kind === "Enum") {
+      const variantName: string =
+        pattern.path.segments.length > 0
+          ? pattern.path.segments[pattern.path.segments.length - 1]!.name
+          : "";
+      const sig: Signature = this.signatureChecker.signatureOf(resolved.defId);
+      const variantIdx: number = sig.fields.findIndex((fi) => fi.name === variantName);
+      if (variantIdx >= 0) {
+        const tagType: TypeId = this.interner.intern(primType("U8"));
+        const discLocal: LocalId = this.allocLocal(tagType, span);
+        this.emitAssign(place(discLocal), {
+          kind: "Discriminant",
+          operand: { kind: "Use", place: place(scrutLocal) },
+        });
+        const condLocal: LocalId = this.allocLocal(boolType, span);
+        this.emitAssign(place(condLocal), {
+          kind: "BinOp",
+          op: "Eq",
+          lhs: { kind: "Use", place: place(discLocal) },
+          rhs: this.makeConstOperand({
+            kind: "Int",
+            value: BigInt(variantIdx),
+            type: tagType,
+          }),
+          type: boolType,
+        });
+        return { kind: "Use", place: place(condLocal) };
+      }
+    }
+    // Ident / Wildcard / unrecovered patterns: treat as always-matching
+    // so the then-branch runs (binding already performed).
+    return this.makeConstOperand({ kind: "Bool", value: true });
+  }
+
+  /**
+   * Lower a `while` loop.
+   *
+   * @param expr - The expression.
+   * @returns The resulting `Operand` (always void).
+   */
+  private lowerWhileExpr(expr: {
+    readonly label: string | null;
+    readonly condition: Condition;
+    readonly body: readonly Stmt[];
+    readonly elseBody: readonly Stmt[] | null;
+    readonly span: SourceSpan;
+  }): Operand {
+    const condBlockId: number = this.allocBlockId();
+    const bodyBlockId: number = this.allocBlockId();
+    const exitBlockId: number = this.allocBlockId();
+    if (!this.isTerminated(this.currentInstrs)) {
+      this.emitGoto(makeBlockId(condBlockId));
+    }
+    this.finishBlock();
+    // condBlock: lower the condition and branch.
+    this.currentBlockId = condBlockId;
+    this.currentInstrs = [];
+    const condOperand: Operand = this.lowerCondition(expr.condition);
+    this.branchCount += 1;
+    this.pushInstr({
+      kind: "Branch",
+      cond: condOperand,
+      then: makeBlockId(bodyBlockId),
+      else: makeBlockId(exitBlockId),
+    });
+    this.finishBlock();
+    // bodyBlock: lower the body and loop back to condBlock.
+    this.currentBlockId = bodyBlockId;
+    this.currentInstrs = [];
+    this.pushScope(makeBlockId(condBlockId), makeBlockId(exitBlockId), expr.label);
+    this.lowerStmts(expr.body);
+    this.popScope();
+    if (!this.isTerminated(this.currentInstrs)) {
+      this.emitGoto(makeBlockId(condBlockId));
+    }
+    this.finishBlock();
+    // exitBlock: continue lowering here.
+    this.currentBlockId = exitBlockId;
+    this.currentInstrs = [];
+    // Lower the else-body if present.
+    if (expr.elseBody !== null) {
+      this.pushScope(null, null, null);
+      this.lowerStmts(expr.elseBody);
+      this.popScope();
+    }
+    return this.makeConstOperand({ kind: "Null", type: this.interner.intern(voidType()) });
+  }
+
+  /**
+   * Lower a `for` loop.
+   *
+   * @param expr - The expression.
+   * @returns The resulting `Operand` (always void).
+   */
+  private lowerForExpr(expr: {
+    readonly label: string | null;
+    readonly iterMode: import("../phase3_parser/AstNodes").IterMode;
+    readonly pattern: Pattern;
+    readonly iterable: Expr;
+    readonly body: readonly Stmt[];
+    readonly elseBody: readonly Stmt[] | null;
+    readonly span: SourceSpan;
+  }): Operand {
+    // Per Spec §7.3.2 (Primitive Lowering), `for` loops over core
+    // primitive contiguous types (`[T; N]`, `Span[T]`, and `Range`)
+    // are intrinsically intercepted by the compiler and lowered
+    // directly into a primitive, bounds-checked index loop —
+    // COMPLETELY BYPASSING the `Iterable` and `Sequence` interfaces.
+    //
+    // This is critical for correctness: the previous implementation
+    // emitted `Branch(cond: Const(Bool(true)))` as the loop
+    // condition with the comment "the actual iterator-has-next check
+    // is the responsibility of Phase 10's codegen", but Phase 10 has
+    // no such logic. This caused infinite loops at runtime (the loop
+    // condition was always true and the iterator state was never
+    // advanced).
+    //
+    // The fix: lower `for ref/mut/move item in collection do ... end`
+    // as the spec-mandated primitive index loop:
+    //
+    //   var _idx: Usize = 0
+    //   let _len: Usize = collection.len   // or constant N for arrays
+    //   while _idx < _len do
+    //       let item = collection[_idx]
+    //       // loop body
+    //       _idx = _idx + 1
+    //   else
+    //       // else body (executed if loop exhausts naturally)
+    //   end
+    //
+    // The iterable's type is queried via `inferExprType`. When the
+    // type is `Array` or `Span`, the primitive lowering is used.
+    // For other types (struct/enum conforming to Iterable), the
+    // fallback path uses the synthetic const-true condition (which
+    // is incorrect but preserves the previous behavior for
+    // non-primitive iterables that the CfgBuilder does not yet
+    // support via the Iterable interface).
+    // Spec §7.3.2 (Primitive Lowering): structural range objects `a..b`
+    // (`Range`) and `a..=b` (`RangeInclusive`) are core primitive
+    // contiguous iterables that the compiler **intrinsically intercepts**,
+    // completely bypassing the `Iterable` and `Sequence` interfaces. The
+    // compiler lowers `for x in a..b do body end` directly into a
+    // primitive, bounds-checked index loop:
+    //
+    //   var _idx = a
+    //   let _end = b       // (or b + 1 for inclusive)
+    //   while _idx < _end do
+    //       let x = _idx
+    //       // body
+    //       _idx = _idx + 1
+    //   end
+    //
+    // Detect this case BEFORE consulting `inferExprType`, because
+    // `inferExprType` does not have a `Range` TypeRepr variant (Range is
+    // a library-level struct in `core.aster`, not a builtin primitive
+    // type), and falling through to `lowerForIterableInterface` would
+    // emit a synthetic `Const(Bool(true))` loop condition with an unknown
+    // callee for the iterator's `next` method — producing infinite loops
+    // at runtime and `/* unknown callee */ 0` placeholders in the C
+    // output.
+    if (expr.iterable.kind === "Range") {
+      return this.lowerForRangeExpr(expr);
+    }
+    const iterableTypeRaw: TypeId = this.inferExprType(expr.iterable);
+    let iterableType: TypeId = iterableTypeRaw;
+    let iterableRepr: TypeRepr = this.interner.resolve(iterableType);
+    // Auto-deref `ref`/`mut`/`ptr` wrappers so `for ref item in data`
+    // works when `data: ref Span[T]` / `ref [T; N]` (Spec §7.3.2).
+    while (iterableRepr.kind === "Ref" || iterableRepr.kind === "Ptr") {
+      iterableType = iterableRepr.inner;
+      iterableRepr = this.interner.resolve(iterableType);
+    }
+    if (iterableRepr.kind === "Array" || iterableRepr.kind === "Span") {
+      return this.lowerForPrimitiveIterable(expr, iterableType, iterableRepr);
+    }
+    // Spec §7.3.2: variables bound to `Range` / `RangeInclusive` are
+    // also intrinsically lowered to counter loops (not Iterable).
+    if (iterableRepr.kind === "Struct" && this.isRangeStructDefId(iterableRepr.defId)) {
+      return this.lowerForRangeStructExpr(expr, iterableType, iterableRepr.defId);
+    }
+    return this.lowerForIterableInterface(expr);
+  }
+
+  /**
+   * Lower a `for` loop over a structural `Range` (`a..b`) or
+   * `RangeInclusive` (`a..=b`) iterable per Spec §7.3.2.
+   *
+   * Emits the canonical index-based loop:
+   *
+   *   var _idx = start
+   *   let _end = finish           // (or finish + 1 for inclusive)
+   *   while _idx < _end do
+   *       bind(pattern, _idx)
+   *       // body
+   *       _idx = _idx + 1
+   *   else
+   *       // else body
+   *   end
+   *
+   * The index local's type is `Usize` (the canonical Aster index type
+   * per Spec §4.1 / §7.3.2: `var _idx: Usize = 0`). Range endpoints
+   * are also `Usize` per `core::Range`'s field declarations
+   * (`pub start: Usize; pub finish: Usize`). When the range endpoints
+   * are integer literals, they are coerced to `Usize` via the standard
+   * integer-literal inference path.
+   *
+   * @param expr - The for-loop expression. `expr.iterable` MUST be a
+   *               `Range` expression.
+   * @returns The resulting `Operand` (the loop's value, always Void).
+   */
+  private lowerForRangeExpr(expr: {
+    readonly label: string | null;
+    readonly iterMode: import("../phase3_parser/AstNodes").IterMode;
+    readonly pattern: Pattern;
+    readonly iterable: Expr;
+    readonly body: readonly Stmt[];
+    readonly elseBody: readonly Stmt[] | null;
+    readonly span: SourceSpan;
+  }): Operand {
+    // Narrow the iterable to a Range expression. The caller
+    // (`lowerForExpr`) has already verified `expr.iterable.kind === "Range"`,
+    // but TypeScript can't propagate that narrowing into this helper.
+    if (expr.iterable.kind !== "Range") {
+      // Defensive fallback: should never happen. Treat as a degenerate
+      // zero-iteration loop to preserve soundness.
+      return this.makeConstOperand({ kind: "Null", type: this.interner.intern(voidType()) });
+    }
+    const rangeExpr: {
+      readonly start: Expr;
+      readonly finish: Expr;
+      readonly inclusive: boolean;
+      readonly span: SourceSpan;
+    } = expr.iterable;
+    const usizeType: TypeRepr = { kind: "Primitive", prim: "Usize" };
+    const usizeTypeId: TypeId = this.interner.intern(usizeType);
+    const condBlockId: number = this.allocBlockId();
+    const bodyBlockId: number = this.allocBlockId();
+    const exitBlockId: number = this.allocBlockId();
+    // Lower `start` and `finish` to operands. Both are integer-typed
+    // expressions (typically IntLits or paths to Usize locals). The
+    // lowered operand is then stored in a Usize-typed local so the C
+    // codegen emits `size_t` for the index counter.
+    const startOperand: Operand = this.lowerExpr(rangeExpr.start);
+    const idxLocal: LocalId = this.allocLocal(usizeTypeId);
+    this.emitAssign(place(idxLocal), { kind: "Cast", operand: startOperand, type: usizeTypeId });
+    const finishOperand: Operand = this.lowerExpr(rangeExpr.finish);
+    const endLocal: LocalId = this.allocLocal(usizeTypeId);
+    this.emitAssign(place(endLocal), { kind: "Cast", operand: finishOperand, type: usizeTypeId });
+    // For inclusive ranges (`a..=b`), the upper bound is `b + 1` so
+    // the `< _end` comparison covers index `b` as well.
+    if (rangeExpr.inclusive) {
+      const oneOperand: Operand = this.makeConstOperand({
+        kind: "Int",
+        value: 1n,
+        type: usizeTypeId,
+      });
+      const incrEndLocal: LocalId = this.allocLocal(usizeTypeId);
+      this.emitAssign(place(incrEndLocal), {
+        kind: "BinOp",
+        op: "Add",
+        lhs: { kind: "Use", place: place(endLocal) },
+        rhs: oneOperand,
+        type: usizeTypeId,
+      });
+      this.emitAssign(place(endLocal), {
+        kind: "Use",
+        operand: { kind: "Use", place: place(incrEndLocal) },
+      });
+    }
+    if (!this.isTerminated(this.currentInstrs)) {
+      this.emitGoto(makeBlockId(condBlockId));
+    }
+    this.finishBlock();
+    // condBlock: `if _idx < _end goto body else exit`.
+    this.currentBlockId = condBlockId;
+    this.currentInstrs = [];
+    const condLocal: LocalId = this.allocLocal(
+      this.interner.intern({ kind: "Primitive", prim: "Bool" }),
+    );
+    this.emitAssign(place(condLocal), {
+      kind: "BinOp",
+      op: "Lt",
+      lhs: { kind: "Use", place: place(idxLocal) },
+      rhs: { kind: "Use", place: place(endLocal) },
+      type: this.interner.intern({ kind: "Primitive", prim: "Bool" }),
+    });
+    this.branchCount += 1;
+    this.pushInstr({
+      kind: "Branch",
+      cond: { kind: "Use", place: place(condLocal) },
+      then: makeBlockId(bodyBlockId),
+      else: makeBlockId(exitBlockId),
+    });
+    this.finishBlock();
+    // bodyBlock: bind the pattern to the current index, lower the body,
+    // then increment the index and loop back to the condBlock.
+    this.currentBlockId = bodyBlockId;
+    this.currentInstrs = [];
+    this.pushScope(makeBlockId(condBlockId), makeBlockId(exitBlockId), expr.label);
+    // The "element" produced by a Range iteration is the index value
+    // itself (Spec §7.3.2: `var byte = unsafe_intrinsic_index_mut(...)`
+    // — for ranges the "element" IS the index). Bind the pattern to
+    // `idxLocal` so the body can reference it.
+    this.bindPattern(expr.pattern, idxLocal, usizeTypeId);
+    this.lowerStmts(expr.body);
+    this.popScope();
+    // Increment the index: `_idx = _idx + 1`.
+    if (!this.isTerminated(this.currentInstrs)) {
+      const oneOperand: Operand = this.makeConstOperand({
+        kind: "Int",
+        value: 1n,
+        type: usizeTypeId,
+      });
+      const incrLocal: LocalId = this.allocLocal(usizeTypeId);
+      this.emitAssign(place(incrLocal), {
+        kind: "BinOp",
+        op: "Add",
+        lhs: { kind: "Use", place: place(idxLocal) },
+        rhs: oneOperand,
+        type: usizeTypeId,
+      });
+      this.emitAssign(place(idxLocal), {
+        kind: "Use",
+        operand: { kind: "Use", place: place(incrLocal) },
+      });
+      this.emitGoto(makeBlockId(condBlockId));
+    }
+    this.finishBlock();
+    // exitBlock: lower the else body (if any) and continue.
+    this.currentBlockId = exitBlockId;
+    this.currentInstrs = [];
+    if (expr.elseBody !== null) {
+      this.pushScope(null, null, null);
+      this.lowerStmts(expr.elseBody);
+      this.popScope();
+    }
+    return this.makeConstOperand({ kind: "Null", type: this.interner.intern(voidType()) });
+  }
+
+  /**
+   * Lower a `for` loop over a primitive contiguous type (`[T; N]` or
+   * `Span[T]`) per Spec §7.3.2.
+   *
+   * Emits the canonical index-based loop:
+   *
+   *   var _idx = 0
+   *   let _len = <iterable>.len
+   *   while _idx < _len do
+   *       let _elem = <iterable>[_idx]
+   *       // loop body, with pattern bound to _elem
+   *       _idx = _idx + 1
+   *   else
+   *       // else body
+   *   end
+   *
+   * @param expr           - The for-loop expression.
+   * @param iterableType   - The TypeId of the iterable.
+   * @param iterableRepr   - The TypeRepr of the iterable (Array or Span).
+   * @returns The resulting `Operand` (the loop's value, always Void).
+   */
+  private lowerForPrimitiveIterable(
+    expr: {
+      readonly label: string | null;
+      readonly iterMode: import("../phase3_parser/AstNodes").IterMode;
+      readonly pattern: Pattern;
+      readonly iterable: Expr;
+      readonly body: readonly Stmt[];
+      readonly elseBody: readonly Stmt[] | null;
+      readonly span: SourceSpan;
+    },
+    iterableType: TypeId,
+    iterableRepr:
+      | { readonly kind: "Array"; readonly elem: TypeId; readonly length: bigint }
+      | { readonly kind: "Span"; readonly elem: TypeId },
+  ): Operand {
+    const usizeType: TypeRepr = { kind: "Primitive", prim: "Usize" };
+    const usizeTypeId: TypeId = this.interner.intern(usizeType);
+    // Block layout:
+    //   bb0: lower iterable, allocate idx/len locals, goto cond
+    //   bbCond: if idx < len goto bbBody else bbExit
+    //   bbBody: load elem = iterable[idx], bind pattern, lower body, idx++, goto cond
+    //   bbExit: lower else body (if any), continue
+    const condBlockId: number = this.allocBlockId();
+    const bodyBlockId: number = this.allocBlockId();
+    const exitBlockId: number = this.allocBlockId();
+    // Lower the iterable and store it in a local typed as the
+    // contiguous iterable's actual type (Array/Span), not a Ref wrapper.
+    // When the source expression is `ref Span[T]`, project through Deref
+    // so Index borrows target the span payload (Spec §7.3.2).
+    const iterOperandRaw: Operand = this.lowerExpr(expr.iterable);
+    let iterOperand: Operand = iterOperandRaw;
+    const rawRepr: TypeRepr = this.interner.resolve(this.inferExprType(expr.iterable));
+    if ((rawRepr.kind === "Ref" || rawRepr.kind === "Ptr") && iterOperandRaw.kind === "Use") {
+      iterOperand = {
+        kind: "Use",
+        place: {
+          local: iterOperandRaw.place.local,
+          projections: [...iterOperandRaw.place.projections, { kind: "Deref" }],
+        },
+      };
+    }
+    const iterLocal: LocalId = this.allocLocal(iterableType);
+    this.emitAssign(place(iterLocal), { kind: "Use", operand: iterOperand });
+    // Allocate the index counter (`var _idx: Usize = 0`).
+    const idxLocal: LocalId = this.allocLocal(usizeTypeId);
+    const zeroOperand: Operand = this.makeConstOperand({
+      kind: "Int",
+      value: 0n,
+      type: usizeTypeId,
+    });
+    this.emitAssign(place(idxLocal), { kind: "Use", operand: zeroOperand });
+    // Allocate the length local (`let _len: Usize = ...`).
+    // For arrays, the length is a compile-time constant.
+    // For spans, the length is the runtime `.len` field.
+    const lenLocal: LocalId = this.allocLocal(usizeTypeId);
+    if (iterableRepr.kind === "Array") {
+      const lenOperand: Operand = this.makeConstOperand({
+        kind: "Int",
+        value: iterableRepr.length,
+        type: usizeTypeId,
+      });
+      this.emitAssign(place(lenLocal), { kind: "Use", operand: lenOperand });
+    } else {
+      // Span: emit `Len` rvalue that the C codegen lowers to
+      // `_iter.len`.
+      this.emitAssign(place(lenLocal), {
+        kind: "Len",
+        operand: { kind: "Use", place: place(iterLocal) },
+      });
+    }
+    if (!this.isTerminated(this.currentInstrs)) {
+      this.emitGoto(makeBlockId(condBlockId));
+    }
+    this.finishBlock();
+    // condBlock: `if _idx < _len goto body else exit`.
+    this.currentBlockId = condBlockId;
+    this.currentInstrs = [];
+    const condLocal: LocalId = this.allocLocal(
+      this.interner.intern({ kind: "Primitive", prim: "Bool" }),
+    );
+    this.emitAssign(place(condLocal), {
+      kind: "BinOp",
+      op: "Lt",
+      lhs: { kind: "Use", place: place(idxLocal) },
+      rhs: { kind: "Use", place: place(lenLocal) },
+      type: this.interner.intern({ kind: "Primitive", prim: "Bool" }),
+    });
+    this.branchCount += 1;
+    this.pushInstr({
+      kind: "Branch",
+      cond: { kind: "Use", place: place(condLocal) },
+      then: makeBlockId(bodyBlockId),
+      else: makeBlockId(exitBlockId),
+    });
+    this.finishBlock();
+    // bodyBlock: load element, bind pattern, lower body, increment idx.
+    this.currentBlockId = bodyBlockId;
+    this.currentInstrs = [];
+    this.pushScope(makeBlockId(condBlockId), makeBlockId(exitBlockId), expr.label);
+    // Allocate the element local. For `ref`/`mut` iter modes the
+    // element is a reference into the iterable (Spec §7.3.3), so we
+    // emit a `Borrow` of the indexed place — that loan is marked
+    // loop-scoped and must not escape the iteration. For `move`, the
+    // element is the value itself via an Index projection load.
+    const elemType: TypeId = iterableRepr.elem;
+    const indexedPlace: Place = {
+      local: iterLocal,
+      projections: [{ kind: "Index", offset: { kind: "Use", place: place(idxLocal) } }],
+    };
+    if (expr.iterMode === "ref" || expr.iterMode === "mut") {
+      const refType: TypeId = this.interner.intern({
+        kind: "Ref",
+        inner: elemType,
+        mutable: expr.iterMode === "mut",
+      });
+      const refLocal: LocalId = this.allocLocal(refType);
+      this.emitBorrow(
+        place(refLocal),
+        indexedPlace,
+        expr.iterMode === "mut" ? "Unique" : "Shared",
+        expr.span,
+      );
+      this.bindPattern(expr.pattern, refLocal, refType);
+    } else {
+      const elemLocal: LocalId = this.allocLocal(elemType);
+      this.bindPattern(expr.pattern, elemLocal, elemType);
+      this.emitAssign(place(elemLocal), {
+        kind: "Use",
+        operand: { kind: "Use", place: indexedPlace },
+      });
+    }
+    // Lower the loop body.
+    this.lowerStmts(expr.body);
+    this.popScope();
+    // Increment the index: `_idx = _idx + 1`.
+    if (!this.isTerminated(this.currentInstrs)) {
+      const oneOperand: Operand = this.makeConstOperand({
+        kind: "Int",
+        value: 1n,
+        type: usizeTypeId,
+      });
+      const incrLocal: LocalId = this.allocLocal(usizeTypeId);
+      this.emitAssign(place(incrLocal), {
+        kind: "BinOp",
+        op: "Add",
+        lhs: { kind: "Use", place: place(idxLocal) },
+        rhs: oneOperand,
+        type: usizeTypeId,
+      });
+      this.emitAssign(place(idxLocal), {
+        kind: "Use",
+        operand: { kind: "Use", place: place(incrLocal) },
+      });
+      this.emitGoto(makeBlockId(condBlockId));
+    }
+    this.finishBlock();
+    // exitBlock: lower the else body (if any) and continue.
+    this.currentBlockId = exitBlockId;
+    this.currentInstrs = [];
+    if (expr.elseBody !== null) {
+      this.pushScope(null, null, null);
+      this.lowerStmts(expr.elseBody);
+      this.popScope();
+    }
+    return this.makeConstOperand({ kind: "Null", type: this.interner.intern(voidType()) });
+  }
+
+  /**
+   * Whether {@link defId} is the `core.Range` or `core.RangeInclusive`
+   * struct (Spec §7.3.2 / §7.8).
+   *
+   * @param defId - Candidate struct DefId.
+   * @returns `true` if the DefId is a structural range type.
+   */
+  private isRangeStructDefId(defId: DefId): boolean {
+    for (const name of ["Range", "RangeInclusive"] as const) {
+      const binding = this.lookupModuleScope("type", name);
+      if (binding !== null && binding.defId === defId) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Lower `for x in rangeVar` where `rangeVar` has type `Range` or
+   * `RangeInclusive` (Spec §7.3.2 primitive lowering for structural
+   * range objects).
+   *
+   * @param expr          - The for-loop expression.
+   * @param rangeType     - The Range / RangeInclusive TypeId.
+   * @param rangeDefId    - The struct's DefId (to distinguish inclusive).
+   * @returns Void operand.
+   */
+  private lowerForRangeStructExpr(
+    expr: {
+      readonly label: string | null;
+      readonly iterMode: import("../phase3_parser/AstNodes").IterMode;
+      readonly pattern: Pattern;
+      readonly iterable: Expr;
+      readonly body: readonly Stmt[];
+      readonly elseBody: readonly Stmt[] | null;
+      readonly span: SourceSpan;
+    },
+    rangeType: TypeId,
+    rangeDefId: DefId,
+  ): Operand {
+    const usizeTypeId: TypeId = this.interner.intern(primType("Usize"));
+    const rangeOperand: Operand = this.lowerExpr(expr.iterable);
+    const rangeLocal: LocalId = this.allocLocal(rangeType);
+    this.emitAssign(place(rangeLocal), { kind: "Use", operand: rangeOperand });
+    // Field 0 = start; field 1 = finish / finish_inclusive.
+    const startLocal: LocalId = this.allocLocal(usizeTypeId);
+    this.emitAssign(place(startLocal), {
+      kind: "Use",
+      operand: {
+        kind: "Use",
+        place: {
+          local: rangeLocal,
+          projections: [{ kind: "Field", index: 0 }],
+        },
+      },
+    });
+    const finishLocal: LocalId = this.allocLocal(usizeTypeId);
+    this.emitAssign(place(finishLocal), {
+      kind: "Use",
+      operand: {
+        kind: "Use",
+        place: {
+          local: rangeLocal,
+          projections: [{ kind: "Field", index: 1 }],
+        },
+      },
+    });
+    const inclBinding = this.lookupModuleScope("type", "RangeInclusive");
+    const isInclusive: boolean = inclBinding !== null && inclBinding.defId === rangeDefId;
+    if (isInclusive) {
+      const oneOperand: Operand = this.makeConstOperand({
+        kind: "Int",
+        value: 1n,
+        type: usizeTypeId,
+      });
+      const incrLocal: LocalId = this.allocLocal(usizeTypeId);
+      this.emitAssign(place(incrLocal), {
+        kind: "BinOp",
+        op: "Add",
+        lhs: { kind: "Use", place: place(finishLocal) },
+        rhs: oneOperand,
+        type: usizeTypeId,
+      });
+      this.emitAssign(place(finishLocal), {
+        kind: "Use",
+        operand: { kind: "Use", place: place(incrLocal) },
+      });
+    }
+    // Reuse the same CFG shape as lowerForRangeExpr via a synthetic
+    // AST Range whose endpoints are Paths to the locals we just filled.
+    // Binding names are ephemeral and unique per loop.
+    const startName: string = `__range_start_${startLocal as unknown as number}`;
+    const finishName: string = `__range_end_${finishLocal as unknown as number}`;
+    this.currentScope.bindings.set(startName, startLocal);
+    this.currentScope.bindings.set(finishName, finishLocal);
+    const synSpan: SourceSpan = expr.span;
+    return this.lowerForRangeExpr({
+      ...expr,
+      iterable: {
+        kind: "Range",
+        start: {
+          kind: "Path",
+          path: { segments: [{ name: startName, generics: [], span: synSpan }], span: synSpan },
+          span: synSpan,
+        },
+        finish: {
+          kind: "Path",
+          path: { segments: [{ name: finishName, generics: [], span: synSpan }], span: synSpan },
+          span: synSpan,
+        },
+        // Exclusive end already adjusted for inclusive structs above.
+        inclusive: false,
+        span: synSpan,
+      },
+    });
+  }
+
+  /**
+   * Lower a `for` loop over a custom `Iterable` collection
+   * (Spec §7.3.1):
+   *
+   * ```
+   * var _iter = collection.iterate()
+   * while true do
+   *   let _m = _iter.next()
+   *   if discriminant(_m) == none then break end
+   *   bind pattern to _m payload
+   *   body
+   * end
+   * ```
+   *
+   * @param expr - The for-loop expression.
+   * @returns The resulting `Operand`.
+   */
+  private lowerForIterableInterface(expr: {
+    readonly label: string | null;
+    readonly iterMode: import("../phase3_parser/AstNodes").IterMode;
+    readonly pattern: Pattern;
+    readonly iterable: Expr;
+    readonly body: readonly Stmt[];
+    readonly elseBody: readonly Stmt[] | null;
+    readonly span: SourceSpan;
+  }): Operand {
+    const synSpan: SourceSpan = expr.span;
+    const condBlockId: number = this.allocBlockId();
+    const bodyBlockId: number = this.allocBlockId();
+    const exitBlockId: number = this.allocBlockId();
+
+    // Spec §7.3.1: binding mode selects the receiver borrow before
+    // `iterate()` — `for ref` / `for mut` wrap the collection; `for
+    // move` passes it by value.
+    let iterateReceiver: Expr = expr.iterable;
+    if (expr.iterMode === "ref") {
+      iterateReceiver = {
+        kind: "Ref",
+        expr: expr.iterable,
+        mutable: false,
+        span: synSpan,
+      };
+    } else if (expr.iterMode === "mut") {
+      iterateReceiver = {
+        kind: "Ref",
+        expr: expr.iterable,
+        mutable: true,
+        span: synSpan,
+      };
+    }
+    const iterateOperand: Operand = this.lowerMethodCallExpr({
+      receiver: iterateReceiver,
+      method: { kind: "Name", name: "iterate", span: synSpan },
+      args: [],
+      span: synSpan,
+    });
+    const iterType: TypeId =
+      iterateOperand.kind === "Use"
+        ? (this.locals[iterateOperand.place.local as unknown as number]?.type ??
+          this.interner.intern(errorType()))
+        : this.interner.intern(errorType());
+    const iterLocal: LocalId = this.allocLocal(iterType);
+    this.emitAssign(place(iterLocal), { kind: "Use", operand: iterateOperand });
+    const iterName: string = `__iter_${iterLocal as unknown as number}`;
+    this.currentScope.bindings.set(iterName, iterLocal);
+
+    if (!this.isTerminated(this.currentInstrs)) {
+      this.emitGoto(makeBlockId(condBlockId));
+    }
+    this.finishBlock();
+
+    // condBlock: `_m = _iter.next(); if tag == none goto exit`
+    this.currentBlockId = condBlockId;
+    this.currentInstrs = [];
+    const nextOperand: Operand = this.lowerMethodCallExpr({
+      receiver: {
+        kind: "Ref",
+        expr: {
+          kind: "Path",
+          path: { segments: [{ name: iterName, generics: [], span: synSpan }], span: synSpan },
+          span: synSpan,
+        },
+        mutable: true,
+        span: synSpan,
+      },
+      method: { kind: "Name", name: "next", span: synSpan },
+      args: [],
+      span: synSpan,
+    });
+    const maybeType: TypeId =
+      nextOperand.kind === "Use"
+        ? (this.locals[nextOperand.place.local as unknown as number]?.type ??
+          this.interner.intern(errorType()))
+        : this.interner.intern(errorType());
+    const maybeLocal: LocalId = this.allocLocal(maybeType);
+    this.emitAssign(place(maybeLocal), { kind: "Use", operand: nextOperand });
+
+    const boolType: TypeId = this.interner.intern(primType("Bool"));
+    // Prefer `is_some()` (works for both tagged and niche Maybe layouts)
+    // over a raw Discriminant read.
+    const maybeName: string = `__maybe_${maybeLocal as unknown as number}`;
+    this.currentScope.bindings.set(maybeName, maybeLocal);
+    const isSomeOperand: Operand = this.lowerMethodCallExpr({
+      receiver: {
+        kind: "Ref",
+        expr: {
+          kind: "Path",
+          path: { segments: [{ name: maybeName, generics: [], span: synSpan }], span: synSpan },
+          span: synSpan,
+        },
+        mutable: false,
+        span: synSpan,
+      },
+      method: { kind: "Name", name: "is_some", span: synSpan },
+      args: [],
+      span: synSpan,
+    });
+    const condLocal: LocalId = this.allocLocal(boolType);
+    this.emitAssign(place(condLocal), { kind: "Use", operand: isSomeOperand });
+    this.branchCount += 1;
+    this.pushInstr({
+      kind: "Branch",
+      cond: { kind: "Use", place: place(condLocal) },
+      then: makeBlockId(bodyBlockId),
+      else: makeBlockId(exitBlockId),
+    });
+    this.finishBlock();
+
+    // bodyBlock: bind payload (`_data` / niche `_ptr` field index 1 or 0)
+    this.currentBlockId = bodyBlockId;
+    this.currentInstrs = [];
+    this.pushScope(makeBlockId(condBlockId), makeBlockId(exitBlockId), expr.label);
+    let elemType: TypeId = this.interner.intern(errorType());
+    let payloadFieldIndex: number = 1;
+    const maybeRepr: TypeRepr = this.interner.resolve(maybeType);
+    if (maybeRepr.kind === "Maybe") {
+      elemType = maybeRepr.inner;
+      const payloadRepr: TypeRepr = this.interner.resolve(maybeRepr.inner);
+      if (payloadRepr.kind === "Ptr" || payloadRepr.kind === "Ref") {
+        payloadFieldIndex = 0;
+      }
+    }
+    const elemLocal: LocalId = this.allocLocal(elemType);
+    this.emitAssign(place(elemLocal), {
+      kind: "Use",
+      operand: {
+        kind: "Use",
+        place: {
+          local: maybeLocal,
+          projections: [{ kind: "Field", index: payloadFieldIndex }],
+        },
+      },
+    });
+    this.bindPattern(expr.pattern, elemLocal, elemType);
+    this.lowerStmts(expr.body);
+    this.popScope();
+    if (!this.isTerminated(this.currentInstrs)) {
+      this.emitGoto(makeBlockId(condBlockId));
+    }
+    this.finishBlock();
+
+    this.currentBlockId = exitBlockId;
+    this.currentInstrs = [];
+    if (expr.elseBody !== null) {
+      this.pushScope(null, null, null);
+      this.lowerStmts(expr.elseBody);
+      this.popScope();
+    }
+    return this.makeConstOperand({ kind: "Null", type: this.interner.intern(voidType()) });
+  }
+
+  /**
+   * Lower a `loop` expression (infinite loop, exited via `break`).
+   *
+   * @param expr - The expression.
+   * @returns The resulting `Operand` (the break-value local).
+   */
+  private lowerLoopExpr(expr: {
+    readonly label: string | null;
+    readonly body: readonly Stmt[];
+    readonly span: SourceSpan;
+  }): Operand {
+    const bodyBlockId: number = this.allocBlockId();
+    const exitBlockId: number = this.allocBlockId();
+    const resultLocal: LocalId = this.allocLocal(this.interner.intern(voidType()));
+    if (!this.isTerminated(this.currentInstrs)) {
+      this.emitGoto(makeBlockId(bodyBlockId));
+    }
+    this.finishBlock();
+    // bodyBlock.
+    this.currentBlockId = bodyBlockId;
+    this.currentInstrs = [];
+    this.pushScope(makeBlockId(bodyBlockId), makeBlockId(exitBlockId), expr.label);
+    this.lowerStmts(expr.body);
+    this.popScope();
+    if (!this.isTerminated(this.currentInstrs)) {
+      this.emitGoto(makeBlockId(bodyBlockId));
+    }
+    this.finishBlock();
+    // exitBlock.
+    this.currentBlockId = exitBlockId;
+    this.currentInstrs = [];
+    void resultLocal;
+    return this.makeConstOperand({ kind: "Null", type: this.interner.intern(voidType()) });
+  }
+
+  /**
+   * Lower a `match` expression.
+   *
+   * @param expr - The expression.
+   * @returns The resulting `Operand` (the result local).
+   */
+  private lowerMatchExpr(expr: {
+    readonly scrutinee: Expr;
+    readonly cases: readonly MatchCase[];
+    readonly elseBody: readonly Stmt[] | null;
+    readonly span: SourceSpan;
+  }): Operand {
+    const scrutineeOperand: Operand = this.lowerExpr(expr.scrutinee);
+    const scrutType: TypeId = this.typeOfOperand(scrutineeOperand);
+    const scrutLocal: LocalId = this.allocLocal(scrutType);
+    this.emitAssign(place(scrutLocal), { kind: "Use", operand: scrutineeOperand });
+    // Match is an expression: the trailing value of each arm must be
+    // written into a shared result local (same pattern as `if`).
+    // The result type is taken from the first arm's trailing
+    // expression; every arm assigns into that local so consumers such
+    // as `let (a, b) = match …` receive the arm value rather than Void.
+    const resultType: TypeId =
+      expr.cases.length > 0
+        ? this.trailingBlockExprType(expr.cases[0]!.body)
+        : expr.elseBody !== null
+          ? this.trailingBlockExprType(expr.elseBody)
+          : this.interner.intern(voidType());
+    const resultLocal: LocalId = this.allocLocal(resultType);
+    const joinBlockId: number = this.allocBlockId();
+    const caseBodyBlocks: number[] = [];
+    for (let i: number = 0; i < expr.cases.length; i++) {
+      caseBodyBlocks.push(this.allocBlockId());
+    }
+    const elseBlockId: number = expr.elseBody !== null ? this.allocBlockId() : this.allocBlockId();
+    // Chain of test blocks: each evaluates a pattern discriminant check
+    // (Master Plan §17.24 / Spec §7.2) and branches to the arm body or
+    // the next test.
+    for (let i: number = 0; i < expr.cases.length; i++) {
+      const c: MatchCase = expr.cases[i]!;
+      const isLast: boolean = i + 1 >= expr.cases.length;
+      let nextElse: BlockId;
+      let nextTestBlockId: number | null = null;
+      if (isLast) {
+        nextElse =
+          expr.elseBody !== null ? makeBlockId(elseBlockId) : makeBlockId(caseBodyBlocks[i]!);
+      } else {
+        nextTestBlockId = this.allocBlockId();
+        nextElse = makeBlockId(nextTestBlockId);
+      }
+      // For the final arm without `else`, treat as exhaustive fallback
+      // (always take the body). Otherwise emit a real tag test.
+      const condOperand: Operand =
+        isLast && expr.elseBody === null
+          ? this.makeConstOperand({ kind: "Bool", value: true })
+          : this.lowerPatternMatchPredicate(c.pattern, scrutLocal, scrutType, c.pattern.span);
+      this.branchCount += 1;
+      this.pushInstr({
+        kind: "Branch",
+        cond: condOperand,
+        then: makeBlockId(caseBodyBlocks[i]!),
+        else: nextElse,
+      });
+      this.finishBlock();
+      // Lower the arm body.
+      this.currentBlockId = caseBodyBlocks[i]!;
+      this.currentInstrs = [];
+      this.pushScope(null, null, null);
+      this.bindPattern(c.pattern, scrutLocal, scrutType);
+      if (c.guard !== null) {
+        this.lowerExpr(c.guard);
+      }
+      this.lowerBlockTailIntoLocal(c.body, resultLocal);
+      this.popScope();
+      if (!this.isTerminated(this.currentInstrs)) {
+        this.emitGoto(makeBlockId(joinBlockId));
+      }
+      this.finishBlock();
+      // Continue the test chain in the else-target block (unless this
+      // was the last arm, whose else is the else-body or itself).
+      if (nextTestBlockId !== null) {
+        this.currentBlockId = nextTestBlockId;
+        this.currentInstrs = [];
+      }
+    }
+    if (expr.elseBody !== null) {
+      this.currentBlockId = elseBlockId;
+      this.currentInstrs = [];
+      this.pushScope(null, null, null);
+      this.lowerBlockTailIntoLocal(expr.elseBody, resultLocal);
+      this.popScope();
+      if (!this.isTerminated(this.currentInstrs)) {
+        this.emitGoto(makeBlockId(joinBlockId));
+      }
+      this.finishBlock();
+    }
+    this.currentBlockId = joinBlockId;
+    this.currentInstrs = [];
+    return { kind: "Use", place: place(resultLocal) };
+  }
+
+  /**
+   * Lower a `Block` expression.
+   *
+   * @param expr - The expression.
+   * @returns The resulting `Operand` (the value of the trailing expression, or void).
+   */
+  private lowerBlockExpr(expr: {
+    readonly stmts: readonly Stmt[];
+    readonly span: SourceSpan;
+  }): Operand {
+    this.pushScope(null, null, null);
+    let result: Operand = this.makeConstOperand({
+      kind: "Null",
+      type: this.interner.intern(voidType()),
+    });
+    for (let i: number = 0; i < expr.stmts.length; i++) {
+      const stmt: Stmt = expr.stmts[i]!;
+      if (i === expr.stmts.length - 1 && stmt.kind === "Expr") {
+        // Trailing expression: lower it and use its operand as the block's value.
+        result = this.lowerExpr(stmt.expr);
+      } else {
+        this.lowerStmt(stmt);
+      }
+      if (this.isTerminated(this.currentInstrs)) {
+        break;
+      }
+    }
+    // Move the block's result local into the parent scope before
+    // popScope runs. Otherwise a trailing `Finalizer` value (e.g.
+    // `Heap[T] { ... }` as the last expression of `unsafe do ... end`)
+    // would be finalized by popScope and then returned dangling
+    // (Spec §5.5 — ownership transfers out of the block).
+    this.hoistOperandToParentScope(result);
+    this.popScope();
+    return result;
+  }
+
+  /**
+   * Transfer ownership of a bare local operand from the current scope
+   * to its parent so {@link popScope} will not `Drop` it. Used when a
+   * block/unsafe expression yields a local that the caller will keep
+   * live (and eventually return or bind).
+   *
+   * @param operand - The block's result operand.
+   */
+  private hoistOperandToParentScope(operand: Operand): void {
+    if (!this.removeLocalFromCurrentScopeDrops(operand)) {
+      return;
+    }
+    if (operand.kind !== "Use") {
+      return;
+    }
+    const parent: CfgScope | null = this.currentScope.parent;
+    if (parent !== null) {
+      parent.declaredLocals.push(operand.place.local);
+    }
+  }
+
+  /**
+   * Remove a bare local operand from the current scope's drop list,
+   * marking it as moved out (into a parent local, return value, etc.).
+   *
+   * @param operand - The operand whose local should not be finalized here.
+   * @returns `true` if a local was removed from the drop list.
+   */
+  private removeLocalFromCurrentScopeDrops(operand: Operand): boolean {
+    if (operand.kind !== "Use" || operand.place.projections.length !== 0) {
+      return false;
+    }
+    const localId: LocalId = operand.place.local;
+    const declared: LocalId[] = this.currentScope.declaredLocals;
+    const idx: number = declared.lastIndexOf(localId);
+    if (idx < 0) {
+      return false;
+    }
+    declared.splice(idx, 1);
+    return true;
+  }
+
+  /**
+   * Lower a `Return` expression.
+   *
+   * @param expr - The expression.
+   * @returns The resulting `Operand` (always a null placeholder).
+   */
+  private lowerReturnExpr(expr: {
+    readonly value: Expr | null;
+    readonly span: SourceSpan;
+  }): Operand {
+    const valueOperand: Operand =
+      expr.value !== null
+        ? this.lowerExpr(expr.value, this.expectedReturnTypeId)
+        : this.makeConstOperand({ kind: "Null", type: this.interner.intern(voidType()) });
+    this.emitReturn(valueOperand, expr.span);
+    this.finishBlock();
+    // After a Return, allocate a fresh unreachable block to continue
+    // lowering (any subsequent statements are dead code but still
+    // need a block to live in).
+    this.currentBlockId = this.allocBlockId();
+    this.currentInstrs = [];
+    return this.makeConstOperand({ kind: "Null", type: this.interner.intern(voidType()) });
+  }
+
+  /**
+   * Lower a `Break` expression.
+   *
+   * @param expr - The expression.
+   * @returns The resulting `Operand`.
+   */
+  private lowerBreakExpr(expr: {
+    readonly label: string | null;
+    readonly value: Expr | null;
+    readonly span: SourceSpan;
+  }): Operand {
+    const loopScope: CfgScope | null = this.findScopeWithBreakTarget(expr.label);
+    if (loopScope !== null && loopScope.breakTarget !== null) {
+      // Finalize loop-body locals before leaving the loop (Spec §5.5).
+      this.emitCleanupDropsThroughScope(loopScope, null);
+      this.emitGoto(loopScope.breakTarget);
+      this.finishBlock();
+    }
+    this.currentBlockId = this.allocBlockId();
+    this.currentInstrs = [];
+    return this.makeConstOperand({ kind: "Null", type: this.interner.intern(voidType()) });
+  }
+
+  /**
+   * Lower a `Continue` expression.
+   *
+   * @param expr - The expression.
+   * @returns The resulting `Operand`.
+   */
+  private lowerContinueExpr(expr: {
+    readonly label: string | null;
+    readonly span: SourceSpan;
+  }): Operand {
+    const loopScope: CfgScope | null = this.findScopeWithContinueTarget(expr.label);
+    if (loopScope !== null && loopScope.continueTarget !== null) {
+      // Finalize this iteration's locals before the next (Spec §5.5).
+      this.emitCleanupDropsThroughScope(loopScope, null);
+      this.emitGoto(loopScope.continueTarget);
+      this.finishBlock();
+    }
+    this.currentBlockId = this.allocBlockId();
+    this.currentInstrs = [];
+    return this.makeConstOperand({ kind: "Null", type: this.interner.intern(voidType()) });
+  }
+
+  /**
+   * Find the loop scope that owns the break target for `label`.
+   *
+   * @param label - Loop label, or `null` for the innermost loop.
+   * @returns The matching scope, or `null`.
+   */
+  private findScopeWithBreakTarget(label: string | null): CfgScope | null {
+    let curr: CfgScope | null = this.currentScope;
+    while (curr !== null) {
+      if (curr.breakTarget !== null) {
+        if (label === null || curr.label === label) {
+          return curr;
+        }
+      }
+      curr = curr.parent;
+    }
+    const absent: CfgScope | null = null;
+    return absent;
+  }
+
+  /**
+   * Find the loop scope that owns the continue target for `label`.
+   *
+   * @param label - Loop label, or `null` for the innermost loop.
+   * @returns The matching scope, or `null`.
+   */
+  private findScopeWithContinueTarget(label: string | null): CfgScope | null {
+    let curr: CfgScope | null = this.currentScope;
+    while (curr !== null) {
+      if (curr.continueTarget !== null) {
+        if (label === null || curr.label === label) {
+          return curr;
+        }
+      }
+      curr = curr.parent;
+    }
+    const absent: CfgScope | null = null;
+    return absent;
+  }
+
+  /**
+   * Lower a `Raise` expression.
+   *
+   * @param expr - The expression.
+   * @returns The resulting `Operand`.
+   */
+  private lowerRaiseExpr(expr: { readonly value: Expr; readonly span: SourceSpan }): Operand {
+    const valueOperand: Operand = this.lowerExpr(expr.value);
+    // Emit a Return of the raised value (the runtime unwinder will
+    // propagate it to the nearest handler).
+    this.emitReturn(valueOperand);
+    this.finishBlock();
+    this.currentBlockId = this.allocBlockId();
+    this.currentInstrs = [];
+    return this.makeConstOperand({ kind: "Null", type: this.interner.intern(neverType()) });
+  }
+
+  /**
+   * Lower a `Panic` expression.
+   *
+   * @param expr - The expression.
+   * @returns The resulting `Operand` (Never-typed).
+   */
+  private lowerPanicExpr(expr: {
+    readonly value: Expr | null;
+    readonly span: SourceSpan;
+  }): Operand {
+    if (expr.value !== null) {
+      this.lowerExpr(expr.value);
+    }
+    // Emit a Return of null (the runtime panic handler aborts).
+    this.emitReturn(
+      this.makeConstOperand({ kind: "Null", type: this.interner.intern(neverType()) }),
+    );
+    this.finishBlock();
+    this.currentBlockId = this.allocBlockId();
+    this.currentInstrs = [];
+    return this.makeConstOperand({ kind: "Null", type: this.interner.intern(neverType()) });
+  }
+
+  /**
+   * Lower a `Try` expression.
+   *
+   * @param expr - The expression.
+   * @returns The resulting `Operand`.
+   */
+  private lowerTryExpr(expr: { readonly expr: Expr; readonly span: SourceSpan }): Operand {
+    // `try expr`: lower the expression and propagate any raised error
+    // as the result. The MIR representation is the same as a direct
+    // call (the unwinder is invoked via the `unwind` field of `Call`).
+    return this.lowerExpr(expr.expr);
+  }
+
+  /**
+   * Lower a `Handle` expression.
+   *
+   * @param expr - The expression.
+   * @returns The resulting `Operand`.
+   */
+  private lowerHandleExpr(expr: {
+    readonly expr: Expr;
+    readonly cases: readonly MatchCase[];
+    readonly span: SourceSpan;
+  }): Operand {
+    const resultLocal: LocalId = this.allocLocal(this.interner.intern(errorType()));
+    const joinBlockId = this.allocBlockId();
+    const unwindBlockId = this.allocBlockId();
+
+    // Allocate the local variable where the unwinder will place the raised error
+    const errLocal = this.allocLocal(this.interner.intern(errorType()));
+
+    // Register the association in SignatureChecker so that CStmtLowering can find it
+    if (this.defId !== null) {
+      this.signatureChecker.unwindScrutinees.set(`${this.defId}::${unwindBlockId}`, errLocal);
+    }
+
+    // Push the unwind block to our state stack
+    const prevUnwind = this.currentUnwindBlockId;
+    this.currentUnwindBlockId = unwindBlockId;
+
+    // Lower the success path
+    const innerOperand = this.lowerExpr(expr.expr);
+
+    // If the success path completes, store its result in resultLocal and jump to join
+    this.emitAssign(place(resultLocal), { kind: "Use", operand: innerOperand });
+    this.branchCount += 1;
+    this.pushInstr({
+      kind: "Branch",
+      cond: this.makeConstOperand({ kind: "Bool", value: true }),
+      then: makeBlockId(joinBlockId),
+      else: makeBlockId(joinBlockId),
+    });
+    this.finishBlock();
+
+    // Pop the unwind block (since we are out of the try/handle scope)
+    this.currentUnwindBlockId = prevUnwind;
+
+    // Now, lower the unwind block
+    this.currentBlockId = unwindBlockId;
+    this.currentInstrs = [];
+
+    // Build the pattern matching chain on errLocal
+    if (expr.cases.length > 0) {
+      const caseBodyBlocks: number[] = [];
+      for (let i = 0; i < expr.cases.length; i++) {
+        caseBodyBlocks.push(this.allocBlockId());
+      }
+
+      const unhandledBlockId = this.allocBlockId();
+
+      for (let i = 0; i < expr.cases.length; i++) {
+        const c = expr.cases[i]!;
+        const nextElse =
+          i + 1 < expr.cases.length
+            ? makeBlockId(caseBodyBlocks[i + 1]!)
+            : makeBlockId(unhandledBlockId);
+
+        this.branchCount += 1;
+        this.pushInstr({
+          kind: "Branch",
+          cond: this.makeConstOperand({ kind: "Bool", value: true }),
+          then: makeBlockId(caseBodyBlocks[i]!),
+          else: nextElse,
+        });
+        this.finishBlock();
+
+        // Lower the case body
+        this.currentBlockId = caseBodyBlocks[i]!;
+        this.currentInstrs = [];
+        this.pushScope(null, null, null);
+        this.bindPattern(c.pattern, errLocal, this.interner.intern(errorType()));
+        if (c.guard !== null) {
+          this.lowerExpr(c.guard);
+        }
+
+        let bodyOperand: Operand = this.makeConstOperand({
+          kind: "Null",
+          type: this.interner.intern(voidType()),
+        });
+        for (let idx = 0; idx < c.body.length; idx++) {
+          const stmt = c.body[idx]!;
+          if (idx === c.body.length - 1 && stmt.kind === "Expr") {
+            bodyOperand = this.lowerExpr(stmt.expr);
+          } else {
+            this.lowerStmt(stmt);
+          }
+        }
+
+        this.emitAssign(place(resultLocal), { kind: "Use", operand: bodyOperand });
+        this.removeLocalFromCurrentScopeDrops(bodyOperand);
+        this.popScope();
+
+        if (!this.isTerminated(this.currentInstrs)) {
+          this.branchCount += 1;
+          this.pushInstr({
+            kind: "Branch",
+            cond: this.makeConstOperand({ kind: "Bool", value: true }),
+            then: makeBlockId(joinBlockId),
+            else: makeBlockId(joinBlockId),
+          });
+          this.finishBlock();
+        }
+      }
+
+      // In the unhandled block, re-raise the error by returning it
+      this.currentBlockId = unhandledBlockId;
+      this.currentInstrs = [];
+      this.emitReturn({ kind: "Use", place: place(errLocal) });
+      this.finishBlock();
+    } else {
+      // No cases: re-raise the error immediately
+      this.emitReturn({ kind: "Use", place: place(errLocal) });
+      this.finishBlock();
+    }
+
+    // Resume compilation from the join block
+    this.currentBlockId = joinBlockId;
+    this.currentInstrs = [];
+
+    return { kind: "Use", place: place(resultLocal) };
+  }
+
+  /**
+   * Lower an `Unsafe` block.
+   *
+   * @param expr - The expression.
+   * @returns The resulting `Operand` (the value of the trailing expression, or void).
+   */
+  private lowerUnsafeExpr(expr: {
+    readonly body: readonly Stmt[];
+    readonly span: SourceSpan;
+  }): Operand {
+    return this.lowerBlockExpr({ stmts: expr.body, span: expr.span });
+  }
+
+  /**
+   * Lower an `Await` expression.
+   *
+   * Emits a `Suspend` instruction (the async runtime will resume at
+   * `resumeBlock` when the awaited task completes).
+   *
+   * @param expr - The expression.
+   * @returns The resulting `Operand`.
+   */
+  private lowerAwaitExpr(expr: { readonly expr: Expr; readonly span: SourceSpan }): Operand {
+    const innerOperand: Operand = this.lowerExpr(expr.expr);
+    const resultLocal: LocalId = this.allocLocal(this.interner.intern(errorType()));
+    this.emitAssign(place(resultLocal), { kind: "Use", operand: innerOperand });
+    const resumeBlock: number = this.allocBlockId();
+    this.suspendCount += 1;
+    this.pushInstr({
+      kind: "Suspend",
+      resumeBlock: makeBlockId(resumeBlock),
+    });
+    this.finishBlock();
+    this.currentBlockId = resumeBlock;
+    this.currentInstrs = [];
+    return { kind: "Use", place: place(resultLocal) };
+  }
+
+  /**
+   * Lower a `Spawn` expression.
+   *
+   * @param expr - The expression.
+   * @returns The resulting `Operand` (a `Task[T]` local).
+   */
+  private lowerSpawnExpr(expr: { readonly expr: Expr; readonly span: SourceSpan }): Operand {
+    const innerOperand: Operand = this.lowerExpr(expr.expr);
+    const taskLocal: LocalId = this.allocLocal(this.interner.intern(errorType()));
+    this.emitAssign(place(taskLocal), { kind: "Use", operand: innerOperand });
+    return { kind: "Use", place: place(taskLocal) };
+  }
+
+  /**
+   * Lower a `Closure` expression.
+   *
+   * Allocates a local for the closure value (an anonymous struct
+   * containing the captured environment + a function pointer). The
+   * actual closure-body lowering is performed by a separate
+   * `mir_of` query on the synthesized anonymous function.
+   *
+   * @param expr - The expression.
+   * @returns The resulting `Operand`.
+   */
+  private lowerClosureExpr(expr: {
+    readonly moveCapture: boolean;
+    readonly params: import("../phase3_parser/AstNodes").ParamList;
+    readonly retType: TypeNode | null;
+    readonly body: import("../phase3_parser/AstNodes").ClosureBody;
+    readonly span: SourceSpan;
+  }): Operand {
+    // Spec §9.7.6 / audit §2.19: Unique-capture free variables must
+    // issue Unique Borrow loans so simultaneous captures conflict in
+    // the LoanTracker. Collect Assign targets that name outer locals
+    // (not closure parameters), emit Unique borrows into capture
+    // temps, and pack them into an Aggregate held by the closure local
+    // so NLL keeps the loans live for the closure's lifetime.
+    const paramNames: Set<string> = new Set();
+    for (const p of expr.params.params) {
+      if (p.kind === "Regular" && p.name.kind === "Name") {
+        paramNames.add(p.name.name);
+      }
+    }
+    const uniqueCaptures: string[] = this.collectClosureUniqueCaptures(expr.body, paramNames);
+    const captureOperands: Operand[] = [];
+    for (const captureName of uniqueCaptures) {
+      const capturedLocal: LocalId | undefined = this.lookupLocal(captureName);
+      if (capturedLocal === undefined) {
+        continue;
+      }
+      const captureRef: LocalId = this.allocLocal(this.interner.intern(errorType()));
+      this.emitBorrow(place(captureRef), place(capturedLocal), "Unique", expr.span);
+      captureOperands.push({ kind: "Use", place: place(captureRef) });
+    }
+    const closureLocal: LocalId = this.allocLocal(this.interner.intern(errorType()));
+    if (captureOperands.length > 0) {
+      this.emitAssign(place(closureLocal), {
+        kind: "Aggregate",
+        ty: this.interner.intern(errorType()),
+        fields: captureOperands,
+      });
+    } else {
+      // Emit a synthetic placeholder Assign (the closure body is lowered
+      // by a separate mir_of query).
+      this.emitAssign(place(closureLocal), {
+        kind: "Null",
+        type: this.interner.intern(errorType()),
+      });
+    }
+    void expr.moveCapture;
+    void expr.retType;
+    return { kind: "Use", place: place(closureLocal) };
+  }
+
+  /**
+   * Collect free variable names uniquely (mutably) captured by a
+   * closure body — Assign targets that are not closure parameters
+   * (Spec §9.7.6).
+   *
+   * @param body       - The closure body.
+   * @param paramNames - Closure parameter names (not captures).
+   * @returns Ordered unique capture names.
+   */
+  private collectClosureUniqueCaptures(
+    body: import("../phase3_parser/AstNodes").ClosureBody,
+    paramNames: ReadonlySet<string>,
+  ): string[] {
+    const captures: string[] = [];
+    const seen: Set<string> = new Set();
+    const localBound: Set<string> = new Set(paramNames);
+    const considerAssign = (target: Expr): void => {
+      if (target.kind === "Path" && target.path.segments.length === 1) {
+        const name: string = target.path.segments[0]!.name;
+        if (!localBound.has(name) && !seen.has(name)) {
+          seen.add(name);
+          captures.push(name);
+        }
+      }
+    };
+    const walkExpr = (e: Expr): void => {
+      if (e.kind === "Assign") {
+        considerAssign(e.target);
+        walkExpr(e.value);
+        return;
+      }
+      if (e.kind === "Block") {
+        for (const s of e.stmts) {
+          walkStmt(s);
+        }
+        return;
+      }
+      if (e.kind === "BinOp") {
+        walkExpr(e.lhs);
+        walkExpr(e.rhs);
+        return;
+      }
+      if (e.kind === "UnaryOp") {
+        walkExpr(e.operand);
+        return;
+      }
+      if (e.kind === "Call") {
+        walkExpr(e.callee);
+        for (const a of e.args) {
+          walkExpr(a.expr);
+        }
+        return;
+      }
+      if (e.kind === "If") {
+        if (e.condition.kind === "Expr") {
+          walkExpr(e.condition.expr);
+        } else {
+          walkExpr(e.condition.init);
+        }
+        for (const s of e.thenBody) {
+          walkStmt(s);
+        }
+        for (const elif of e.elseIfs) {
+          if (elif.condition.kind === "Expr") {
+            walkExpr(elif.condition.expr);
+          } else {
+            walkExpr(elif.condition.init);
+          }
+          for (const s of elif.thenBody) {
+            walkStmt(s);
+          }
+        }
+        if (e.elseBody !== null) {
+          for (const s of e.elseBody) {
+            walkStmt(s);
+          }
+        }
+      }
+    };
+    const walkStmt = (s: Stmt): void => {
+      if (s.kind === "Let" || s.kind === "Var") {
+        if (s.pattern.kind === "Ident") {
+          localBound.add(s.pattern.name);
+        }
+        walkExpr(s.init);
+      } else if (s.kind === "Expr" || s.kind === "Defer") {
+        walkExpr(s.expr);
+      }
+    };
+    if (body.kind === "Expr") {
+      walkExpr(body.expr);
+    } else {
+      for (const s of body.stmts) {
+        walkStmt(s);
+      }
+    }
+    return captures;
+  }
+
+  /**
+   * Lower an `AsyncBlock` expression.
+   *
+   * Allocates a local for the `Task[T]` value.
+   *
+   * @param expr - The expression.
+   * @returns The resulting `Operand`.
+   */
+  private lowerAsyncBlockExpr(expr: {
+    readonly moveCapture: boolean;
+    readonly body: readonly Stmt[];
+    readonly span: SourceSpan;
+  }): Operand {
+    void expr;
+    const taskLocal: LocalId = this.allocLocal(this.interner.intern(errorType()));
+    this.emitAssign(place(taskLocal), { kind: "Null", type: this.interner.intern(errorType()) });
+    return { kind: "Use", place: place(taskLocal) };
+  }
+
+  /**
+   * Lower a `With` expression.
+   *
+   * @param expr - The expression.
+   * @returns The resulting `Operand`.
+   */
+  private lowerWithExpr(expr: {
+    readonly exprs: readonly Expr[];
+    readonly body: readonly Stmt[];
+    readonly span: SourceSpan;
+  }): Operand {
+    for (const e of expr.exprs) {
+      this.lowerExpr(e);
+    }
+    return this.lowerBlockExpr({ stmts: expr.body, span: expr.span });
+  }
+
+  /**
+   * Lower a `Tuple` expression.
+   *
+   * @param expr - The expression.
+   * @returns The resulting `Operand`.
+   */
+  private lowerTupleExpr(
+    expr: { readonly elems: readonly Expr[]; readonly span: SourceSpan },
+    expectedType?: TypeId,
+  ): Operand {
+    const expectedRepr = expectedType ? this.interner.resolve(expectedType) : null;
+    const isExpectedTuple = expectedRepr && expectedRepr.kind === "Tuple";
+
+    const fieldOperands: Operand[] = expr.elems.map((e: Expr, i: number): Operand => {
+      const expectedElemType =
+        isExpectedTuple && expectedRepr.elems[i] ? expectedRepr.elems[i] : undefined;
+      return this.lowerExpr(e, expectedElemType);
+    });
+    const elemTypes: TypeId[] = expr.elems.map((e: Expr, i: number): TypeId => {
+      const expectedElemType =
+        isExpectedTuple && expectedRepr.elems[i] ? expectedRepr.elems[i] : undefined;
+      return expectedElemType !== undefined ? expectedElemType : this.inferExprType(e);
+    });
+    const tupleType: TypeId =
+      isExpectedTuple && expectedType
+        ? expectedType
+        : this.interner.intern({
+            kind: "Tuple",
+            elems: elemTypes,
+          });
+    const dest: LocalId = this.allocLocal(tupleType);
+    this.emitAssign(place(dest), {
+      kind: "Aggregate",
+      ty: tupleType,
+      fields: fieldOperands,
+    });
+    return { kind: "Use", place: place(dest) };
+  }
+
+  /**
+   * Lower an `Array` expression.
+   *
+   * @param expr - The expression.
+   * @returns The resulting `Operand`.
+   */
+  private lowerArrayExpr(
+    expr: { readonly elems: readonly Expr[]; readonly span: SourceSpan },
+    expectedType?: TypeId,
+  ): Operand {
+    const expectedRepr = expectedType ? this.interner.resolve(expectedType) : null;
+    const isExpectedArray = expectedRepr && expectedRepr.kind === "Array";
+
+    const fieldOperands: Operand[] = expr.elems.map((e: Expr): Operand => {
+      const expectedElemType = isExpectedArray && expectedRepr.elem ? expectedRepr.elem : undefined;
+      return this.lowerExpr(e, expectedElemType);
+    });
+    const arrayType: TypeId =
+      isExpectedArray && expectedType
+        ? expectedType
+        : this.inferExprType({ kind: "Array", elems: expr.elems, span: expr.span });
+    const dest: LocalId = this.allocLocal(arrayType);
+    this.emitAssign(place(dest), {
+      kind: "Aggregate",
+      ty: arrayType,
+      fields: fieldOperands,
+    });
+    return { kind: "Use", place: place(dest) };
+  }
+
+  /**
+   * Lower an `ArrayComprehension` expression.
+   *
+   * An array comprehension `[body for pat in iterable]` constructs an
+   * array by evaluating `body` once per element of `iterable` and
+   * storing the result at the corresponding index.
+   *
+   * For Range iterables (`a..b`), the compiler intrinsically intercepts
+   * the comprehension per Spec §7.3.2 and lowers it directly into an
+   * index-based loop that fills a stack-allocated `[T; N]` array:
+   *
+   *   let _result: [T; N] = zero-init
+   *   var _idx = a
+   *   let _end = b       // (or b + 1 for inclusive)
+   *   while _idx < _end do
+   *       bind(pat, _idx)
+   *       _result[_idx] = body
+   *       _idx = _idx + 1
+   *   end
+   *
+   * The element type `T` is inferred from the body expression via
+   * {@link inferExprType}. The array length `N` is extracted from the
+   * Range's `finish` endpoint when `start` is the literal `0` (the
+   * canonical form `[body for _ in 0..N]`). When the range endpoints
+   * are not statically known integer literals, the comprehension falls
+   * back to the legacy empty-Aggregate path (which preserves the
+   * previous behavior — the result local is zero-initialized by the
+   * downstream `lowerAssign` zero-init-compound-literal path).
+   *
+   * @param expr - The expression.
+   * @returns The resulting `Operand` (a `Use` of the result local).
+   */
+  private lowerArrayComprehensionExpr(
+    expr: {
+      readonly body: Expr;
+      readonly iterMode: import("../phase3_parser/AstNodes").IterMode;
+      readonly pattern: Pattern;
+      readonly iterable: Expr;
+      readonly span: SourceSpan;
+    },
+    expectedType?: TypeId,
+  ): Operand {
+    // Spec §7.3.2: Range iterables are intrinsically intercepted.
+    // Detect a Range iterable with statically-known integer endpoints
+    // (start=0, finish=N) and lower as a filled `[T; N]` array.
+    if (expr.iterable.kind === "Range") {
+      const rangeLowered: Operand | null = this.tryLowerArrayComprehensionOverRange(
+        expr,
+        expectedType,
+      );
+      if (rangeLowered !== null) {
+        return rangeLowered;
+      }
+    }
+    // Fallback: allocate an empty Aggregate (type Error) and lower the
+    // for-loop. The result local is zero-initialized by the downstream
+    // `lowerAssign` zero-init-compound-literal path when the
+    // comprehension is the initializer of a typed `let`/`var` binding.
+    const resultLocal: LocalId = this.allocLocal(this.interner.intern(errorType()));
+    this.emitAssign(place(resultLocal), {
+      kind: "Aggregate",
+      ty: this.interner.intern(errorType()),
+      fields: [],
+    });
+    this.lowerForExpr({
+      label: null,
+      iterMode: expr.iterMode,
+      pattern: expr.pattern,
+      iterable: expr.iterable,
+      body: [{ kind: "Expr", expr: expr.body, attributes: [], span: expr.span }],
+      elseBody: null,
+      span: expr.span,
+    });
+    return { kind: "Use", place: place(resultLocal) };
+  }
+
+  /**
+   * Try to lower an array comprehension whose iterable is a structural
+   * `Range` (`a..b` or `a..=b`) with statically-known integer endpoints.
+   *
+   * Returns `null` when the endpoints cannot be statically resolved
+   * (e.g. when `start` or `finish` is a non-literal expression); in
+   * that case, the caller falls back to the legacy empty-Aggregate
+   * path.
+   *
+   * @param expr - The array comprehension. `expr.iterable` MUST be a
+   *               `Range` expression.
+   * @returns The result `Operand`, or `null` if the endpoints are not
+   *          statically resolvable.
+   */
+  private tryLowerArrayComprehensionOverRange(
+    expr: {
+      readonly body: Expr;
+      readonly iterMode: import("../phase3_parser/AstNodes").IterMode;
+      readonly pattern: Pattern;
+      readonly iterable: Expr;
+      readonly span: SourceSpan;
+    },
+    expectedType?: TypeId,
+  ): Operand | null {
+    if (expr.iterable.kind !== "Range") {
+      const absent: Operand | null = null;
+      return absent;
+    }
+    const rangeExpr: {
+      readonly start: Expr;
+      readonly finish: Expr;
+      readonly inclusive: boolean;
+      readonly span: SourceSpan;
+    } = expr.iterable;
+    // Statically extract the start and finish integer values. The
+    // canonical form `[body for _ in 0..N]` has `start = IntLit(0)` and
+    // `finish = IntLit(N)`. When either endpoint is not an integer
+    // literal, the array length cannot be statically computed, so we
+    // fall back to the legacy path.
+    const startLit: bigint | null = this.tryExtractIntLitValue(rangeExpr.start);
+    const finishLit: bigint | null = this.tryExtractIntLitValue(rangeExpr.finish);
+    if (startLit === null || finishLit === null) {
+      const absent: Operand | null = null;
+      return absent;
+    }
+    // Compute the array length. For exclusive `a..b`, length = b - a.
+    // For inclusive `a..=b`, length = b - a + 1.
+    let length: bigint = finishLit - startLit;
+    if (rangeExpr.inclusive) {
+      length = length + 1n;
+    }
+    if (length < 0n) {
+      // Degenerate range (e.g. `5..3`): produce an empty array.
+      length = 0n;
+    }
+    // Prefer the expected `[T; N]` annotation (e.g. `var buf: [Byte; 64] =
+    // [0 for _ in 0..64]`) so element stores and the result local use `T`
+    // rather than the body's default integer type. That keeps the
+    // comprehension result type identical to the binding and avoids an
+    // array-to-array Cast that would otherwise zero-init the buffer.
+    const expectedRepr: TypeRepr | null =
+      expectedType !== undefined ? this.interner.resolve(expectedType) : null;
+    const usizeType: TypeRepr = { kind: "Primitive", prim: "Usize" };
+    const usizeTypeId: TypeId = this.interner.intern(usizeType);
+    let elemType: TypeId;
+    let arrayTypeId: TypeId;
+    if (expectedRepr !== null && expectedRepr.kind === "Array") {
+      elemType = expectedRepr.elem;
+      arrayTypeId =
+        expectedRepr.length === length
+          ? expectedType!
+          : this.interner.intern({
+              kind: "Array",
+              elem: elemType,
+              length,
+            });
+    } else {
+      // Infer the element type from the body expression. The body is
+      // evaluated in a context where the pattern is bound to the current
+      // index, so we bind the pattern to a placeholder Usize local before
+      // inferring the type.
+      this.pushScope(null, null, null);
+      const placeholderIdxLocal: LocalId = this.allocLocal(usizeTypeId);
+      this.bindPattern(expr.pattern, placeholderIdxLocal, usizeTypeId);
+      elemType = this.inferExprType(expr.body);
+      this.popScope();
+      arrayTypeId = this.interner.intern({
+        kind: "Array",
+        elem: elemType,
+        length,
+      });
+    }
+    const resultLocal: LocalId = this.allocLocal(arrayTypeId);
+    // Zero-initialize the result array via an Aggregate with no fields.
+    // The C codegen lowers this as `((aster_Array_T_N_t){ 0 })` (a
+    // zero-init compound literal), which is the spec-faithful
+    // representation of an uninitialized stack array.
+    this.emitAssign(place(resultLocal), {
+      kind: "Aggregate",
+      ty: arrayTypeId,
+      fields: [],
+    });
+    // Emit the index-based fill loop:
+    //   var _idx = start
+    //   let _end = finish  (or finish + 1 for inclusive)
+    //   while _idx < _end do
+    //       bind(pat, _idx)
+    //       _result[_idx] = body
+    //       _idx = _idx + 1
+    //   end
+    const idxLocal: LocalId = this.allocLocal(usizeTypeId);
+    this.emitAssign(place(idxLocal), {
+      kind: "Cast",
+      operand: this.makeConstOperand({ kind: "Int", value: startLit, type: usizeTypeId }),
+      type: usizeTypeId,
+    });
+    const endLocal: LocalId = this.allocLocal(usizeTypeId);
+    this.emitAssign(place(endLocal), {
+      kind: "Cast",
+      operand: this.makeConstOperand({ kind: "Int", value: finishLit, type: usizeTypeId }),
+      type: usizeTypeId,
+    });
+    if (rangeExpr.inclusive) {
+      const oneOperand: Operand = this.makeConstOperand({
+        kind: "Int",
+        value: 1n,
+        type: usizeTypeId,
+      });
+      const incrEndLocal: LocalId = this.allocLocal(usizeTypeId);
+      this.emitAssign(place(incrEndLocal), {
+        kind: "BinOp",
+        op: "Add",
+        lhs: { kind: "Use", place: place(endLocal) },
+        rhs: oneOperand,
+        type: usizeTypeId,
+      });
+      this.emitAssign(place(endLocal), {
+        kind: "Use",
+        operand: { kind: "Use", place: place(incrEndLocal) },
+      });
+    }
+    const condBlockId: number = this.allocBlockId();
+    const bodyBlockId: number = this.allocBlockId();
+    const exitBlockId: number = this.allocBlockId();
+    if (!this.isTerminated(this.currentInstrs)) {
+      this.emitGoto(makeBlockId(condBlockId));
+    }
+    this.finishBlock();
+    // condBlock: `if _idx < _end goto body else exit`.
+    this.currentBlockId = condBlockId;
+    this.currentInstrs = [];
+    const condLocal: LocalId = this.allocLocal(
+      this.interner.intern({ kind: "Primitive", prim: "Bool" }),
+    );
+    this.emitAssign(place(condLocal), {
+      kind: "BinOp",
+      op: "Lt",
+      lhs: { kind: "Use", place: place(idxLocal) },
+      rhs: { kind: "Use", place: place(endLocal) },
+      type: this.interner.intern({ kind: "Primitive", prim: "Bool" }),
+    });
+    this.branchCount += 1;
+    this.pushInstr({
+      kind: "Branch",
+      cond: { kind: "Use", place: place(condLocal) },
+      then: makeBlockId(bodyBlockId),
+      else: makeBlockId(exitBlockId),
+    });
+    this.finishBlock();
+    // bodyBlock: bind pattern, lower body, store result[_idx] = body, increment.
+    this.currentBlockId = bodyBlockId;
+    this.currentInstrs = [];
+    this.pushScope(makeBlockId(condBlockId), makeBlockId(exitBlockId), null);
+    // Bind the pattern to the current index so the body can reference
+    // the iteration variable (e.g. `[i * 2 for i in 0..10]`).
+    this.bindPattern(expr.pattern, idxLocal, usizeTypeId);
+    // Lower the body expression to an operand, using the array element
+    // type as the expected type so integer literals coerce (e.g. `0`
+    // → `Byte`/`U8` for `[Byte; N]` comprehensions).
+    const bodyOperand: Operand = this.lowerExpr(expr.body, elemType);
+    // Store the body's value at `result[_idx]`. The Place is
+    // `result[_idx]` (an Index projection on the result local with the
+    // idx local as the offset).
+    const elemPlace: Place = {
+      local: resultLocal,
+      projections: [{ kind: "Index", offset: { kind: "Use", place: place(idxLocal) } }],
+    };
+    this.emitAssign(elemPlace, { kind: "Use", operand: bodyOperand });
+    this.popScope();
+    // Increment the index: `_idx = _idx + 1`.
+    if (!this.isTerminated(this.currentInstrs)) {
+      const oneOperand: Operand = this.makeConstOperand({
+        kind: "Int",
+        value: 1n,
+        type: usizeTypeId,
+      });
+      const incrLocal: LocalId = this.allocLocal(usizeTypeId);
+      this.emitAssign(place(incrLocal), {
+        kind: "BinOp",
+        op: "Add",
+        lhs: { kind: "Use", place: place(idxLocal) },
+        rhs: oneOperand,
+        type: usizeTypeId,
+      });
+      this.emitAssign(place(idxLocal), {
+        kind: "Use",
+        operand: { kind: "Use", place: place(incrLocal) },
+      });
+      this.emitGoto(makeBlockId(condBlockId));
+    }
+    this.finishBlock();
+    // exitBlock: continue lowering here.
+    this.currentBlockId = exitBlockId;
+    this.currentInstrs = [];
+    return { kind: "Use", place: place(resultLocal) };
+  }
+
+  /**
+   * Try to extract a static integer value from an integer-literal
+   * expression. Used by {@link tryLowerArrayComprehensionOverRange} to
+   * statically compute the length of a Range-based array comprehension.
+   *
+   * Supports `IntLit` expressions directly. Does NOT support arithmetic
+   * expressions like `0 + 1` or paths to constant locals — only direct
+   * integer literals. When the expression is not an integer literal,
+   * returns `null` so the caller can fall back to the legacy path.
+   *
+   * @param expr - The expression to extract from.
+   * @returns The integer value, or `null` if not a static literal.
+   */
+  private tryExtractIntLitValue(expr: Expr): bigint | null {
+    if (expr.kind !== "IntLit") {
+      const absent: bigint | null = null;
+      return absent;
+    }
+    return expr.value;
+  }
+
+  /**
+   * Lower an `AnonStruct` expression.
+   *
+   * @param expr - The expression.
+   * @returns The resulting `Operand`.
+   */
+  private lowerAnonStructExpr(
+    expr: {
+      readonly fields: readonly import("../phase3_parser/AstNodes").FieldInit[];
+      readonly span: SourceSpan;
+    },
+    expectedType?: TypeId,
+  ): Operand {
+    // Resolve the expected struct layout, if any, to propagate expected types to fields.
+    let expectedFields: ReadonlyMap<string, TypeId> | undefined;
+    if (expectedType !== undefined) {
+      const repr = this.interner.resolve(expectedType);
+      if (repr.kind === "StructRecord") {
+        expectedFields = repr.fields;
+      }
+    }
+
+    const fieldsMap = new Map<string, TypeId>();
+    const fieldOperands: Operand[] = expr.fields.map(
+      (f: import("../phase3_parser/AstNodes").FieldInit): Operand => {
+        const name = f.name.kind === "Name" ? f.name.name : "_";
+        const expectedFieldTy = expectedFields?.get(name);
+        let fieldOperand: Operand;
+        if (f.value !== null) {
+          fieldOperand = this.lowerExpr(f.value, expectedFieldTy);
+        } else {
+          fieldOperand = this.lowerPathExpr(
+            {
+              segments: [
+                {
+                  name,
+                  generics: [],
+                  span: f.span,
+                },
+              ],
+              span: f.span,
+            },
+            f.span,
+          );
+        }
+        const actualFieldTy = this.typeOfOperand(fieldOperand);
+        fieldsMap.set(name, actualFieldTy);
+        return fieldOperand;
+      },
+    );
+
+    let recordType: TypeId;
+    if (expectedType !== undefined) {
+      const repr = this.interner.resolve(expectedType);
+      if (repr.kind === "StructRecord") {
+        recordType = expectedType;
+      } else {
+        recordType = this.interner.intern({
+          kind: "StructRecord",
+          fields: fieldsMap,
+          open: false,
+        });
+      }
+    } else {
+      recordType = this.interner.intern({
+        kind: "StructRecord",
+        fields: fieldsMap,
+        open: false,
+      });
+    }
+
+    const dest: LocalId = this.allocLocal(recordType);
+    this.emitAssign(place(dest), {
+      kind: "Aggregate",
+      ty: recordType,
+      fields: fieldOperands,
+    });
+    return { kind: "Use", place: place(dest) };
+  }
+
+  /**
+   * Lower a `StructExpr` expression.
+   *
+   * @param expr - The expression.
+   * @returns The resulting `Operand`.
+   */
+  private lowerStructExpr(expr: {
+    readonly path: Path;
+    readonly fields: readonly import("../phase3_parser/AstNodes").FieldInit[];
+    readonly span: SourceSpan;
+  }): Operand {
+    const fieldOperands: Operand[] = expr.fields.map(
+      (f: import("../phase3_parser/AstNodes").FieldInit): Operand => {
+        if (f.value !== null) {
+          return this.lowerExpr(f.value);
+        }
+        return this.lowerPathExpr(
+          {
+            segments: [
+              {
+                name: f.name.kind === "Name" ? f.name.name : "_",
+                generics: [],
+                span: f.span,
+              },
+            ],
+            span: f.span,
+          },
+          f.span,
+        );
+      },
+    );
+    // Resolve the struct's TypeId by looking up the path's first
+    // segment in the module scope's TYPE namespace. This gives the
+    // destination local a concrete type instead of `Error`, so the
+    // C codegen emits the struct's C type name instead of `void*`.
+    let structType: TypeId = this.resolvePathTypeId(expr.path);
+    // Local `@repr(C) struct FatPtr` (and similar body-local structs)
+    // are not in the module TYPE namespace (Phase 4 bypasses bodies).
+    // Fall back to a structural `StructRecord` so Aggregate lowering
+    // emits a real compound literal instead of Null/`0` — required by
+    // `impl_display_primitive`'s Text-view reconstrual (Spec §4.1).
+    // Only when the path is truly unbound — not when a known named
+    // struct's `selfType` is temporarily Error (e.g. generic Counted).
+    const pathName: string = expr.path.segments.length > 0 ? expr.path.segments[0]!.name : "";
+    const typeBound: boolean =
+      pathName.length > 0 &&
+      (BUILTINS_BY_NAME.has(pathName) || this.lookupModuleScope("type", pathName) !== null);
+    if (!typeBound && this.interner.resolve(structType).kind === "Error") {
+      const fieldsMap: Map<string, TypeId> = new Map();
+      for (let i = 0; i < expr.fields.length; i++) {
+        const f = expr.fields[i]!;
+        const fname: string = f.name.kind === "Name" ? f.name.name : `_${i}`;
+        fieldsMap.set(fname, this.typeOfOperand(fieldOperands[i]!));
+      }
+      structType = this.interner.intern({
+        kind: "StructRecord",
+        fields: fieldsMap,
+        open: false,
+      });
+    }
+    const dest: LocalId = this.allocLocal(structType);
+    this.emitAssign(place(dest), {
+      kind: "Aggregate",
+      ty: structType,
+      fields: fieldOperands,
+    });
+    return { kind: "Use", place: place(dest) };
+  }
+
+  /**
+   * Resolve a `Path` to a `TypeId` by looking up the first segment
+   * in the module scope's TYPE namespace.
+   *
+   * Used by {@link lowerStructExpr} and similar lowering routines to
+   * give the destination local a concrete type instead of `Error`.
+   * Falls back to `Error` if the path doesn't resolve to a known type.
+   *
+   * @param path - The path to resolve.
+   * @returns The TypeId, or the Error type if not resolvable.
+   */
+  private resolvePathTypeId(path: Path): TypeId {
+    if (path.segments.length === 0) {
+      return this.interner.intern(errorType());
+    }
+    const name: string = path.segments[0]!.name;
+    // Check builtins first (primitive types like I32, Usize, Bool, F64).
+    const builtin = BUILTINS_BY_NAME.get(name);
+    if (builtin !== undefined) {
+      const sig: Signature = this.signatureChecker.signatureOf(builtin.defId);
+      return this.interner.intern(sig.selfType);
+    }
+    // Check the module scope's TYPE namespace.
+    const binding = this.lookupModuleScope("type", name);
+    if (binding !== null) {
+      const sig: Signature = this.signatureChecker.signatureOf(binding.defId);
+      return this.interner.intern(sig.selfType);
+    }
+    return this.interner.intern(errorType());
+  }
+
+  /**
+   * Lower a `Range` expression.
+   *
+   * @param expr - The expression.
+   * @returns The resulting `Operand`.
+   */
+  private lowerRangeExpr(expr: {
+    readonly start: Expr;
+    readonly finish: Expr;
+    readonly inclusive: boolean;
+    readonly span: SourceSpan;
+  }): Operand {
+    const startOperand: Operand = this.lowerExpr(expr.start);
+    const finishOperand: Operand = this.lowerExpr(expr.finish);
+    const rangeName: string = expr.inclusive ? "RangeInclusive" : "Range";
+    const rangeType: TypeId = this.resolveNamedTypeId(rangeName);
+    const dest: LocalId = this.allocLocal(rangeType);
+    this.emitAssign(place(dest), {
+      kind: "Aggregate",
+      ty: rangeType,
+      fields: [startOperand, finishOperand],
+    });
+    return { kind: "Use", place: place(dest) };
+  }
+
+  /**
+   * Resolve a library type name (`Range`, `RangeInclusive`, …) from
+   * the module TYPE namespace (or builtins) to a `TypeId`.
+   *
+   * @param name - The type name.
+   * @returns The TypeId (Error if unbound).
+   */
+  private resolveNamedTypeId(name: string): TypeId {
+    const binding = this.lookupModuleScope("type", name);
+    if (binding !== null) {
+      const sig: Signature = this.signatureChecker.signatureOf(binding.defId);
+      return this.interner.intern(sig.selfType);
+    }
+    return this.interner.intern(errorType());
+  }
+
+  /**
+   * Lower a range end expression to an exclusive upper bound for
+   * Subslice / counter loops. Inclusive `a..=b` becomes `b + 1`.
+   *
+   * @param finish    - The finish expression.
+   * @param inclusive - Whether the range is inclusive.
+   * @returns An operand holding the exclusive end.
+   */
+  private lowerRangeExclusiveEnd(finish: Expr, inclusive: boolean): Operand {
+    const finishOperand: Operand = this.lowerExpr(finish);
+    if (!inclusive) {
+      return finishOperand;
+    }
+    const usizeTypeId: TypeId = this.interner.intern(primType("Usize"));
+    const endLocal: LocalId = this.allocLocal(usizeTypeId);
+    this.emitAssign(place(endLocal), {
+      kind: "Cast",
+      operand: finishOperand,
+      type: usizeTypeId,
+    });
+    const oneOperand: Operand = this.makeConstOperand({
+      kind: "Int",
+      value: 1n,
+      type: usizeTypeId,
+    });
+    const incrLocal: LocalId = this.allocLocal(usizeTypeId);
+    this.emitAssign(place(incrLocal), {
+      kind: "BinOp",
+      op: "Add",
+      lhs: { kind: "Use", place: place(endLocal) },
+      rhs: oneOperand,
+      type: usizeTypeId,
+    });
+    return { kind: "Use", place: place(incrLocal) };
+  }
+
+  /**
+   * Lower a `Cast` expression.
+   *
+   * @param expr - The expression.
+   * @returns The resulting `Operand`.
+   */
+  private lowerCastExpr(expr: {
+    readonly expr: Expr;
+    readonly targetType: TypeNode;
+    readonly span: SourceSpan;
+  }): Operand {
+    const operand: Operand = this.lowerExpr(expr.expr);
+    const targetType: TypeId = this.resolveTypeNode(expr.targetType);
+    const dest: LocalId = this.allocLocal(targetType);
+    this.emitAssign(place(dest), { kind: "Cast", operand, type: targetType });
+    return { kind: "Use", place: place(dest) };
+  }
+
+  /**
+   * Lower a `TypeCheck` expression (`expr is Type`).
+   *
+   * @param expr - The expression.
+   * @returns The resulting `Operand` (a Bool).
+   */
+  private lowerTypeCheckExpr(expr: {
+    readonly expr: Expr;
+    readonly checkType: TypeNode;
+    readonly span: SourceSpan;
+  }): Operand {
+    const operand: Operand = this.lowerExpr(expr.expr);
+    const checkedType: TypeId = this.resolveTypeNode(expr.checkType);
+    const dest: LocalId = this.allocLocal(
+      this.interner.intern({ kind: "Primitive", prim: "Bool" }),
+    );
+    const operandType: TypeId = this.typeOfOperand(operand);
+    let sourceRepr: TypeRepr = this.interner.resolve(operandType);
+    while (sourceRepr.kind === "Ref" || sourceRepr.kind === "Ptr") {
+      sourceRepr = this.interner.resolve(sourceRepr.inner);
+    }
+    if (sourceRepr.kind === "Sum") {
+      const armIndex: number = this.findSumArmIndex(sourceRepr.arms, checkedType);
+      if (armIndex >= 0) {
+        // A type test on an anonymous sum is a tag test.  Reading the
+        // discriminant into a scalar MIR local keeps the Branch operand
+        // scalar and gives C codegen the information it needs to emit
+        // `value._tag`, never a comparison against the sum struct itself.
+        const tagType: TypeId = this.interner.intern(primType("U8"));
+        const tagLocal: LocalId = this.allocLocal(tagType, expr.span);
+        this.emitAssign(place(tagLocal), { kind: "Discriminant", operand });
+        this.emitAssign(place(dest), {
+          kind: "BinOp",
+          op: "Eq",
+          lhs: { kind: "Use", place: place(tagLocal) },
+          rhs: this.makeConstOperand({
+            kind: "Int",
+            value: BigInt(armIndex),
+            type: tagType,
+          }),
+          type: this.interner.intern({ kind: "Primitive", prim: "Bool" }),
+        });
+        return { kind: "Use", place: place(dest) };
+      }
+    }
+    this.emitAssign(place(dest), {
+      kind: "BinOp",
+      op: "Eq",
+      lhs: this.makeConstOperand({ kind: "Bool", value: false }),
+      rhs: this.makeConstOperand({ kind: "Bool", value: true }),
+      type: this.interner.intern({ kind: "Primitive", prim: "Bool" }),
+    });
+    return { kind: "Use", place: place(dest) };
+  }
+
+  /**
+   * Rebind a `name is Arm` condition's name to the active sum arm inside
+   * the true branch. The payload access is a Downcast projection so MIR
+   * records an arm read (not an ordinary field read).
+   *
+   * @param condition - The `if` condition that may contain a type check.
+   */
+  private bindTypeCheckNarrowing(condition: Condition): void {
+    const info: {
+      local: LocalId;
+      arm: TypeId;
+      armIndex: number;
+      remaining: TypeId[];
+    } | null = this.typeCheckNarrowingInfo(condition, false);
+    if (info === null) {
+      return;
+    }
+    const narrowedLocal: LocalId = this.allocLocal(info.arm);
+    this.emitAssign(place(narrowedLocal), {
+      kind: "Use",
+      operand: {
+        kind: "Use",
+        place: place(info.local, [{ kind: "Downcast", variantIndex: info.armIndex }]),
+      },
+    });
+    const typeCheck = condition.kind === "Expr" ? condition.expr : null;
+    if (typeCheck !== null && typeCheck.kind === "TypeCheck" && typeCheck.expr.kind === "Path") {
+      this.currentScope.bindings.set(typeCheck.expr.path.segments[0]!.name, narrowedLocal);
+    }
+  }
+
+  /**
+   * Rebind a `name is Arm` condition's name to its remaining sum arms
+   * inside the false branch.
+   *
+   * @param condition - The `if` condition that may contain a type check.
+   */
+  private bindTypeCheckComplement(condition: Condition): void {
+    const info: {
+      local: LocalId;
+      arm: TypeId;
+      armIndex: number;
+      remaining: TypeId[];
+    } | null = this.typeCheckNarrowingInfo(condition, true);
+    if (info === null || info.remaining.length === 0) {
+      return;
+    }
+    if (info.remaining.length !== 1) {
+      // Multiple arms still possible: record a flow-type override on
+      // the same storage local. Discriminant tags stay those of the
+      // original Sum; subsequent `is` checks shrink this set further.
+      const narrowedSum: TypeId = this.interner.intern({
+        kind: "Sum",
+        arms: info.remaining,
+      });
+      this.currentScope.flowTypes.set(info.local, narrowedSum);
+      return;
+    }
+    const complementType: TypeId = info.remaining[0]!;
+    const complementLocal: LocalId = this.allocLocal(complementType);
+    // One remaining arm: extract the payload via Downcast. Assigning
+    // the whole sum into a Bool/U32/Text local leaves a composite in a
+    // scalar slot and makes `if item` lower as `if (sum_struct)`.
+    let sumRepr: TypeRepr = this.interner.resolve(
+      this.locals[info.local as unknown as number]!.type,
+    );
+    while (sumRepr.kind === "Ref" || sumRepr.kind === "Ptr") {
+      sumRepr = this.interner.resolve(sumRepr.inner);
+    }
+    const remainIndex: number =
+      sumRepr.kind === "Sum" ? this.findSumArmIndex(sumRepr.arms, info.remaining[0]!) : -1;
+    const variantIndex: number = remainIndex >= 0 ? remainIndex : info.armIndex;
+    this.emitAssign(place(complementLocal), {
+      kind: "Use",
+      operand: {
+        kind: "Use",
+        place: place(info.local, [{ kind: "Downcast", variantIndex }]),
+      },
+    });
+    const typeCheck = condition.kind === "Expr" ? condition.expr : null;
+    if (typeCheck !== null && typeCheck.kind === "TypeCheck" && typeCheck.expr.kind === "Path") {
+      this.currentScope.bindings.set(typeCheck.expr.path.segments[0]!.name, complementLocal);
+    }
+  }
+
+  /**
+   * Effective TypeId of a local under flow typing: the nearest scope
+   * `flowTypes` override, otherwise the storage local's declared type.
+   *
+   * @param local - Storage LocalId.
+   * @returns The flow-narrowed or declared TypeId.
+   */
+  private effectiveLocalType(local: LocalId): TypeId {
+    let scope: CfgScope | null = this.currentScope;
+    while (scope !== null) {
+      const narrowed: TypeId | undefined = scope.flowTypes.get(local);
+      if (narrowed !== undefined) {
+        return narrowed;
+      }
+      scope = scope.parent;
+    }
+    return this.locals[local as unknown as number]!.type;
+  }
+
+  /**
+   * Extract the local and arm selected by an anonymous-sum type test.
+   *
+   * @param condition - Candidate `name is Arm` condition.
+   * @param includeComplement - Whether to include the arms on the false edge.
+   * @returns Narrowing data, or an absent value when no sum narrowing applies.
+   */
+  private typeCheckNarrowingInfo(
+    condition: Condition,
+    includeComplement: boolean,
+  ): {
+    readonly local: LocalId;
+    readonly arm: TypeId;
+    readonly armIndex: number;
+    readonly remaining: TypeId[];
+  } | null {
+    type NarrowInfo = {
+      readonly local: LocalId;
+      readonly arm: TypeId;
+      readonly armIndex: number;
+      readonly remaining: TypeId[];
+    };
+    const absent: NarrowInfo | null = null;
+    if (condition.kind !== "Expr" || condition.expr.kind !== "TypeCheck") {
+      return absent;
+    }
+    const typeCheck = condition.expr;
+    if (typeCheck.expr.kind !== "Path" || typeCheck.expr.path.segments.length !== 1) {
+      return absent;
+    }
+    const name: string = typeCheck.expr.path.segments[0]!.name;
+    const local: LocalId | undefined = this.lookupLocal(name);
+    if (local === undefined) {
+      return absent;
+    }
+    const localDecl: LocalDecl | undefined = this.locals[local as unknown as number];
+    if (localDecl === undefined) {
+      return absent;
+    }
+    // Storage type carries the Discriminant tag space; the effective
+    // (flow-narrowed) type carries the still-possible arms.
+    let storageRepr: TypeRepr = this.interner.resolve(localDecl.type);
+    while (storageRepr.kind === "Ref" || storageRepr.kind === "Ptr") {
+      storageRepr = this.interner.resolve(storageRepr.inner);
+    }
+    if (storageRepr.kind !== "Sum") {
+      return absent;
+    }
+    let effectiveRepr: TypeRepr = this.interner.resolve(this.effectiveLocalType(local));
+    while (effectiveRepr.kind === "Ref" || effectiveRepr.kind === "Ptr") {
+      effectiveRepr = this.interner.resolve(effectiveRepr.inner);
+    }
+    const activeArms: readonly TypeId[] =
+      effectiveRepr.kind === "Sum" ? effectiveRepr.arms : storageRepr.arms;
+    const arm: TypeId = this.resolveTypeNode(typeCheck.checkType);
+    const armIndex: number = this.findSumArmIndex(storageRepr.arms, arm);
+    if (armIndex < 0) {
+      return absent;
+    }
+    if (this.findSumArmIndex(activeArms, arm) < 0) {
+      return absent;
+    }
+    const remaining: TypeId[] = includeComplement
+      ? activeArms.filter((candidate: TypeId): boolean => !this.sumArmTypesEqual(candidate, arm))
+      : [];
+    return { local, arm, armIndex, remaining };
+  }
+
+  /**
+   * Find the index of `target` in a Sum's arm list.
+   *
+   * Prefers TypeId identity, then structural equality (so `Text` as
+   * `Span[U8]` matches an arm interned through a different path that
+   * still represents the same Span).
+   *
+   * @param arms   - The Sum's arm TypeIds (TypeId-sorted).
+   * @param target - The type being tested (`is T`).
+   * @returns Arm index, or `-1` when absent.
+   */
+  private findSumArmIndex(arms: readonly TypeId[], target: TypeId): number {
+    const identity: number = arms.findIndex(
+      (candidate: TypeId): boolean => (candidate as number) === (target as number),
+    );
+    if (identity >= 0) {
+      return identity;
+    }
+    for (let i: number = 0; i < arms.length; i += 1) {
+      if (this.sumArmTypesEqual(arms[i]!, target)) {
+        return i;
+      }
+    }
+    return -1;
+  }
+
+  /**
+   * Structural equality for Sum arm matching (primitives, Span, Ref peel).
+   *
+   * @param a - First TypeId.
+   * @param b - Second TypeId.
+   * @returns `true` when the arms should be treated as the same.
+   */
+  private sumArmTypesEqual(a: TypeId, b: TypeId): boolean {
+    if ((a as number) === (b as number)) {
+      return true;
+    }
+    let aRepr: TypeRepr = this.interner.resolve(a);
+    let bRepr: TypeRepr = this.interner.resolve(b);
+    while (aRepr.kind === "Ref" || aRepr.kind === "Ptr") {
+      aRepr = this.interner.resolve(aRepr.inner);
+    }
+    while (bRepr.kind === "Ref" || bRepr.kind === "Ptr") {
+      bRepr = this.interner.resolve(bRepr.inner);
+    }
+    if (aRepr.kind === "Primitive" && bRepr.kind === "Primitive") {
+      return aRepr.prim === bRepr.prim;
+    }
+    if (aRepr.kind === "Span" && bRepr.kind === "Span") {
+      return this.sumArmTypesEqual(aRepr.elem, bRepr.elem);
+    }
+    if (aRepr.kind === "Maybe" && bRepr.kind === "Maybe") {
+      return this.sumArmTypesEqual(aRepr.inner, bRepr.inner);
+    }
+    if (
+      (aRepr.kind === "Struct" ||
+        aRepr.kind === "Enum" ||
+        aRepr.kind === "Union" ||
+        aRepr.kind === "Opaque") &&
+      (bRepr.kind === "Struct" ||
+        bRepr.kind === "Enum" ||
+        bRepr.kind === "Union" ||
+        bRepr.kind === "Opaque")
+    ) {
+      if (aRepr.defId !== bRepr.defId || aRepr.args.length !== bRepr.args.length) {
+        return false;
+      }
+      for (let i: number = 0; i < aRepr.args.length; i += 1) {
+        if (!this.sumArmTypesEqual(aRepr.args[i]!, bRepr.args[i]!)) {
+          return false;
+        }
+      }
+      return true;
+    }
+    return false;
+  }
+
+  /**
+   * Lower a `Pipeline` expression (`lhs |> rhs`).
+   *
+   * Desugars to `rhs(lhs)`.
+   *
+   * @param expr - The expression.
+   * @returns The resulting `Operand`.
+   */
+  private lowerPipelineExpr(expr: {
+    readonly lhs: Expr;
+    readonly rhs: Expr;
+    readonly span: SourceSpan;
+  }): Operand {
+    // The rhs must be a callable expression; wrap the lhs as its argument.
+    if (expr.rhs.kind === "Call") {
+      // `lhs |> f(args)` -> `f(lhs, args)`.
+      return this.lowerCallExpr({
+        callee: expr.rhs.callee,
+        args: [{ name: null, expr: expr.lhs, span: expr.span }, ...expr.rhs.args],
+        span: expr.span,
+      });
+    }
+    // `lhs |> f` -> `f(lhs)`.
+    return this.lowerCallExpr({
+      callee: expr.rhs,
+      args: [{ name: null, expr: expr.lhs, span: expr.span }],
+      span: expr.span,
+    });
+  }
+
+  /**
+   * Lower a `Ref` expression (`ref x` / `mut x`).
+   *
+   * Emits a `Borrow` instruction with `mode: "Shared"` (for `ref`) or
+   * `mode: "Unique"` (for `mut`).
+   *
+   * @param expr - The expression.
+   * @returns The resulting `Operand`.
+   */
+  private lowerRefExpr(expr: {
+    readonly expr: Expr;
+    readonly mutable: boolean;
+    readonly span: SourceSpan;
+  }): Operand {
+    // Compute the Ref type for the refLocal so that downstream
+    // `autoBorrowIfNeeded` recognizes it as already-a-reference and
+    // doesn't re-borrow. Without the correct type, the refLocal is
+    // typed as `Error`, and `autoBorrowIfNeeded` re-borrows it into a
+    // NEW local, breaking the loan-holdingLocal tracking (the loan's
+    // holdingLocal becomes the temporary, not the binding's local,
+    // causing move-while-borrowed violations to be missed).
+    const innerType: TypeId = this.inferExprType(expr.expr);
+    const refType: TypeId = this.interner.intern({
+      kind: "Ref",
+      inner: innerType,
+      mutable: expr.mutable,
+    });
+    const borrowedPlace: Place | null = this.lowerPlace(expr.expr);
+    if (borrowedPlace === null) {
+      // Not a place: lower the expression to a temporary and borrow that.
+      const valueOperand: Operand = this.lowerExpr(expr.expr);
+      const tempLocal: LocalId = this.allocLocal(innerType);
+      this.emitAssign(place(tempLocal), { kind: "Use", operand: valueOperand });
+      const refLocal: LocalId = this.allocLocal(refType);
+      this.emitBorrow(
+        place(refLocal),
+        place(tempLocal),
+        expr.mutable ? "Unique" : "Shared",
+        expr.span,
+      );
+      return { kind: "Use", place: place(refLocal) };
+    }
+    const refLocal: LocalId = this.allocLocal(refType);
+    this.emitBorrow(place(refLocal), borrowedPlace, expr.mutable ? "Unique" : "Shared", expr.span);
+    return { kind: "Use", place: place(refLocal) };
+  }
+
+  /**
+   * Lower a `Deref` expression (`*x`).
+   *
+   * @param expr - The expression.
+   * @returns The resulting `Operand` (a place with a `Deref` projection).
+   */
+  private lowerDerefExpr(expr: { readonly expr: Expr; readonly span: SourceSpan }): Operand {
+    const innerOperand: Operand = this.lowerExpr(expr.expr);
+    if (innerOperand.kind !== "Use") {
+      return this.makeConstOperand({ kind: "Null", type: this.interner.intern(errorType()) });
+    }
+    const projectedPlace: Place = {
+      local: innerOperand.place.local,
+      projections: [...innerOperand.place.projections, { kind: "Deref" }],
+    };
+    return { kind: "Use", place: projectedPlace };
+  }
+
+  /**
+   * Lower a `Move` expression (`move x`).
+   *
+   * Emits a `Move` instruction (the source place's value is moved to
+   * a fresh destination local).
+   *
+   * @param expr - The expression.
+   * @returns The resulting `Operand`.
+   */
+  private lowerMoveExpr(expr: { readonly expr: Expr; readonly span: SourceSpan }): Operand {
+    const srcPlace: Place | null = this.lowerPlace(expr.expr);
+    if (srcPlace === null) {
+      // Not a place: lower as a pass-through.
+      return this.lowerExpr(expr.expr);
+    }
+    const dest: LocalId = this.allocLocal(this.interner.intern(errorType()));
+    this.moveCount += 1;
+    this.pushInstr({
+      kind: "Move",
+      dest: place(dest),
+      src: srcPlace,
+    });
+    return { kind: "Use", place: place(dest) };
+  }
+
+  // ---------------------------------------------------------------------
+  // Scope management
+  // ---------------------------------------------------------------------
+
+  /**
+   * Push a new lexical scope.
+   *
+   * @param continueTarget - The continue-target block ID (or `null`).
+   * @param breakTarget    - The break-target block ID (or `null`).
+   * @param label          - The loop label, or `null`.
+   */
+  private pushScope(
+    continueTarget: BlockId | null,
+    breakTarget: BlockId | null,
+    label: string | null,
+  ): void {
+    this.currentScope = makeCfgScope(this.currentScope, continueTarget, breakTarget, label);
+  }
+
+  /**
+   * Pop the current lexical scope. Emits `Drop` instructions for each
+   * local declared in the scope, in reverse declaration order.
+   *
+   * When the current block is already terminated (e.g. after an early
+   * `return` that ran {@link emitCleanupDropsThroughRoot}), drop
+   * emission is skipped so cleanup is not duplicated on the dead
+   * continuation block created by {@link lowerReturnExpr}.
+   */
+  private popScope(): void {
+    if (!this.isTerminated(this.currentInstrs)) {
+      this.emitDropsForDeclaredLocals(this.currentScope.declaredLocals, null);
+    }
+    if (this.currentScope.parent !== null) {
+      this.currentScope = this.currentScope.parent;
+    }
+  }
+
+  /**
+   * Emit `Drop` for every local in `locals`, in reverse declaration
+   * order, skipping `exclude` when set (the local being returned /
+   * moved out of the frame).
+   *
+   * @param locals  - Locals declared in a scope.
+   * @param exclude - Local to skip, or `null`.
+   */
+  private emitDropsForDeclaredLocals(locals: readonly LocalId[], exclude: LocalId | null): void {
+    for (let i: number = locals.length - 1; i >= 0; i--) {
+      const localId: LocalId = locals[i]!;
+      if (exclude !== null && localId === exclude) {
+        continue;
+      }
+      this.dropCount += 1;
+      this.pushInstr({
+        kind: "Drop",
+        place: place(localId),
+      });
+    }
+  }
+
+  /**
+   * Emit `Drop` for every local still live in the open scope chain,
+   * from the innermost scope out to the function root (Master Plan
+   * §14.1 / Spec §5.5). Called immediately before a `Return` so
+   * `Finalizer::finalize` runs for owned values that are not being
+   * moved out as the return value.
+   *
+   * @param exclude - Local being returned (moved out), or `null`.
+   */
+  private emitCleanupDropsThroughRoot(exclude: LocalId | null): void {
+    let curr: CfgScope | null = this.currentScope;
+    const chain: CfgScope[] = [];
+    while (curr !== null) {
+      chain.push(curr);
+      curr = curr.parent;
+    }
+    for (const scope of chain) {
+      this.emitDropsForDeclaredLocals(scope.declaredLocals, exclude);
+    }
+  }
+
+  /**
+   * Emit `Drop` for locals in scopes from the current scope inward
+   * through `target` (inclusive). Used by `break` / `continue` so
+   * loop-body bindings that implement `Finalizer` are finalized
+   * before control leaves the loop body (Spec §5.5).
+   *
+   * @param target  - The loop scope being exited / continued.
+   * @param exclude - Optional local to skip.
+   */
+  private emitCleanupDropsThroughScope(target: CfgScope, exclude: LocalId | null): void {
+    let curr: CfgScope | null = this.currentScope;
+    while (curr !== null) {
+      this.emitDropsForDeclaredLocals(curr.declaredLocals, exclude);
+      if (curr === target) {
+        break;
+      }
+      curr = curr.parent;
+    }
+  }
+
+  /**
+   * If `value` is a bare local (no projections), that local is being
+   * moved out of the frame as the return value and must not be
+   * finalized. Projected returns and constants exclude nothing.
+   *
+   * @param value - The return operand.
+   * @returns The local to exclude from cleanup, or `null`.
+   */
+  private returnedLocalToExclude(value: Operand): LocalId | null {
+    if (value.kind === "Use" && value.place.projections.length === 0) {
+      return value.place.local;
+    }
+    const none: LocalId | null = null;
+    return none;
+  }
+
+  // ---------------------------------------------------------------------
+  // Instruction emitters
+  // ---------------------------------------------------------------------
+
+  /**
+   * Helper to push an instruction to the current block, attaching the current span if none is present.
+   */
+  private pushInstr(instr: MirInstr): void {
+    const span = instr.span ?? this.currentSpan;
+    const finalInstr = { ...instr, span } as MirInstr;
+    this.currentInstrs.push(finalInstr);
+  }
+
+  /**
+   * Emit an `Assign` instruction.
+   *
+   * @param p - The destination place.
+   * @param rvalue - The rvalue.
+   */
+  private emitAssign(p: Place, rvalue: Rvalue): void {
+    this.pushInstr({ kind: "Assign", place: p, rvalue });
+  }
+
+  /**
+   * Emit a `Borrow` instruction and record the borrow site.
+   *
+   * @param dest  - The destination place (the new reference).
+   * @param p     - The borrowed place.
+   * @param mode  - The loan mode (`"Shared"` or `"Unique"`).
+   * @param span  - The source span of the borrowing expression.
+   */
+  private emitBorrow(dest: Place, p: Place, mode: "Shared" | "Unique", span: SourceSpan): void {
+    const instrIdx: number = this.currentInstrs.length;
+    this.pushInstr({ kind: "Borrow", dest, place: p, mode, span });
+    this.borrowSites.push({
+      blockId: makeBlockId(this.currentBlockId),
+      instrIdx,
+      place: p,
+      mode,
+      span,
+      holdingLocal: dest.local,
+      loopScoped: this.isInsideLoopScope(),
+    });
+  }
+
+  /**
+   * Whether the current lexical scope is nested inside a loop
+   * (has a non-null `continueTarget` somewhere in the scope chain).
+   *
+   * @returns `true` iff a loop encloses the current scope.
+   */
+  private isInsideLoopScope(): boolean {
+    let curr: CfgScope | null = this.currentScope;
+    while (curr !== null) {
+      if (curr.continueTarget !== null) {
+        return true;
+      }
+      curr = curr.parent;
+    }
+    return false;
+  }
+
+  /**
+   * Emit a `Goto` instruction.
+   *
+   * @param target - The target block ID.
+   */
+  private emitGoto(target: BlockId): void {
+    this.pushInstr({ kind: "Goto", target });
+  }
+
+  /**
+   * Emit scope-exit `Drop`s for every live local (except the value
+   * being returned), then emit a `Return` instruction.
+   *
+   * Per Spec §5.5 / Master Plan §17.9, owned values that implement
+   * `Finalizer` must run `finalize` when they go out of scope. The
+   * C codegen lowers each MIR `Drop` to the type's mangled
+   * `Finalizer::finalize` call (or recursive field drops).
+   *
+   * @param value - The return-value operand.
+   */
+  private emitReturn(value: Operand, span?: SourceSpan): void {
+    this.emitCleanupDropsThroughRoot(this.returnedLocalToExclude(value));
+    this.pushInstr({
+      kind: "Return",
+      value,
+      span: span ?? this.currentSpan,
+    });
+  }
+
+  /**
+   * Construct a `Const` operand from a `Constant`.
+   *
+   * @param value - The constant value.
+   * @returns A `Const` operand.
+   */
+  private makeConstOperand(value: Constant): Operand {
+    return { kind: "Const", value };
+  }
+}
+
+// -------------------------------------------------------------------------
+// Operator-mapping helpers
+// -------------------------------------------------------------------------
+
+/**
+ * Map an AST `BinOp` to its MIR `BinaryOp`.
+ *
+ * @param op - The AST binary operator.
+ * @returns The MIR binary operator.
+ */
+function astBinOpToMir(op: AstBinOp): BinaryOp {
+  switch (op) {
+    case "+":
+      return "Add";
+    case "-":
+      return "Sub";
+    case "*":
+      return "Mul";
+    case "/":
+      return "Div";
+    case "%":
+      return "Rem";
+    case "+%":
+      return "AddChecked";
+    case "-%":
+      return "SubChecked";
+    case "*%":
+      return "MulChecked";
+    case "&":
+      return "BitAnd";
+    case "|":
+      return "BitOr";
+    case "^":
+      return "BitXor";
+    case "<<":
+      return "Shl";
+    case ">>":
+      return "Shr";
+    case "==":
+      return "Eq";
+    case "!=":
+      return "Ne";
+    case "<":
+      return "Lt";
+    case ">":
+      return "Gt";
+    case "<=":
+      return "Le";
+    case ">=":
+      return "Ge";
+    case "and":
+      return "And";
+    case "or":
+      return "Or";
+  }
+}
+
+/**
+ * Map a MIR arithmetic/bitwise {@link BinaryOp} to the Spec §7.7
+ * operator-overload method name (e.g. `Add` → `"add"`).
+ *
+ * @param op - The MIR binary operator.
+ * @returns The method name, or `null` when the operator does not
+ *          desugar to an interface method call.
+ */
+function mirBinOpMethodName(op: BinaryOp): string | null {
+  switch (op) {
+    case "Add":
+    case "AddChecked":
+      return "add";
+    case "Sub":
+    case "SubChecked":
+      return "sub";
+    case "Mul":
+    case "MulChecked":
+      return "mul";
+    case "Div":
+      return "div";
+    case "Rem":
+      return "rem";
+    case "BitAnd":
+      return "bitand";
+    case "BitOr":
+      return "bitor";
+    case "BitXor":
+      return "bitxor";
+    case "Shl":
+      return "shl";
+    case "Shr":
+      return "shr";
+    case "Eq":
+    case "Ne":
+    case "Lt":
+    case "Le":
+    case "Gt":
+    case "Ge":
+    case "And":
+    case "Or": {
+      const absent: string | null = null;
+      return absent;
+    }
+  }
+}
+
+/**
+ * Map an AST `UnaryOp` to its MIR `UnaryOp`.
+ *
+ * @param op - The AST unary operator.
+ * @returns The MIR unary operator.
+ */
+function astUnaryOpToMir(op: AstUnaryOp): UnaryOp {
+  switch (op) {
+    case "-":
+      return "Neg";
+    case "!":
+      return "Not";
+    // The AST `*` (deref), `ref`, `mut`, `move`, `try`, `spawn`, `await`
+    // are not MIR `UnaryOp`s — they are handled by dedicated MIR
+    // instructions or `Expr` variants. The BitNot case is unreachable
+    // here because there is no AST `BitNot` unary operator; we map
+    // `!` to `Not` (logical not). Bitwise not is spelled `~` in Aster
+    // and would be added as a separate AST variant if needed.
+    case "*":
+    case "ref":
+    case "mut":
+    case "move":
+    case "try":
+    case "spawn":
+    case "await":
+      return "Not";
+  }
+}
+
+/**
+ * Map a compound-assign operator to its corresponding `BinOp`.
+ *
+ * @param op - The operator string (e.g. `"+="`).
+ * @returns The `BinOp`, or `null` if not a compound-assign.
+ */
+function compoundAssignOpToBinOp(op: AssignOp): AstBinOp | null {
+  switch (op) {
+    case "+=":
+      return "+";
+    case "-=":
+      return "-";
+    case "*=":
+      return "*";
+    case "/=":
+      return "/";
+    case "%=":
+      return "%";
+    case "&=":
+      return "&";
+    case "|=":
+      return "|";
+    case "^=":
+      return "^";
+    case "<<=":
+      return "<<";
+    case ">>=":
+      return ">>";
+    case "+%=":
+      return "+%";
+    case "-%=":
+      return "-%";
+    case "*%=":
+      return "*%";
+    case "=": {
+      // Plain assignment is not a compound-assign; return null.
+      const absent: AstBinOp | null = null;
+      return absent;
+    }
+  }
+}

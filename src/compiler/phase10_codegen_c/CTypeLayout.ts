@@ -1,0 +1,1562 @@
+/**
+ * @file CTypeLayout.ts
+ * @module asterc.phase10_codegen_c.ctypelayout
+ *
+ * C type layout computation (Master Plan §16.2, §17.1, §17.2, §17.3,
+ * §17.4, §17.5, §17.6, §17.7, §17.8, §17.10, §17.17, §17.22, §17.23).
+ *
+ * The {@link CTypeLayout} class is the codegen's authoritative source of
+ * truth for "what C type name corresponds to this Aster {@link TypeId},
+ * and what is its size, alignment, and ZST status?"
+ *
+ * The layout is computed lazily on first demand for each `TypeId` and
+ * cached for the lifetime of the codegen. Recursive type cycles are
+ * handled by emitting incomplete struct types in the forward-declaration
+ * pass and complete struct types in the definition pass.
+ *
+ * The layout depends on the {@link SignatureChecker} (for struct/enum/
+ * union field metadata) and the {@link TypeInterner} (for structural
+ * type inspection). It does NOT depend on the MIR — MIR types are
+ * already canonicalized `TypeId`s by Phase 5.
+ */
+
+import type { TypeId, TypeRepr, PrimitiveType, TypeInterner } from "../common/Types";
+import { makeTypeId } from "../common/Types";
+import type { DefId, SymbolEntry } from "../common/Symbol";
+import type { DefTable } from "../phase4_resolve/DefTable";
+import type { MetaValue } from "../phase6_meta_ctfe/MetaVm";
+import type {
+  SignatureChecker,
+  Signature,
+  FieldInfo,
+  LayoutInfo,
+} from "../phase5_signature_type/SignatureCheck";
+import {
+  mangleTypeName,
+  mangleName,
+  mangleEnumTagName,
+  mangleSpanTypeName,
+  mangleArrayTypeName,
+  mangleTupleTypeName,
+  mangleSumTypeName,
+  mangleMutBypassTypeName,
+  mangleTaskTypeName,
+  mangleMaybeTypeName,
+  mangleResultTypeName,
+  mangleOpaqueTypeName,
+  mangleVtableTypeName,
+  mangleExistentialTypeName,
+} from "./CMangler";
+
+/**
+ * The computed C-level metadata for a single Aster {@link TypeId}.
+ *
+ * The {@link CTypeLayout} produces one `CTypeRecord` per `TypeId` on
+ * first demand. The record is then cached for the lifetime of the
+ * codegen so all subsequent references resolve in O(1).
+ */
+export interface CTypeRecord {
+  /** The Aster `TypeId` this record describes. */
+  readonly typeId: TypeId;
+  /** The Aster `TypeRepr` for `typeId` (cached for convenience). */
+  readonly repr: TypeRepr;
+  /** The C type name (e.g. `aster_Point_t`, `int32_t`, `aster_text_t`). */
+  readonly cTypeName: string;
+  /** Whether the type is a Zero-Sized Type (ZST). */
+  readonly isZst: boolean;
+  /**
+   * Whether the type requires a `typedef` declaration in the prelude.
+   *
+   * Primitive types (`int32_t`, etc.) and pointer types do NOT require
+   * a typedef — they are already valid C type expressions. Structs,
+   * enums, unions, spans, arrays, tuples, sums, etc. require a typedef
+   * that the codegen must emit before any function body that uses them.
+   */
+  readonly requiresTypedef: boolean;
+  /**
+   * The C declaration text for the typedef, or `null` if no typedef is
+   * required. Emitted exactly once per `TypeId` in the prelude.
+   */
+  readonly typedefText: string | null;
+  /**
+   * The estimated size in bytes, or `0` for ZSTs and types whose size
+   * cannot be statically determined (e.g. opaque types in external
+   * modules).
+   */
+  readonly sizeOf: number;
+  /**
+   * The estimated alignment in bytes, or `1` for ZSTs and types whose
+   * alignment cannot be statically determined.
+   */
+  readonly alignOf: number;
+}
+
+/**
+ * The C type-layout computer.
+ *
+ * Constructed once per compilation, shared across all module codegens.
+ * The computer consults the {@link TypeInterner} and the
+ * {@link SignatureChecker} to resolve each `TypeId` into its
+ * {@link CTypeRecord}.
+ *
+ * Recursive type cycles (e.g. `struct Node { next: ptr Node }`) are
+ * handled by emitting incomplete struct forward declarations first,
+ * then complete struct definitions. The forward declaration is emitted
+ * as `typedef struct aster_Node_s aster_Node_t;` and the definition as
+ * `struct aster_Node_s { ... };` followed by the typedef.
+ */
+export class CTypeLayout {
+  /** The type interner. */
+  private readonly interner: TypeInterner;
+  /** The signature checker (for struct/enum/union field metadata). */
+  private readonly checker: SignatureChecker;
+  /** The DefTable (for resolving DefId → source name). */
+  private readonly defTable: DefTable;
+  /** The map of CTFE-resolved constant values, keyed by DefId. */
+  private readonly constValues: Map<number, MetaValue> | undefined;
+  /** The cache of computed CTypeRecords, keyed by TypeId numeric value. */
+  private readonly cache: Map<number, CTypeRecord> = new Map();
+  /**
+   * The set of TypeIds currently being computed (for recursive cycle
+   * detection). When a cycle is detected, an incomplete forward
+   * declaration is emitted and the type's `cTypeName` is returned
+   * immediately.
+   */
+  private readonly inProgress: Set<number> = new Set();
+  /**
+   * The set of struct/enum/union `DefId`s currently being laid out
+   * by `layoutStruct` / `layoutEnum` / `layoutUnion`.
+   *
+   * This is consulted by `layoutOpaque` to detect the case where an
+   * `Opaque<X>` placeholder (left in a struct field's `Fn`-typed
+   * parameter by Phase 5's recursive-resolution placeholder leak)
+   * refers back to a struct/enum/union that is mid-layout at this
+   * very moment. Without this check, `layoutOpaque` would re-dispatch
+   * into the same struct's `layoutStruct` call, which would recurse
+   * via the `Fn` field back into `layoutOpaque` — terminating only
+   * when the inner `Fn` TypeId hits the non-aggregate fallback in
+   * `makeForwardPlaceholder` and returns `void*`. The result is an
+   * imprecise `void*` field type instead of the precise `Fn`
+   * typedef.
+   *
+   * When the cycle is detected, `layoutOpaque` returns a placeholder
+   * `CTypeRecord` whose `cTypeName` matches the struct's mangled name
+   * (so the `Fn` typedef can reference it) but whose `requiresTypedef`
+   * is `false` (so the full struct typedef is still emitted
+   * afterward by the outer `layoutStruct` call).
+   */
+  private readonly defIdsInProgress: Set<DefId> = new Set();
+  /**
+   * The set of typedef cTypeNames that have been emitted so far.
+   *
+   * Used to ensure each typedef is emitted exactly once even if the
+   * same cTypeName is produced by different TypeIds (e.g. an
+   * Opaque-typed MutBypass[T] and a MutBypass-variant TypeRepr both
+   * produce `aster_MutBypass_T_t`).
+   */
+  private readonly emittedTypedefs: Set<string> = new Set();
+
+  /**
+   * Construct a `CTypeLayout`.
+   *
+   * @param interner - The type interner.
+   * @param checker  - The signature checker.
+   * @param defTable - The DefTable.
+   * @param constValues - Optional map of CTFE-resolved constant values.
+   */
+  public constructor(
+    interner: TypeInterner,
+    checker: SignatureChecker,
+    defTable: DefTable,
+    constValues?: Map<number, MetaValue>,
+  ) {
+    this.interner = interner;
+    this.checker = checker;
+    this.defTable = defTable;
+    this.constValues = constValues;
+  }
+
+  /**
+   * Look up the {@link CTypeRecord} for a single {@link TypeId}.
+   *
+   * Computes the record on first demand and caches it. Subsequent
+   * calls for the same `TypeId` return the cached record in O(1).
+   *
+   * @param typeId - The Aster `TypeId`.
+   * @returns The `CTypeRecord` for `typeId`.
+   */
+  public layoutOf(typeId: TypeId): CTypeRecord {
+    const key: number = typeId;
+    const existing: CTypeRecord | undefined = this.cache.get(key);
+    if (existing !== undefined) {
+      return existing;
+    }
+    const repr: TypeRepr = this.interner.resolve(typeId);
+    // Handle recursive cycles: if we're already computing this type,
+    // return a forward-declaration placeholder. The complete typedef
+    // will be emitted by the outer call once the cycle resolves.
+    if (this.inProgress.has(key)) {
+      const placeholder: CTypeRecord = this.makeForwardPlaceholder(typeId, repr);
+      this.cache.set(key, placeholder);
+      return placeholder;
+    }
+    this.inProgress.add(key);
+    const record: CTypeRecord = this.computeLayout(typeId, repr);
+    this.inProgress.delete(key);
+    // Always overwrite the cache with the full record. The
+    // placeholder that may have been set during the recursive
+    // descent (when this same typeId was re-entered via a recursive
+    // field type) was only needed to break the cycle for the inner
+    // recursive call; once `computeLayout` finishes, the full record
+    // is the correct result for all subsequent lookups. Keeping the
+    // placeholder would cause subsequent lookups to return the
+    // incomplete forward declaration, and the codegen would never
+    // emit the full struct body (only the forward declaration),
+    // producing "incomplete type" errors at C compile time.
+    this.cache.set(key, record);
+    return record;
+  }
+
+  /**
+   * Construct a forward-declaration placeholder for a recursive type
+   * cycle.
+   *
+   * The placeholder is an incomplete struct typedef: `typedef struct
+   * aster_Foo_s aster_Foo_t;`. The complete definition is emitted by
+   * the outer call once the cycle resolves.
+   */
+  private makeForwardPlaceholder(typeId: TypeId, repr: TypeRepr): CTypeRecord {
+    if (
+      repr.kind === "Struct" ||
+      repr.kind === "Enum" ||
+      repr.kind === "Union" ||
+      repr.kind === "Opaque"
+    ) {
+      const defId: DefId = repr.defId;
+      const entry: SymbolEntry | undefined = this.defTable.lookup(defId);
+      const name: string = entry !== undefined ? entry.name : `anon_${defId as number}`;
+      const modulePath: string = this.modulePathOf(defId);
+      const cTypeName: string = mangleTypeName(modulePath, name);
+      // Use the `union` tag kind for unions and the `struct` tag kind for
+      // all other aggregates (struct/enum/opaque). The actual definition
+      // emitted by layoutUnion / layoutStruct / layoutEnum must match the
+      // same tag kind, otherwise C99 will diagnose a conflicting tag-typedef.
+      const tagKind: "struct" | "union" = repr.kind === "Union" ? "union" : "struct";
+      return {
+        typeId,
+        repr,
+        cTypeName,
+        isZst: false,
+        requiresTypedef: true,
+        typedefText: `typedef ${tagKind} ${cTypeName}_s ${cTypeName};`,
+        sizeOf: 0,
+        alignOf: 1,
+      };
+    }
+    // For non-aggregate types in a cycle, fall back to a void* placeholder.
+    return {
+      typeId,
+      repr,
+      cTypeName: "void*",
+      isZst: false,
+      requiresTypedef: false,
+      typedefText: null,
+      sizeOf: 8,
+      alignOf: 8,
+    };
+  }
+
+  /**
+   * Compute the {@link CTypeRecord} for a single {@link TypeId} by
+   * dispatching on the {@link TypeRepr} discriminant.
+   */
+  private computeLayout(typeId: TypeId, repr: TypeRepr): CTypeRecord {
+    switch (repr.kind) {
+      case "Primitive":
+        return this.layoutPrimitive(typeId, repr.prim);
+      case "Struct":
+        return this.layoutStruct(typeId, repr.defId, repr.args);
+      case "Enum":
+        return this.layoutEnum(typeId, repr.defId, repr.args);
+      case "EnumVariant":
+        // An isolated enum variant shares its parent enum's layout
+        // for codegen purposes. Per Spec §8.5 line 697, isolated
+        // variants are always injected into the parent enum at
+        // binding/return/argument boundaries, so this branch is
+        // reached only when computing layout metadata for a
+        // transient EnumVariant TypeRepr.
+        return this.layoutEnum(typeId, repr.enumDefId, repr.args);
+      case "Union":
+        return this.layoutUnion(typeId, repr.defId, repr.args);
+      case "Opaque":
+        return this.layoutOpaque(typeId, repr.defId, repr.args);
+      case "Ref":
+        return this.layoutRef(typeId, repr.inner, repr.mutable);
+      case "Ptr":
+        return this.layoutPtr(typeId, repr.inner);
+      case "Tuple":
+        return this.layoutTuple(typeId, repr.elems);
+      case "Array":
+        return this.layoutArray(typeId, repr.elem, repr.length);
+      case "Span":
+        return this.layoutSpan(typeId, repr.elem);
+      case "Fn":
+        return this.layoutFn(typeId, repr.params, repr.ret, repr.raises);
+      case "Sum":
+        return this.layoutSum(typeId, repr.arms);
+      case "StructRecord":
+        return this.layoutStructRecord(typeId, repr.fields, repr.open);
+      case "Any":
+        return this.layoutAny(typeId, repr.interfaces);
+      case "Never":
+        return this.layoutNever(typeId);
+      case "Void":
+        return this.layoutVoid(typeId);
+      case "TypeVar":
+        return this.layoutTypeVar(typeId, repr.id);
+      case "Task":
+        return this.layoutTask(typeId, repr.result);
+      case "MutBypass":
+        return this.layoutMutBypass(typeId, repr.inner);
+      case "Maybe":
+        return this.layoutMaybe(typeId, repr.inner);
+      case "Error":
+        return this.layoutError(typeId);
+    }
+  }
+
+  /**
+   * Compute the layout for a primitive type (Master Plan §17.1).
+   */
+  private layoutPrimitive(typeId: TypeId, prim: PrimitiveType): CTypeRecord {
+    const cName: string = primitiveCName(prim);
+    const size: number = primitiveSizeOf(prim);
+    const align: number = primitiveAlignOf(prim);
+    return {
+      typeId,
+      repr: { kind: "Primitive", prim },
+      cTypeName: cName,
+      isZst: false,
+      requiresTypedef: false,
+      typedefText: null,
+      sizeOf: size,
+      alignOf: align,
+    };
+  }
+
+  /**
+   * Compute the layout for a struct type (Master Plan §17.3).
+   */
+  private layoutStruct(typeId: TypeId, defId: DefId, _args: readonly TypeId[]): CTypeRecord {
+    const entry: SymbolEntry | undefined = this.defTable.lookup(defId);
+    const name: string = entry !== undefined ? entry.name : `anon_${defId as number}`;
+    const modulePath: string = this.modulePathOf(defId);
+    const cTypeName: string = mangleTypeName(modulePath, name);
+    const sig: Signature = this.checker.signatureOf(defId);
+    const fields: readonly FieldInfo[] = sig.fields;
+    const layout: LayoutInfo | null = sig.layout;
+    this.defIdsInProgress.add(defId);
+    try {
+      const fieldDecls: string[] = [];
+      let totalSize: number = 0;
+      let maxAlign: number = 1;
+      let hasNonZstField: boolean = false;
+      for (const f of fields) {
+        const fieldLayout: CTypeRecord = this.layoutOf(this.interner.intern(f.ty));
+        if (fieldLayout.isZst) {
+          // §16.2.1 #2: ZST fields are stripped from composite layouts.
+          continue;
+        }
+        hasNonZstField = true;
+        fieldDecls.push(`    ${fieldLayout.cTypeName} ${sanitizeCIdent(f.name)};`);
+        totalSize += fieldLayout.sizeOf;
+        if (fieldLayout.alignOf > maxAlign) {
+          maxAlign = fieldLayout.alignOf;
+        }
+      }
+      const structBody: string =
+        fieldDecls.length > 0 ? fieldDecls.join("\n") : "    ASTER_ZST_MEMBER;";
+      const isZst: boolean = !hasNonZstField;
+      const repr: TypeRepr = { kind: "Struct", defId, args: [..._args] };
+      const attrs: string = this.layoutAttributes(layout);
+      const typedefText: string = `typedef struct ${attrs}${cTypeName}_s {\n${structBody}\n} ${cTypeName};`;
+      return {
+        typeId,
+        repr,
+        cTypeName,
+        isZst,
+        requiresTypedef: true,
+        typedefText,
+        sizeOf: isZst ? 0 : layout !== null ? layout.size : totalSize,
+        alignOf: isZst ? 1 : layout !== null ? layout.align : maxAlign,
+      };
+    } finally {
+      this.defIdsInProgress.delete(defId);
+    }
+  }
+
+  /**
+   * Compute the layout for an enum type (Master Plan §17.4).
+   */
+  private layoutEnum(typeId: TypeId, defId: DefId, _args: readonly TypeId[]): CTypeRecord {
+    const entry: SymbolEntry | undefined = this.defTable.lookup(defId);
+    const name: string = entry !== undefined ? entry.name : `anon_${defId as number}`;
+    const modulePath: string = this.modulePathOf(defId);
+    const cTypeName: string = mangleTypeName(modulePath, name);
+    const tagTypeName: string = mangleEnumTagName(modulePath, name);
+    const sig: Signature = this.checker.signatureOf(defId);
+    const fields: readonly FieldInfo[] = sig.fields;
+    this.defIdsInProgress.add(defId);
+    try {
+      const variantDecls: string[] = [];
+      const variantStructDecls: string[] = [];
+      let maxPayloadSize: number = 0;
+      let maxPayloadAlign: number = 1;
+      let hasPayload: boolean = false;
+      // Emit the tag enum. An empty enum is invalid C, so we emit a
+      // single placeholder variant `_empty` when the enum has no fields.
+      variantDecls.push(`typedef enum {`);
+      if (fields.length === 0) {
+        variantDecls.push(`    ${cTypeName}_tag_empty = 0,`);
+      }
+      for (let i: number = 0; i < fields.length; i += 1) {
+        const f: FieldInfo = fields[i]!;
+        // One FieldInfo per variant (SignatureCheck.resolveEnumSignature).
+        const sanitizedVariantName: string = sanitizeCIdent(f.name);
+        const variantTag: string = `${cTypeName}_tag_${sanitizedVariantName}`;
+        variantDecls.push(`    ${variantTag} = ${i},`);
+        // Emit the isolated variant struct (§17.4 #2). Empty-variant
+        // structs (ZSTs) emit only the ASTER_ZST_MEMBER.
+        const variantCName: string = `${mangleName({ modulePath, itemName: name, typeArgFingerprints: [], witnessShort: null })}_${sanitizedVariantName}_t`;
+        const payloadDecls: string[] = [];
+        const payloadTy: TypeRepr = f.ty;
+        if (payloadTy.kind === "StructRecord") {
+          for (const [fname, ftid] of payloadTy.fields) {
+            const fl: CTypeRecord = this.layoutOf(ftid);
+            if (fl.isZst) {
+              continue;
+            }
+            payloadDecls.push(`    ${fl.cTypeName} ${sanitizeCIdent(fname)};`);
+            maxPayloadSize += fl.sizeOf;
+            if (fl.alignOf > maxPayloadAlign) {
+              maxPayloadAlign = fl.alignOf;
+            }
+            hasPayload = true;
+          }
+        } else if (payloadTy.kind === "Tuple") {
+          for (let ei: number = 0; ei < payloadTy.elems.length; ei += 1) {
+            const fl: CTypeRecord = this.layoutOf(payloadTy.elems[ei]!);
+            if (fl.isZst) {
+              continue;
+            }
+            payloadDecls.push(`    ${fl.cTypeName} _${ei};`);
+            maxPayloadSize += fl.sizeOf;
+            if (fl.alignOf > maxPayloadAlign) {
+              maxPayloadAlign = fl.alignOf;
+            }
+            hasPayload = true;
+          }
+        } else {
+          const fieldLayout: CTypeRecord = this.layoutOf(this.interner.intern(payloadTy));
+          if (!fieldLayout.isZst) {
+            // Single anonymous payload (tuple-of-one stored as bare type).
+            payloadDecls.push(`    ${fieldLayout.cTypeName} _0;`);
+            maxPayloadSize += fieldLayout.sizeOf;
+            if (fieldLayout.alignOf > maxPayloadAlign) {
+              maxPayloadAlign = fieldLayout.alignOf;
+            }
+            hasPayload = true;
+          }
+        }
+        const body: string =
+          payloadDecls.length > 0 ? payloadDecls.join("\n") : "    ASTER_ZST_MEMBER;";
+        // Use a UNIQUE struct tag for each variant (derived from the
+        // variant's mangled name, not the parent enum's name). Using
+        // the parent enum's struct tag for all variants causes
+        // `redefinition of struct` errors at C compile time.
+        variantStructDecls.push(`typedef struct ${variantCName}_s {\n${body}\n} ${variantCName};`);
+      }
+      variantDecls.push(`} ${tagTypeName};`);
+      // Emit the parent enum struct: tag + union of variants.
+      const unionLines: string[] = [];
+      for (const f of fields) {
+        const sanitizedVariantName: string = sanitizeCIdent(f.name);
+        const vStruct: string = `${mangleName({ modulePath, itemName: name, typeArgFingerprints: [], witnessShort: null })}_${sanitizedVariantName}_t`;
+        const layout: CTypeRecord = this.layoutOf(this.interner.intern(f.ty));
+        if (layout.isZst) {
+          continue;
+        }
+        unionLines.push(`        ${vStruct} ${sanitizedVariantName};`);
+      }
+      const unionBody: string = unionLines.join("\n");
+      const parentBody: string =
+        `typedef struct ${cTypeName}_s {\n    ${tagTypeName} _tag;\n` +
+        (unionBody.length > 0
+          ? `    union {\n${unionBody}\n    } _data;\n} ${cTypeName};`
+          : `} ${cTypeName};`);
+      const allDecls: string =
+        `${variantDecls.join("\n")}\n\n` +
+        `${variantStructDecls.join("\n\n")}\n\n` +
+        `${parentBody}`;
+      const repr: TypeRepr = { kind: "Enum", defId, args: [..._args] };
+      const tagSize: number = fields.length <= 256 ? 1 : fields.length <= 65536 ? 2 : 4;
+      return {
+        typeId,
+        repr,
+        cTypeName,
+        isZst: false,
+        requiresTypedef: true,
+        typedefText: allDecls,
+        sizeOf: tagSize + (hasPayload ? maxPayloadSize : 0),
+        alignOf: Math.max(tagSize, maxPayloadAlign),
+      };
+    } finally {
+      this.defIdsInProgress.delete(defId);
+    }
+  }
+
+  /**
+   * Compute the layout for a union type (Master Plan §17.6).
+   */
+  private layoutUnion(typeId: TypeId, defId: DefId, _args: readonly TypeId[]): CTypeRecord {
+    const entry: SymbolEntry | undefined = this.defTable.lookup(defId);
+    const name: string = entry !== undefined ? entry.name : `anon_${defId as number}`;
+    const modulePath: string = this.modulePathOf(defId);
+    const cTypeName: string = mangleTypeName(modulePath, name);
+    const sig: Signature = this.checker.signatureOf(defId);
+    const fields: readonly FieldInfo[] = sig.fields;
+    this.defIdsInProgress.add(defId);
+    try {
+      const fieldDecls: string[] = [];
+      let maxSize: number = 0;
+      let maxAlign: number = 1;
+      for (const f of fields) {
+        const fieldLayout: CTypeRecord = this.layoutOf(this.interner.intern(f.ty));
+        if (fieldLayout.isZst) {
+          continue;
+        }
+        fieldDecls.push(`    ${fieldLayout.cTypeName} ${sanitizeCIdent(f.name)};`);
+        if (fieldLayout.sizeOf > maxSize) {
+          maxSize = fieldLayout.sizeOf;
+        }
+        if (fieldLayout.alignOf > maxAlign) {
+          maxAlign = fieldLayout.alignOf;
+        }
+      }
+      const body: string = fieldDecls.length > 0 ? fieldDecls.join("\n") : "    ASTER_ZST_MEMBER;";
+      // Use a tagged union form so that the forward declaration emitted by
+      // `CCodegen.emitModuleForwardDecls` (`typedef union ${cTypeName}_s ${cTypeName};`)
+      // is consistent with the complete definition. Anonymous unions cannot
+      // be forward-declared in standard C; the tagged form resolves that
+      // limitation and lets cyclic references between unions and other
+      // aggregates compile cleanly.
+      const typedefText: string = `typedef union ${cTypeName}_s {\n${body}\n} ${cTypeName};`;
+      const repr: TypeRepr = { kind: "Union", defId, args: [..._args] };
+      return {
+        typeId,
+        repr,
+        cTypeName,
+        isZst: false,
+        requiresTypedef: true,
+        typedefText,
+        sizeOf: maxSize,
+        alignOf: maxAlign,
+      };
+    } finally {
+      this.defIdsInProgress.delete(defId);
+    }
+  }
+
+  /**
+   * Compute the layout for an opaque type (Master Plan §17.25).
+   *
+   * Per Spec §4.1, the builtin intrinsic types `MutBypass[T]`,
+   * `Maybe[T]`, `Span[T]`, and `Task[T]` are predeclared as
+   * `pub opaque type` in `core.aster`. When the codegen encounters
+   * such an opaque type, it dispatches to the dedicated layout
+   * method ({@link layoutMutBypass}, {@link layoutMaybe},
+   * {@link layoutSpan}, {@link layoutTask}) instead of emitting an
+   * incomplete struct.
+   */
+  private layoutOpaque(typeId: TypeId, defId: DefId, args: readonly TypeId[]): CTypeRecord {
+    const entry: SymbolEntry | undefined = this.defTable.lookup(defId);
+    const name: string = entry !== undefined ? entry.name : `anon_${defId as number}`;
+    if (entry !== undefined && (entry.kind === "associatedType" || entry.kind === "genericParam")) {
+      return {
+        typeId,
+        repr: { kind: "Opaque", defId, args: [...args] },
+        cTypeName: "void*",
+        isZst: false,
+        requiresTypedef: false,
+        typedefText: null,
+        sizeOf: 8,
+        alignOf: 8,
+      };
+    }
+    // Dispatch to the dedicated layout for builtin intrinsic types.
+    // Spec §4.1 / Master Plan §17.2: `Text` and `Bytes` share the
+    // Span[U8] fat-pointer layout and are defined in `aster_prelude.h`
+    // as `aster_text_t` / `aster_bytes_t` (not per-module opaque shells).
+    if (name === "Text" && args.length === 0) {
+      return {
+        typeId,
+        repr: { kind: "Opaque", defId, args: [] },
+        cTypeName: "aster_text_t",
+        isZst: false,
+        requiresTypedef: false,
+        typedefText: null,
+        sizeOf: 16,
+        alignOf: 8,
+      };
+    }
+    if (name === "Bytes" && args.length === 0) {
+      return {
+        typeId,
+        repr: { kind: "Opaque", defId, args: [] },
+        cTypeName: "aster_bytes_t",
+        isZst: false,
+        requiresTypedef: false,
+        typedefText: null,
+        sizeOf: 16,
+        alignOf: 8,
+      };
+    }
+    if (name === "MutBypass" && args.length >= 1) {
+      return this.layoutMutBypass(typeId, args[0]!);
+    }
+    if (name === "Maybe" && args.length >= 1) {
+      return this.layoutMaybe(typeId, args[0]!);
+    }
+    if (name === "Span" && args.length >= 1) {
+      return this.layoutSpan(typeId, args[0]!);
+    }
+    if (name === "Task" && args.length >= 1) {
+      return this.layoutTask(typeId, args[0]!);
+    }
+    // Recovery: Phase 5's `placeholderSignature` (Spec §10.3) returns
+    // an `Opaque` selfType when a struct/enum/union's signature is
+    // requested during its own recursive resolution (e.g. `Node`
+    // contains `ptr Node` fields). The placeholder's `Opaque`
+    // TypeRepr leaks into the signature's param/field TypeReprs and
+    // is never replaced with the actual `Struct`/`Enum`/`Union`
+    // TypeRepr after resolution completes. As a result, the codegen
+    // may see `Opaque<Node>` even though `Node` is a regular struct.
+    //
+    // Detect this case by consulting the actual signature: if the
+    // DefId resolves to a struct/enum/union (not an `opaque type`
+    // declaration), dispatch to the dedicated layout function. This
+    // recovers the named-field layout (`{ int32_t value; Node_t*
+    // left; Node_t* right; }`) instead of the opaque byte-array
+    // fallback (`{ uint8_t _opaque[24]; }`), which is critical for
+    // field accesses like `r.value` / `r.left` / `r.right` to
+    // compile.
+    const actualSig: Signature = this.checker.signatureOf(defId);
+    // Cycle detection: when an `Opaque<X>` placeholder refers to a
+    // struct/enum/union whose layout is in progress at this very
+    // moment (i.e. we are inside `layoutStruct(X)` / `layoutEnum(X)` /
+    // `layoutUnion(X)` for the same `defId`), dispatching to that
+    // same layout function would re-enter the field walk and
+    // recurse infinitely via the `Fn`-typed field that introduced
+    // the `Opaque` placeholder. The TypeId-level `inProgress` cycle
+    // detection does NOT catch this case, because `Opaque<X>`'s
+    // TypeId is distinct from `Struct<X>` / `Enum<X>` / `Union<X>`'s
+    // TypeIds. The recursion would only terminate when the inner
+    // `Fn` TypeId hits the non-aggregate fallback in
+    // `makeForwardPlaceholder` and returns `void*`, producing an
+    // imprecise `void*` field type instead of the precise `Fn`
+    // typedef.
+    //
+    // The fix: return a placeholder `CTypeRecord` whose `cTypeName`
+    // matches the struct/enum/union's mangled name (so any `Fn`
+    // typedef that references this type as a parameter resolves
+    // cleanly against the forward declaration emitted by Pass 0 in
+    // `emitModuleForwardDecls`), with `requiresTypedef = false` and
+    // `typedefText = null` so that `emitDependentTypedefs` does NOT
+    // mark the cTypeName as emitted (which would prevent the full
+    // struct typedef from being emitted afterward by the outer
+    // `layoutStruct` call).
+    if (this.defIdsInProgress.has(defId)) {
+      const modulePath: string = this.modulePathOf(defId);
+      const cTypeName: string = mangleTypeName(modulePath, name);
+      return {
+        typeId,
+        repr: { kind: "Opaque", defId, args: [...args] },
+        cTypeName,
+        isZst: false,
+        requiresTypedef: false,
+        typedefText: null,
+        sizeOf: 0,
+        alignOf: 1,
+      };
+    }
+    if (actualSig.kind === "struct") {
+      return this.layoutStruct(typeId, defId, args);
+    }
+    if (actualSig.kind === "enum") {
+      return this.layoutEnum(typeId, defId, args);
+    }
+    if (actualSig.kind === "union") {
+      return this.layoutUnion(typeId, defId, args);
+    }
+    if (actualSig.kind === "interface") {
+      const modulePath: string = this.modulePathOf(defId);
+      const existentialCName: string = mangleExistentialTypeName(modulePath, name);
+      return {
+        typeId,
+        repr: { kind: "Opaque", defId, args: [...args] },
+        cTypeName: existentialCName,
+        isZst: false,
+        requiresTypedef: false,
+        typedefText: null,
+        sizeOf: 16,
+        alignOf: 8,
+      };
+    }
+    const modulePath: string = this.modulePathOf(defId);
+    const cTypeName: string = mangleOpaqueTypeName(modulePath, name);
+    const layout: LayoutInfo | null = actualSig.layout;
+    // Per Master Plan §17.25, opaque types should be incomplete in
+    // external modules and complete in the defining module. However,
+    // the shared workspace header emits ALL typedefs in a single
+    // header included by every translation unit, so we cannot
+    // distinguish "defining module" from "external module" at the
+    // type-layout level.
+    //
+    // If we emit the opaque type as an incomplete struct
+    // (`typedef struct X_s X;`), then any function that returns the
+    // opaque type by value will fail to compile ("return type is an
+    // incomplete type"). To avoid this, we always emit a complete
+    // struct with at least 1 byte. A future turn can implement
+    // module-aware emission to restore the proper opacity.
+    const opaqueSize: number = layout !== null ? Math.max(1, layout.size) : 1;
+    const typedefText: string = `typedef struct ${cTypeName}_s {\n    uint8_t _opaque[${opaqueSize}];\n} ${cTypeName};`;
+    const repr: TypeRepr = { kind: "Opaque", defId, args: [...args] };
+    return {
+      typeId,
+      repr,
+      cTypeName,
+      isZst: false,
+      requiresTypedef: true,
+      typedefText,
+      sizeOf: layout !== null ? layout.size : 1,
+      alignOf: layout !== null ? layout.align : 1,
+    };
+  }
+
+  /**
+   * Compute the layout for a reference type (Master Plan §17.16).
+   *
+   * Shared (`ref`) borrows of `Text` / `Bytes` lower to the
+   * `const`-qualified fat-pointer variants so C cannot mutate through
+   * the data pointer without a cast (Spec §17.2). Mutable borrows keep
+   * the non-const `aster_text_t*` / `aster_bytes_t*` forms.
+   */
+  private layoutRef(typeId: TypeId, inner: TypeId, mutable: boolean): CTypeRecord {
+    const innerLayout: CTypeRecord = this.layoutOf(inner);
+    let cTypeName: string = `${innerLayout.cTypeName}*`;
+    if (!mutable) {
+      if (innerLayout.cTypeName === "aster_text_t") {
+        cTypeName = "aster_text_ref_t*";
+      } else if (innerLayout.cTypeName === "aster_bytes_t") {
+        cTypeName = "aster_bytes_ref_t*";
+      }
+    }
+    const repr: TypeRepr = { kind: "Ref", inner, mutable };
+    return {
+      typeId,
+      repr,
+      cTypeName,
+      isZst: false,
+      requiresTypedef: false,
+      typedefText: null,
+      sizeOf: 8,
+      alignOf: 8,
+    };
+  }
+
+  /**
+   * Compute the layout for a raw pointer type (Master Plan §17.16).
+   */
+  private layoutPtr(typeId: TypeId, inner: TypeId): CTypeRecord {
+    const innerRepr: TypeRepr = this.interner.resolve(inner);
+    // `ptr ref T` shares the C layout of `ref T` (a single machine
+    // pointer to `T`). Emitting `T**` would nest an extra indirection
+    // and break unsafe identity transmutes such as `Text.as_slice`'s
+    // `*(addr(*self) as ptr ref Span[Byte])` (Spec §4.1, §17.16).
+    if (innerRepr.kind === "Ref") {
+      return this.layoutOf(inner);
+    }
+    const innerLayout: CTypeRecord = this.layoutOf(inner);
+    const cTypeName: string = innerLayout.isZst ? "void*" : `${innerLayout.cTypeName}*`;
+    const repr: TypeRepr = { kind: "Ptr", inner };
+    return {
+      typeId,
+      repr,
+      cTypeName,
+      isZst: false,
+      requiresTypedef: false,
+      typedefText: null,
+      sizeOf: 8,
+      alignOf: 8,
+    };
+  }
+
+  /**
+   * Compute the layout for a tuple type (Master Plan §17.23).
+   */
+  private layoutTuple(typeId: TypeId, elems: readonly TypeId[]): CTypeRecord {
+    if (elems.length === 1) {
+      // 1-tuple has the same layout as the inner type.
+      return this.layoutOf(elems[0]!);
+    }
+    const elemLayouts: CTypeRecord[] = elems.map((e: TypeId) => this.layoutOf(e));
+    const elemCNames: string[] = elemLayouts.map((l: CTypeRecord) => l.cTypeName);
+    const cTypeName: string = mangleTupleTypeName(elemCNames);
+    const fieldDecls: string[] = [];
+    let totalSize: number = 0;
+    let maxAlign: number = 1;
+    let hasNonZstField: boolean = false;
+    for (let i: number = 0; i < elemLayouts.length; i += 1) {
+      const l: CTypeRecord = elemLayouts[i]!;
+      if (l.isZst) {
+        continue;
+      }
+      hasNonZstField = true;
+      fieldDecls.push(`    ${l.cTypeName} _${i};`);
+      totalSize += l.sizeOf;
+      if (l.alignOf > maxAlign) {
+        maxAlign = l.alignOf;
+      }
+    }
+    const body: string = fieldDecls.length > 0 ? fieldDecls.join("\n") : "    ASTER_ZST_MEMBER;";
+    const typedefText: string = `typedef struct ${cTypeName}_s {\n${body}\n} ${cTypeName};`;
+    const repr: TypeRepr = { kind: "Tuple", elems: [...elems] };
+    return {
+      typeId,
+      repr,
+      cTypeName,
+      isZst: !hasNonZstField,
+      requiresTypedef: true,
+      typedefText,
+      sizeOf: totalSize,
+      alignOf: maxAlign,
+    };
+  }
+
+  /**
+   * Compute the layout for an array type (Master Plan §17.16.1, §16.2.1 #3).
+   */
+  private layoutArray(typeId: TypeId, elem: TypeId, length: bigint): CTypeRecord {
+    let resolvedLength: bigint = length;
+    const constDefId = this.checker.arrayLengthConsts?.get(typeId);
+    if (constDefId !== undefined) {
+      const metaValue = this.constValues?.get(constDefId);
+      if (metaValue !== undefined && metaValue.kind === "Int") {
+        resolvedLength = metaValue.n;
+      }
+    }
+    const elemLayout: CTypeRecord = this.layoutOf(elem);
+    const cTypeName: string = mangleArrayTypeName(elemLayout.cTypeName, resolvedLength);
+    const len: number = Number(resolvedLength);
+    if (elemLayout.isZst) {
+      // ZST array: zero-length char array extension (§16.2.1 #3).
+      const typedefText: string = `typedef struct ${cTypeName}_s { ASTER_ZST_MEMBER; } ${cTypeName};`;
+      const repr: TypeRepr = { kind: "Array", elem, length: resolvedLength };
+      return {
+        typeId,
+        repr,
+        cTypeName,
+        isZst: true,
+        requiresTypedef: true,
+        typedefText,
+        sizeOf: 0,
+        alignOf: 1,
+      };
+    }
+    const typedefText: string = `typedef struct ${cTypeName}_s { ${elemLayout.cTypeName} _data[${len}]; } ${cTypeName};`;
+    const repr: TypeRepr = { kind: "Array", elem, length: resolvedLength };
+    return {
+      typeId,
+      repr,
+      cTypeName,
+      isZst: false,
+      requiresTypedef: true,
+      typedefText,
+      sizeOf: elemLayout.sizeOf * len,
+      alignOf: elemLayout.alignOf,
+    };
+  }
+
+  /**
+   * Compute the layout for a span type (Master Plan §17.2).
+   */
+  private layoutSpan(typeId: TypeId, elem: TypeId): CTypeRecord {
+    // `data_ptr` must match `layoutPtr(elem)` so ZST / Void elements
+    // become `void*` (Master Plan §17.16 / §17.18), not `aster_void_t*`
+    // or a double-indirect `void**` from string-concatenating a
+    // `void*` element name.
+    const elemPtrLayout: CTypeRecord = this.layoutOf(
+      this.interner.intern({ kind: "Ptr", inner: elem }),
+    );
+    const elemLayout: CTypeRecord = this.layoutOf(elem);
+    const cTypeName: string = mangleSpanTypeName(elemLayout.cTypeName);
+    const typedefText: string = `typedef struct ${cTypeName}_s {\n    ${elemPtrLayout.cTypeName} data_ptr;\n    size_t len;\n} ${cTypeName};`;
+    const repr: TypeRepr = { kind: "Span", elem };
+    return {
+      typeId,
+      repr,
+      cTypeName,
+      isZst: false,
+      requiresTypedef: true,
+      typedefText,
+      sizeOf: 16,
+      alignOf: 8,
+    };
+  }
+
+  /**
+   * Compute the layout for a function type (Master Plan §17.7).
+   *
+   * Function types are represented as closure structs: a function
+   * pointer + an environment struct. For non-closure (function item)
+   * types, the environment struct is a ZST.
+   */
+  private layoutFn(
+    typeId: TypeId,
+    params: readonly TypeId[],
+    ret: TypeId,
+    raises: readonly TypeId[],
+  ): CTypeRecord {
+    // Function types compile to closure structs: a function pointer +
+    // an environment struct (§17.7). The cTypeName is a mangled
+    // typedef name; the actual typedef text emits the closure struct.
+    const paramLayouts: CTypeRecord[] = params.map((p: TypeId) => this.layoutOf(p));
+    const retLayout: CTypeRecord = this.layoutOf(ret);
+    const paramCNames: string[] = paramLayouts.map((l: CTypeRecord) => l.cTypeName);
+    const fnPtrParams: string = paramCNames.length > 0 ? paramCNames.join(", ") : "void";
+    // If the function raises, the actual return type is the result struct.
+    let effectiveRet: string = retLayout.cTypeName;
+    if (raises.length > 0) {
+      const errLayout: CTypeRecord = this.layoutOf(raises[0]!);
+      effectiveRet = mangleResultTypeName(retLayout.cTypeName, errLayout.cTypeName);
+    }
+    // Generate a deterministic typedef name from the parameter and
+    // return type names.
+    const fingerprint: string = `${effectiveRet}_${paramCNames.join("_")}`;
+    const cTypeName: string = `aster_fn_${sanitizeCIdent(fingerprint)}_t`;
+    const typedefText: string = `typedef ${effectiveRet} (*${cTypeName})(${fnPtrParams});`;
+    const repr: TypeRepr = { kind: "Fn", params: [...params], ret, raises: [...raises] };
+    return {
+      typeId,
+      repr,
+      cTypeName,
+      isZst: false,
+      requiresTypedef: true,
+      typedefText,
+      sizeOf: 8, // function pointer only (closure env is separate)
+      alignOf: 8,
+    };
+  }
+
+  /**
+   * Compute the layout for an anonymous sum type (Master Plan §17.5).
+   */
+  private layoutSum(typeId: TypeId, arms: readonly TypeId[]): CTypeRecord {
+    // Preserve the Sum.arms order from the type interner (TypeId-sorted).
+    // CfgBuilder / Discriminant Eq comparisons use that same index order;
+    // sorting by C type name here made `_tag` values disagree with MIR
+    // arm indices and broke `item is Text` / nested-union lowering.
+    const armLayouts: CTypeRecord[] = arms.map((a: TypeId) => this.layoutOf(a));
+    const armCNames: string[] = armLayouts.map((l: CTypeRecord) => l.cTypeName);
+    const cTypeName: string = mangleSumTypeName(
+      [...armCNames].sort((a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0)),
+    );
+    const tagDecls: string[] = [`typedef enum {`];
+    if (armLayouts.length === 0) {
+      tagDecls.push(`    ${cTypeName}_tag_empty = 0,`);
+    }
+    for (let i: number = 0; i < armLayouts.length; i += 1) {
+      const sanitized: string = sanitizeCIdent(armLayouts[i]!.cTypeName);
+      tagDecls.push(`    ${cTypeName}_tag_${sanitized} = ${i},`);
+    }
+    tagDecls.push(`} ${cTypeName}_tag_t;`);
+    // Union arm *field* names must NOT reuse the arm's C type name
+    // (`_Bool _Bool;`, `uint32_t uint32_t;`). Those are keywords /
+    // typedef names and are illegal as identifiers in ISO C11.
+    // Positional `_arm_N` names stay valid and stable across arms.
+    const unionDecls: string[] = [];
+    for (let i: number = 0; i < armLayouts.length; i += 1) {
+      const layout: CTypeRecord = armLayouts[i]!;
+      if (layout.isZst) {
+        continue;
+      }
+      unionDecls.push(`        ${layout.cTypeName} _arm_${i};`);
+    }
+    const unionBody: string =
+      unionDecls.length > 0 ? `    union {\n${unionDecls.join("\n")}\n    } _data;` : "";
+    const parentBody: string = `typedef struct ${cTypeName}_s {\n    ${cTypeName}_tag_t _tag;\n${unionBody}\n} ${cTypeName};`;
+    const typedefText: string = `${tagDecls.join("\n")}\n\n${parentBody}`;
+    const repr: TypeRepr = { kind: "Sum", arms: [...arms] };
+    return {
+      typeId,
+      repr,
+      cTypeName,
+      isZst: false,
+      requiresTypedef: true,
+      typedefText,
+      sizeOf: 8 + Math.max(...armLayouts.map((l: CTypeRecord) => l.sizeOf), 0),
+      alignOf: Math.max(8, ...armLayouts.map((l: CTypeRecord) => l.alignOf)),
+    };
+  }
+
+  /**
+   * Compute the layout for a structural record type (open/closed).
+   *
+   * Structural records are emitted as anonymous structs with the field
+   * names preserved. Open records are emitted as closed structs (the
+   * "open" property is a type-system concept, not a layout concept).
+   */
+  private layoutStructRecord(
+    typeId: TypeId,
+    fields: ReadonlyMap<string, TypeId>,
+    open: boolean,
+  ): CTypeRecord {
+    const fieldNames: string[] = Array.from(fields.keys()).sort();
+    // Special-case: when a synthesized StructRecord has the exact
+    // shape `{ fields: Span[U8] }` (a single field named `fields`
+    // whose type is `Span[U8]`), it is the body typechecker's
+    // synthesized return type for `Type::info()` calls on
+    // `@derive(RuntimeInfo)` types (Spec §17.3). The C codegen emits
+    // the actual vtable as `aster_TypeInfo_t` (name + field_count +
+    // fields_ptr/fields_len in `aster_prelude.h`), so we alias the
+    // synthesized StructRecord to `aster_TypeInfo_t` here. Field
+    // projection of `.fields` is rewritten in CExprLowering onto the
+    // `fields_ptr`/`fields_len` span. This avoids a "conversion to
+    // non-scalar type" C compile error when the call site assigns the
+    // `aster_TypeInfo_t` return value into a local of the synthesized
+    // StructRecord type — the two type names must match exactly.
+    if (fieldNames.length === 1 && fieldNames[0] === "fields" && !open) {
+      const fieldTypeId: TypeId = fields.get("fields")!;
+      const fieldRepr: TypeRepr = this.interner.resolve(fieldTypeId);
+      if (fieldRepr.kind === "Span") {
+        const elemRepr: TypeRepr = this.interner.resolve(fieldRepr.elem);
+        if (elemRepr.kind === "Primitive" && elemRepr.prim === "U8") {
+          const repr: TypeRepr = { kind: "StructRecord", fields, open };
+          return {
+            typeId,
+            repr,
+            // Layout matches `aster_TypeInfo_t` in aster_prelude.h:
+            // name (16) + field_count (8) + fields_ptr (8) + fields_len (8).
+            cTypeName: "aster_TypeInfo_t",
+            isZst: false,
+            requiresTypedef: false,
+            typedefText: null,
+            sizeOf: 40,
+            alignOf: 8,
+          };
+        }
+      }
+    }
+    const fieldDecls: string[] = [];
+    let totalSize: number = 0;
+    let maxAlign: number = 1;
+    for (const name of fieldNames) {
+      const ty: TypeId = fields.get(name)!;
+      const fieldLayout: CTypeRecord = this.layoutOf(ty);
+      if (fieldLayout.isZst) {
+        continue;
+      }
+      fieldDecls.push(`    ${fieldLayout.cTypeName} ${sanitizeCIdent(name)};`);
+      totalSize += fieldLayout.sizeOf;
+      if (fieldLayout.alignOf > maxAlign) {
+        maxAlign = fieldLayout.alignOf;
+      }
+    }
+    const body: string = fieldDecls.length > 0 ? fieldDecls.join("\n") : "    ASTER_ZST_MEMBER;";
+    // Generate a unique name based on the field names + types.
+    const fingerprint: string = fieldNames
+      .map((n: string) => `${n}_${this.layoutOf(fields.get(n)!).cTypeName}`)
+      .join("_");
+    const cTypeName: string = `_record_${sanitizeCIdent(fingerprint)}_t`;
+    const typedefText: string = `typedef struct ${cTypeName}_s {\n${body}\n} ${cTypeName};`;
+    const repr: TypeRepr = { kind: "StructRecord", fields, open };
+    return {
+      typeId,
+      repr,
+      cTypeName,
+      isZst: fieldDecls.length === 0,
+      requiresTypedef: true,
+      typedefText,
+      sizeOf: totalSize,
+      alignOf: maxAlign,
+    };
+  }
+
+  /**
+   * Compute the layout for an existential `any Interface` type (Master Plan §17.8).
+   *
+   * The vtable typedef name and the existential typedef name MUST match
+   * the names emitted by {@link CCodegen.emitInterfaceVtableTypedefs}.
+   * Both use {@link mangleVtableTypeName} / {@link mangleExistentialTypeName}
+   * from {@link CMangler}, which produce fully-qualified names of the
+   * form `_aster_<module>__<Interface>_vtable_t` and
+   * `_aster_<module>__any_<Interface>_t` respectively. The vtable typedef
+   * is emitted once per interface declaration into the shared workspace
+   * header; this layout references it by name.
+   *
+   * @param typeId     - The existential's TypeId.
+   * @param interfaces - The interface set carried by the existential.
+   * @returns The C-level layout record for the existential.
+   */
+  private layoutAny(
+    typeId: TypeId,
+    interfaces: ReadonlyArray<{ defId: DefId; args: TypeId[] }>,
+  ): CTypeRecord {
+    // Single-interface existential: 2-word fat pointer (data + vtable).
+    // The vtable typedef is emitted by `CCodegen.emitInterfaceVtableTypedefs`
+    // using `mangleVtableTypeName(modulePath, interfaceName)`. We
+    // reference it here by the same mangled name so the C compiler can
+    // resolve the type at compile time.
+    if (interfaces.length === 1) {
+      const iface: { defId: DefId; args: TypeId[] } = interfaces[0]!;
+      const entry: SymbolEntry | undefined = this.defTable.lookup(iface.defId);
+      const ifaceName: string = entry !== undefined ? entry.name : `anon_${iface.defId}`;
+      const modulePath: string = this.modulePathOf(iface.defId);
+      const vtableCName: string = mangleVtableTypeName(modulePath, ifaceName);
+      const existentialCName: string = mangleExistentialTypeName(modulePath, ifaceName);
+      const typedefText: string = `typedef struct ${existentialCName}_s {\n    void* _data;\n    const ${vtableCName}* _vtable;\n} ${existentialCName};`;
+      const repr: TypeRepr = { kind: "Any", interfaces, assocBounds: [] };
+      return {
+        typeId,
+        repr,
+        cTypeName: existentialCName,
+        isZst: false,
+        requiresTypedef: true,
+        typedefText,
+        sizeOf: 16,
+        alignOf: 8,
+      };
+    }
+    // Multi-interface existential: data + N vtable pointers. The
+    // vtable typedef for each interface is emitted by
+    // `emitInterfaceVtableTypedefs`; this layout references them by
+    // their mangled names. The existential wrapper itself uses a
+    // synthesized name composed from the constituent vtable names.
+    const vtableCNames: string[] = interfaces.map((i: { defId: DefId; args: TypeId[] }) => {
+      const entry: SymbolEntry | undefined = this.defTable.lookup(i.defId);
+      const name: string = entry !== undefined ? entry.name : `anon_${i.defId}`;
+      const modulePath: string = this.modulePathOf(i.defId);
+      return mangleVtableTypeName(modulePath, name);
+    });
+    const cTypeName: string = `aster_any_${vtableCNames.map(sanitizeCIdent).join("_and_")}_t`;
+    const vtFields: string = vtableCNames
+      .map((n: string, i: number) => `    const ${n}* _vt_${i};`)
+      .join("\n");
+    const typedefText: string = `typedef struct ${cTypeName}_s {\n    void* _data;\n${vtFields}\n} ${cTypeName};`;
+    const repr: TypeRepr = { kind: "Any", interfaces, assocBounds: [] };
+    return {
+      typeId,
+      repr,
+      cTypeName,
+      isZst: false,
+      requiresTypedef: true,
+      typedefText,
+      sizeOf: 8 + 8 * vtableCNames.length,
+      alignOf: 8,
+    };
+  }
+
+  /**
+   * Compute the layout for `Never` (Master Plan §17.1).
+   */
+  private layoutNever(typeId: TypeId): CTypeRecord {
+    // `Never` is uninhabited at the type level. C has no uninhabited
+    // value type that can be declared as a local, so share the Void
+    // ZST struct layout. Assignments to Never locals are dropped as
+    // ZST writes (same as Void).
+    return {
+      typeId,
+      repr: { kind: "Never" },
+      cTypeName: "aster_void_t",
+      isZst: true,
+      requiresTypedef: false,
+      typedefText: null,
+      sizeOf: 0,
+      alignOf: 1,
+    };
+  }
+
+  /**
+   * Compute the layout for `Void` (Master Plan §17.1).
+   */
+  private layoutVoid(typeId: TypeId): CTypeRecord {
+    return {
+      typeId,
+      repr: { kind: "Void" },
+      cTypeName: "aster_void_t",
+      isZst: true,
+      requiresTypedef: false,
+      typedefText: null,
+      sizeOf: 0,
+      alignOf: 1,
+    };
+  }
+
+  /**
+   * Compute the layout for a type variable.
+   *
+   * Type variables only appear in generic function signatures; after
+   * monomorphization, they are substituted with concrete types. If a
+   * type variable somehow reaches the codegen (e.g. an un-monomorphized
+   * generic function), we treat it as `void*` to avoid blocking codegen.
+   */
+  private layoutTypeVar(typeId: TypeId, id: number): CTypeRecord {
+    return {
+      typeId,
+      repr: { kind: "TypeVar", id },
+      cTypeName: "void*",
+      isZst: false,
+      requiresTypedef: false,
+      typedefText: null,
+      sizeOf: 8,
+      alignOf: 8,
+    };
+  }
+
+  /**
+   * Compute the layout for a `Task[T]` type (Master Plan §17.13).
+   */
+  private layoutTask(typeId: TypeId, result: TypeId): CTypeRecord {
+    const resultLayout: CTypeRecord = this.layoutOf(result);
+    const cTypeName: string = mangleTaskTypeName(resultLayout.cTypeName);
+    const typedefText: string = `typedef struct ${cTypeName}_s {\n    void* _frame;\n    const aster_task_vtable_t* _vtable;\n    uint8_t _ready;\n    uint8_t _cancelled;\n} ${cTypeName};`;
+    const repr: TypeRepr = { kind: "Task", result };
+    return {
+      typeId,
+      repr,
+      cTypeName,
+      isZst: false,
+      requiresTypedef: true,
+      typedefText,
+      sizeOf: 24,
+      alignOf: 8,
+    };
+  }
+
+  /**
+   * Compute the layout for a `MutBypass[T]` type (Master Plan §17.17).
+   */
+  private layoutMutBypass(typeId: TypeId, inner: TypeId): CTypeRecord {
+    const innerLayout: CTypeRecord = this.layoutOf(inner);
+    const cTypeName: string = mangleMutBypassTypeName(innerLayout.cTypeName);
+    const typedefText: string = `typedef struct ${cTypeName}_s { ${innerLayout.cTypeName} _inner; } ${cTypeName};`;
+    const repr: TypeRepr = { kind: "MutBypass", inner };
+    return {
+      typeId,
+      repr,
+      cTypeName,
+      isZst: innerLayout.isZst,
+      requiresTypedef: true,
+      typedefText,
+      sizeOf: innerLayout.sizeOf,
+      alignOf: innerLayout.alignOf,
+    };
+  }
+
+  /**
+   * Compute the layout for a `Maybe[T]` type (Master Plan §17.4).
+   *
+   * For pointer-typed payloads, the niche optimization is applied
+   * (NULL = none). For non-pointer payloads, the standard tagged-union
+   * layout is used.
+   */
+  private layoutMaybe(typeId: TypeId, inner: TypeId): CTypeRecord {
+    const innerLayout: CTypeRecord = this.layoutOf(inner);
+    const cTypeName: string = mangleMaybeTypeName(innerLayout.cTypeName);
+    const repr: TypeRepr = { kind: "Maybe", inner };
+    // For pointer-typed payloads, apply niche optimization.
+    if (innerLayout.cTypeName.endsWith("*")) {
+      const typedefText: string = `typedef struct ${cTypeName}_s { ${innerLayout.cTypeName} _ptr; } ${cTypeName};`;
+      return {
+        typeId,
+        repr,
+        cTypeName,
+        isZst: false,
+        requiresTypedef: true,
+        typedefText,
+        sizeOf: 8,
+        alignOf: 8,
+      };
+    }
+    // Standard tagged union for non-pointer payloads.
+    const typedefText: string =
+      `typedef enum { ${cTypeName}_tag_none = 0, ${cTypeName}_tag_some = 1 } ${cTypeName}_tag_t;\n` +
+      `typedef struct ${cTypeName}_s {\n    ${cTypeName}_tag_t _tag;\n    ${innerLayout.cTypeName} _data;\n} ${cTypeName};`;
+    return {
+      typeId,
+      repr,
+      cTypeName,
+      isZst: false,
+      requiresTypedef: true,
+      typedefText,
+      sizeOf: 1 + innerLayout.sizeOf,
+      alignOf: Math.max(1, innerLayout.alignOf),
+    };
+  }
+
+  /**
+   * Compute the layout for the `Error` (poison) type.
+   *
+   * The Error type should never reach codegen; if it does, emit a
+   * placeholder `void*` to avoid blocking codegen.
+   */
+  private layoutError(typeId: TypeId): CTypeRecord {
+    return {
+      typeId,
+      repr: { kind: "Error" },
+      cTypeName: "void*",
+      isZst: false,
+      requiresTypedef: false,
+      typedefText: null,
+      sizeOf: 8,
+      alignOf: 8,
+    };
+  }
+
+  /**
+   * Look up the module path for a DefId via its SymbolEntry.
+   *
+   * @param defId - The DefId.
+   * @returns The module namespace path, or `"_anon"` if unknown.
+   */
+  private modulePathOf(defId: DefId): string {
+    const entry: SymbolEntry | undefined = this.defTable.lookup(defId);
+    if (entry === null || entry === undefined) {
+      return "_anon";
+    }
+    if (entry.parentModule !== null) {
+      const parentEntry: SymbolEntry | undefined = this.defTable.lookup(entry.parentModule);
+      if (parentEntry !== undefined) {
+        return parentEntry.name;
+      }
+    }
+    return entry.name;
+  }
+
+  /**
+   * Convert a {@link LayoutInfo} repr to the C-level attribute string.
+   *
+   * @param layout - The layout info, or `null` for default layout.
+   * @returns The C attribute string (e.g. `__attribute__((packed)) `).
+   */
+  private layoutAttributes(layout: LayoutInfo | null): string {
+    if (layout === null) {
+      return "";
+    }
+    switch (layout.repr.kind) {
+      case "Default":
+        return "";
+      case "C":
+        return "";
+      case "Transparent":
+        return "";
+      case "Packed":
+        return "__attribute__((packed)) ";
+      case "Align":
+        return `__attribute__((aligned(${layout.repr.n}))) `;
+    }
+  }
+
+  /**
+   * The set of all typedef cTypeNames that have been emitted so far.
+   *
+   * Used by the codegen orchestrator to emit each typedef exactly
+   * once across the workspace.
+   */
+  public get emittedTypedefSet(): readonly string[] {
+    return Array.from(this.emittedTypedefs);
+  }
+
+  /**
+   * Mark a typedef as emitted so subsequent references skip the
+   * emission.
+   *
+   * @param cTypeName - The C type name whose typedef was emitted.
+   */
+  public markEmitted(cTypeName: string): void {
+    this.emittedTypedefs.add(cTypeName);
+  }
+
+  /**
+   * Check whether a typedef has already been emitted.
+   *
+   * @param cTypeName - The C type name to check.
+   * @returns `true` iff the typedef was already emitted.
+   */
+  public isEmitted(cTypeName: string): boolean {
+    return this.emittedTypedefs.has(cTypeName);
+  }
+
+  /**
+   * Register and lay out a result-struct type for a function that raises.
+   *
+   * Per §17.10, functions with a non-empty `raises` list return a tagged result
+   * struct which contains an `_is_err` flag, and a union of `_ok` and `_err`.
+   *
+   * @param okTypeId  - The TypeId of the success (Ok) payload.
+   * @param errTypeId - The TypeId of the error (Err) payload.
+   * @returns The CTypeRecord describing the result struct.
+   */
+  public registerResultType(okTypeId: TypeId, errTypeId: TypeId): CTypeRecord {
+    const okLayout = this.layoutOf(okTypeId);
+    const errLayout = this.layoutOf(errTypeId);
+    const cTypeName = mangleResultTypeName(okLayout.cTypeName, errLayout.cTypeName);
+
+    const typedefText =
+      `typedef struct {\n` +
+      `    uint8_t _is_err;\n` +
+      `    union {\n` +
+      `        ${okLayout.cTypeName} _ok;\n` +
+      `        ${errLayout.cTypeName} _err;\n` +
+      `    };\n` +
+      `} ${cTypeName};`;
+
+    return {
+      typeId: makeTypeId(-1),
+      repr: { kind: "Error" },
+      cTypeName,
+      isZst: false,
+      requiresTypedef: true,
+      typedefText,
+      sizeOf: 1 + Math.max(okLayout.sizeOf, errLayout.sizeOf),
+      alignOf: Math.max(okLayout.alignOf, errLayout.alignOf),
+    };
+  }
+}
+
+/**
+ * Map an Aster primitive type name to its C type name.
+ *
+ * Per Master Plan §17.1.
+ *
+ * @param prim - The Aster primitive type name.
+ * @returns The C type name.
+ */
+export function primitiveCName(prim: PrimitiveType): string {
+  switch (prim) {
+    case "Bool":
+      return "_Bool";
+    case "I8":
+      return "int8_t";
+    case "I16":
+      return "int16_t";
+    case "I32":
+      return "int32_t";
+    case "I64":
+      return "int64_t";
+    case "I128":
+      return "aster_I128_t";
+    case "U8":
+      return "uint8_t";
+    case "U16":
+      return "uint16_t";
+    case "U32":
+      return "uint32_t";
+    case "U64":
+      return "uint64_t";
+    case "U128":
+      return "aster_U128_t";
+    case "Isize":
+      return "intptr_t";
+    case "Usize":
+      return "size_t";
+    case "F32":
+      return "float";
+    case "F64":
+      return "double";
+    case "Char":
+      return "uint32_t";
+  }
+}
+
+/**
+ * Compute the size in bytes of an Aster primitive type.
+ *
+ * @param prim - The Aster primitive type name.
+ * @returns The size in bytes.
+ */
+export function primitiveSizeOf(prim: PrimitiveType): number {
+  switch (prim) {
+    case "Bool":
+      return 1;
+    case "I8":
+      return 1;
+    case "I16":
+      return 2;
+    case "I32":
+      return 4;
+    case "I64":
+      return 8;
+    case "I128":
+      return 16;
+    case "U8":
+      return 1;
+    case "U16":
+      return 2;
+    case "U32":
+      return 4;
+    case "U64":
+      return 8;
+    case "U128":
+      return 16;
+    case "Isize":
+      return 8;
+    case "Usize":
+      return 8;
+    case "F32":
+      return 4;
+    case "F64":
+      return 8;
+    case "Char":
+      return 4;
+  }
+}
+
+/**
+ * Compute the alignment in bytes of an Aster primitive type.
+ *
+ * @param prim - The Aster primitive type name.
+ * @returns The alignment in bytes.
+ */
+export function primitiveAlignOf(prim: PrimitiveType): number {
+  return primitiveSizeOf(prim);
+}
+
+/**
+ * Sanitize an Aster source identifier into a valid C identifier.
+ *
+ * Replaces non-identifier characters with `_`. Preserves the original
+ * name as much as possible for debugging readability.
+ *
+ * @param name - The source name.
+ * @returns A valid C identifier.
+ */
+export function sanitizeCIdent(name: string): string {
+  if (name.length === 0) {
+    return "_";
+  }
+  let out: string = "";
+  for (let i: number = 0; i < name.length; i += 1) {
+    const c: string = name.charAt(i);
+    if ((c >= "A" && c <= "Z") || (c >= "a" && c <= "z") || (c >= "0" && c <= "9") || c === "_") {
+      out += c;
+    } else {
+      out += "_";
+    }
+  }
+  const first: string = out.charAt(0);
+  if (!((first >= "A" && first <= "Z") || (first >= "a" && first <= "z") || first === "_")) {
+    out = `_${out}`;
+  }
+  return out;
+}

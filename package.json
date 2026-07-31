@@ -1,0 +1,50 @@
+{
+  "name": "aster-transpiler-studio",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "tsx scripts/dev-studio.ts",
+    "dev:server": "tsx src/server/StudioServer.ts",
+    "dev:ui": "vite",
+    "build": "vite build && esbuild src/server/StudioServer.ts --bundle --platform=node --format=esm --packages=external --sourcemap --outfile=dist/server.mjs",
+    "start": "node dist/server.mjs",
+    "preview": "vite preview",
+    "clean": "tsx scripts/clean.ts",
+    "lint": "eslint . --ext .ts,.tsx && tsc --noEmit",
+    "check": "npm run lint && npm run test",
+    "asterc": "tsx src/compiler/main.ts",
+    "format": "prettier --write .",
+    "test": "tsx src/compiler/test_runner.ts",
+    "test:amu-roundtrip": "tsx scripts/test-amu-roundtrip.ts",
+    "benchmark:borrow": "tsx scripts/benchmark-borrow.ts"
+  },
+  "dependencies": {
+    "dotenv": "^17.2.3",
+    "express": "^5.2.1"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "@tailwindcss/vite": "^4.1.18",
+    "@types/express": "^5.0.6",
+    "@types/node": "^25.3.3",
+    "@types/react": "^19.2.14",
+    "@types/react-dom": "^19.2.3",
+    "@typescript-eslint/eslint-plugin": "^8.56.1",
+    "@typescript-eslint/parser": "^8.56.1",
+    "@vitejs/plugin-react": "^5.1.4",
+    "autoprefixer": "^10.4.27",
+    "esbuild": "^0.28.0",
+    "eslint": "^10.4.0",
+    "lucide-react": "^0.577.0",
+    "motion": "^12.35.0",
+    "prettier": "^3.8.1",
+    "react": "^19.2.6",
+    "react-dom": "^19.2.6",
+    "tailwindcss": "^4.1.18",
+    "tsx": "^4.22.3",
+    "typescript": "^6.0.3",
+    "typescript-eslint": "^8.56.1",
+    "vite": "^8.0.14"
+  }
+}

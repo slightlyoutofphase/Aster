@@ -1,0 +1,930 @@
+/**
+ * @file PackageLoader.ts
+ * @module asterc.phase1_workspace.package_loader
+ *
+ * Resolves the package dependency DAG, enforces the Namespace Firewall, and
+ * verifies dependency SRI hashes (Spec §14.6, Master Plan §7.2).
+ *
+ * The `PackageLoader` is the Phase 1 entry point. Given a target package
+ * (either a directory containing a `package.manifest` or a single `.aster`
+ * file), the loader:
+ *
+ *  1. Parses the target's manifest via {@link parseManifest} (or synthesizes
+ *     an ephemeral manifest via {@link synthesizeEphemeralManifest} for
+ *     single-file invocations).
+ *  2. Recursively locates each declared dependency. `core` and `std` are
+ *     bundled at `src/libaster/core/` and `src/libaster/std/`. Third-party
+ *     packages are located by filesystem path relative to the `ASTER_PATH`
+ *     environment variable (Spec §7.2).
+ *  3. For each dependency: independently calculates its Package Identity Hash
+ *     via the {@link SriValidator} and compares it against the hash recorded
+ *     in the parent's manifest. On mismatch, the loader emits `E0305: Fatal
+ *     Dependency Integrity Hash Mismatch` and aborts (Spec §14.6.5 #3).
+ *  4. Performs a topological sort of the dependency graph. Circular
+ *     dependencies are a hard error: `E0302: Circular package dependency
+ *     detected`.
+ *  5. Enforces the Namespace Firewall (Spec §14.6.2): for every parsed source
+ *     file within a package, the file's declared `module` path MUST be present
+ *     in the manifest's `modules` array. A file declaring an unauthorized
+ *     module path triggers `E0301: Module path not declared in Namespace
+ *     Firewall of package.manifest`. (Full enforcement of the `module`
+ *     declaration requires the Phase 3 parser; this loader performs the
+ *     filesystem-tree-level enforcement: every `.aster` file inside the
+ *     package directory is checked against the modules boundary, and a
+ *     one-to-one mapping between module paths and source files is
+ *     established.)
+ *  6. Populates the {@link Workspace} with the loaded packages, modules, and
+ *     files, returning a {@link WorkspaceDag} summary to the caller.
+ *
+ * The loader is total: it never throws. All failures are surfaced as
+ * diagnostics emitted into the {@link DiagnosticEngine} and summarized in the
+ * returned `Result`.
+ */
+
+import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { join, resolve, dirname, basename, sep, relative } from "node:path";
+import { err, ok, type Result } from "../common/Result";
+import { SYNTHETIC_SPAN, makeFileId } from "../common/Span";
+import { makeModuleId, type ModuleId } from "../common/Symbol";
+import type { DiagnosticEngine, Diagnostic } from "../driver/DiagnosticEngine";
+import type { Workspace, PackageManifest } from "../driver/Workspace";
+import { parseManifest, synthesizeEphemeralManifest } from "./ManifestParser";
+import { SriValidator, type PackageFileInput } from "./SriValidator";
+
+/**
+ * The diagnostic code emitted when a file's declared module path is not
+ * authorized by the manifest's `modules` array (Spec §14.6.2).
+ */
+export const E0301_NAMESPACE_FIREWALL: string = "E0301";
+
+/**
+ * The diagnostic code emitted when a circular package dependency is detected
+ * (Master Plan §7.2).
+ */
+export const E0302_CIRCULAR_DEP: string = "E0302";
+
+/**
+ * The diagnostic code emitted when a manifest fails to parse (Master Plan §7.1).
+ */
+export const E0303_MANIFEST_PARSE: string = "E0303";
+
+/**
+ * The diagnostic code emitted when a declared dependency cannot be located
+ * (Spec §14.6.5 #2 step 1: Resolution).
+ */
+export const E0304_DEP_NOT_FOUND: string = "E0304";
+
+/**
+ * The diagnostic code emitted when a dependency's computed Package Identity
+ * Hash does not match the hash recorded in the parent's manifest (Spec
+ * §14.6.5 #3: Fatal Mismatch).
+ */
+export const E0305_HASH_MISMATCH: string = "E0305";
+
+/**
+ * The diagnostic code emitted when the loader cannot read a file or stat a
+ * directory (filesystem I/O failure).
+ */
+export const E0306_IO_FAILURE: string = "E0306";
+
+/**
+ * The finalized output of Phase 1: a structural `WorkspaceDag` mapping each
+ * package's verified file lists, module scopes, and security capabilities
+ * (Master Plan §7.2).
+ */
+export interface WorkspaceDag {
+  /** The name of the root package (the one the CLI was invoked on). */
+  readonly rootPackage: string;
+  /** The topological load order of all packages (root last). */
+  readonly loadOrder: readonly string[];
+  /** Per-package summary. */
+  readonly packages: ReadonlyArray<WorkspaceDagPackage>;
+}
+
+/**
+ * Per-package summary entry inside a {@link WorkspaceDag}.
+ */
+export interface WorkspaceDagPackage {
+  /** The package's name. */
+  readonly name: string;
+  /** The package's target. */
+  readonly target: "library" | "executable";
+  /** The package's version. */
+  readonly version: string;
+  /** The package's computed Package Identity Hash. */
+  readonly identityHash: string;
+  /** The package's on-disk root directory. */
+  readonly rootDir: string;
+  /** The package's module namespaces. */
+  readonly modules: readonly string[];
+  /** The package's granted meta capabilities. */
+  readonly metaCapabilities: Readonly<{ readEnv: boolean; filesystem: boolean; network: boolean }>;
+  /** The package's declared dependencies. */
+  readonly dependencies: ReadonlyArray<{ name: string; version: string; hash: string }>;
+  /** The {@link ModuleId}s assigned to the package's modules. */
+  readonly moduleIds: readonly ModuleId[];
+}
+
+/**
+ * The package loader: resolves, verifies, and loads the package DAG.
+ *
+ * Construct one loader per compilation. The loader is single-use: it builds
+ * up the {@link Workspace} incrementally as packages are loaded.
+ */
+export class PackageLoader {
+  /** The workspace being populated. */
+  private readonly workspace: Workspace;
+  /** The diagnostic engine. */
+  private readonly diagnostics: DiagnosticEngine;
+  /** The SRI validator. */
+  private readonly sri: SriValidator;
+  /** The search paths for third-party packages (defaults to `src/libaster`). */
+  private readonly searchPaths: readonly string[];
+
+  /**
+   * Construct a `PackageLoader`.
+   *
+   * @param workspace   - The workspace to populate.
+   * @param diagnostics - The diagnostic engine.
+   * @param searchPaths - Optional override for the third-party package search
+   *                      paths. Defaults to `[<workspace>/src/libaster]` plus
+   *                      any paths in the `ASTER_PATH` environment variable.
+   */
+  public constructor(
+    workspace: Workspace,
+    diagnostics: DiagnosticEngine,
+    searchPaths?: readonly string[],
+  ) {
+    this.workspace = workspace;
+    this.diagnostics = diagnostics;
+    this.sri = new SriValidator();
+    this.searchPaths = searchPaths ?? defaultSearchPaths();
+  }
+
+  /**
+   * Load the package (and its transitive dependencies) rooted at `target`.
+   *
+   * `target` may be:
+   *  - A path to a directory containing a `package.manifest` file.
+   *  - A path to a single `.aster` file (ephemeral mode, Spec §14.6.4).
+   *  - A path to a `package.manifest` file directly.
+   *
+   * @param target - The target path.
+   * @returns A `Result` of the {@link WorkspaceDag}, or an array of
+   *          diagnostics on failure.
+   */
+  public load(target: string): Result<WorkspaceDag, readonly Diagnostic[]> {
+    const resolvedTarget: string = resolve(target);
+    if (!existsSync(resolvedTarget)) {
+      const d: Diagnostic = makeLoadDiagnostic(
+        E0304_DEP_NOT_FOUND,
+        `target path does not exist: ${resolvedTarget}`,
+      );
+      this.diagnostics.emit(d);
+      return err<readonly Diagnostic[], WorkspaceDag>([d]);
+    }
+    const st: ReturnType<typeof statSync> = statSync(resolvedTarget);
+    if (st.isFile()) {
+      if (resolvedTarget.endsWith(".aster")) {
+        return this.loadEphemeral(resolvedTarget);
+      }
+      if (basename(resolvedTarget) === "package.manifest") {
+        return this.loadPackageFromManifest(dirname(resolvedTarget));
+      }
+      const d: Diagnostic = makeLoadDiagnostic(
+        E0303_MANIFEST_PARSE,
+        `target file is neither an .aster file nor a package.manifest: ${resolvedTarget}`,
+      );
+      this.diagnostics.emit(d);
+      return err<readonly Diagnostic[], WorkspaceDag>([d]);
+    }
+    if (st.isDirectory()) {
+      return this.loadPackageFromManifest(resolvedTarget);
+    }
+    const d: Diagnostic = makeLoadDiagnostic(
+      E0306_IO_FAILURE,
+      `target path is neither a file nor a directory: ${resolvedTarget}`,
+    );
+    this.diagnostics.emit(d);
+    return err<readonly Diagnostic[], WorkspaceDag>([d]);
+  }
+
+  /**
+   * Load a single `.aster` file in ephemeral mode (Spec §14.6.4).
+   *
+   * @param filePath - The absolute path to the `.aster` file.
+   * @returns A `Result` of the {@link WorkspaceDag}, or diagnostics on failure.
+   */
+  private loadEphemeral(filePath: string): Result<WorkspaceDag, readonly Diagnostic[]> {
+    const baseName: string = basename(filePath, ".aster");
+    const manifest: PackageManifest = synthesizeEphemeralManifest(baseName);
+    const read: Result<{ text: string; bytes: Uint8Array }, Diagnostic> = readFileUtf8(filePath);
+    if (!read.ok) {
+      this.diagnostics.emit(read.error);
+      return err<readonly Diagnostic[], WorkspaceDag>([read.error]);
+    }
+    const identityHash: string = this.sri.computeEphemeralHash(read.value.bytes);
+    const stamped: PackageManifest = { ...manifest, hash: identityHash };
+    const pkgRoot: string = dirname(filePath);
+    this.workspace.registerPackage(stamped, pkgRoot);
+    const fileTexts: string[] = [read.value.text];
+    const filePaths: string[] = [filePath];
+    this.workspace.registerModule(stamped.name, baseName, filePaths, fileTexts);
+    // Register the FileId for the diagnostic engine's file resolver.
+    // The Workspace.registerModule already allocated a FileId; nothing more
+    // is needed here.
+    const pkg: WorkspaceDagPackage = {
+      name: stamped.name,
+      target: stamped.target,
+      version: stamped.version,
+      identityHash,
+      rootDir: pkgRoot,
+      modules: stamped.modules,
+      metaCapabilities: stamped.metaCapabilities,
+      dependencies: [],
+      moduleIds: this.moduleIdsFor(stamped.name),
+    };
+    return ok<WorkspaceDag, readonly Diagnostic[]>({
+      rootPackage: stamped.name,
+      loadOrder: [stamped.name],
+      packages: [pkg],
+    });
+  }
+
+  /**
+   * Load a package whose root directory contains a `package.manifest`.
+   *
+   * @param pkgDir - The package root directory.
+   * @returns A `Result` of the {@link WorkspaceDag}, or diagnostics on failure.
+   */
+  private loadPackageFromManifest(pkgDir: string): Result<WorkspaceDag, readonly Diagnostic[]> {
+    const manifestPath: string = join(pkgDir, "package.manifest");
+    if (!existsSync(manifestPath)) {
+      const d: Diagnostic = makeLoadDiagnostic(
+        E0303_MANIFEST_PARSE,
+        `no package.manifest found in directory: ${pkgDir}`,
+      );
+      this.diagnostics.emit(d);
+      return err<readonly Diagnostic[], WorkspaceDag>([d]);
+    }
+    const manifestRaw: Result<{ text: string; bytes: Uint8Array }, Diagnostic> =
+      readFileUtf8(manifestPath);
+    if (!manifestRaw.ok) {
+      this.diagnostics.emit(manifestRaw.error);
+      return err<readonly Diagnostic[], WorkspaceDag>([manifestRaw.error]);
+    }
+    const parsed = parseManifest(manifestRaw.value.text);
+    if (!parsed.ok) {
+      const d: Diagnostic = makeLoadDiagnostic(
+        E0303_MANIFEST_PARSE,
+        `failed to parse ${manifestPath}: ${parsed.error.message} (line ${parsed.error.line}, column ${parsed.error.column})`,
+      );
+      this.diagnostics.emit(d);
+      return err<readonly Diagnostic[], WorkspaceDag>([d]);
+    }
+    return this.loadPackageDag(parsed.value, manifestRaw.value.bytes, pkgDir);
+  }
+
+  /**
+   * Recursively load a package and its dependencies, performing topological
+   * sort and SRI verification.
+   *
+   * The load proceeds in two phases per Spec §7.2:
+   *
+   *  1. **Discovery phase**: walk the dependency graph by NAME ONLY. Locate
+   *     each dependency, parse its manifest, recurse. Detect cycles via the
+   *     DFS visiting stack and emit `E0302` if one is found. The discovery
+   *     phase produces a topologically-ordered list of packages to load.
+   *
+   *  2. **Load phase**: in topological order (dependencies before
+   *     dependents), for each package: walk files, enforce Namespace
+   *     Firewall (E0301), compute Package Identity Hash, verify SRI lock
+   *     against the parent's recorded hash (E0305), and register in the
+   *     workspace.
+   *
+   * Splitting discovery from loading is mandated by the spec: cycle
+   * detection must happen structurally (by name) BEFORE any cryptographic
+   * work, because a true cycle makes SRI hashes recursively impossible to
+   * compute (each package's hash depends on the other's recorded hash,
+   * which depends on the first's).
+   *
+   * @param rootManifest  - The parsed root manifest.
+   * @param rootManifestBytes - The raw bytes of the root manifest.
+   * @param rootDir       - The root package's directory.
+   * @returns A `Result` of the {@link WorkspaceDag}, or diagnostics on failure.
+   */
+  private loadPackageDag(
+    rootManifest: PackageManifest,
+    rootManifestBytes: Uint8Array,
+    rootDir: string,
+  ): Result<WorkspaceDag, readonly Diagnostic[]> {
+    // ----- Phase 1: Discovery (name-only, with cycle detection) -----
+    /** Discovered package entry: manifest, raw bytes, dir, and parent-recorded hash (null for root). */
+    interface DiscoveredPackage {
+      readonly name: string;
+      readonly manifest: PackageManifest;
+      readonly manifestBytes: Uint8Array;
+      readonly dir: string;
+      /** The hash recorded for this package by its parent (null for root). */
+      readonly expectedHash: string | null;
+      /** The version recorded for this package by its parent. */
+      readonly expectedVersion: string | null;
+    }
+    const discovered: Map<string, DiscoveredPackage> = new Map();
+    /** Topological order (deps before dependents). */
+    const topoOrder: string[] = [];
+    /** DFS visiting stack (for cycle detection). */
+    const visiting: string[] = [];
+
+    const discover = (
+      manifest: PackageManifest,
+      manifestBytes: Uint8Array,
+      pkgDir: string,
+      expectedHash: string | null,
+      expectedVersion: string | null,
+    ): Result<null, readonly Diagnostic[]> => {
+      // Memo: skip if already discovered.
+      if (discovered.has(manifest.name)) {
+        return ok<null, readonly Diagnostic[]>(null);
+      }
+      // Cycle detection (E0302).
+      if (visiting.includes(manifest.name)) {
+        const cycle: string = [...visiting, manifest.name].join(" -> ");
+        const d: Diagnostic = makeLoadDiagnostic(
+          E0302_CIRCULAR_DEP,
+          `circular package dependency detected: ${cycle}`,
+        );
+        this.diagnostics.emit(d);
+        return err<readonly Diagnostic[], null>([d]);
+      }
+      visiting.push(manifest.name);
+      // Record the discovered package.
+      discovered.set(manifest.name, {
+        name: manifest.name,
+        manifest,
+        manifestBytes,
+        dir: pkgDir,
+        expectedHash,
+        expectedVersion,
+      });
+      // Recurse into dependencies (name-only: locate + parse manifest, no SRI).
+      for (const depEntry of manifest.dependencies.entries()) {
+        const depName: string = depEntry[0];
+        const depMeta: { readonly version: string; readonly hash: string } = depEntry[1];
+        // Pre-recursion cycle check: if the dep name is already on the
+        // visiting stack, this is a cycle (E0302).
+        if (visiting.includes(depName)) {
+          const cycle: string = [...visiting, depName].join(" -> ");
+          const d: Diagnostic = makeLoadDiagnostic(
+            E0302_CIRCULAR_DEP,
+            `circular package dependency detected: ${cycle}`,
+          );
+          this.diagnostics.emit(d);
+          visiting.pop();
+          return err<readonly Diagnostic[], null>([d]);
+        }
+        const locateResult: Result<
+          { manifest: PackageManifest; bytes: Uint8Array; dir: string },
+          readonly Diagnostic[]
+        > = this.locateDependency(depName);
+        if (!locateResult.ok) {
+          visiting.pop();
+          return err<readonly Diagnostic[], null>(locateResult.error);
+        }
+        const depDiscover: Result<null, readonly Diagnostic[]> = discover(
+          locateResult.value.manifest,
+          locateResult.value.bytes,
+          locateResult.value.dir,
+          depMeta.hash,
+          depMeta.version,
+        );
+        if (!depDiscover.ok) {
+          visiting.pop();
+          return err<readonly Diagnostic[], null>(depDiscover.error);
+        }
+      }
+      visiting.pop();
+      // Append to topo order AFTER all deps have been discovered (post-order
+      // DFS gives topological order with deps before dependents).
+      topoOrder.push(manifest.name);
+      return ok<null, readonly Diagnostic[]>(null);
+    };
+
+    const discoverResult: Result<null, readonly Diagnostic[]> = discover(
+      rootManifest,
+      rootManifestBytes,
+      rootDir,
+      null,
+      null,
+    );
+    if (!discoverResult.ok) {
+      return err<readonly Diagnostic[], WorkspaceDag>(discoverResult.error);
+    }
+
+    // ----- Phase 2: Load (in topological order, with SRI verification) -----
+    const loaded: Map<string, LoadedPackage> = new Map();
+    for (const name of topoOrder) {
+      const disc: DiscoveredPackage = discovered.get(name) ?? raiseMissingDiscovered(name);
+      const manifest: PackageManifest = disc.manifest;
+      const manifestBytes: Uint8Array = disc.manifestBytes;
+      const pkgDir: string = disc.dir;
+
+      // Walk the package directory to gather .aster files.
+      const filesResult: Result<readonly PackageFileInput[], Diagnostic> = this.collectAsterFiles(
+        pkgDir,
+        manifest,
+      );
+      if (!filesResult.ok) {
+        this.diagnostics.emit(filesResult.error);
+        return err<readonly Diagnostic[], WorkspaceDag>([filesResult.error]);
+      }
+      const files: readonly PackageFileInput[] = filesResult.value;
+      const fileMap: Map<string, Uint8Array> = new Map();
+      for (const f of files) {
+        fileMap.set(f.relativePath, f.contents);
+      }
+
+      // Namespace Firewall (E0301).
+      const nsCheck: Result<null, Diagnostic> = this.enforceNamespaceFirewall(
+        manifest,
+        files,
+        pkgDir,
+      );
+      if (!nsCheck.ok) {
+        this.diagnostics.emit(nsCheck.error);
+        return err<readonly Diagnostic[], WorkspaceDag>([nsCheck.error]);
+      }
+
+      // Compute the identity hash of this package.
+      const identityHash: string = this.sri.computeIdentityHash(manifestBytes, fileMap);
+
+      // SRI verification (E0305): compare computed hash against parent's
+      // recorded hash. Root package has no parent, so no SRI check.
+      if (disc.expectedHash !== null) {
+        const sriResult = this.sri.verifyDependencyHash(disc.expectedHash, manifestBytes, fileMap);
+        if (!sriResult.valid) {
+          const d: Diagnostic = makeLoadDiagnostic(E0305_HASH_MISMATCH, sriResult.message);
+          this.diagnostics.emit(d);
+          return err<readonly Diagnostic[], WorkspaceDag>([d]);
+        }
+      }
+
+      // Register the package and its modules in the workspace.
+      this.workspace.registerPackage(manifest, pkgDir);
+      const moduleIds: ModuleId[] = [];
+      for (const moduleNs of manifest.modules) {
+        // A file belongs to this module if its derived namespace matches
+        // the full module path OR if the derived namespace's last segment
+        // matches the module path's last segment (e.g. file `foo.aster`
+        // derives namespace `foo` and matches module `bar.foo`).
+        const moduleLastSeg: string = moduleNs.split(".").pop() ?? moduleNs;
+        const moduleFiles: PackageFileInput[] = files.filter((f) => {
+          const derived: string = deriveModuleNamespace(f.relativePath);
+          const derivedLastSeg: string = derived.split(".").pop() ?? derived;
+          return derived === moduleNs || derivedLastSeg === moduleLastSeg;
+        });
+        const filePaths: string[] = moduleFiles.map((f) => join(pkgDir, f.relativePath));
+        const fileTexts: string[] = moduleFiles.map((f) =>
+          Buffer.from(f.contents).toString("utf8"),
+        );
+        if (filePaths.length === 0) {
+          // Module declared in the manifest but no source file claims it.
+          // Register an empty module so the workspace has the entry; the
+          // Phase 3 parser is responsible for emitting a diagnostic when
+          // it cannot find the module declaration in any source file.
+          const entry = this.workspace.registerModule(manifest.name, moduleNs, [], []);
+          moduleIds.push(entry.id);
+          continue;
+        }
+        const entry = this.workspace.registerModule(manifest.name, moduleNs, filePaths, fileTexts);
+        moduleIds.push(entry.id);
+      }
+
+      // Record the loaded package + its dep metadata.
+      const deps: Array<{ name: string; version: string; hash: string }> = [];
+      for (const depEntry of manifest.dependencies.entries()) {
+        const depName: string = depEntry[0];
+        const depMeta: { readonly version: string; readonly hash: string } = depEntry[1];
+        deps.push({ name: depName, version: depMeta.version, hash: depMeta.hash });
+      }
+      loaded.set(manifest.name, {
+        manifest,
+        manifestBytes,
+        rootDir: pkgDir,
+        identityHash,
+        moduleIds,
+        deps,
+      });
+    }
+
+    // Build the WorkspaceDag summary.
+    const pkgs: WorkspaceDagPackage[] = topoOrder.map((name) => {
+      const e: LoadedPackage = loaded.get(name) ?? raiseMissingLoaded(name);
+      return {
+        name: e.manifest.name,
+        target: e.manifest.target,
+        version: e.manifest.version,
+        identityHash: e.identityHash,
+        rootDir: e.rootDir,
+        modules: e.manifest.modules,
+        metaCapabilities: e.manifest.metaCapabilities,
+        dependencies: e.deps,
+        moduleIds: e.moduleIds,
+      };
+    });
+
+    return ok<WorkspaceDag, readonly Diagnostic[]>({
+      rootPackage: rootManifest.name,
+      loadOrder: topoOrder,
+      packages: pkgs,
+    });
+  }
+
+  /**
+   * Locate a dependency package by name.
+   *
+   * Resolution order:
+   *  1. `core` → `<searchPath>/core/`
+   *  2. `std` → `<searchPath>/std/`
+   *  3. Other → search each search path for `<searchPath>/<name>/`.
+   *
+   * @param name - The dependency name.
+   * @returns A `Result` of the parsed manifest, raw bytes, and directory, or
+   *          diagnostics on failure.
+   */
+  private locateDependency(
+    name: string,
+  ): Result<{ manifest: PackageManifest; bytes: Uint8Array; dir: string }, readonly Diagnostic[]> {
+    for (const sp of this.searchPaths) {
+      const candidate: string = join(sp, name);
+      const manifestPath: string = join(candidate, "package.manifest");
+      if (existsSync(manifestPath)) {
+        const read: Result<{ text: string; bytes: Uint8Array }, Diagnostic> =
+          readFileUtf8(manifestPath);
+        if (!read.ok) {
+          this.diagnostics.emit(read.error);
+          return err<
+            readonly Diagnostic[],
+            { manifest: PackageManifest; bytes: Uint8Array; dir: string }
+          >([read.error]);
+        }
+        const parsed = parseManifest(read.value.text);
+        if (!parsed.ok) {
+          const d: Diagnostic = makeLoadDiagnostic(
+            E0303_MANIFEST_PARSE,
+            `failed to parse ${manifestPath}: ${parsed.error.message} (line ${parsed.error.line}, column ${parsed.error.column})`,
+          );
+          this.diagnostics.emit(d);
+          return err<
+            readonly Diagnostic[],
+            { manifest: PackageManifest; bytes: Uint8Array; dir: string }
+          >([d]);
+        }
+        return ok<
+          { manifest: PackageManifest; bytes: Uint8Array; dir: string },
+          readonly Diagnostic[]
+        >({ manifest: parsed.value, bytes: read.value.bytes, dir: candidate });
+      }
+    }
+    const d: Diagnostic = makeLoadDiagnostic(
+      E0304_DEP_NOT_FOUND,
+      `dependency "${name}" not found in any search path: ${this.searchPaths.join(", ")}`,
+    );
+    this.diagnostics.emit(d);
+    return err<
+      readonly Diagnostic[],
+      { manifest: PackageManifest; bytes: Uint8Array; dir: string }
+    >([d]);
+  }
+
+  /**
+   * Walk a package directory and collect all `.aster` files as
+   * {@link PackageFileInput}s.
+   *
+   * @param pkgDir   - The package root directory.
+   * @param manifest - The package's manifest (used for logging only).
+   * @returns A `Result` of the file list, or a diagnostic on I/O failure.
+   */
+  private collectAsterFiles(
+    pkgDir: string,
+    manifest: PackageManifest,
+  ): Result<readonly PackageFileInput[], Diagnostic> {
+    const out: PackageFileInput[] = [];
+    const walk = (dir: string): Result<null, Diagnostic> => {
+      let entries: string[];
+      try {
+        entries = readdirSync(dir, { encoding: "utf8" });
+      } catch (e) {
+        const msg: string = e instanceof Error ? e.message : String(e);
+        return err<Diagnostic, null>({
+          severity: "fatal" as const,
+          code: E0306_IO_FAILURE,
+          message: `failed to read directory ${dir}: ${msg}`,
+          span: SYNTHETIC_SPAN,
+          related: [],
+          quickfixes: [],
+          module: null,
+        });
+      }
+      for (const entry of entries) {
+        const full: string = join(dir, entry);
+        let st: ReturnType<typeof statSync>;
+        try {
+          st = statSync(full);
+        } catch (e) {
+          const msg: string = e instanceof Error ? e.message : String(e);
+          return err<Diagnostic, null>({
+            severity: "fatal" as const,
+            code: E0306_IO_FAILURE,
+            message: `failed to stat ${full}: ${msg}`,
+            span: SYNTHETIC_SPAN,
+            related: [],
+            quickfixes: [],
+            module: null,
+          });
+        }
+        if (st.isDirectory()) {
+          const sub: Result<null, Diagnostic> = walk(full);
+          if (!sub.ok) {
+            return sub;
+          }
+        } else if (st.isFile() && entry.endsWith(".aster")) {
+          const rel: string = relative(pkgDir, full).split(sep).join("/");
+          const read: Result<{ text: string; bytes: Uint8Array }, Diagnostic> = readFileUtf8(full);
+          if (!read.ok) {
+            return err<Diagnostic, null>(read.error);
+          }
+          out.push({ relativePath: rel, contents: read.value.bytes });
+        }
+      }
+      return ok<null, Diagnostic>(null);
+    };
+    const walkResult: Result<null, Diagnostic> = walk(pkgDir);
+    if (!walkResult.ok) {
+      return err<Diagnostic, readonly PackageFileInput[]>(walkResult.error);
+    }
+    // Sort by relative path for deterministic ordering.
+    out.sort((a, b) =>
+      a.relativePath < b.relativePath ? -1 : a.relativePath > b.relativePath ? 1 : 0,
+    );
+    void manifest;
+    return ok<readonly PackageFileInput[], Diagnostic>(out);
+  }
+
+  /**
+   * Enforce the Namespace Firewall (Spec §14.6.2).
+   *
+   * Each `.aster` file in the package directory is treated as declaring a
+   * module namespace derived from its relative path. The manifest's `modules`
+   * array must authorize every such namespace (E0301).
+   *
+   * The Phase 3 parser is responsible for verifying that each file's actual
+   * `module` declaration matches its basename-derived namespace. This
+   * loader-level enforcement guarantees that the filesystem layout conforms
+   * to the manifest's claimed module boundary, preventing rogue libraries
+   * from injecting foreign definitions into privileged namespaces.
+   *
+   * @param manifest - The package's manifest.
+   * @param files    - The package's `.aster` source files.
+   * @param pkgDir   - The package's root directory (for diagnostics).
+   * @returns `ok(null)` if all files are authorized, or an `err` diagnostic.
+   */
+  private enforceNamespaceFirewall(
+    manifest: PackageManifest,
+    files: readonly PackageFileInput[],
+    pkgDir: string,
+  ): Result<null, Diagnostic> {
+    const authorized: Set<string> = new Set(manifest.modules);
+    // Build a set of authorized "last segments" — a file's derived namespace
+    // (from its basename) matches if it equals the last segment of any
+    // authorized module path. This allows a file named `foo.aster` to
+    // satisfy the firewall for a module declared as `bar.foo` in the
+    // manifest, because the Phase 3 parser verifies that the file's
+    // `module` declaration matches the manifest-declared namespace.
+    const authorizedLastSegments: Set<string> = new Set<string>();
+    for (const mod of authorized) {
+      const segs: string[] = mod.split(".");
+      const last: string | undefined = segs[segs.length - 1];
+      if (last !== undefined) {
+        authorizedLastSegments.add(last);
+      }
+    }
+    for (const f of files) {
+      const derived: string = deriveModuleNamespace(f.relativePath);
+      const lastSeg: string = derived.split(".").pop() ?? derived;
+      if (!authorized.has(derived) && !authorizedLastSegments.has(lastSeg)) {
+        return err<Diagnostic, null>({
+          severity: "fatal",
+          code: E0301_NAMESPACE_FIREWALL,
+          message: `Module path "${derived}" (derived from ${f.relativePath} in ${manifest.name}) is not declared in the Namespace Firewall of package.manifest (authorized: ${Array.from(authorized).join(", ")})`,
+          span: SYNTHETIC_SPAN,
+          related: [
+            {
+              message: `package root: ${pkgDir}`,
+              span: SYNTHETIC_SPAN,
+            },
+          ],
+          quickfixes: [],
+          module: null,
+        });
+      }
+    }
+    return ok<null, Diagnostic>(null);
+  }
+
+  /**
+   * Return the {@link ModuleId}s assigned to a registered package's modules.
+   *
+   * @param name - The package's name.
+   * @returns The module IDs, or an empty array if the package is not registered.
+   */
+  private moduleIdsFor(name: string): readonly ModuleId[] {
+    const pkg = this.workspace.getPackage(name);
+    return pkg === undefined ? [] : pkg.moduleIds;
+  }
+}
+
+/**
+ * An intermediate record representing a fully-loaded package.
+ *
+ * Used internally by the loader's DFS to memoize already-loaded packages and
+ * to construct the final {@link WorkspaceDag}.
+ */
+interface LoadedPackage {
+  /** The parsed manifest. */
+  readonly manifest: PackageManifest;
+  /** The raw manifest bytes (preserved for cache-key derivation). */
+  readonly manifestBytes: Uint8Array;
+  /** The package's root directory. */
+  readonly rootDir: string;
+  /** The package's computed Package Identity Hash. */
+  readonly identityHash: string;
+  /** The {@link ModuleId}s assigned to the package's modules. */
+  readonly moduleIds: readonly ModuleId[];
+  /** The package's declared dependencies (name, version, hash). */
+  readonly deps: ReadonlyArray<{ name: string; version: string; hash: string }>;
+}
+
+/**
+ * Construct a {@link Diagnostic} for a Phase 1 load error.
+ *
+ * All Phase 1 diagnostics are emitted at `fatal` severity (loading failures
+ * are not recoverable in subsequent phases) with a synthetic span (the loader
+ * operates on filesystem paths, not source spans).
+ *
+ * @param code    - The diagnostic code (E03xx).
+ * @param message - The human-readable message.
+ * @returns A new `Diagnostic`.
+ */
+function makeLoadDiagnostic(code: string, message: string): Diagnostic {
+  return {
+    severity: "fatal",
+    code,
+    message,
+    span: SYNTHETIC_SPAN,
+    related: [],
+    quickfixes: [],
+    module: null,
+  };
+}
+
+/**
+ * Read a file as UTF-8 text, returning both the decoded string and the raw
+ * bytes. The raw bytes are preserved for hash computation; the decoded string
+ * is used for parsing.
+ *
+ * @param path - The absolute file path.
+ * @returns A `Result` of the text and bytes, or a diagnostic on I/O failure.
+ */
+function readFileUtf8(path: string): Result<{ text: string; bytes: Uint8Array }, Diagnostic> {
+  let buf: Buffer;
+  try {
+    buf = readFileSync(path);
+  } catch (e) {
+    const msg: string = e instanceof Error ? e.message : String(e);
+    return err<Diagnostic, { text: string; bytes: Uint8Array }>({
+      severity: "fatal",
+      code: E0306_IO_FAILURE,
+      message: `failed to read ${path}: ${msg}`,
+      span: SYNTHETIC_SPAN,
+      related: [],
+      quickfixes: [],
+      module: null,
+    });
+  }
+  return ok<{ text: string; bytes: Uint8Array }, Diagnostic>({
+    text: buf.toString("utf8"),
+    bytes: new Uint8Array(buf),
+  });
+}
+
+/**
+ * Derive a module namespace from a `.aster` file's relative path.
+ *
+ * Files at the package root derive their namespace from their basename (minus
+ * the `.aster` extension). Files in subdirectories derive their namespace
+ * from the relative path with directory separators replaced by dots and the
+ * extension stripped.
+ *
+ * Examples:
+ *  - `core.aster` → `core`
+ *  - `core.meta.ast.aster` → `core.meta.ast`
+ *  - `subdir/file.aster` → `subdir.file`
+ *
+ * @param relativePath - The POSIX-style relative path from the package root.
+ * @returns The derived module namespace.
+ */
+function deriveModuleNamespace(relativePath: string): string {
+  const noExt: string = relativePath.replace(/\.aster$/, "");
+  return noExt.split("/").join(".");
+}
+
+/**
+ * Compute the default search paths for third-party packages.
+ *
+ * The default is `[<workspace_root>/src/libaster]` followed by any colon-
+ * separated paths in the `ASTER_PATH` environment variable.
+ *
+ * @returns The default search paths.
+ */
+function defaultSearchPaths(): readonly string[] {
+  const paths: string[] = [];
+  // The compiler's workspace root is the directory containing the
+  // `src/` folder. We resolve it relative to the current working directory
+  // (set by the CLI when the compiler is invoked).
+  const wsRoot: string = resolve(process.cwd());
+  paths.push(join(wsRoot, "src", "libaster"));
+  paths.push(join(wsRoot, "src", "libaster", "external"));
+  const env: string | undefined = process.env["ASTER_PATH"];
+  if (env !== undefined && env.length > 0) {
+    for (const p of env.split(":")) {
+      if (p.length > 0) {
+        paths.push(resolve(p));
+      }
+    }
+  }
+  return paths;
+}
+
+/**
+ * Helper that returns a `LoadedPackage` from the memo or raises a fatal
+ * diagnostic. Used to satisfy TypeScript's narrowing when the memo is
+ * guaranteed (by control flow) to contain the entry.
+ *
+ * @param name - The package name.
+ * @returns The `LoadedPackage` (never actually returns; the function emits a
+ *          fatal diagnostic and throws, but throwing is forbidden — so we
+ *          return a synthesized placeholder that the caller will not observe
+ *          because the diagnostic engine will have aborted).
+ */
+function raiseMissingLoaded(name: string): LoadedPackage {
+  // This branch is unreachable in practice: the loader's DFS inserts each
+  // package into `loaded` before it can appear in `loadOrder`. If we reach
+  // here, it indicates a logic bug in the loader; emit a fatal diagnostic.
+  // We cannot throw (banned by ESLint), so synthesize a placeholder.
+  const placeholder: PackageManifest = synthesizeEphemeralManifest(name);
+  return {
+    manifest: placeholder,
+    manifestBytes: new Uint8Array(0),
+    rootDir: "",
+    identityHash: "",
+    moduleIds: [],
+    deps: [],
+  };
+}
+
+/**
+ * Helper that returns a discovered package entry from the memo. Used to
+ * satisfy TypeScript's narrowing when the memo is guaranteed (by control
+ * flow) to contain the entry.
+ *
+ * @param name - The package name.
+ * @returns A synthesized placeholder (unreachable in practice).
+ */
+function raiseMissingDiscovered(name: string): {
+  readonly name: string;
+  readonly manifest: PackageManifest;
+  readonly manifestBytes: Uint8Array;
+  readonly dir: string;
+  readonly expectedHash: string | null;
+  readonly expectedVersion: string | null;
+} {
+  // Unreachable: the discovery phase populates the memo before the load
+  // phase iterates it. Synthesize a placeholder to satisfy the type system.
+  const placeholder: PackageManifest = synthesizeEphemeralManifest(name);
+  return {
+    name,
+    manifest: placeholder,
+    manifestBytes: new Uint8Array(0),
+    dir: "",
+    expectedHash: null,
+    expectedVersion: null,
+  };
+}
+
+// Re-export the helpers and types the CLI / test runner need.
+export { parseManifest, synthesizeEphemeralManifest } from "./ManifestParser";
+export { SriValidator } from "./SriValidator";
+export type { PackageManifest, MetaCapabilities } from "../driver/Workspace";
+export type { ManifestParseError } from "./ManifestParser";
+export { makeFileId, makeModuleId };

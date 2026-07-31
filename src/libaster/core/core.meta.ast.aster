@@ -1,0 +1,120 @@
+module core.meta.ast
+
+// 1. Primitive AST Opaque Types (Section 11.6)
+pub opaque type Decl
+pub opaque type TypeNode
+pub opaque type Ident
+pub opaque type Expr
+pub opaque type Pattern
+
+// Special compiler-driven type for meta fun to avoid any confusion with how normal Span / etc. would potentially work in this context
+pub opaque type AstList[T]
+
+// 2. Downstream Extension of Upstream Core Type (Preserves DAG)
+extend core.Type do
+    /// Retrieves the static metadata for the target type.
+    @intrinsic("type_info")
+    pub const fun info(self: core.Type[T]) -> TypeInfo do
+        panic "Compiler Intrinsic: Type.info() is evaluated at compile-time."
+    end
+end
+
+
+// 3. Metaprogramming Reflection Opaque Types (Section 11.10)
+pub opaque type TypeInfo
+pub opaque type Field
+
+// 4. Extend Reflection Metadata Types (Allowed inside defining module)
+extend TypeInfo do
+    /// Returns a read-only span of the fields defined on this nominal type.
+    @intrinsic("type_info_fields")
+    pub const fun fields(self: ref TypeInfo) -> ref Span[Field] do
+        panic "Compiler Intrinsic: TypeInfo.fields() is evaluated at compile-time."
+    end
+end
+
+extend Field do
+    /// Returns the nominal name of the field as text.
+    @intrinsic("field_name")
+    pub const fun name(self: ref Field) -> Text do
+        panic "Compiler Intrinsic: Field.name() is evaluated at compile-time."
+    end
+
+    /// Returns the TypeNode representing the declared type of this field.
+    @intrinsic("field_type_node")
+    pub const fun type_node(self: ref Field) -> TypeNode do
+        panic "Compiler Intrinsic: Field.type_node() is evaluated at compile-time."
+    end
+end
+
+extend TypeNode do
+    /// Returns the name of the type represented by this TypeNode.
+    @intrinsic("type_node_name")
+    pub const fun name(self: ref TypeNode) -> Text do
+        panic "Compiler Intrinsic: TypeNode.name() is evaluated at compile-time."
+    end
+
+    /// Evaluated intrinsically by the compiler during compile-time.
+    @intrinsic("type_node_is_generic_instantiation_of")
+    pub const fun is_generic_instantiation_of(self: ref TypeNode, template: TypeNode) -> Bool do
+        panic "Compiler Intrinsic: TypeNode.is_generic_instantiation_of() is evaluated at compile-time."
+    end
+end
+
+extend Ident do
+    @intrinsic("ast_ident_new")
+    pub const fun new(name: Text) -> Ident do
+        panic "Compiler Intrinsic: Evaluated at compile-time"
+    end
+end
+
+extend Expr do
+    // AST nodes are passed by value
+    @intrinsic("expr_is_tuple")
+    pub const fun is_tuple(self: Expr) -> Bool do
+        panic "Compiler Intrinsic"
+    end
+
+    @intrinsic("expr_unwrap_tuple")
+    pub const fun unwrap_tuple(self: Expr) -> AstList[Expr] do
+        panic "Compiler Intrinsic"
+    end
+    
+    // Needed to normalize single arguments into AstLists cleanly
+    @intrinsic("expr_into_list")
+    pub const fun into_list(self: Expr) -> AstList[Expr] do
+        panic "Compiler Intrinsic"
+    end
+
+    @intrinsic("expr_from_text")
+    pub const fun from_text(val: Text) -> Expr do
+        panic "Compiler Intrinsic"
+    end
+
+    @intrinsic("expr_from_usize")
+    pub const fun from_usize(val: Usize) -> Expr do
+        panic "Compiler Intrinsic"
+    end
+
+    @intrinsic("expr_from_byte")
+    pub const fun from_byte(val: Byte) -> Expr do
+        panic "Compiler Intrinsic"
+    end
+
+    @intrinsic("expr_from_bool")
+    pub const fun from_bool(val: Bool) -> Expr do
+        panic "Compiler Intrinsic"
+    end
+end
+
+extend AstList do
+    @intrinsic("ast_list_len")
+    pub const fun len(self: AstList[T]) -> Usize do
+        panic "Compiler Intrinsic"
+    end
+
+    @intrinsic("ast_list_get")
+    pub const fun get(self: AstList[T], index: Usize) -> T do
+        panic "Compiler Intrinsic"
+    end
+end

@@ -1,0 +1,316 @@
+// ============================================================================
+// ASTER UNTESTED LANGUAGE FEATURES MODULE
+// ============================================================================
+// This module provides verified, syntactically and semantically correct examples
+// for all valid language features identified as unexercised in the primary 
+// torture test suites.
+// ============================================================================
+
+module test.comprehensive_good_code_part_two
+
+use core.{Text, Bytes, Span, Bool, Char, Maybe, Task, Finalizer}
+use core.meta.ast.{TypeNode}
+use std.IOError
+
+// Mock async shield capability
+pub struct AsyncShield do end
+pub fun async_shield() -> AsyncShield = AsyncShield {}
+
+// ============================================================================
+// 1. LEXICAL AND LITERAL FEATURES
+// ============================================================================
+
+pub fun demo_lexical_and_literals() do
+    // Binary literals and hexadecimal integer literals with explicit radix suffixes
+    let bin_val: U8 = 0b1010_u8
+    let hex_val: U64 = 0xFF_u64
+
+    // Explicit numeric type suffixes (decoupled from default type inference)
+    let small_int = 123_u8
+    let float_val = 1.5_f32
+    let large_int = 456_i128
+
+    // Valid non-surrogate Unicode escapes inside Char and Text literals
+    let sparkling_emoji: Char = '\u{2728}'      // U+2728 Sparkles
+    let pile_of_poop: Text = "\u{1F4A9}"         // U+1F4A9 Poop Emoji
+
+    // One-tuple literal structure. The trailing comma separates this 
+    // structurally from a parenthesized expression grouping.
+    let single_tuple: (U32,) = (42_u32,)
+    let (unpacked_val,) = single_tuple
+end
+
+// ============================================================================
+// 2. TYPE SYSTEM AND PRIMITIVE SPACES
+// ============================================================================
+
+// A closed structural record parameter constraint
+fun accept_record(r: { x: I32, y: F64 }) -> F64 = (r.x as F64) + r.y
+
+pub fun demo_types_and_normalization() do
+    // Usage of 128-bit integer primitives
+    let signed_huge: I128 = -100_000_000_000_000_000_000_i128
+    let unsigned_huge: U128 = 200_000_000_000_000_000_000_u128
+
+    // Usage of the signed pointer-sized integer primitive
+    let index_offset: Isize = -5_isize
+
+    // Usage of the Unicode scalar primitive type
+    let letter: Char = 'A'
+
+    // Structural Record Normalization Proof:
+    // The compiler sorts all structural record fields alphabetically during analysis.
+    // Consequently, the type `{ y: F64, x: I32 }` is structurally normalized to
+    // `{ x: I32, y: F64 }`. This allows unordered records to compile seamlessly.
+    let unordered_record = { y: 3.14_f64, x: 42_i32 }
+    let res = accept_record(unordered_record)
+end
+
+// ============================================================================
+// 3. MODIFIERS AND ATTRIBUTE COMPOSITION
+// ============================================================================
+
+// Composed attributes and restricted package-level visibility modifiers
+@inline @nodiscard
+pub(package) unsafe fun composed_demo(p: ptr U8) -> Bool do
+    unsafe do
+        *p == 0_u8
+    end
+end
+
+// ============================================================================
+// 4. ADVANCED CONTROL FLOW AND LOOPS
+// ============================================================================
+
+pub fun demo_loops_and_ranges() -> U32 do
+    let array: [U32; 5] = [1, 2, 3, 4, 5]
+    var sum: U32 = 0
+
+    // Slicing utilizing an inclusive range (..=)
+    let sub_slice: ref Span[U32] = array[0..=3]
+
+    // Labeled loop ('outer) combined with standard loop continuation (continue)
+    // and early labeled value breaks.
+    'outer loop do
+        for ref val in sub_slice do
+            if *val == 2 then
+                continue // Skips current iteration, stays within 'outer loop
+            end
+            if *val == 4 then
+                break 'outer sum // Breaks the labeled outer loop, returning 'sum'
+            end
+            sum += *val
+        end
+    end
+end
+
+// ============================================================================
+// 5. LEXICALLY SCOPED WITNESS RESOLUTION & WITNESS POLYMORPHISM
+// ============================================================================
+
+interface Hash do
+    fun hash(self: ref Self) -> U64
+end
+
+pub struct HashMap[K, V] do
+    dummy: U32
+end
+
+extend HashMap where K: Hash do
+    pub fun insert(self: mut Self, key: K, val: V) do
+        // Instance-Bound Witness Precedence:
+        // Invoking an interface method through an instance K must strictly use 
+        // the carried witness stamped onto K at its instantiation boundary, 
+        // bypassing any conflicting witnesses active in the caller's environment.
+        let h = key.hash()
+    end
+end
+
+conform Text to Hash do
+    fun hash(self: ref Text) -> U64 = 1_u64
+end
+
+pub fun demo_witness_polymorphism[K, V](m: ref HashMap[K, V]) where K: Hash do
+    // Witness Extraction:
+    // This statement extracts the exact carried 'Hash' witness bound inside
+    // the generic instance 'm' and registers it into the local lexical scope.
+    using conform from m
+end
+
+// ============================================================================
+// 6. MEMORY MODEL AND ADVANCED LAYOUTS
+// ============================================================================
+
+// Advanced layout annotations
+@repr(transparent)
+pub struct Wrapper(U32)
+
+@packed
+pub struct PackedHeader do
+    pub id: U8
+    pub val: U32
+end
+
+// Non-copy type representing a linear handle
+pub struct NonCopyResource do
+    pub handle: Usize
+end
+
+conform NonCopyResource to Finalizer do
+    fun finalize(self: mut Self) do
+        self.handle = 0
+    end
+end
+
+// Nominal union containing a non-copy type
+pub union ResourceUnion do
+    active: NonCopyResource
+    inactive: Usize
+end
+
+// Mutable static global state definition
+var static GLOBAL_COUNTER: U64 = 0_u64
+
+pub fun demo_memory_layouts(u: mut ResourceUnion) do
+    // Mutating global static state requires an unsafe block
+    unsafe do
+        GLOBAL_COUNTER += 1_u64
+    end
+
+    // Finalizing a union containing non-copy fields requires manual finalization 
+    // in an unsafe block because the compiler cannot determine the active variant tag.
+    unsafe do
+        let res: mut NonCopyResource = mut u.active
+        res.finalize()
+    end
+end
+
+// ============================================================================
+// 7. STRUCTURED CONCURRENCY AND ASYNC SYSTEMS
+// ============================================================================
+
+async fun do_background_work() -> U32 do
+    42_u32
+end
+
+async fun demo_async_features() raises IOError do
+    // Localized non-moving async block:
+    // Captures 'local_val' from the parent stack frame by shared reference,
+    // which remains sound because local_task's liveness is bound to this frame.
+    let local_var = 100_u32
+    let local_task = spawn async do
+        let temp = local_var + 1_u32
+    end
+
+    // Explicit asynchronous cancellation
+    let task = spawn do_background_work()
+    
+    if true then
+        // Initiates a cooperative async unwind
+        await task.cancel()
+    else
+        let val = await task
+    end
+
+    // Async Shielding Block:
+    // Guarantees that execution inside the block cannot be interrupted
+    // by parent task cancellation signals.
+    let shield_cap = async_shield()
+    with shield_cap do
+        let vital_task = spawn do_background_work()
+        let res = await vital_task
+    end
+
+    await local_task
+end
+
+// ============================================================================
+// 8. COMPILE-TIME METAPROGRAMMING INTROSPECTION (size_of & align_of)
+// ============================================================================
+
+meta fun select_type_by_size(type T) -> TypeNode do
+    // size_of and align_of introspection dynamically evaluated at compile-time
+    if size_of(T) <= 4 then
+        quote do U32 end
+    else
+        quote do U64 end
+    end
+end
+
+pub struct CompactStruct do
+    pub a: U16
+    pub b: U16
+end
+
+pub struct LargeStruct do
+    pub a: U64
+    pub b: U64
+end
+
+pub struct IntrospectiveStruct do
+    pub field_small: #{select_type_by_size(CompactStruct)} // Evaluates to #{U32} because size_of is 4
+    pub field_large: #{select_type_by_size(LargeStruct)}   // Evaluates to #{U64} because size_of is 16
+end
+
+pub fun demo_introspection() do
+    let inst = IntrospectiveStruct { field_small: 0, field_large: 0 }
+    let sz_s: Usize = size_of(CompactStruct)
+    let al_s: Usize = align_of(CompactStruct)
+end
+
+// ============================================================================
+// 9. GRACEFUL OVERLAPPING CONFORMANCE RESOLUTION FROM EXTERNAL MODULES
+// ============================================================================
+
+// Imports target type and interfaces from separate external modules
+use external_a.ExtService as ServiceA
+use external_b.ExtService as ServiceB
+
+use external_a.Target as TargetA
+use external_b.Target as TargetB
+
+pub fun test_overlapping_conformance_resolution() -> U32 do
+    let ta: TargetA = TargetA { val: 10_u32 }
+    let tb: TargetB = TargetB { val: 10_u32 }
+    
+    // Calls external_a conformance method perform()
+    let val_a = ta.perform() // Resolves to val + 100 -> 110
+    
+    // Calls external_b conformance method perform()
+    let val_b = tb.perform() // Resolves to val + 200 -> 210
+    
+    val_a + val_b
+end
+
+// ============================================================================
+// 10. OPT-IN RUNTIME REFLECTION ATTRIBUTES
+// ============================================================================
+
+@derive(Copy, RuntimeInfo)
+pub struct AdvancedDataNode do
+    pub id: U64
+    pub active: Bool
+    pub score: F32
+end
+
+// Demonstrates using the generated runtime type information
+pub fun test_derive_and_runtime_info() do
+    let node1 = AdvancedDataNode { id: 101, active: true, score: 99.5 }
+    
+    // Because it derives Copy, node2 gets a full bitwise copy, not a move.
+    let node2 = node1 
+    
+    // Both are valid to access because of @derive(Copy)
+    let sum_scores = node1.score + node2.score
+    
+    // Type::info() is available because of @derive(RuntimeInfo)
+    let fields = AdvancedDataNode::info().fields()
+    
+    // Should be statically evaluated but available at runtime
+    if fields.len > 0 then
+        let _ = sum_scores
+    end
+end
+
+pub fun main() do
+end

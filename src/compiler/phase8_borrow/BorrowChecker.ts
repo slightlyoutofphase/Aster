@@ -1,0 +1,633 @@
+/**
+ * @file BorrowChecker.ts
+ * @module asterc.phase8_borrow.borrow_checker
+ *
+ * Phase 8 borrow-checker orchestrator (Master Plan §14).
+ *
+ * The `BorrowChecker` exposes the demand-driven `mir_of(DefId)` query:
+ * given a function's `DefId`, it lowers the function's AST body into
+ * flat MIR control-flow blocks (via {@link CfgBuilder}), runs the
+ * RegionGraph liveness analysis (§14.3), enforces the loan
+ * invalidation rules (§14.4), and runs the async-borrow consistency
+ * check (§14.8) for async functions. The result is a fully
+ * type-checked, borrow-checked {@link MirFunction} ready for
+ * monomorphization and C code generation.
+ *
+ * ## Demand-Driven Architecture (§5, §14)
+ *
+ * The BorrowChecker is memoized: each `DefId` is lowered at most once
+ * per compilation. Recursive calls (a function whose body calls itself)
+ * are detected and return a placeholder `MirFunction` to break the
+ * cycle. The cycle is broken because the function's own *signature*
+ * is already resolved by Phase 5 — MIR lowering only needs the
+ * signature, not the body, of callees.
+ *
+ * ## Taint Barrier (§14.10)
+ *
+ * Per §14.10, the `mir_of_module(ModuleId)` aggregate query is
+ * intercepted by the `CacheManager` for AMU emission, BUT only if
+ * the module is not Tainted (no error-level diagnostics emitted during
+ * typechecking). The BorrowChecker does not perform the AMU emission
+ * itself; it surfaces the per-module MIR via {@link mirOfAllInModule}
+ * so the driver can perform the emission.
+ *
+ * ## Diagnostic Strategy
+ *
+ * Borrow-check diagnostics (`E0701`, `E0702`, `E0611`, `E0710`,
+ * `E0711`) are emitted as **errors** per Plan §14.10 (Taint Barrier) and
+ * Spec §9.1. Safe borrows pass data-flow checks, and illegal reference
+ * aliasings emit detailed invalidation traces via the {@link LoanTracker}'s
+ * {@link LoanDiagnostic.trace} field.
+ */
+
+import type { FunDecl } from "../phase3_parser/AstNodes";
+import type { SourceSpan } from "../common/Span";
+import { SYNTHETIC_SPAN } from "../common/Span";
+import type { DefId } from "../common/Symbol";
+import type { TypeId } from "../common/Types";
+import { TypeInterner, voidType } from "../common/Types";
+import type { SignatureChecker, Signature } from "../phase5_signature_type/SignatureCheck";
+import type { Scope } from "../phase4_resolve/DefTable";
+import type { BodyChecker } from "../phase7_body_type/BodyChecker";
+import { isBuiltinDefId } from "../common/Builtins";
+import type { MirFunction, MirBody } from "../mir/MirNodes";
+import { makeBlockId } from "../mir/MirNodes";
+import {
+  CfgBuilder,
+  type BorrowSite,
+  type CrossModuleStaticMethodResolver,
+  type ImplicitUnquoteExpander,
+  nullCrossModuleStaticMethodResolver,
+} from "./CfgBuilder";
+import { LoanTracker, type LoanDiagnostic, makeOriginId } from "./LoanTracker";
+import { RegionGraph } from "./RegionGraph";
+import { AsyncBorrowCheck, emptyAsyncContext, makeAsyncContext } from "./AsyncBorrowCheck";
+
+/**
+ * Module-private shared empty `Set<DefId>` used as the default value
+ * for {@link MirOfResult.typeInfoAccessorCallees} when a function's MIR
+ * body is `null` (builtins, extern declarations, abstract methods,
+ * recursive-cycle placeholders). Sharing a single frozen empty set
+ * avoids allocating a fresh `Set` for every such function.
+ */
+const emptyDefIdSet: ReadonlySet<DefId> = new Set<DefId>();
+
+/**
+ * A borrow-checker diagnostic, wrapping the {@link LoanDiagnostic} with
+ * the originating `DefId` for diagnostic routing.
+ */
+export interface BorrowDiagnostic {
+  /** The DefId of the function the diagnostic was emitted for. */
+  readonly defId: DefId;
+  /** The wrapped loan diagnostic. */
+  readonly inner: LoanDiagnostic;
+}
+
+/**
+ * A per-function MIR result: the lowered `MirFunction` plus summary
+ * statistics (block count, instruction count, borrow-site count,
+ * diagnostic count).
+ */
+export interface MirOfResult {
+  /** The DefId of the lowered function. */
+  readonly defId: DefId;
+  /** The lowered `MirFunction` (with body `null` for extern / abstract). */
+  readonly mir: MirFunction;
+  /** The number of control-flow blocks. */
+  readonly blockCount: number;
+  /** The total number of MIR instructions across all blocks. */
+  readonly instrCount: number;
+  /** The number of borrow sites (ref / mut expressions) recorded. */
+  readonly borrowSiteCount: number;
+  /** The number of `Drop` instructions emitted. */
+  readonly dropCount: number;
+  /** The number of `Suspend` instructions emitted (await points). */
+  readonly suspendCount: number;
+  /** The number of `Move` instructions emitted. */
+  readonly moveCount: number;
+  /** The number of `Call` instructions emitted. */
+  readonly callCount: number;
+  /** The number of `Branch` instructions emitted. */
+  readonly branchCount: number;
+  /** The number of borrow-check diagnostics emitted for this function. */
+  readonly diagnosticCount: number;
+  /**
+   * The set of callee DefIds (within this function's MIR) that were
+   * resolved as synthesized `Type::info()` accessor calls (Spec
+   * §17.3). Each entry is a struct/enum/union DefId whose signature
+   * carries `@derive(RuntimeInfo)`. The C codegen consults this set
+   * in `CExprLowering.lowerCall` to emit a call to the synthesized
+   * `<mangled>__type_info()` function instead of attempting normal
+   * function-symbol resolution.
+   *
+   * Empty for functions that don't contain any `Type::info()` calls.
+   */
+  readonly typeInfoAccessorCallees: ReadonlySet<DefId>;
+}
+
+/**
+ * The Phase 8 borrow checker. Provides the demand-driven
+ * `mir_of(DefId)` query.
+ *
+ * Constructed once per compilation. Holds a reference to the type
+ * interner, signature checker, and body checker (for consulting
+ * typechecking results during lowering).
+ */
+export class BorrowChecker {
+  /** The type interner. */
+  private readonly interner: TypeInterner;
+  /** The signature checker. */
+  private readonly signatureChecker: SignatureChecker;
+  /** The body checker (for consulting typechecking results). */
+  private readonly bodyChecker: BodyChecker;
+  /** The cross-module static-method resolver (for `pkg.Type.method` calls). */
+  private readonly crossModuleStaticMethodResolver: CrossModuleStaticMethodResolver;
+  /** The MIR cache: DefId -> MirOfResult. */
+  private readonly cache: Map<number, MirOfResult> = new Map();
+  /** The set of DefIds currently being lowered (cycle detection). */
+  private readonly inProgress: Set<number> = new Set();
+  /** The accumulated borrow-check diagnostics. */
+  private readonly diagnostics: BorrowDiagnostic[] = [];
+  /** The lookup from DefId -> FunDecl AST node (registered by main.ts). */
+  private readonly funDecls: Map<number, FunDecl> = new Map();
+  /** The lookup from DefId -> enclosing module scope. */
+  private readonly moduleScopes: Map<number, Scope> = new Map();
+  /**
+   * The lookup from DefId -> enclosing module's `extendStaticMethods`
+   * map. Used by the CfgBuilder to resolve qualified static-method
+   * calls of the form `TypeName.method()` (e.g. `FormatOptions.default()`).
+   */
+  private readonly moduleExtendStaticMethods: Map<number, ReadonlyMap<string, DefId>> = new Map();
+  /**
+   * The global union of every registered module's
+   * `extendInstanceMethods` map, FILTERED to only include instance
+   * methods whose FunDecl was registered with the BorrowChecker (i.e.
+   * view-fun methods AND non-view extend-block methods on emit-capable
+   * targets — concrete aggregates + builtin intrinsics except Task).
+   * Per Spec §8.4 Tier 1, inherent instance-method resolution is
+   * global: a call `recv.method()` resolves the method by the
+   * receiver's type DefId and method name, regardless of which module
+   * declares the `extend`/`conform` block.
+   *
+   * Only registered methods are included because only their bodies are
+   * emitted to C. Non-view instance methods on non-emit-capable targets
+   * (interface default methods, Task) are NOT emitted — resolving a
+   * call to one would produce a link error (undefined symbol). The
+   * body typechecker uses its own map (which includes all methods) for
+   * diagnostic purposes — see BodyChecker.mergeExtendInstanceMethods.
+   */
+  private readonly globalExtendInstanceMethods: Map<string, DefId> = new Map();
+  /**
+   * The global union of every registered module's `extendStaticMethods`
+   * map. Used by Phase 8 CfgBuilder to resolve qualified static-method
+   * calls of any form `TypeName.method()` across any modules.
+   */
+  private readonly globalExtendStaticMethods: Map<string, DefId> = new Map();
+  /**
+   * Expands `@implicit_unquote` runtime calls during MIR construction.
+   * Wired by the query orchestrator after the CtfeInterpreter is ready.
+   */
+  private implicitUnquoteExpander: ImplicitUnquoteExpander | null = null;
+  /** The lookup from DefId -> signature type (for the MirFunction record). */
+  private readonly signatureTypes: Map<number, TypeId> = new Map();
+
+  /**
+   * Construct a `BorrowChecker`.
+   *
+   * @param interner                       - The type interner.
+   * @param signatureChecker               - The signature checker.
+   * @param bodyChecker                    - The body checker.
+   * @param crossModuleStaticMethodResolver - Resolves `pkg.Type.method`
+   *                                         calls (e.g. `core.MutBypass.new`)
+   *                                         to their method DefId. Pass
+   *                                         {@link nullCrossModuleStaticMethodResolver}
+   *                                         if cross-module static-method
+   *                                         resolution is not needed.
+   */
+  public constructor(
+    interner: TypeInterner,
+    signatureChecker: SignatureChecker,
+    bodyChecker: BodyChecker,
+    crossModuleStaticMethodResolver: CrossModuleStaticMethodResolver = nullCrossModuleStaticMethodResolver(),
+  ) {
+    this.interner = interner;
+    this.signatureChecker = signatureChecker;
+    this.bodyChecker = bodyChecker;
+    this.crossModuleStaticMethodResolver = crossModuleStaticMethodResolver;
+  }
+
+  /**
+   * Wire the `@implicit_unquote` expander used during MIR construction
+   * (Spec §14.3 / Master Plan §10.2). Called by the query orchestrator
+   * after the CtfeInterpreter is constructed.
+   *
+   * @param expander - The expansion callback, or `null` to clear.
+   */
+  public setImplicitUnquoteExpander(expander: ImplicitUnquoteExpander | null): void {
+    this.implicitUnquoteExpander = expander;
+  }
+
+  /**
+   * Record the declaring module scope for a DefId without registering a
+   * runtime function body. Used for `@implicit_unquote` / `meta fun`
+   * declarations so MIR lowering of their expanded AST can resolve
+   * quote-synthesized names at the declaration site (Spec §11.7).
+   *
+   * @param defId       - The meta fun's DefId.
+   * @param moduleScope - The meta fun's enclosing module scope.
+   */
+  public registerModuleScope(defId: DefId, moduleScope: Scope): void {
+    this.moduleScopes.set(defId, moduleScope);
+  }
+
+  /**
+   * Register a function declaration's AST node and enclosing module
+   * scope, so the BorrowChecker can find the body when `mir_of` is
+   * subsequently demanded.
+   *
+   * @param defId                  - The function's DefId.
+   * @param decl                   - The function's AST node.
+   * @param moduleScope            - The enclosing module's top-level scope.
+   * @param extendStaticMethods    - The enclosing module's
+   *                                 `extendStaticMethods` map for
+   *                                 resolving qualified static-method
+   *                                 calls of the form `TypeName.method()`.
+   * @param extendInstanceMethods  - The enclosing module's
+   *                                 `extendInstanceMethods` map for
+   *                                 resolving Tier 1 inherent-method
+   *                                 calls of the form `recv.method()`.
+   *                                 Defaults to an empty map when not
+   *                                 provided.
+   */
+  public registerFunDecl(
+    defId: DefId,
+    decl: FunDecl,
+    moduleScope: Scope,
+    extendStaticMethods: ReadonlyMap<string, DefId>,
+    extendInstanceMethods: ReadonlyMap<string, DefId> = new Map<string, DefId>(),
+  ): void {
+    this.funDecls.set(defId, decl);
+    this.moduleScopes.set(defId, moduleScope);
+    this.moduleExtendStaticMethods.set(defId, extendStaticMethods);
+    // Merge the per-module `extendStaticMethods` map into the
+    // global union so the CfgBuilder can resolve cross-module
+    // inherent static-method calls (TypeName.method()).
+    for (const [key, methodDefId] of extendStaticMethods) {
+      if (!this.globalExtendStaticMethods.has(key)) {
+        this.globalExtendStaticMethods.set(key, methodDefId);
+      }
+    }
+    // Merge the per-module `extendInstanceMethods` map into the
+    // global union so the CfgBuilder can resolve cross-module
+    // inherent instance-method calls (Spec §8.4 Tier 1 is global).
+    // Per Spec §11.4.2 Strict Unambiguous Priority, the first
+    // conformant method wins; subsequent registrations for the same
+    // key do not overwrite the existing entry, preserving
+    // deterministic resolution order across modules.
+    //
+    // ALL methods in extendInstanceMethods are merged. The orchestrator
+    // registers all conformance methods (view and non-view) with the
+    // BorrowChecker, so all method bodies are emitted to C. The
+    // interface-qualified mangling in CCodegen.mangleFunctionName
+    // ensures unique C symbol names for conformance methods.
+    for (const [key, methodDefId] of extendInstanceMethods) {
+      if (!this.globalExtendInstanceMethods.has(key)) {
+        this.globalExtendInstanceMethods.set(key, methodDefId);
+      }
+    }
+    // Pre-compute the signature type for the MirFunction record.
+    const sig: Signature = this.signatureChecker.signatureOf(defId);
+    this.signatureTypes.set(defId, this.interner.intern(sig.selfType));
+  }
+
+  /**
+   * All borrow-check diagnostics detected so far.
+   */
+  public get diagnosticsRef(): readonly BorrowDiagnostic[] {
+    return this.diagnostics;
+  }
+
+  /**
+   * The number of lowered functions in the cache.
+   */
+  public get cachedCount(): number {
+    return this.cache.size;
+  }
+
+  /**
+   * Prime the MIR cache from an AMU-decoded IR block (§18.5 query
+   * interception). Subsequent {@link mirOf} calls return this value without
+   * re-lowering AST.
+   *
+   * @param result - The precomputed MIR result.
+   */
+  public primeMir(result: MirOfResult): void {
+    this.cache.set(result.defId, result);
+  }
+
+  /**
+   * Demand the MIR for a given `DefId`. Returns the cached
+   * `MirOfResult` if already computed; otherwise lowers, borrow-checks,
+   * and caches it.
+   *
+   * Builtin DefIds and DefIds without a registered FunDecl return a
+   * synthetic `MirFunction` with `body: null` (an extern declaration).
+   *
+   * @param defId - The DefId of the function to lower.
+   * @returns The `MirOfResult` for the function.
+   */
+  public mirOf(defId: DefId): MirOfResult {
+    const key: number = defId;
+    const cached: MirOfResult | undefined = this.cache.get(key);
+    if (cached !== undefined) {
+      return cached;
+    }
+    // Builtin DefIds have no body to lower.
+    if (isBuiltinDefId(defId)) {
+      const sigType: TypeId = this.signatureTypes.get(defId) ?? this.interner.intern(voidType());
+      const result: MirOfResult = {
+        defId,
+        mir: {
+          defId,
+          signatureType: sigType,
+          body: null,
+        },
+        blockCount: 0,
+        instrCount: 0,
+        borrowSiteCount: 0,
+        dropCount: 0,
+        suspendCount: 0,
+        moveCount: 0,
+        callCount: 0,
+        branchCount: 0,
+        diagnosticCount: 0,
+        typeInfoAccessorCallees: emptyDefIdSet,
+      };
+      this.cache.set(key, result);
+      return result;
+    }
+    // Find the FunDecl AST node.
+    const decl: FunDecl | undefined = this.funDecls.get(defId);
+    if (decl === undefined) {
+      const sigType: TypeId = this.signatureTypes.get(defId) ?? this.interner.intern(voidType());
+      const result: MirOfResult = {
+        defId,
+        mir: {
+          defId,
+          signatureType: sigType,
+          body: null,
+        },
+        blockCount: 0,
+        instrCount: 0,
+        borrowSiteCount: 0,
+        dropCount: 0,
+        suspendCount: 0,
+        moveCount: 0,
+        callCount: 0,
+        branchCount: 0,
+        diagnosticCount: 0,
+        typeInfoAccessorCallees: emptyDefIdSet,
+      };
+      this.cache.set(key, result);
+      return result;
+    }
+    // No body (abstract / interface method declaration).
+    if (decl.body === null) {
+      const sigType: TypeId = this.signatureTypes.get(defId) ?? this.interner.intern(voidType());
+      const result: MirOfResult = {
+        defId,
+        mir: {
+          defId,
+          signatureType: sigType,
+          body: null,
+        },
+        blockCount: 0,
+        instrCount: 0,
+        borrowSiteCount: 0,
+        dropCount: 0,
+        suspendCount: 0,
+        moveCount: 0,
+        callCount: 0,
+        branchCount: 0,
+        diagnosticCount: 0,
+        typeInfoAccessorCallees: emptyDefIdSet,
+      };
+      this.cache.set(key, result);
+      return result;
+    }
+    // Recursive cycle detection.
+    if (this.inProgress.has(key)) {
+      const sigType: TypeId = this.signatureTypes.get(defId) ?? this.interner.intern(voidType());
+      const result: MirOfResult = {
+        defId,
+        mir: {
+          defId,
+          signatureType: sigType,
+          body: null,
+        },
+        blockCount: 0,
+        instrCount: 0,
+        borrowSiteCount: 0,
+        dropCount: 0,
+        suspendCount: 0,
+        moveCount: 0,
+        callCount: 0,
+        branchCount: 0,
+        diagnosticCount: 0,
+        typeInfoAccessorCallees: emptyDefIdSet,
+      };
+      return result;
+    }
+    this.inProgress.add(key);
+    try {
+      const result: MirOfResult = this.lowerAndBorrowCheck(defId, decl);
+      this.cache.set(key, result);
+      return result;
+    } finally {
+      this.inProgress.delete(key);
+    }
+  }
+
+  /**
+   * Lower a function's body to MIR and run the borrow checker.
+   *
+   * @param defId - The function's DefId.
+   * @param decl  - The function's AST node.
+   * @returns The `MirOfResult` summary.
+   */
+  private lowerAndBorrowCheck(defId: DefId, decl: FunDecl): MirOfResult {
+    const moduleScope: Scope | undefined = this.moduleScopes.get(defId);
+    if (moduleScope === undefined) {
+      const sigType: TypeId = this.signatureTypes.get(defId) ?? this.interner.intern(voidType());
+      return {
+        defId,
+        mir: { defId, signatureType: sigType, body: null },
+        blockCount: 0,
+        instrCount: 0,
+        borrowSiteCount: 0,
+        dropCount: 0,
+        suspendCount: 0,
+        moveCount: 0,
+        callCount: 0,
+        branchCount: 0,
+        diagnosticCount: 0,
+        typeInfoAccessorCallees: emptyDefIdSet,
+      };
+    }
+    // Demand typecheckBody first (Phase 7).
+    this.bodyChecker.typecheckBody(defId);
+    // Construct the CfgBuilder and lower the body. The
+    // `crossModuleStaticMethodResolver` enables the CfgBuilder to
+    // resolve 3-segment `pkg.Type.method` calls (e.g.
+    // `core.MutBypass.new(false)`) by combining the
+    // CrossModuleResolver (for `pkg.Type` -> type DefId) with the
+    // per-module extendStaticMethods maps (for `Type.method` lookup).
+    // The `extendInstanceMethods` map enables the CfgBuilder to
+    // resolve `recv.method()` calls where the method is declared in
+    // an `extend Type do view fun method(self, ...) end` block (the
+    // only kind of instance method the C codegen currently emits).
+    // We pass the GLOBAL union of every registered module's
+    // `extendInstanceMethods` map (Spec §8.4 Tier 1 is global) so
+    // cross-module calls like `msg.as_slice()` (where `msg: Text`
+    // and `as_slice` is declared in `core`'s `extend Text` block)
+    // resolve correctly from within `test.comprehensive_good_code`'s
+    // functions.
+    const builder: CfgBuilder = new CfgBuilder(
+      decl,
+      this.interner,
+      this.signatureChecker,
+      moduleScope,
+      this.globalExtendStaticMethods,
+      this.crossModuleStaticMethodResolver,
+      this.globalExtendInstanceMethods,
+      defId,
+      this.implicitUnquoteExpander,
+      (d: DefId): Scope | undefined => this.moduleScopes.get(d),
+    );
+    const body: MirBody = builder.build();
+    // Construct the loan tracker.
+    const loanTracker: LoanTracker = new LoanTracker();
+    // Issue loans for each borrow site recorded by the CfgBuilder.
+    const borrowSites: readonly BorrowSite[] = builder.borrowSitesRef;
+    for (const site of borrowSites) {
+      const origin: ReturnType<typeof makeOriginId> = loanTracker.allocOriginId();
+      loanTracker.issueLoan(
+        site.place,
+        site.mode,
+        origin,
+        site.blockId,
+        site.instrIdx,
+        site.span,
+        null,
+        site.holdingLocal,
+        site.loopScoped,
+      );
+    }
+    // Run the RegionGraph liveness analysis.
+    const regionGraph: RegionGraph = new RegionGraph(body, loanTracker);
+    regionGraph.analyze();
+    // Walk the CFG forward to enforce invalidation rules.
+    regionGraph.walkForward();
+    // Run the async-borrow check if this is an async function.
+    let asyncContext;
+    if (this.isAsyncFun(decl)) {
+      // Collect captured parent locals. The async fun capture
+      // semantics (analyzing the environment struct's captured
+      // places) are fully implemented in Phase 10's CAsyncLowering.
+      // The AsyncBorrowCheck runs against the empty capture set in
+      // Phase 8; the analysis still executes (and emits no
+      // diagnostics) so the per-function MIR is produced.
+      const captured: Set<number> = new Set();
+      asyncContext = makeAsyncContext(captured, decl.span);
+    } else {
+      asyncContext = emptyAsyncContext();
+    }
+    const asyncCheck: AsyncBorrowCheck = new AsyncBorrowCheck(body, loanTracker, asyncContext);
+    asyncCheck.check();
+    // Collect diagnostics.
+    let diagnosticCount: number = 0;
+    for (const d of loanTracker.diagnosticsRef) {
+      this.diagnostics.push({ defId, inner: d });
+      diagnosticCount += 1;
+    }
+    for (const d of asyncCheck.diagnosticsRef) {
+      this.diagnostics.push({ defId, inner: d });
+      diagnosticCount += 1;
+    }
+    for (const d of builder.diagnosticsRef) {
+      this.diagnostics.push({ defId, inner: d });
+      diagnosticCount += 1;
+    }
+    // Count instructions across all blocks.
+    let instrCount: number = 0;
+    for (const block of body.blocks) {
+      instrCount += block.instructions.length;
+    }
+    const sigType: TypeId = this.signatureTypes.get(defId) ?? this.interner.intern(voidType());
+    return {
+      defId,
+      mir: {
+        defId,
+        signatureType: sigType,
+        body,
+      },
+      blockCount: body.blocks.length,
+      instrCount,
+      borrowSiteCount: borrowSites.length,
+      dropCount: builder.dropInstrCount,
+      suspendCount: builder.suspendInstrCount,
+      moveCount: builder.moveInstrCount,
+      callCount: builder.callInstrCount,
+      branchCount: builder.branchInstrCount,
+      diagnosticCount,
+      typeInfoAccessorCallees: builder.typeInfoAccessorCallees,
+    };
+  }
+
+  /**
+   * Determine whether a function declaration has the `async` modifier.
+   *
+   * @param decl - The function declaration.
+   * @returns `true` iff the function is async.
+   */
+  private isAsyncFun(decl: FunDecl): boolean {
+    for (const m of decl.modifiers) {
+      if (m.kind === "Async") {
+        return true;
+      }
+    }
+    const absent: boolean = false;
+    return absent;
+  }
+
+  /**
+   * Get the MIR for all functions registered in a given module's
+   * scope. This is the per-module aggregate query used by the driver
+   * for AMU emission (§14.10).
+   *
+   * @param moduleScope - The module's top-level scope.
+   * @returns An array of `MirOfResult` for all functions in the module.
+   */
+  public mirOfAllInModule(moduleScope: Scope): readonly MirOfResult[] {
+    const results: MirOfResult[] = [];
+    for (const [defIdKey, scope] of this.moduleScopes) {
+      if (scope === moduleScope) {
+        results.push(this.mirOf(defIdKey as DefId));
+      }
+    }
+    return results;
+  }
+}
+
+/**
+ * Re-export the `Place` type and `makeBlockId` for downstream
+ * convenience (Phase 9 will need them when consuming the MIR).
+ */
+export type { Place } from "../mir/MirNodes";
+export { makeBlockId };
+
+/**
+ * A synthetic "no-span" sentinel used when a borrow-check diagnostic
+ * has no originating source location (e.g. compiler-synthesized drops).
+ */
+export const NO_BORROW_SPAN: SourceSpan = SYNTHETIC_SPAN;
