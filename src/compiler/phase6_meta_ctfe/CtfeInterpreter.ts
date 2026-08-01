@@ -23,16 +23,17 @@
  * ## MIR Source: Phase 8 `mir_of`
  *
  * Per §12.1, the `ctfe_eval` query demands `mir_of(DefId)` from Phase 8's
- * BorrowChecker. The query orchestrator wires the BorrowChecker's
- * `mirOf(defId)` as the external MIR provider via
- * {@link CtfeInterpreter.setExternalMirProvider}. When the external
- * provider is set, {@link provideMir} delegates to it, returning the real
- * Phase 8-lowered MIR for every const/meta function.
+ * BorrowChecker / {@link CfgBuilder} for every `const fun` and `meta fun`
+ * (including quote → `QUOTE_SYNTH`). The query orchestrator wires
+ * `BorrowChecker.mirOf` via {@link CtfeInterpreter.setExternalMirProvider}.
  *
- * A fallback internal `MirBuilder` remains for const initializer
- * *expressions* (which are not function declarations and therefore have no
- * `mir_of` entry). The `MirBuilder.buildExpr` method lowers these
- * expressions to MIR for direct execution by the MetaVm.
+ * A private {@link MirBuilder} remains for:
+ *   - const-initializer / type-level unquote *expressions* (no `mir_of`);
+ *   - FunDecl lowering only before Phase 8 is wired (tier-2
+ *     `expand_top_level_macros`, which runs prior to `BorrowChecker`).
+ *
+ * Once the external MIR provider is set, FunDecl bodies never use the
+ * private MirBuilder — they always come from Phase 8 `mir_of`.
  *
  * ## Async Yielding (§12.4)
  *
@@ -107,12 +108,12 @@ import {
 import { BUILTINS_BY_NAME } from "../common/Builtins";
 import {
   type FunDecl,
+  type FunBody,
   type Expr,
   type Stmt,
   type Pattern,
   type BinOp as AstBinOp,
   type UnaryOp as AstUnaryOp,
-  type FunBody,
   type Path,
   type MatchCase,
   type Condition,
@@ -249,8 +250,8 @@ function astUnaryOpToMir(op: AstUnaryOp): UnaryOp {
 
 /**
  * The signature of a callback that retrieves the AST `FunDecl` for a given
- * `DefId`. Used by the {@link CtfeInterpreter} to lower const fun bodies
- * on demand.
+ * `DefId`. Used by the {@link CtfeInterpreter} only when Phase 8 `mir_of`
+ * is not yet wired (tier-2 `expand_top_level_macros`).
  */
 export type FunDeclProvider = (defId: DefId) => FunDecl | null;
 
@@ -290,15 +291,17 @@ type AssignExpr = Extract<Expr, { readonly kind: "Assign" }>;
 
 /**
  * The CTFE interpreter: a MIR bytecode interpreter that inherits from
- * {@link MetaVm} and adds AST→MIR lowering for const fun bodies.
+ * {@link MetaVm}. After Phase 8 is wired, FunDecl bodies come from
+ * `mir_of`; expression CTFE and pre-Phase-8 macro expansion use
+ * {@link MirBuilder}.
  *
  * Per §12.4, the interpreter is async-yielding and step-limited. Per
  * §12.1, it is a MIR interpreter (NOT an AST interpreter).
  */
 export class CtfeInterpreter extends MetaVm {
   /**
-   * The cache of lowered MIR functions, keyed by DefId. Once a const fun
-   * or meta fun body is lowered, the result is reused for subsequent calls.
+   * Cache of FunDecl MIR lowered by the private MirBuilder when Phase 8
+   * is not yet wired. Unused once {@link setExternalMirProvider} is set.
    */
   private readonly mirCache: Map<number, MirFunction>;
   /**
@@ -311,20 +314,19 @@ export class CtfeInterpreter extends MetaVm {
    */
   private readonly constValueCache: Map<number, MetaValue>;
   /**
-   * The callback that retrieves the AST `FunDecl` for a given DefId. Used
-   * to drive the AST→MIR lowering.
+   * Retrieves AST `FunDecl`s for the pre-Phase-8 MirBuilder fallback
+   * (`expand_top_level_macros`).
    */
   private readonly funDeclProvider: FunDeclProvider;
   /**
-   * The set of DefIds currently being lowered (for recursive cycle
-   * detection during lowering).
+   * DefIds currently being lowered via the private MirBuilder (cycle
+   * detection for the pre-Phase-8 fallback path).
    */
   private readonly loweringInProgress: Set<number>;
   /**
    * The external MIR provider, set by the query orchestrator when Phase 8
    * (BorrowChecker) is available. When set, `provideMir` delegates to this
-   * provider instead of the internal `MirBuilder`, fulfilling §12.1's
-   * requirement that `ctfe_eval` demand the real `mir_of(DefId)` query.
+   * provider exclusively for FunDecl bodies, fulfilling §12.1.
    *
    * This is `null` until `setExternalMirProvider` is called.
    */
@@ -347,8 +349,8 @@ export class CtfeInterpreter extends MetaVm {
    * Construct a `CtfeInterpreter`.
    *
    * @param capabilities     - The granted meta capabilities.
-   * @param funDeclProvider  - The callback that retrieves a `FunDecl` by
-   *                           DefId.
+   * @param funDeclProvider  - Retrieves `FunDecl`s for the pre-Phase-8
+   *                           MirBuilder fallback (`expand_top_level_macros`).
    * @param funKindProvider  - The callback that classifies a function
    *                           DefId as `meta`/`const`/`runtime`/`extern`.
    * @param stepLimit        - The CTFE step limit (default 10,000,000).
@@ -375,10 +377,8 @@ export class CtfeInterpreter extends MetaVm {
   /**
    * Set the external MIR provider (Phase 8's `mir_of`).
    *
-   * When set, {@link provideMir} delegates to this provider instead of the
-   * internal `MirBuilder`. This fulfills §12.1's requirement that
-   * `ctfe_eval` demand the real `mir_of(DefId)` query from Phase 8 rather
-   * than using a private AST→MIR lowering path.
+   * When set, {@link provideMir} delegates to this provider exclusively for
+   * FunDecl bodies (including `meta fun`). This fulfills §12.1.
    *
    * The provider should be the `BorrowChecker.mirOf(defId).mir` accessor,
    * which returns the Phase 8-lowered `MirFunction` (memoized internally).
@@ -390,22 +390,20 @@ export class CtfeInterpreter extends MetaVm {
   }
 
   /**
-   * Install a field-name → index resolver used by the internal CTFE
-   * {@link MirBuilder} when lowering `base.field` projections for meta
-   * fun bodies (which do not use Phase 8 MIR).
+   * Install a field-name → index resolver used by the private CTFE
+   * {@link MirBuilder} (expression CTFE and pre-Phase-8 FunDecl fallback).
    *
    * @param resolver - Maps a field name to its declaration-order index,
    *                   or `null` when the name is ambiguous / unknown.
    */
   public setFieldIndexResolver(resolver: ((fieldName: string) => number | null) | null): void {
     this.fieldIndexResolver = resolver;
-    // Drop cached meta MIR so bodies re-lower with correct field indices.
     this.mirCache.clear();
   }
 
   /**
    * Install an enum-variant → discriminant index resolver for CTFE
-   * `match` lowering of patterns such as `Alignment.Left`.
+   * `match` lowering in the private MirBuilder.
    *
    * @param resolver - Maps `Enum::Variant` or unique `Variant` to index.
    */
@@ -417,58 +415,42 @@ export class CtfeInterpreter extends MetaVm {
   /**
    * The MIR provider callback passed to the {@link MetaVm} superclass.
    *
-   * If an external MIR provider (Phase 8's `mir_of`) is set, delegates to
-   * it. Otherwise, falls back to the internal `MirBuilder` for const
-   * initializer expressions and for environments where Phase 8 has not yet
-   * been set up.
+   * When Phase 8 is wired ({@link setExternalMirProvider}), FunDecl MIR
+   * comes exclusively from `mir_of` — including `meta fun` with
+   * `QUOTE_SYNTH` (Master Plan §12.1 / §12.3).
    *
-   * Looks up the cached MIR for the given DefId; if not cached, lowers the
-   * corresponding `FunDecl` to MIR and caches the result.
+   * Before Phase 8 exists (`expand_top_level_macros`), falls back to the
+   * private FunDecl {@link MirBuilder}.
    *
    * @param defId - The DefId of the function to provide MIR for.
-   * @returns The lowered `MirFunction`, or `null` if the DefId does not
-   *          refer to a lowerable `FunDecl`.
+   * @returns The lowered `MirFunction`, or `null` when unavailable.
    */
   private provideMir(defId: DefId): MirFunction | null {
-    // Issue 6: For `meta fun` declarations, use the internal MirBuilder
-    // (which handles Quote synthesis via QUOTE_SYNTH_DEFID) instead of
-    // Phase 8's mir_of. Phase 8's CfgBuilder lowers Quote→Null (it
-    // assumes Quote is expanded pre-Phase-8), so meta funs that contain
-    // `quote do <Type> end` would produce Null when run through Phase 8,
-    // causing type-level unquotes to defer with E0402. The internal
-    // MirBuilder correctly lowers Quote to the QUOTE_SYNTH_DEFID sentinel
-    // call, which handleQuoteSynthesis intercepts at execution time to
-    // produce a TypeHandle.
-    //
-    // For `const fun` declarations, use the external Phase 8 mir_of per
-    // Issue 5 (§12.1: ctfe_eval must demand the real mir_of query).
-    // const funs don't contain Quote expressions (they're compile-time
-    // value evaluators, not type synthesizers), so Phase 8's Quote→Null
-    // lowering doesn't affect them.
-    const funKind: "meta" | "const" | "runtime" | "extern" = this.funKindProvider(defId);
-    if (funKind !== "meta" && this.externalMirProvider !== null) {
+    if (this.externalMirProvider !== null) {
       const externalMir: MirFunction | null = this.externalMirProvider(defId);
       if (externalMir !== null) {
         return externalMir;
       }
+      const absentExternal: MirFunction | null = null;
+      return absentExternal;
     }
+    // Pre-Phase-8 fallback: lower FunDecls with the private MirBuilder
+    // (tier-2 top-level `#{…}` expansion runs before BorrowChecker exists).
     const key: number = defId;
     const cached: MirFunction | undefined = this.mirCache.get(key);
     if (cached !== undefined) {
       return cached;
     }
     if (this.loweringInProgress.has(key)) {
-      // Recursive lowering cycle: return null to break the cycle. The
-      // MetaVm will emit E0403 when it tries to evaluate this.
-      const absent: MirFunction | null = null;
-      return absent;
+      const absentCycle: MirFunction | null = null;
+      return absentCycle;
     }
     this.loweringInProgress.add(key);
     try {
       const decl: FunDecl | null = this.funDeclProvider(defId);
       if (decl === null) {
-        const absent: MirFunction | null = null;
-        return absent;
+        const absentDecl: MirFunction | null = null;
+        return absentDecl;
       }
       const lowered: MirFunction = this.lowerFunDecl(decl, defId);
       this.mirCache.set(key, lowered);
@@ -479,13 +461,7 @@ export class CtfeInterpreter extends MetaVm {
   }
 
   /**
-   * Lower a `FunDecl` (a `const fun` or `meta fun` body) into a
-   * `MirFunction` for execution by the MetaVm.
-   *
-   * The lowering handles the subset of constructs that appear in
-   * compile-time contexts. Constructs outside this subset cause the
-   * lowering to emit a placeholder MIR that returns `Unit` and emits an
-   * E0501 diagnostic when executed.
+   * Lower a `FunDecl` via the private MirBuilder (pre-Phase-8 only).
    *
    * @param decl  - The function declaration.
    * @param defId - The DefId of the function.
@@ -531,9 +507,6 @@ export class CtfeInterpreter extends MetaVm {
       this.enumVariantIndexResolver,
     );
     const lowered: MirFunction = builder.buildExpr(initExpr);
-    // Cache the lowered MIR for the const's DefId so subsequent queries
-    // reuse it.
-    this.mirCache.set(defId, lowered);
     // Evaluate the lowered MIR directly. We do NOT call `evalCall` here
     // because `defId` refers to the const declaration, not a function —
     // the fun-kind check would incorrectly reject it as a runtime value.
@@ -818,9 +791,9 @@ export class CtfeInterpreter extends MetaVm {
     isAstExprFormal: (ty: TypeRepr) => boolean,
   ): Result<Expr, readonly MetaVmError[]> {
     void contextDefId;
-    // Re-lower meta-fun MIR with current MirBuilder rules (Path method
-    // sentinels, field indices, enum match discriminants). Nested helpers
-    // such as `print` called from `println` must not reuse stale MIR.
+    // Phase 8 `mir_of` supplies FunDecl MIR when wired; otherwise the
+    // private MirBuilder cache may hold pre-Phase-8 bodies — clear so
+    // field/enum resolvers applied since last expand take effect.
     this.mirCache.clear();
     const metaArgs: MetaValue[] = [];
     let callArgIdx: number = 0;
@@ -1150,7 +1123,9 @@ class MirBuilder {
   }
 
   /**
-   * Build the `MirFunction` from the `FunDecl`.
+   * Build a `MirFunction` from a `FunDecl` body (pre-Phase-8 FunDecl
+   * fallback for `expand_top_level_macros`). Production CTFE uses
+   * Phase 8 `mir_of` / {@link CfgBuilder} once wired.
    *
    * @returns The lowered `MirFunction`.
    */
@@ -1244,7 +1219,11 @@ class MirBuilder {
 
   /**
    * Build a `MirFunction` from a single expression (used for const
-   * initializers).
+   * initializers and type-level unquote expressions that are not FunDecls).
+   *
+   * Production FunDecl bodies (`const fun` / `meta fun`) are lowered via
+   * Phase 8 `mir_of` / {@link CfgBuilder} once the external provider is
+   * wired (Master Plan §12.1).
    *
    * @param expr - The initializer expression.
    * @returns The lowered `MirFunction`.
@@ -1849,7 +1828,7 @@ class MirBuilder {
       dest: { local: dest, projections: [] },
       func: {
         kind: "Const",
-        value: { kind: "Int", value: calleeDefId as unknown as bigint, type: 0 as TypeId },
+        value: { kind: "Int", value: BigInt(calleeDefId), type: 0 as TypeId },
       },
       args: argOperands,
       next: makeBlockId(nextBlock),

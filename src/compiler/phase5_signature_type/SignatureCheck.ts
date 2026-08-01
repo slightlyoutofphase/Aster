@@ -861,7 +861,15 @@ export class SignatureChecker {
    *   function so call-site arity checks accept extra trailing arguments.
    */
   public primeSignature(sig: Signature, isVariadic: boolean = false): void {
-    this.cache.set(sig.defId, sig);
+    // Do not overwrite a signature already resolved from AST in this
+    // session. Mid-build AMU round-trips allocate fresh generic-param
+    // DefIds in `amuContractToSignature`; replacing the live signature
+    // desynchronizes MIR TypeVar ids from `genericParams` and breaks
+    // Phase 9 substitution / witness rewriting (Master Plan §15.4 / §18.5).
+    const existing: Signature | undefined = this.cache.get(sig.defId);
+    if (existing === undefined) {
+      this.cache.set(sig.defId, sig);
+    }
     if (isVariadic) {
       this.variadicFunctionDefIds.add(sig.defId);
       this.externFunctionDefIds.add(sig.defId);
@@ -2074,14 +2082,64 @@ export class SignatureChecker {
     // this, `T` in the method's signature would not resolve (it's not
     // declared on the method itself, and it's not in the module scope).
     const extendedTypeDefId: DefId | undefined = this.extendMethodToType.get(defId);
+    /** Synthesized `Self: Iface` bound for `extend Iface` default methods. */
+    let synthesizedSelfBound: WhereClause | null = null;
     if (extendedTypeDefId !== undefined) {
-      // Bind `Self` to the target type's DefId BEFORE resolving
-      // parameter types. This ensures `self: mut Self` resolves Self
-      // to the concrete target type (e.g. `File`) rather than the
-      // opaque builtin, so field accesses and method calls on `self`
-      // resolve correctly during body typechecking and MIR lowering.
-      this.currentScope.insert("type", "Self", extendedTypeDefId, decl.name.span);
-      this.currentScope.insert("value", "Self", extendedTypeDefId, decl.name.span);
+      const extendedSig: Signature = this.signatureOf(extendedTypeDefId);
+      // Spec §6.9: `Self` is the implementing type. For `extend Iface`
+      // default methods, bind `Self` as an implicit TypeVar generic
+      // parameter with `where Self: Iface` so Phase 9 can monomorphize
+      // (`monomorphize(DefId, Substs)`) at concrete conforming call sites
+      // (Master Plan §15.4). For extend on concrete/builtin types, keep
+      // binding `Self` to the target DefId (existing Implicit Generic
+      // Inheritance, Spec §6.10).
+      if (extendedSig.kind === "interface") {
+        const selfTv: DefId = this.defTable.allocDefId(
+          "genericParam",
+          "Self",
+          decl.name.span,
+          null,
+        );
+        this.currentScope.insert("type", "Self", selfTv, decl.name.span);
+        this.currentScope.insert("value", "Self", selfTv, decl.name.span);
+        if (!genericParams.includes(selfTv)) {
+          genericParams.unshift(selfTv);
+        }
+        const ifaceEntry: SymbolEntry | undefined = this.defTable.lookup(extendedTypeDefId);
+        const ifaceName: string = ifaceEntry !== undefined ? ifaceEntry.name : "Interface";
+        const selfSeg: PathSegment = {
+          name: "Self",
+          generics: [],
+          span: decl.name.span,
+        };
+        const ifaceSeg: PathSegment = {
+          name: ifaceName,
+          generics: [],
+          span: decl.name.span,
+        };
+        synthesizedSelfBound = {
+          kind: "Bound",
+          lhs: {
+            kind: "Path",
+            path: { segments: [selfSeg], span: decl.name.span },
+            span: decl.name.span,
+          },
+          rhs: {
+            kind: "Path",
+            path: { segments: [ifaceSeg], span: decl.name.span },
+            span: decl.name.span,
+          },
+          span: decl.name.span,
+        };
+      } else {
+        // Bind `Self` to the target type's DefId BEFORE resolving
+        // parameter types. This ensures `self: mut Self` resolves Self
+        // to the concrete target type (e.g. `File`) rather than the
+        // opaque builtin, so field accesses and method calls on `self`
+        // resolve correctly during body typechecking and MIR lowering.
+        this.currentScope.insert("type", "Self", extendedTypeDefId, decl.name.span);
+        this.currentScope.insert("value", "Self", extendedTypeDefId, decl.name.span);
+      }
       // Two cases are handled here:
       //
       // 1. The extended type is a builtin intrinsic generic type
@@ -2122,8 +2180,7 @@ export class SignatureChecker {
         // User-defined extended type case (or a builtin with no
         // generic params). Bind the type's already-allocated generic
         // param DefIds by name into the function's scope.
-        const typeSig: Signature = this.signatureOf(extendedTypeDefId);
-        for (const inheritedParamDefId of typeSig.genericParams) {
+        for (const inheritedParamDefId of extendedSig.genericParams) {
           const sym: SymbolEntry | undefined = this.defTable.lookup(inheritedParamDefId);
           if (sym !== undefined && sym.kind === "genericParam") {
             const paramName: string = sym.name;
@@ -2233,7 +2290,10 @@ export class SignatureChecker {
       raises,
       genericParams,
       layout: null,
-      whereClauses: decl.whereClauses,
+      whereClauses:
+        synthesizedSelfBound !== null
+          ? [...decl.whereClauses, synthesizedSelfBound]
+          : decl.whereClauses,
       attributes: decl.attributes,
     };
   }
@@ -2833,11 +2893,55 @@ export class SignatureChecker {
             }
             return this.interner.intern(errorType());
           });
+          // Bare `Self` on a generic type (no explicit type args) must
+          // retain the type's own TypeVar arguments so that
+          // `monomorphize(DefId, Substs)` can unify call-site / Drop-site
+          // concrete args (e.g. `Heap[i32]`) against `Self` ≡ `Heap[T]`
+          // (Spec §6.9 / §6.10, Master Plan §15.4).
+          if (args.length === 0 && targetSig.genericParams.length > 0) {
+            return targetSig.selfType;
+          }
           return this.typeReprFromSignature(targetSig, args, span);
         }
       }
     }
-    // 2) Builtins.
+    // 2) Local concrete shadow of a prelude name (Spec §6.2): e.g.
+    //    `struct Task[T]` in `core` must win over the field-less builtin
+    //    intrinsic so `self.vtable` / `Task[T] { … }` work (Master Plan
+    //    §15.4). Opaque shadows of MutBypass/Maybe/… keep the dedicated
+    //    intrinsic TypeRepr (layout + `typesCompatible`); their concrete
+    //    DefId is still used for `extend` method keys via the scope.
+    const scopeForLocal: ScopeType = this.currentScope ?? this.moduleScopeOfDefId();
+    const localBinding = lookupInScopeChain(scopeForLocal, "type", first.name);
+    if (localBinding !== null && !isBuiltinDefId(localBinding.defId)) {
+      const targetDefId: DefId = localBinding.defId;
+      const args: TypeId[] = first.generics.map((g) => {
+        if (g.kind === "Type") {
+          return this.interner.intern(this.resolveTypeNode(g.ty));
+        }
+        return this.interner.intern(errorType());
+      });
+      const targetSig: Signature = this.signatureOf(targetDefId);
+      if (
+        targetSig.kind === "enum" &&
+        path.segments.length === 2 &&
+        path.segments[1]!.generics.length === 0
+      ) {
+        const variantName: string = path.segments[1]!.name;
+        return { kind: "EnumVariant", enumDefId: targetDefId, variantName, args };
+      }
+      if (targetSig.kind === "struct" || targetSig.kind === "enum" || targetSig.kind === "union") {
+        return this.typeReprFromSignature(targetSig, args, span);
+      }
+      // Opaque / alias shadow of an intrinsic: prefer the intrinsic
+      // TypeRepr variant when the name is a known builtin.
+      const shadowedBuiltin = BUILTINS_BY_NAME.get(first.name);
+      if (shadowedBuiltin !== undefined && shadowedBuiltin.kind === "intrinsicType") {
+        return this.builtinTypeRepr(shadowedBuiltin.name, shadowedBuiltin.kind, args, span);
+      }
+      return this.typeReprFromSignature(targetSig, args, span);
+    }
+    // 3) Builtins (prelude names with no concrete aggregate shadow).
     const builtin = BUILTINS_BY_NAME.get(first.name);
     if (builtin !== undefined) {
       const args: TypeId[] = path.segments[0]!.generics.map((g) => {
@@ -2848,10 +2952,7 @@ export class SignatureChecker {
       });
       return this.builtinTypeRepr(builtin.name, builtin.kind, args, span);
     }
-    // 2) Local name (in the current scope chain, which includes any
-    //    generic-param child scope pushed by the enclosing declaration).
-    const scopeForLocal: ScopeType = this.currentScope ?? this.moduleScopeOfDefId();
-    const localBinding = lookupInScopeChain(scopeForLocal, "type", first.name);
+    // 4) Local non-builtin user types.
     if (localBinding !== null) {
       const targetDefId: DefId = localBinding.defId;
       const args: TypeId[] = first.generics.map((g) => {
@@ -2860,15 +2961,7 @@ export class SignatureChecker {
         }
         return this.interner.intern(errorType());
       });
-      // Determine the TypeRepr variant from the target's signature.
       const targetSig: Signature = this.signatureOf(targetDefId);
-      // Spec §8.5 line 696: "A variant `Enum.variant` can be used
-      // anywhere a type is expected." When the path has a second
-      // segment naming a variant of an enum (e.g. `LogLevel.error`),
-      // produce an `EnumVariant` TypeRepr carrying the parent enum's
-      // DefId and the variant name. This is the type of a value known
-      // to carry specifically that variant; field access on such a
-      // value resolves to the variant's payload fields.
       if (
         targetSig.kind === "enum" &&
         path.segments.length === 2 &&
@@ -2879,7 +2972,7 @@ export class SignatureChecker {
       }
       return this.typeReprFromSignature(targetSig, args, span);
     }
-    // 3) Cross-module reference.
+    // 5) Cross-module reference.
     if (path.segments.length >= 2) {
       const secondName: string = path.segments[1]!.name;
       const crossId: DefId | null = this.crossModuleResolver(first.name, secondName, "type");
@@ -2894,7 +2987,7 @@ export class SignatureChecker {
         return this.typeReprFromSignature(targetSig, args, span);
       }
     }
-    // 4) Unresolved.
+    // 6) Unresolved.
     this.errors.push({
       code: E0401_UNRESOLVED_TYPE,
       message: `Cannot resolve type "${first.name}"`,

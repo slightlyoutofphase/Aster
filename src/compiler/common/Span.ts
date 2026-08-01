@@ -97,6 +97,20 @@ export function spanEquals(a: SourceSpan, b: SourceSpan): boolean {
 }
 
 /**
+ * Whether a span carries no physical source location.
+ *
+ * Real source lines/columns are 1-based. Compiler-intrinsic and driver-level
+ * diagnostics use {@link SYNTHETIC_SPAN} (line/column `0`) and must not be
+ * printed with a `file:0:0:` (or `<unknown>:0:0:`) location prefix.
+ *
+ * @param s - The span to classify.
+ * @returns `true` iff `s` is a no-location synthetic span.
+ */
+export function isSyntheticSpan(s: SourceSpan): boolean {
+  return s.line === 0 && s.column === 0;
+}
+
+/**
  * Render a span as a `file:line:col` anchor string.
  *
  * The `fileName` parameter is the resolved path for the span's {@link FileId};

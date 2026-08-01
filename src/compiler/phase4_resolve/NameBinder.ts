@@ -1293,17 +1293,14 @@ export class NameBinder {
       );
       // Instance methods (both view-fun and non-view) are registered
       // in `extendInstanceMethods` for call resolution. Pushing to
-      // `topLevelIds` controls whether the method's body is emitted
-      // to C: view-fun methods (Spec §8.5) are always emitted. Non-view
-      // methods are emitted only when their target type is
-      // "emit-capable" — a concrete user-defined aggregate
-      // (Struct/Enum/Union/Opaque) or a builtin intrinsic other than
-      // `Task[T]` (Task has vtable function-pointer calls the codegen
-      // cannot yet handle reliably). Non-view methods on interface
-      // targets (e.g. `extend Reader do fun read_line(self: mut Self)`)
-      // are NOT emitted — they are "default methods" that require
-      // vtable dispatch through the conformance witness, which the
-      // codegen does not yet implement.
+      // `topLevelIds` controls MIR lowering / codegen eligibility:
+      // view-fun methods (Spec §8.5) are always included. Non-view
+      // methods are included when their target is emit-capable —
+      // concrete aggregates, builtins (except Task), and interfaces
+      // (`extend Iface` default methods). Interface defaults are
+      // lowered as generic templates (`Self` TypeVar) and specialized
+      // by Phase 9 monomorphization for each conforming receiver
+      // (Spec §8.4 Tier 1.5 / Master Plan §15.4 / §16 MonoIr).
       //
       // Non-view extend method emission is enabled (EMIT_NON_VIEW_EXTEND_METHODS = true).
       if (this.isViewFunDecl(m)) {
@@ -1578,11 +1575,9 @@ export class NameBinder {
    *
    * The NON-emit-capable categories are:
    *
-   *   - **Interface types** (kind `"interface"`) — instance methods
-   *     declared in `extend I do fun method(self: mut Self)` blocks
-   *     are "default methods" that require vtable dispatch through
-   *     the conformance witness at the call site. The codegen does
-   *     not yet implement default-method dispatch.
+   *   - **Interface types** (kind `"interface"`) — default methods in
+   *     `extend I do …` resolve via Spec §8.4 Tier 1.5 and are linked
+   *     through codegen stubs rather than full body emission here.
    *
    *   - **`Task[T]`** — see above.
    *
@@ -1607,20 +1602,10 @@ export class NameBinder {
     if (entry === undefined) {
       return false;
     }
-    // The user-declared `pub struct Task[T]` in core.aster is NOT
-    // emit-capable: its instance methods (e.g. `Task.poll`) invoke
-    // extern functions like `aster_poll_spawned(self.coro_ptr, waker)`
-    // through function-pointer vtables, and the codegen cannot yet
-    // lower these calls correctly. Detect Task by name (the user
-    // struct shadows the builtin intrinsic `Task[T]`, but both have
-    // the same source-level name). This name-based filter is a
-    // targeted exception to the general "kind-only" rule — it is
-    // justified because Task is the only builtin-shadowing struct
-    // whose instance methods have unfixable codegen issues.
-    if (entry.name === "Task") {
-      return false;
-    }
-    // Concrete user-defined aggregates are always emit-capable.
+    // Concrete user-defined aggregates are always emit-capable
+    // (including `struct Task[T]` — Master Plan §15.4 / §16 requires
+    // `monomorphize(DefId, Substs)` for `task.cancel()` and related
+    // instance methods; skipping Task here left Calls as E0901).
     if (
       entry.kind === "struct" ||
       entry.kind === "enum" ||
@@ -1629,20 +1614,16 @@ export class NameBinder {
     ) {
       return true;
     }
-    // Builtin intrinsic types are emit-capable EXCEPT Task[T],
-    // whose instance methods invoke function pointers through
-    // `(*self.vtable).method(...)` (the codegen does not yet lower
-    // this pattern correctly). The name-based check above catches
-    // both the builtin intrinsic `Task[T]` and the user-declared
-    // `pub struct Task[T]` that shadows it.
+    // Builtin intrinsic types are emit-capable (view / non-view extend
+    // methods on Maybe, Span, MutBypass, Task, …).
     if (entry.kind === "intrinsic") {
       return true;
     }
-    // Interface types are NOT emit-capable (default-method dispatch
-    // is not yet implemented). Other kinds (function, constant,
-    // static, local, field, enumVariant, genericParam,
-    // associatedType, ffiDecl, typeAlias, module) do not have
-    // extend-block instance methods in practice.
+    // Interfaces: default methods are emit-capable templates specialized
+    // by Phase 9 for each conforming Self (Spec §8.4 Tier 1.5).
+    if (entry.kind === "interface") {
+      return true;
+    }
     return false;
   }
 
@@ -2755,30 +2736,74 @@ export class NameBinder {
     // Determine the imported item name.
     const itemName: string =
       binding.itemName ?? binding.path.segments[binding.path.segments.length - 1]!.name;
-    // 1) Prelude override: `use core.I32` etc.
+    // 1) `use core.Item`: Spec §6.2 treats redundant prelude imports of
+    //    *identical* symbols (e.g. `I32`, `Bool`) as no-ops. However,
+    //    `core` also supplies concrete definitions that *shadow* builtin
+    //    placeholders — notably `struct Task[T]` and `opaque type
+    //    MutBypass[T]`. Those imports MUST bind the concrete DefId;
+    //    otherwise `extend Task` methods (keyed under the struct) never
+    //    resolve for `task.cancel()` in downstream packages (Master Plan
+    //    §15.4 / Spec §8.4 Tier 1). Prefer the concrete binding first.
     if (firstSeg.name === "core") {
+      const concreteType: DefId | null = this.crossModuleResolver(firstSeg.name, itemName, "type");
+      if (concreteType !== null && !isBuiltinDefId(concreteType)) {
+        // Bind the concrete type DefId into the type namespace only.
+        // Enums / structs / opaques are type-namespace bindings
+        // (`namespaceForDecl`); putting them in the value namespace makes
+        // `Ordering.less` resolve as field-access on a value and yield
+        // Void (E0619 / E0631). Value-namespace aliases are added only
+        // when core actually exposes the name as a value.
+        this.moduleScope.overwrite("type", binding.localName, concreteType, binding.span);
+        const concreteValue: DefId | null = this.crossModuleResolver(
+          firstSeg.name,
+          itemName,
+          "value",
+        );
+        if (concreteValue !== null && !isBuiltinDefId(concreteValue)) {
+          this.moduleScope.overwrite("value", binding.localName, concreteValue, binding.span);
+        }
+        return;
+      }
+      const concreteValueOnly: DefId | null = this.crossModuleResolver(
+        firstSeg.name,
+        itemName,
+        "value",
+      );
+      if (concreteValueOnly !== null && !isBuiltinDefId(concreteValueOnly)) {
+        this.moduleScope.overwrite("value", binding.localName, concreteValueOnly, binding.span);
+        return;
+      }
       const builtin = BUILTINS_BY_NAME.get(itemName);
       if (builtin !== undefined) {
+        // Identical prelude symbol — Spec §6.2 redundant import.
         const ns: Namespace = builtin.kind === "intrinsicFn" ? "value" : "type";
         this.moduleScope.insert(ns, binding.localName, builtin.defId, binding.span);
-        // Some builtins (like `Self`) are valid as both type and value.
         if (builtin.kind !== "intrinsicFn") {
           this.moduleScope.insert("value", binding.localName, builtin.defId, binding.span);
         }
         return;
       }
-      // `core` is itself a package; fall through to cross-module resolution
-      // for non-builtin `core` items (e.g. `core.meta.ast.Node`).
+      // Non-builtin `core` items (e.g. `core.meta.ast.Node`) fall through.
     }
     // 2) Cross-module resolution: look up `itemName` within the package
     //    named by `firstSeg.name`. Try type, value, and macro namespaces.
+    //    When a concrete DefId shadows a prelude builtin already in
+    //    scope, overwrite so method resolution keys match `extend`.
     const typeDefId: DefId | null = this.crossModuleResolver(firstSeg.name, itemName, "type");
     if (typeDefId !== null) {
-      this.moduleScope.insert("type", binding.localName, typeDefId, binding.span);
+      if (isBuiltinDefId(typeDefId)) {
+        this.moduleScope.insert("type", binding.localName, typeDefId, binding.span);
+      } else {
+        this.moduleScope.overwrite("type", binding.localName, typeDefId, binding.span);
+      }
     }
     const valueDefId: DefId | null = this.crossModuleResolver(firstSeg.name, itemName, "value");
     if (valueDefId !== null) {
-      this.moduleScope.insert("value", binding.localName, valueDefId, binding.span);
+      if (isBuiltinDefId(valueDefId)) {
+        this.moduleScope.insert("value", binding.localName, valueDefId, binding.span);
+      } else {
+        this.moduleScope.overwrite("value", binding.localName, valueDefId, binding.span);
+      }
     }
     const macroDefId: DefId | null = this.crossModuleResolver(firstSeg.name, itemName, "macro");
     if (macroDefId !== null) {

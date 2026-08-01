@@ -48,14 +48,40 @@ import { mangleLocalName, mangleBlockLabel } from "./CMangler";
 import type { CVtableBuilder } from "./CVtableBuilder";
 
 /**
- * Map from a nominal type's DefId to the mangled C symbol of its
- * `Finalizer::finalize` method (Master Plan §17.9).
+ * `Finalizer::finalize` method registry entry (Master Plan §17.9 / §19).
+ *
+ * Generic finalizers (e.g. `Heap[T]`, `Task[T]`, `Counted[T]`) must be
+ * monomorphized; {@link mangled} is only valid for non-generic methods.
+ */
+export interface FinalizerMethodEntry {
+  /** The `finalize` method's DefId. */
+  readonly methodDefId: DefId;
+  /**
+   * Pre-mangled non-generic symbol, or `null` when the method has
+   * generic parameters and must be resolved via MonoIr.
+   */
+  readonly mangled: string | null;
+}
+
+/**
+ * Map from a nominal type's DefId to its Finalizer method entry
+ * (Master Plan §17.9).
  *
  * Built by {@link CCodegen} from each module's
  * `extendInstanceMethods` / `conformanceMethodToInterface` tables.
  * Types that do not implement `Finalizer` are absent from the map.
  */
-export type FinalizerMethodMap = ReadonlyMap<DefId, string>;
+export type FinalizerMethodMap = ReadonlyMap<DefId, FinalizerMethodEntry>;
+
+/**
+ * Demand-driven resolver for a Finalizer call at a Drop site
+ * (Master Plan §15.4 / §17.9 / §19).
+ *
+ * @param methodDefId - The `finalize` method DefId.
+ * @param placeTypeId - The concrete place type being dropped.
+ * @returns Mangled §19 C symbol, or `null` if unresolved.
+ */
+export type FinalizerNameResolver = (methodDefId: DefId, placeTypeId: TypeId) => string | null;
 
 /**
  * The MIR instruction → C statement lowering.
@@ -99,11 +125,16 @@ export class CStmtLowering {
   /** The function's DefId. */
   private readonly defId: DefId;
   /**
-   * Nominal type DefId → mangled `Finalizer::finalize` C symbol
-   * (Master Plan §17.9). Empty map when the codegen has no
-   * conformance data (e.g. string-literal pool pre-pass).
+   * Nominal type DefId → Finalizer method entry (Master Plan §17.9).
+   * Empty map when the codegen has no conformance data (e.g. string-
+   * literal pool pre-pass).
    */
   private readonly finalizerMethods: FinalizerMethodMap;
+  /**
+   * Optional demand-driven Finalizer name resolver for generic
+   * `finalize` methods (Master Plan §15.4 / §19).
+   */
+  private readonly finalizerNameResolver: FinalizerNameResolver | null;
   /**
    * Vtable builder used to resolve mangled conformance-instance
    * names when coercing a concrete value to `any Interface`
@@ -130,11 +161,13 @@ export class CStmtLowering {
    *                      for Void. Used by {@link lowerReturn} to cast
    *                      the returned value to the declared return type.
    * @param interner    - The type interner (for return-type layout lookup).
-   * @param finalizerMethods - Map of nominal type DefId → mangled
-   *                      `Finalizer::finalize` symbol. Pass an empty
-   *                      map when conformance data is unavailable.
+   * @param finalizerMethods - Map of nominal type DefId → Finalizer
+   *                      method entry. Pass an empty map when
+   *                      conformance data is unavailable.
    * @param vtableBuilder - Optional vtable builder for existential
    *                      coercion (Master Plan §17.8).
+   * @param finalizerNameResolver - Optional MonoIr resolver for generic
+   *                      Finalizer methods (Master Plan §15.4 / §19).
    */
   public constructor(
     _interner: TypeInterner,
@@ -149,6 +182,7 @@ export class CStmtLowering {
     interner: TypeInterner | null = null,
     finalizerMethods: FinalizerMethodMap | null = null,
     vtableBuilder: CVtableBuilder | null = null,
+    finalizerNameResolver: FinalizerNameResolver | null = null,
   ) {
     void _interner;
     void _defTable;
@@ -166,6 +200,7 @@ export class CStmtLowering {
     this.interner = interner ?? (null as unknown as TypeInterner);
     this.finalizerMethods = finalizerMethods ?? new Map();
     this.vtableBuilder = vtableBuilder;
+    this.finalizerNameResolver = finalizerNameResolver;
   }
 
   /**
@@ -265,6 +300,17 @@ export class CStmtLowering {
               paramCTypeName === "bool"));
         if (!isZst) {
           if (paramCTypeName === record.cTypeName) {
+            paramAssignments.push(`${localName} = _arg${localIdNum - 1};`);
+          } else if (
+            isParamPointer &&
+            paramCTypeName === "void*" &&
+            !record.cTypeName.endsWith("*") &&
+            record.cTypeName !== "void*"
+          ) {
+            // Monomorphized bodies declare `_argN` from the specialized
+            // MIR local type, while `signatureOf` still sees the generic
+            // TypeVar (layout `void*`). Copy by value — never cast a
+            // struct through `uintptr_t` (Master Plan §15.4 / §16).
             paramAssignments.push(`${localName} = _arg${localIdNum - 1};`);
           } else if (record.cTypeName === "void*" || record.cTypeName.endsWith("*")) {
             if (isParamScalarOrPointer) {
@@ -998,12 +1044,18 @@ export class CStmtLowering {
     // Finalizer::finalize call when the type conforms.
     const nominalDefId: DefId | null = this.nominalDefIdOf(repr);
     if (nominalDefId !== null) {
-      const mangled: string | undefined = this.finalizerMethods.get(nominalDefId);
-      if (mangled !== undefined) {
-        const placeExpr: string = this.expr.lowerPlace(place);
-        // `self: mut Self` → pointer parameter; pass the place's address.
-        emitter.appendLine(`${mangled}(&(${placeExpr}));`);
-        return true;
+      const entry: FinalizerMethodEntry | undefined = this.finalizerMethods.get(nominalDefId);
+      if (entry !== undefined) {
+        let mangled: string | null = entry.mangled;
+        if (mangled === null && this.finalizerNameResolver !== null) {
+          mangled = this.finalizerNameResolver(entry.methodDefId, typeId);
+        }
+        if (mangled !== null) {
+          const placeExpr: string = this.expr.lowerPlace(place);
+          // `self: mut Self` → pointer parameter; pass the place's address.
+          emitter.appendLine(`${mangled}(&(${placeExpr}));`);
+          return true;
+        }
       }
     }
     // No Finalizer on the type itself — recurse into composite payload.
@@ -1557,16 +1609,22 @@ export class CStmtLowering {
         const strLen: number = a.value.value.length;
         return `((${spanLayout.cTypeName}){ .data_ptr = (uint8_t*)(void*)${strPtr}, .len = (size_t)${strLen} })`;
       }
-      // Generic type parameters (TypeVar) reflect the UNINSTANTIATED
-      // signature's parameter type, not the call-site instantiated
-      // type. For instance, `MutBypass[T].new(value: T)` has `T` as
-      // the parameter type, but a call `MutBypass[uint8_t].new(false)`
-      // actually expects a `uint8_t` argument. Coercing against the
-      // uninstantiated `T` (which lowers to `void*` in C) would emit
-      // `NULL` or invalid casts, breaking the call. Bypass coercion
-      // for TypeVar parameters and pass the raw argument expression;
-      // the C compiler will perform implicit conversions or the
-      // @intrinsic callback will handle the struct-literal assembly.
+      // Generic type parameters (TypeVar) — including `mut T` / `ref T`
+      // which layout as `void**` — reflect the UNINSTANTIATED signature.
+      // Monomorphized callees declare `_arg` with the concrete specialized
+      // type; coercing against the TypeVar layout would emit `((void**)(…))`
+      // and break the call (Master Plan §15.4 / §16).
+      let paramForCoerce: TypeRepr = paramRepr;
+      while (
+        paramForCoerce.kind === "Ref" ||
+        paramForCoerce.kind === "Ptr" ||
+        paramForCoerce.kind === "MutBypass"
+      ) {
+        paramForCoerce = this.interner.resolve(paramForCoerce.inner);
+      }
+      if (paramForCoerce.kind === "TypeVar") {
+        return argExpr;
+      }
       if (paramRepr.kind === "TypeVar") {
         return argExpr;
       }
@@ -1719,7 +1777,19 @@ export class CStmtLowering {
     const coercedArgs: string[] = this.coerceCStringLibcArgs(calleeDefId, argExprs);
     const recvTypeId: TypeId | undefined =
       args.length > 0 ? (this.expr.operandTypeIdStrict(args[0]!) ?? undefined) : undefined;
-    const callExpr: string = this.expr.lowerCall(calleeDefId, coercedArgs, func, recvTypeId);
+    const argTypeIds: TypeId[] = args.map(
+      (op: Operand): TypeId =>
+        this.expr.operandTypeIdStrict(op) ?? this.interner.intern({ kind: "Error" }),
+    );
+    const resultTypeId: TypeId | undefined = this.placeTypeId(dest) ?? undefined;
+    const callExpr: string = this.expr.lowerCall(
+      calleeDefId,
+      coercedArgs,
+      func,
+      recvTypeId,
+      argTypeIds,
+      resultTypeId,
+    );
     let calleeRaises = false;
     let resultCTypeName = "";
     if (calleeDefId !== undefined) {

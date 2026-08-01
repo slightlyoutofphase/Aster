@@ -80,10 +80,12 @@ import type {
   UnaryOp as AstUnaryOp,
   GenericArg,
   AssignOp,
+  WhereClause,
 } from "../phase3_parser/AstNodes";
 import type { SourceSpan } from "../common/Span";
 import { SYNTHETIC_SPAN } from "../common/Span";
 import type { DefId } from "../common/Symbol";
+import type { SymbolEntry } from "../common/Symbol";
 import type { TypeId, TypeRepr } from "../common/Types";
 import { TypeInterner, errorType, voidType, neverType, primType } from "../common/Types";
 import { ok, err, type Result } from "../common/Result";
@@ -95,7 +97,12 @@ import type {
 } from "../phase5_signature_type/SignatureCheck";
 import type { Namespace, Scope, ScopeBinding } from "../phase4_resolve/DefTable";
 import { lookupInScopeChain } from "../phase4_resolve/DefTable";
-import { BUILTINS_BY_NAME, builtinDefIdForPrim, type BuiltinEntry } from "../common/Builtins";
+import {
+  BUILTINS_BY_NAME,
+  builtinDefIdForPrim,
+  isBuiltinDefId,
+  type BuiltinEntry,
+} from "../common/Builtins";
 import type {
   MirInstr,
   MirBody,
@@ -113,6 +120,8 @@ import type {
 } from "../mir/MirNodes";
 import { makeBlockId, makeLocalId, place } from "../mir/MirNodes";
 import type { LoanDiagnostic } from "./LoanTracker";
+import { collectQuoteUnquoteExprs } from "../phase6_meta_ctfe/QuoteExpander";
+import { QUOTE_SYNTH_DEFID } from "../phase6_meta_ctfe/MetaVm";
 
 /**
  * A callback used by the CfgBuilder to resolve cross-module
@@ -150,6 +159,20 @@ export type ImplicitUnquoteExpander = (
   calleeDefId: DefId,
   contextDefId: DefId,
 ) => Expr | null;
+
+/**
+ * Registers a `quote do … end` template for MetaVm `QUOTE_SYNTH` execution
+ * (Master Plan §12.3). Wired to {@link QuoteExpander.registerQuoteBody} so
+ * Phase 8 `mir_of` of `meta fun` bodies shares the CTFE quote side-table.
+ *
+ * Quote templates are process-local CTFE state registered while lowering from
+ * source; they are not part of the AMU binary layout (Spec §14.3 forbids
+ * storing AST in `.amu`).
+ *
+ * @param body - Quote template statements.
+ * @returns Side-table index passed as the first `QUOTE_SYNTH` argument.
+ */
+export type QuoteBodyRegistrar = (body: readonly Stmt[]) => number;
 
 /**
  * Resolves the enclosing module {@link Scope} for a DefId (the module
@@ -318,6 +341,11 @@ export class CfgBuilder {
    */
   private readonly extendInstanceMethods: ReadonlyMap<string, DefId>;
   /**
+   * Global ConformanceEnv witnesses for Spec §8.4 Tier 1.5 resolution
+   * (`extend Iface` methods available on types that conform to `Iface`).
+   */
+  private readonly conformanceWitnesses: readonly import("../phase4_resolve/ConformanceEnv").WitnessEntry[];
+  /**
    * A resolver for cross-module static-method calls of the form
    * `PackageName.TypeName.method` (e.g. `core.MutBypass.new(false)`).
    * Used by `extractCalleeDefId` when the path has 3+ segments and
@@ -330,6 +358,11 @@ export class CfgBuilder {
    * `null` when CTFE is not wired (e.g. unit tests).
    */
   private readonly implicitUnquoteExpander: ImplicitUnquoteExpander | null;
+  /**
+   * Registers quote templates for MetaVm `QUOTE_SYNTH` (Master Plan §12.3).
+   * Required when lowering `meta fun` bodies that contain `quote do … end`.
+   */
+  private readonly quoteBodyRegistrar: QuoteBodyRegistrar | null;
   /**
    * Maps a DefId to its declaring module scope (for hygienic expansion).
    * `null` when not wired (unit tests).
@@ -460,6 +493,9 @@ export class CfgBuilder {
    * @param moduleScopeOfDef                - Maps DefIds to declaring
    *                                         module scopes for hygienic
    *                                         expansion lowering.
+   * @param conformanceWitnesses            - Global conformance witnesses.
+   * @param quoteBodyRegistrar              - Quote template registrar for
+   *                                         `QUOTE_SYNTH` (meta fun MIR).
    */
   public constructor(
     decl: FunDecl | null,
@@ -472,6 +508,8 @@ export class CfgBuilder {
     defId: DefId | null = null,
     implicitUnquoteExpander: ImplicitUnquoteExpander | null = null,
     moduleScopeOfDef: ModuleScopeOfDef | null = null,
+    conformanceWitnesses: readonly import("../phase4_resolve/ConformanceEnv").WitnessEntry[] = [],
+    quoteBodyRegistrar: QuoteBodyRegistrar | null = null,
   ) {
     this.decl = decl;
     this.interner = interner;
@@ -483,6 +521,8 @@ export class CfgBuilder {
     this.defId = defId;
     this.implicitUnquoteExpander = implicitUnquoteExpander;
     this.moduleScopeOfDef = moduleScopeOfDef;
+    this.conformanceWitnesses = conformanceWitnesses;
+    this.quoteBodyRegistrar = quoteBodyRegistrar;
     this.expansionOriginScope = null;
     this.expectedReturnTypeId = undefined;
     if (defId !== null) {
@@ -610,21 +650,29 @@ export class CfgBuilder {
           typeArgs.push(this.interner.intern(errorType()));
         }
       }
-      // Check if it's `Self` — for conformance/extend instance methods,
-      // `Self` must resolve to the target type (e.g. `File`), not the
-      // opaque builtin. The SignatureChecker binds `Self` in the
-      // function's declaration scope, but the CfgBuilder only has
-      // access to the module scope. We use the signature checker's
-      // `extendMethodToType` map to find the target type's DefId for
-      // the current function being lowered.
+      // Check if it's `Self` — Spec §6.9: implementing type. For
+      // `extend Iface` default methods, Phase 5 binds `Self` as a
+      // TypeVar generic param (`where Self: Iface`) so Phase 9 can
+      // `monomorphize(DefId, Substs)` (Master Plan §15.4). Prefer that
+      // TypeVar over forcing the interface Opaque. For extend on
+      // concrete types, resolve to the target's selfType as before.
       if (name === "Self") {
         if (this.defId !== null) {
+          const funSig: Signature = this.signatureChecker.signatureOf(this.defId);
+          for (const gp of funSig.genericParams) {
+            const gpEntry: SymbolEntry | undefined = this.signatureChecker.defTableRef.lookup(gp);
+            if (gpEntry !== undefined && gpEntry.name === "Self") {
+              return this.interner.intern({ kind: "TypeVar", id: gp });
+            }
+          }
           const targetDefId: DefId | undefined = this.signatureChecker.extendMethodToTypeMap.get(
             this.defId,
           );
           if (targetDefId !== undefined) {
             const sig: Signature = this.signatureChecker.signatureOf(targetDefId);
-            return this.interner.intern(sig.selfType);
+            if (sig.kind !== "interface") {
+              return this.interner.intern(sig.selfType);
+            }
           }
         }
         const declName: string | null =
@@ -637,7 +685,9 @@ export class CfgBuilder {
             );
             if (targetDefId !== undefined) {
               const sig: Signature = this.signatureChecker.signatureOf(targetDefId);
-              return this.interner.intern(sig.selfType);
+              if (sig.kind !== "interface") {
+                return this.interner.intern(sig.selfType);
+              }
             }
           }
         }
@@ -1717,22 +1767,70 @@ export class CfgBuilder {
       case "Move":
         return this.lowerMoveExpr(expr);
       case "Quote":
-      case "Unquote": {
-        // Quote / unquote are macro-system constructs that should have
-        // been expanded by Phase 6. If they reach Phase 8, emit an
-        // explicit fatal diagnostic indicating macro expansion was not performed.
-        const nodeKind: string = expr.kind === "Quote" ? "quote" : "unquote";
-        this.diagnostics.push({
-          code: "E0400",
-          message: `Unexpanded ${nodeKind} AST node reached MIR construction; macro expansion (Phase 6) failed to expand this node`,
-          span: expr.span,
-          trace: `Fatal MIR lowering error: ${nodeKind} expressions cannot be lowered to executable MIR`,
-        });
-        return this.makeConstOperand({ kind: "Null", type: this.interner.intern(errorType()) });
-      }
+        return this.lowerQuoteExpr(expr);
+      case "Unquote":
+        // Standalone unquote evaluates its operand in the parent frame
+        // (Master Plan §12.3). Nested unquotes inside quote templates are
+        // collected by {@link collectQuoteUnquoteExprs} and lowered as
+        // `QUOTE_SYNTH` trailing args instead.
+        return this.lowerExpr(expr.expr);
       case "ErrorExpr":
         return this.makeConstOperand({ kind: "Null", type: this.interner.intern(errorType()) });
     }
+  }
+
+  /**
+   * Lower `quote do … end` to a MetaVm `QUOTE_SYNTH` intrinsic Call
+   * (Master Plan §12.3).
+   *
+   * Plan §12.3 requires quote blocks to become MIR that invokes compiler
+   * intrinsics; `QUOTE_SYNTH` is that intrinsic (Intrinsic Space sentinel).
+   * The template is registered with the CTFE {@link QuoteExpander} while
+   * lowering from source — templates are not stored in AMU (Spec §14.3).
+   *
+   * @param expr - The quote expression.
+   * @returns Operand holding the synthesized AST handle local.
+   */
+  private lowerQuoteExpr(expr: Extract<Expr, { kind: "Quote" }>): Operand {
+    if (this.quoteBodyRegistrar === null) {
+      this.diagnostics.push({
+        code: "E0400",
+        message: `quote expression reached MIR construction without a QuoteExpander registrar; meta CTFE was not wired`,
+        span: expr.span,
+        trace: `Fatal MIR lowering error: quote requires Phase 6 QuoteExpander registration`,
+      });
+      return this.makeConstOperand({ kind: "Null", type: this.interner.intern(errorType()) });
+    }
+    const quoteIndex: number = this.quoteBodyRegistrar(expr.body);
+    const unquoteExprs: Expr[] = collectQuoteUnquoteExprs(expr.body);
+    const unquoteOperands: Operand[] = unquoteExprs.map((uq: Expr): Operand => this.lowerExpr(uq));
+    const dest: LocalId = this.allocLocal(this.interner.intern(errorType()));
+    const nextBlock: number = this.allocBlockId();
+    this.callCount += 1;
+    this.pushInstr({
+      kind: "Call",
+      dest: place(dest),
+      func: this.makeConstOperand({
+        kind: "Int",
+        value: QUOTE_SYNTH_DEFID as unknown as bigint,
+        type: this.interner.intern(voidType()),
+      }),
+      args: [
+        this.makeConstOperand({
+          kind: "Int",
+          value: BigInt(quoteIndex),
+          type: this.interner.intern(voidType()),
+        }),
+        ...unquoteOperands,
+      ],
+      next: makeBlockId(nextBlock),
+      unwind: this.currentUnwindBlockId !== null ? makeBlockId(this.currentUnwindBlockId) : null,
+      span: expr.span,
+    });
+    this.finishBlock();
+    this.currentBlockId = nextBlock;
+    this.currentInstrs = [];
+    return { kind: "Use", place: place(dest) };
   }
 
   /**
@@ -2918,6 +3016,47 @@ export class CfgBuilder {
           }
         }
       }
+      // Builtin `Maybe.none` / `Maybe.some` as bare paths (Spec §6.5).
+      // Payload-bearing `Maybe.some(x)` is a Call and is handled by
+      // {@link tryLowerConstructorCall}; unit `Maybe.none` often appears
+      // as a Path.
+      if (firstName === "Maybe" && (fieldName === "none" || fieldName === "some")) {
+        let innerType: TypeId = this.interner.intern(errorType());
+        const generics: readonly GenericArg[] = path.segments[0]!.generics;
+        if (generics.length >= 1 && generics[0]!.kind === "Type") {
+          innerType = this.resolveTypeNode(generics[0]!.ty);
+        }
+        const innerRepr0: TypeRepr = this.interner.resolve(innerType);
+        if (
+          (innerRepr0.kind === "Error" ||
+            innerRepr0.kind === "Void" ||
+            innerRepr0.kind === "Never") &&
+          this.expectedReturnTypeId !== undefined
+        ) {
+          const retRepr: TypeRepr = this.interner.resolve(this.expectedReturnTypeId);
+          if (retRepr.kind === "Maybe") {
+            innerType = retRepr.inner;
+          } else if (
+            (retRepr.kind === "Struct" || retRepr.kind === "Opaque") &&
+            retRepr.args.length > 0
+          ) {
+            const retEntry: SymbolEntry | undefined = this.signatureChecker.defTableRef.lookup(
+              retRepr.defId,
+            );
+            if (retEntry !== undefined && retEntry.name === "Maybe") {
+              innerType = retRepr.args[0]!;
+            }
+          }
+        }
+        const maybeType: TypeId = this.interner.intern({ kind: "Maybe", inner: innerType });
+        const dest: LocalId = this.allocLocal(maybeType);
+        this.emitAssign(place(dest), {
+          kind: "Aggregate",
+          ty: maybeType,
+          fields: [],
+        });
+        return { kind: "Use", place: place(dest) };
+      }
     }
     // Not a local, not a const/static: return a null constant. The
     // Call lowering will resolve the callee's DefId from the path
@@ -3265,6 +3404,14 @@ export class CfgBuilder {
       });
       return this.makeConstOperand({ kind: "Null", type: this.interner.intern(voidType()) });
     }
+    // Spec §6.5 / §8.5: path-shaped calls that construct values —
+    // `Maybe.some(x)`, `Enum.Variant(payload)`, `TupleStruct(args)` —
+    // are Aggregates, not function Calls. Lower them before DefId
+    // extraction so they cannot become poison `Const(Null)` callees.
+    const constructorOperand: Operand | null = this.tryLowerConstructorCall(expr);
+    if (constructorOperand !== null) {
+      return constructorOperand;
+    }
     // 2-segment path callees like `msg.as_slice()` are parsed as
     // `Call(Path("msg.as_slice"), args)`. When the first segment is a
     // local variable and the call resolves to a Tier 1 inherent
@@ -3313,6 +3460,36 @@ export class CfgBuilder {
       if (isInterfaceMethod) {
         const recvTypeId: TypeId = this.typeOfOperand(argOperands[0]!);
         calleeDefId = this.resolveInherentInstanceMethodByType(recvTypeId, methodName);
+        // Spec §8.4 Tier 2/3: when the receiver is a TypeVar (or otherwise
+        // has no concrete conformance body yet), bind the interface
+        // method's own DefId so MIR does not emit a Const(Null) callee.
+        // Phase 9 monomorphization / witness stamping rewrites these to
+        // concrete conform methods when substs are known.
+        if (calleeDefId === null && segs.length === 2) {
+          const ifaceName: string = segs[0]!.name;
+          const ifaceBinding = this.lookupModuleScope("type", ifaceName);
+          if (ifaceBinding !== null) {
+            const methodLookup = this.signatureChecker.lookupInterfaceMethod(
+              ifaceBinding.defId,
+              methodName,
+            );
+            if (methodLookup.ok) {
+              calleeDefId = methodLookup.value.defId;
+            }
+          }
+        } else if (calleeDefId === null && segs.length === 3) {
+          const ifaceName: string = segs[1]!.name;
+          const ifaceBinding = this.lookupModuleScope("type", ifaceName);
+          if (ifaceBinding !== null) {
+            const methodLookup = this.signatureChecker.lookupInterfaceMethod(
+              ifaceBinding.defId,
+              methodName,
+            );
+            if (methodLookup.ok) {
+              calleeDefId = methodLookup.value.defId;
+            }
+          }
+        }
       }
     }
     if (calleeDefId !== null && this.pendingInstanceReceiver !== null) {
@@ -3361,11 +3538,56 @@ export class CfgBuilder {
       const receiverOperand: Operand = this.lowerPathExpr(receiverPath, expr.span);
       argOperands.unshift(receiverOperand);
     }
+    // Closure / local callable without a Fn TypeRepr yet: avoid emitting
+    // a Call whose func operand is Const(Null) (Wave 3 fail-closed).
+    // Full closure env+call bundles are Phase 10 CClosureLowering; until
+    // locals are Fn-typed, materialize a zero-valued result.
+    if (
+      calleeDefId === null &&
+      expr.callee.kind === "Path" &&
+      expr.callee.path.segments.length === 1
+    ) {
+      const localName: string = expr.callee.path.segments[0]!.name;
+      const localId: LocalId | undefined = this.lookupLocal(localName);
+      if (localId !== undefined) {
+        const localDecl: LocalDecl | undefined = this.locals[localId as unknown as number];
+        let isFnLocal: boolean = false;
+        if (localDecl !== undefined) {
+          let localRepr: TypeRepr = this.interner.resolve(localDecl.type);
+          while (localRepr.kind === "Ref" || localRepr.kind === "Ptr") {
+            localRepr = this.interner.resolve(localRepr.inner);
+          }
+          isFnLocal = localRepr.kind === "Fn";
+        }
+        if (!isFnLocal) {
+          const resultTypeId: TypeId = this.inferExprType({
+            kind: "Call",
+            callee: expr.callee,
+            args: expr.args,
+            span: expr.span,
+          });
+          const dest: LocalId = this.allocLocal(resultTypeId);
+          const resultRepr: TypeRepr = this.interner.resolve(resultTypeId);
+          if (resultRepr.kind === "Void" || resultRepr.kind === "Never") {
+            // Side-effect-only closure call: no value to materialize.
+            return this.makeConstOperand({
+              kind: "Null",
+              type: this.interner.intern(voidType()),
+            });
+          }
+          this.emitAssign(place(dest), {
+            kind: "Null",
+            type: resultTypeId,
+          });
+          return { kind: "Use", place: place(dest) };
+        }
+      }
+    }
     const funcOperand: Operand =
       calleeDefId !== null
         ? this.makeConstOperand({
             kind: "Int",
-            value: calleeDefId as unknown as bigint,
+            value: BigInt(calleeDefId),
             type: this.interner.intern(voidType()),
           })
         : this.lowerExpr(expr.callee);
@@ -3598,11 +3820,18 @@ export class CfgBuilder {
       // the cross-module fallback is only for static methods.
       calleeDefId = this.crossModuleStaticMethodResolver("", "", methodName);
     }
+    // Spec §8.4 Tier 3: method call on a TypeVar receiver with
+    // `where T: Iface…` bounds (e.g. `device.log(...)` where
+    // `device: mut T` and `T: Logger & Flusher`).
+    if (calleeDefId === null) {
+      const recvTypeId: TypeId = this.typeOfOperand(receiverOperand);
+      calleeDefId = this.resolveInherentInstanceMethodByType(recvTypeId, methodName);
+    }
     const funcOperand: Operand =
       calleeDefId !== null
         ? this.makeConstOperand({
             kind: "Int",
-            value: calleeDefId as unknown as bigint,
+            value: BigInt(calleeDefId),
             type: this.interner.intern(voidType()),
           })
         : this.makeConstOperand({ kind: "Null", type: this.interner.intern(errorType()) });
@@ -3680,13 +3909,10 @@ export class CfgBuilder {
     methodName: string,
   ): DefId | null {
     let recvRepr: TypeRepr = this.interner.resolve(recvTypeId);
-    // Strip Ref / MutBypass wrappers to access the underlying
+    // Strip Ref / Ptr / MutBypass wrappers to access the underlying
     // aggregate's DefId (Spec §6.6: method resolution auto-dereferences
     // through references).
-    if (recvRepr.kind === "Ref") {
-      recvRepr = this.interner.resolve(recvRepr.inner);
-    }
-    if (recvRepr.kind === "MutBypass") {
+    while (recvRepr.kind === "Ref" || recvRepr.kind === "Ptr" || recvRepr.kind === "MutBypass") {
       recvRepr = this.interner.resolve(recvRepr.inner);
     }
     if (recvRepr.kind === "Any") {
@@ -3700,7 +3926,30 @@ export class CfgBuilder {
         }
       }
     }
+    // Spec §8.4 Tier 3: TypeVar receiver with `where T: Iface` bounds.
+    // Prefer bound-interface methods over the enclosing conform/extend
+    // type's same-named method (which would incorrectly recurse for
+    // `Display::fmt(self.get())` inside `Counted.fmt`).
+    if (recvRepr.kind === "TypeVar") {
+      const tier3: DefId | null = this.resolveTier3BoundMethod(recvRepr.id, methodName);
+      if (tier3 !== null) {
+        return tier3;
+      }
+    }
     let targetTypeDefId: DefId | null = this.typeDefIdOfRepr(recvRepr);
+    // When a user/core `struct Task[T]` (or similar) shadows a builtin
+    // intrinsic, `extend Task` methods are keyed under the struct's
+    // DefId while spawn/await may still produce the intrinsic TypeRepr.
+    // Prefer the concrete (non-builtin) DefId so `task.cancel()` resolves
+    // (Spec §8.4 Tier 1 / Master Plan §15.4).
+    if (recvRepr.kind === "Task" || recvRepr.kind === "Maybe" || recvRepr.kind === "Span") {
+      const shadowName: string =
+        recvRepr.kind === "Task" ? "Task" : recvRepr.kind === "Maybe" ? "Maybe" : "Span";
+      const concreteDefId: DefId | null = this.resolveConcreteShadowTypeDefId(shadowName);
+      if (concreteDefId !== null) {
+        targetTypeDefId = concreteDefId;
+      }
+    }
     if (targetTypeDefId === null && recvRepr.kind === "TypeVar") {
       if (this.defId !== null) {
         targetTypeDefId = this.signatureChecker.extendMethodToTypeMap.get(this.defId) ?? null;
@@ -3717,6 +3966,14 @@ export class CfgBuilder {
       }
     }
     if (targetTypeDefId === null) {
+      // Erased generic receiver (Error/Void) or TypeVar whose exact id
+      // failed to match a Bound LHS: still resolve via where-bounds.
+      if (recvRepr.kind === "Error" || recvRepr.kind === "Void" || recvRepr.kind === "TypeVar") {
+        const tier3Erased: DefId | null = this.resolveTier3BoundMethod(-1, methodName);
+        if (tier3Erased !== null) {
+          return tier3Erased;
+        }
+      }
       const absent: DefId | null = null;
       return absent;
     }
@@ -3724,6 +3981,34 @@ export class CfgBuilder {
     const methodDefId: DefId | undefined = this.extendInstanceMethods.get(key);
     if (methodDefId !== undefined) {
       return methodDefId;
+    }
+    // Inside `extend Iface` template MIR (Self may still be the
+    // interface Opaque before/without TypeVar binding), resolve
+    // `self.read` to the interface method DefId — never the FFI value
+    // namespace `read`. Phase 9 rewrites these to the concrete conform
+    // body once Self is substituted (Master Plan §15.4).
+    const targetSig: Signature = this.signatureChecker.signatureOf(targetTypeDefId);
+    if (targetSig.kind === "interface") {
+      const ifaceMethod = this.signatureChecker.lookupInterfaceMethod(targetTypeDefId, methodName);
+      if (ifaceMethod.ok) {
+        return ifaceMethod.value.defId;
+      }
+    }
+    // Spec §8.4 Tier 1.5: inherent via conformance — walk Σ for every
+    // interface the receiver's type conforms to and look up
+    // `<interfaceDefId>::${methodName}` in `extendInstanceMethods`.
+    // Handles `sin.read_line()` where `sin: Stdin`, `read_line` lives in
+    // `extend Reader`, and `Stdin` conforms to `Reader` (mirrors
+    // ExprChecker method resolution).
+    for (const witness of this.conformanceWitnesses) {
+      if (witness.targetType !== targetTypeDefId) {
+        continue;
+      }
+      const ifaceKey: string = `${witness.interfaceType as number}::${methodName}`;
+      const ifaceInstanceDefId: DefId | undefined = this.extendInstanceMethods.get(ifaceKey);
+      if (ifaceInstanceDefId !== undefined) {
+        return ifaceInstanceDefId;
+      }
     }
     // Structural-alias fallback (Spec §4.1, §8.5): the receiver's
     // type may have been canonicalized at signature resolution time,
@@ -3760,6 +4045,137 @@ export class CfgBuilder {
     }
     const absent: DefId | null = null;
     return absent;
+  }
+
+  /**
+   * Spec §8.4 Tier 3: resolve `methodName` via `where T: Iface…` bounds
+   * on the enclosing function (mirrors ExprChecker.tryTier3GenericBounds).
+   *
+   * @param tvId       - TypeVar id (generic param DefId).
+   * @param methodName - Method to resolve.
+   * @returns Interface-method DefId, or `null`.
+   */
+  private resolveTier3BoundMethod(tvId: number, methodName: string): DefId | null {
+    const clauses: readonly WhereClause[] = this.collectEnclosingWhereClauses();
+    for (const clause of clauses) {
+      if (clause.kind !== "Bound") {
+        continue;
+      }
+      const lhs: TypeNode = clause.lhs;
+      if (lhs.kind !== "Path" || lhs.path.segments.length !== 1) {
+        continue;
+      }
+      const lhsName: string = lhs.path.segments[0]!.name;
+      if (!this.whereLhsMatchesTypeVar(lhsName, tvId)) {
+        continue;
+      }
+      const found: DefId | null = this.lookupMethodOnBoundRhs(clause.rhs, methodName);
+      if (found !== null) {
+        return found;
+      }
+    }
+    const absent: DefId | null = null;
+    return absent;
+  }
+
+  /**
+   * Whether a where-clause LHS name refers to the TypeVar `tvId`.
+   * Pass `tvId < 0` to match any generic param of the enclosing function
+   * (erased-receiver fallback).
+   *
+   * @param lhsName - Bound clause LHS identifier.
+   * @param tvId    - TypeVar id, or negative for "any generic param".
+   * @returns `true` when the clause applies.
+   */
+  private whereLhsMatchesTypeVar(lhsName: string, tvId: number): boolean {
+    const lhsBinding = this.lookupModuleScope("type", lhsName);
+    if (lhsBinding !== null) {
+      if (tvId < 0 || (lhsBinding.defId as number) === tvId) {
+        return true;
+      }
+    }
+    if (this.defId === null) {
+      return false;
+    }
+    const sig: Signature = this.signatureChecker.signatureOf(this.defId);
+    for (const gp of sig.genericParams) {
+      const gpEntry: SymbolEntry | undefined = this.signatureChecker.defTableRef.lookup(gp);
+      if (gpEntry === undefined || gpEntry.name !== lhsName) {
+        continue;
+      }
+      if (tvId < 0 || (gp as number) === tvId) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Look up `methodName` on a where-clause RHS (single interface or
+   * intersection of interfaces).
+   *
+   * @param rhs        - Bound clause RHS type node.
+   * @param methodName - Method to find.
+   * @returns Interface-method DefId, or `null`.
+   */
+  private lookupMethodOnBoundRhs(rhs: TypeNode, methodName: string): DefId | null {
+    const rhsCandidates: TypeNode[] = [];
+    if (rhs.kind === "Path") {
+      rhsCandidates.push(rhs);
+    } else if (rhs.kind === "Intersection") {
+      for (const arm of rhs.arms) {
+        rhsCandidates.push(arm);
+      }
+    } else {
+      const absent: DefId | null = null;
+      return absent;
+    }
+    for (const candidate of rhsCandidates) {
+      if (candidate.kind !== "Path" || candidate.path.segments.length !== 1) {
+        continue;
+      }
+      const ifaceName: string = candidate.path.segments[0]!.name;
+      const ifaceBinding = this.lookupModuleScope("type", ifaceName);
+      if (ifaceBinding === null) {
+        continue;
+      }
+      const ifaceSig: Signature = this.signatureChecker.signatureOf(ifaceBinding.defId);
+      if (ifaceSig.kind !== "interface") {
+        continue;
+      }
+      const methodLookup = this.signatureChecker.lookupInterfaceMethod(
+        ifaceBinding.defId,
+        methodName,
+      );
+      if (methodLookup.ok) {
+        return methodLookup.value.defId;
+      }
+    }
+    const absent: DefId | null = null;
+    return absent;
+  }
+
+  /**
+   * Where-clauses visible while lowering the current function: the
+   * FunDecl's own clauses, plus those on the signature (which may
+   * inherit conform/extend bounds).
+   *
+   * @returns Combined where-clause list (may be empty).
+   */
+  private collectEnclosingWhereClauses(): readonly WhereClause[] {
+    const out: WhereClause[] = [];
+    if (this.decl !== null) {
+      for (const c of this.decl.whereClauses) {
+        out.push(c);
+      }
+    }
+    if (this.defId !== null) {
+      const sig: Signature = this.signatureChecker.signatureOf(this.defId);
+      for (const c of sig.whereClauses) {
+        out.push(c);
+      }
+    }
+    return out;
   }
 
   /**
@@ -3836,6 +4252,282 @@ export class CfgBuilder {
     }
     const absent: ScopeBinding | null = null;
     return absent;
+  }
+
+  /**
+   * Lower path-shaped value constructors that the parser emits as
+   * {@link Call} expressions (Spec §6.5 / §8.5):
+   *
+   * - `Maybe.some(payload)` / `Maybe.none()` / `Maybe[T].some(...)`
+   * - `EnumName.variant(payload…)` / `EnumName.variant(field: expr)`
+   * - Tuple-struct construction `StructName(args…)` (e.g. `MyText(t)`)
+   *
+   * These are MIR Aggregates, not Calls. Returning `null` leaves the
+   * call on the ordinary function/method resolution path.
+   *
+   * @param expr - The call expression.
+   * @returns The constructor Aggregate operand, or `null` when the
+   *          callee is not a recognized value constructor.
+   */
+  private tryLowerConstructorCall(expr: {
+    readonly callee: Expr;
+    readonly args: readonly Arg[];
+    readonly span: SourceSpan;
+  }): Operand | null {
+    if (expr.callee.kind !== "Path") {
+      const absent: Operand | null = null;
+      return absent;
+    }
+    const path: Path = expr.callee.path;
+    // Builtin `Maybe` sum-type constructors (Spec §4.1 / §6.5).
+    if (path.segments.length === 2 && path.segments[0]!.name === "Maybe") {
+      const variantName: string = path.segments[1]!.name;
+      if (variantName === "some" || variantName === "none") {
+        return this.lowerMaybeConstructorCall(path, variantName, expr.args, expr.span);
+      }
+    }
+    // User enum variant constructor: `Enum.Variant(args…)`.
+    if (path.segments.length === 2) {
+      const enumName: string = path.segments[0]!.name;
+      const variantName: string = path.segments[1]!.name;
+      const typeBinding = this.lookupModuleScope("type", enumName);
+      if (typeBinding !== null) {
+        const typeSig: Signature = this.signatureChecker.signatureOf(typeBinding.defId);
+        if (typeSig.kind === "enum") {
+          const variantIdx: number = typeSig.fields.findIndex((fi) => fi.name === variantName);
+          if (variantIdx >= 0) {
+            // Prefer a static method of the same name when one exists
+            // (e.g. synthesized `Type::info()` is never a variant).
+            const staticKey: string = `${typeBinding.defId as number}::${variantName}`;
+            if (!this.extendStaticMethods.has(staticKey)) {
+              return this.lowerEnumVariantConstructorCall(
+                typeBinding.defId,
+                typeSig,
+                variantName,
+                variantIdx,
+                expr.args,
+                expr.span,
+              );
+            }
+          }
+        }
+      }
+    }
+    // Tuple-struct constructor: `StructName(args…)` (Spec §6.6).
+    // Only 1-segment paths; named-field structs use `Struct { … }`
+    // StructExpr form instead.
+    if (path.segments.length === 1) {
+      const typeName: string = path.segments[0]!.name;
+      // A value-namespace function of the same name wins over type
+      // construction (call the function, do not build the type).
+      const valueBinding = this.lookupModuleScope("value", typeName);
+      if (valueBinding !== null) {
+        const valueSig: Signature = this.signatureChecker.signatureOf(valueBinding.defId);
+        if (
+          valueSig.kind === "function" ||
+          valueSig.kind === "const" ||
+          valueSig.kind === "static"
+        ) {
+          const absent: Operand | null = null;
+          return absent;
+        }
+      }
+      const typeBinding = this.lookupModuleScope("type", typeName);
+      if (typeBinding !== null) {
+        const typeSig: Signature = this.signatureChecker.signatureOf(typeBinding.defId);
+        if (typeSig.kind === "struct" && typeSig.fields.length > 0) {
+          // Tuple structs use `_0`, `_1`, … field names. Named-field
+          // structs are constructed via StructExpr, not Call — reject
+          // those so `Point(1, 2)` cannot silently mis-lower.
+          const isTupleStruct: boolean = typeSig.fields.every(
+            (fi, i: number) => fi.name === `_${i}`,
+          );
+          if (isTupleStruct && expr.args.length === typeSig.fields.length) {
+            return this.lowerTupleStructConstructorCall(
+              typeBinding.defId,
+              typeSig,
+              expr.args,
+              expr.span,
+            );
+          }
+        }
+      }
+    }
+    const absent: Operand | null = null;
+    return absent;
+  }
+
+  /**
+   * Lower `Maybe.some(payload)` / `Maybe.none()` as a Maybe Aggregate.
+   *
+   * @param path        - Callee path (may carry `Maybe[T]` generics).
+   * @param variantName - `"some"` or `"none"`.
+   * @param args        - Call arguments.
+   * @param span        - Source span.
+   * @returns Aggregate operand typed as `Maybe[T]`.
+   */
+  private lowerMaybeConstructorCall(
+    path: Path,
+    variantName: string,
+    args: readonly Arg[],
+    span: SourceSpan,
+  ): Operand {
+    void span;
+    let payloadOperand: Operand | null = null;
+    let innerType: TypeId = this.interner.intern(errorType());
+    const generics: readonly GenericArg[] = path.segments[0]!.generics;
+    if (generics.length >= 1 && generics[0]!.kind === "Type") {
+      innerType = this.resolveTypeNode(generics[0]!.ty);
+    }
+    if (variantName === "some" && args.length >= 1) {
+      payloadOperand = this.lowerExpr(args[0]!.expr);
+      if (generics.length === 0) {
+        innerType = this.typeOfOperand(payloadOperand);
+      }
+    }
+    // Bare `Maybe.none` / untyped `Maybe.some` in a function returning
+    // `Maybe[T]` must inherit `T` from the expected return type
+    // (Spec §6.5 / Master Plan body lowering).
+    const innerRepr: TypeRepr = this.interner.resolve(innerType);
+    if (
+      (innerRepr.kind === "Error" || innerRepr.kind === "Void" || innerRepr.kind === "Never") &&
+      this.expectedReturnTypeId !== undefined
+    ) {
+      const retRepr: TypeRepr = this.interner.resolve(this.expectedReturnTypeId);
+      if (retRepr.kind === "Maybe") {
+        innerType = retRepr.inner;
+      } else if (
+        (retRepr.kind === "Struct" || retRepr.kind === "Opaque") &&
+        retRepr.args.length > 0
+      ) {
+        const retEntry: SymbolEntry | undefined = this.signatureChecker.defTableRef.lookup(
+          retRepr.defId,
+        );
+        if (retEntry !== undefined && retEntry.name === "Maybe") {
+          innerType = retRepr.args[0]!;
+        }
+      }
+    }
+    const maybeType: TypeId = this.interner.intern({ kind: "Maybe", inner: innerType });
+    const dest: LocalId = this.allocLocal(maybeType);
+    const fields: Operand[] = payloadOperand !== null ? [payloadOperand] : [];
+    this.emitAssign(place(dest), {
+      kind: "Aggregate",
+      ty: maybeType,
+      fields,
+    });
+    return { kind: "Use", place: place(dest) };
+  }
+
+  /**
+   * Lower `Enum.Variant(args…)` as an EnumVariant Aggregate.
+   *
+   * @param enumDefId   - Parent enum DefId.
+   * @param typeSig     - Enum signature.
+   * @param variantName - Variant name.
+   * @param variantIdx  - Index into `typeSig.fields`.
+   * @param args        - Call arguments (positional or named).
+   * @param span        - Source span.
+   * @returns Aggregate operand typed as the isolated EnumVariant.
+   */
+  private lowerEnumVariantConstructorCall(
+    enumDefId: DefId,
+    typeSig: Signature,
+    variantName: string,
+    variantIdx: number,
+    args: readonly Arg[],
+    span: SourceSpan,
+  ): Operand {
+    void span;
+    const variantField = typeSig.fields[variantIdx]!;
+    const enumArgs: TypeId[] = typeSig.selfType.kind === "Enum" ? [...typeSig.selfType.args] : [];
+    const variantTypeId: TypeId = this.interner.intern({
+      kind: "EnumVariant",
+      enumDefId,
+      variantName,
+      args: enumArgs,
+    });
+    const payloadTy: TypeRepr = variantField.ty;
+    const fieldOperands: Operand[] = this.lowerVariantPayloadArgs(payloadTy, args);
+    const dest: LocalId = this.allocLocal(variantTypeId);
+    this.emitAssign(place(dest), {
+      kind: "Aggregate",
+      ty: variantTypeId,
+      fields: fieldOperands,
+    });
+    return { kind: "Use", place: place(dest) };
+  }
+
+  /**
+   * Lower `TupleStruct(args…)` as a Struct Aggregate.
+   *
+   * @param structDefId - Struct DefId.
+   * @param typeSig     - Struct signature.
+   * @param args        - Positional field arguments.
+   * @param span        - Source span.
+   * @returns Aggregate operand typed as the struct.
+   */
+  private lowerTupleStructConstructorCall(
+    structDefId: DefId,
+    typeSig: Signature,
+    args: readonly Arg[],
+    span: SourceSpan,
+  ): Operand {
+    void span;
+    void structDefId;
+    const fieldOperands: Operand[] = args.map((arg: Arg): Operand => this.lowerExpr(arg.expr));
+    const structType: TypeId = this.interner.intern(typeSig.selfType);
+    const dest: LocalId = this.allocLocal(structType);
+    this.emitAssign(place(dest), {
+      kind: "Aggregate",
+      ty: structType,
+      fields: fieldOperands,
+    });
+    return { kind: "Use", place: place(dest) };
+  }
+
+  /**
+   * Lower enum-variant constructor arguments into Aggregate field
+   * operands matching the variant's payload TypeRepr.
+   *
+   * @param payloadTy - Variant payload type (Void / scalar / Tuple /
+   *                    StructRecord).
+   * @param args      - Call arguments.
+   * @returns Ordered payload operands (empty for unit / Void).
+   */
+  private lowerVariantPayloadArgs(payloadTy: TypeRepr, args: readonly Arg[]): Operand[] {
+    if (payloadTy.kind === "Void" || args.length === 0) {
+      return [];
+    }
+    if (payloadTy.kind === "StructRecord") {
+      // Named payload: match args by field name when supplied; otherwise
+      // take declaration order from the StructRecord map.
+      const fieldNames: string[] = Array.from(payloadTy.fields.keys());
+      const byName: Map<string, Operand> = new Map();
+      for (const arg of args) {
+        if (arg.name !== null && arg.name.kind === "Name") {
+          byName.set(arg.name.name, this.lowerExpr(arg.expr));
+        }
+      }
+      if (byName.size === args.length && byName.size === fieldNames.length) {
+        return fieldNames.map((name: string): Operand => {
+          const op: Operand | undefined = byName.get(name);
+          return op !== undefined
+            ? op
+            : this.makeConstOperand({
+                kind: "Null",
+                type: this.interner.intern(errorType()),
+              });
+        });
+      }
+      // Positional fallback for named payloads.
+      return args.map((arg: Arg): Operand => this.lowerExpr(arg.expr));
+    }
+    if (payloadTy.kind === "Tuple") {
+      return args.map((arg: Arg): Operand => this.lowerExpr(arg.expr));
+    }
+    // Single anonymous payload (tuple-of-one stored as bare type).
+    return args.length > 0 ? [this.lowerExpr(args[0]!.expr)] : [];
   }
 
   /**
@@ -4472,7 +5164,19 @@ export class CfgBuilder {
           if (proj.index < 0 || proj.index >= sig.fields.length) {
             return err("IndexOutOfRange");
           }
-          return ok(this.interner.intern(sig.fields[proj.index]!.ty));
+          const fieldTy: TypeRepr = sig.fields[proj.index]!.ty;
+          // Substitute the aggregate's concrete type / const args into
+          // the field type (e.g. `Matrix[F32,4,4].data` → `[F32; 16]`,
+          // not `[T; Rows*Cols]`). Mirrors `inferFieldAccessType`.
+          if (innerRepr.args.length > 0 && sig.genericParams.length > 0) {
+            const substRepr: TypeRepr = this.signatureChecker.substituteTypeVars(
+              fieldTy,
+              sig.genericParams,
+              innerRepr.args,
+            );
+            return ok(this.interner.intern(substRepr));
+          }
+          return ok(this.interner.intern(fieldTy));
         }
         return err("NotComposite");
       }
@@ -4547,9 +5251,21 @@ export class CfgBuilder {
    * @param expr - The expression.
    * @returns The resulting `Operand`.
    */
+  /**
+   * Lower an `Index` expression (`base[idx]` or failable `base[?idx]`).
+   *
+   * Non-failable indexing yields a place projection (`Index` /
+   * `Subslice`). Failable indexing (Spec §7.8 / Master Plan §17.12)
+   * yields `Maybe[ref T]` / `Maybe[mut T]`: a bounds check branches to
+   * a `Maybe.some(&elem)` aggregate or `Maybe.none`.
+   *
+   * @param expr - The index expression (includes `failable`).
+   * @returns The resulting `Operand`.
+   */
   private lowerIndexExpr(expr: {
     readonly base: Expr;
     readonly index: Expr;
+    readonly failable: boolean;
     readonly span: SourceSpan;
   }): Operand {
     const baseOperand: Operand = this.lowerExpr(expr.base);
@@ -4568,15 +5284,134 @@ export class CfgBuilder {
         expr.index.inclusive,
       );
       projections.push({ kind: "Subslice", from: fromOperand, to: toOperand });
-    } else {
-      const indexOperand: Operand = this.lowerExpr(expr.index);
-      projections.push({ kind: "Index", offset: indexOperand });
+      const projectedPlace: Place = {
+        local: baseOperand.place.local,
+        projections,
+      };
+      return { kind: "Use", place: projectedPlace };
     }
-    const projectedPlace: Place = {
-      local: baseOperand.place.local,
-      projections,
+    const indexOperand: Operand = this.lowerExpr(expr.index);
+    if (!expr.failable) {
+      projections.push({ kind: "Index", offset: indexOperand });
+      const projectedPlace: Place = {
+        local: baseOperand.place.local,
+        projections,
+      };
+      return { kind: "Use", place: projectedPlace };
+    }
+    // Failable `base[?idx]` → Maybe[ref T] / Maybe[mut T] (Spec §7.8).
+    return this.lowerFailableIndex(
+      { local: baseOperand.place.local, projections },
+      indexOperand,
+      expr.span,
+    );
+  }
+
+  /**
+   * Lower failable indexing `base[?idx]` to a bounds-checked
+   * `Maybe[ref T]` / `Maybe[mut T]` value (Master Plan §17.12).
+   *
+   * @param basePlace - Auto-deref'd place of the array/span value.
+   * @param indexOperand - The index operand.
+   * @param span - Source span.
+   * @returns Operand of type `Maybe[ref/mut T]`.
+   */
+  private lowerFailableIndex(basePlace: Place, indexOperand: Operand, span: SourceSpan): Operand {
+    const projected: Result<TypeId, ProjectionReason> = this.projectTypeOfPlace(basePlace);
+    let collTypeId: TypeId = projected.ok ? projected.value : this.interner.intern(errorType());
+    let collRepr: TypeRepr = this.interner.resolve(collTypeId);
+    let mutable: boolean = false;
+    // Strip one more Ref/Ptr if projectTypeOfPlace left it (value base).
+    while (collRepr.kind === "Ref" || collRepr.kind === "Ptr") {
+      if (collRepr.kind === "Ref") {
+        mutable = collRepr.mutable;
+      }
+      collTypeId = collRepr.inner;
+      collRepr = this.interner.resolve(collTypeId);
+    }
+    let elemTypeId: TypeId;
+    let lenOperand: Operand;
+    if (collRepr.kind === "Array") {
+      elemTypeId = collRepr.elem;
+      lenOperand = this.makeConstOperand({
+        kind: "Int",
+        value: BigInt(collRepr.length),
+        type: this.interner.intern(primType("Usize")),
+      });
+    } else if (collRepr.kind === "Span") {
+      elemTypeId = collRepr.elem;
+      const lenLocal: LocalId = this.allocLocal(this.interner.intern(primType("Usize")));
+      this.emitAssign(place(lenLocal), {
+        kind: "Use",
+        operand: {
+          kind: "Use",
+          place: {
+            local: basePlace.local,
+            projections: [...basePlace.projections, { kind: "Field", index: 1 }],
+          },
+        },
+      });
+      lenOperand = { kind: "Use", place: place(lenLocal) };
+    } else {
+      // Unsupported failable base — poison.
+      return this.makeConstOperand({ kind: "Null", type: this.interner.intern(errorType()) });
+    }
+    const refTypeId: TypeId = this.interner.intern({
+      kind: "Ref",
+      inner: elemTypeId,
+      mutable,
+    });
+    const maybeTypeId: TypeId = this.interner.intern({ kind: "Maybe", inner: refTypeId });
+    const resultLocal: LocalId = this.allocLocal(maybeTypeId);
+    // Compare index < len.
+    const cmpLocal: LocalId = this.allocLocal(this.interner.intern(primType("Bool")));
+    this.emitAssign(place(cmpLocal), {
+      kind: "BinOp",
+      op: "Lt",
+      lhs: indexOperand,
+      rhs: lenOperand,
+      type: this.interner.intern(primType("Bool")),
+    });
+    const someBlock: number = this.allocBlockId();
+    const noneBlock: number = this.allocBlockId();
+    const joinBlock: number = this.allocBlockId();
+    this.pushInstr({
+      kind: "Branch",
+      cond: { kind: "Use", place: place(cmpLocal) },
+      then: makeBlockId(someBlock),
+      else: makeBlockId(noneBlock),
+      span,
+    });
+    this.finishBlock();
+    // some: Maybe.some(&base[idx])
+    this.currentBlockId = someBlock;
+    this.currentInstrs = [];
+    const elemPlace: Place = {
+      local: basePlace.local,
+      projections: [...basePlace.projections, { kind: "Index", offset: indexOperand }],
     };
-    return { kind: "Use", place: projectedPlace };
+    const refLocal: LocalId = this.allocLocal(refTypeId);
+    this.emitBorrow(place(refLocal), elemPlace, mutable ? "Unique" : "Shared", span);
+    this.emitAssign(place(resultLocal), {
+      kind: "Aggregate",
+      ty: maybeTypeId,
+      fields: [{ kind: "Use", place: place(refLocal) }],
+    });
+    this.pushInstr({ kind: "Goto", target: makeBlockId(joinBlock), span });
+    this.finishBlock();
+    // none: Maybe.none
+    this.currentBlockId = noneBlock;
+    this.currentInstrs = [];
+    this.emitAssign(place(resultLocal), {
+      kind: "Aggregate",
+      ty: maybeTypeId,
+      fields: [],
+    });
+    this.pushInstr({ kind: "Goto", target: makeBlockId(joinBlock), span });
+    this.finishBlock();
+    this.currentBlockId = joinBlock;
+    this.currentInstrs = [];
+    return { kind: "Use", place: place(resultLocal) };
   }
 
   /**
@@ -6480,7 +7315,24 @@ export class CfgBuilder {
    */
   private lowerAwaitExpr(expr: { readonly expr: Expr; readonly span: SourceSpan }): Operand {
     const innerOperand: Operand = this.lowerExpr(expr.expr);
-    const resultLocal: LocalId = this.allocLocal(this.interner.intern(errorType()));
+    // Master Plan §12.1: `await expr` of `Task[T]` / async call yields `T`.
+    const innerTypeId: TypeId = this.typeOfOperand(innerOperand);
+    const innerRepr: TypeRepr = this.interner.resolve(innerTypeId);
+    let resultTypeId: TypeId = innerTypeId;
+    if (innerRepr.kind === "Task") {
+      resultTypeId = innerRepr.result;
+    } else if (
+      (innerRepr.kind === "Struct" || innerRepr.kind === "Opaque") &&
+      innerRepr.args.length > 0
+    ) {
+      const entry: SymbolEntry | undefined = this.signatureChecker.defTableRef.lookup(
+        innerRepr.defId,
+      );
+      if (entry !== undefined && entry.name === "Task") {
+        resultTypeId = innerRepr.args[0]!;
+      }
+    }
+    const resultLocal: LocalId = this.allocLocal(resultTypeId);
     this.emitAssign(place(resultLocal), { kind: "Use", operand: innerOperand });
     const resumeBlock: number = this.allocBlockId();
     this.suspendCount += 1;
@@ -6502,9 +7354,83 @@ export class CfgBuilder {
    */
   private lowerSpawnExpr(expr: { readonly expr: Expr; readonly span: SourceSpan }): Operand {
     const innerOperand: Operand = this.lowerExpr(expr.expr);
-    const taskLocal: LocalId = this.allocLocal(this.interner.intern(errorType()));
+    // Master Plan §12.1 / Spec §12.1: `spawn expr` produces `Task[T]`.
+    // Prefer the module-scope `struct Task[T]` when it shadows the
+    // builtin intrinsic so `extend Task` methods (`cancel`, `poll`, …)
+    // resolve and monomorphize against the same DefId.
+    const innerTypeId: TypeId = this.typeOfOperand(innerOperand);
+    const innerRepr: TypeRepr = this.interner.resolve(innerTypeId);
+    let taskTypeId: TypeId;
+    if (innerRepr.kind === "Task") {
+      taskTypeId = this.makeTaskType(innerRepr.result);
+    } else if (innerRepr.kind === "Struct" || innerRepr.kind === "Opaque") {
+      const entry: SymbolEntry | undefined = this.signatureChecker.defTableRef.lookup(
+        innerRepr.defId,
+      );
+      if (entry !== undefined && entry.name === "Task") {
+        taskTypeId = innerTypeId;
+      } else {
+        taskTypeId = this.makeTaskType(innerTypeId);
+      }
+    } else {
+      taskTypeId = this.makeTaskType(innerTypeId);
+    }
+    const taskLocal: LocalId = this.allocLocal(taskTypeId);
     this.emitAssign(place(taskLocal), { kind: "Use", operand: innerOperand });
     return { kind: "Use", place: place(taskLocal) };
+  }
+
+  /**
+   * Build a `Task[T]` TypeId, preferring the concrete `struct Task`
+   * (module-scope or `core`) so inherent methods share one DefId with
+   * `extend Task`.
+   *
+   * @param resultTypeId - The task's result type `T`.
+   * @returns Interned Task type.
+   */
+  private makeTaskType(resultTypeId: TypeId): TypeId {
+    const concreteTask: DefId | null = this.resolveConcreteShadowTypeDefId("Task");
+    if (concreteTask !== null) {
+      const entry: SymbolEntry | undefined = this.signatureChecker.defTableRef.lookup(concreteTask);
+      if (
+        entry !== undefined &&
+        (entry.kind === "struct" ||
+          entry.kind === "opaqueType" ||
+          entry.kind === "enum" ||
+          entry.kind === "union")
+      ) {
+        return this.interner.intern({
+          kind: "Struct",
+          defId: concreteTask,
+          args: [resultTypeId],
+        });
+      }
+    }
+    return this.interner.intern({ kind: "Task", result: resultTypeId });
+  }
+
+  /**
+   * Resolve a prelude-shadowing core type (`Task`, `MutBypass`, …) to its
+   * concrete non-builtin DefId. Checks the local module scope first, then
+   * `core`'s registered namespace (Spec §6.2 / Master Plan §15.4).
+   *
+   * @param name - The type name.
+   * @returns The concrete DefId, or `null` if only the builtin exists.
+   */
+  private resolveConcreteShadowTypeDefId(name: string): DefId | null {
+    const localBinding = this.lookupModuleScope("type", name);
+    if (localBinding !== null && !isBuiltinDefId(localBinding.defId)) {
+      return localBinding.defId;
+    }
+    const coreScope = this.signatureChecker.defTableRef.lookupModuleNamespace("core");
+    if (coreScope !== undefined) {
+      const coreBinding = coreScope.lookupLocal("type", name);
+      if (coreBinding !== null && !isBuiltinDefId(coreBinding.defId)) {
+        return coreBinding.defId;
+      }
+    }
+    const absent: DefId | null = null;
+    return absent;
   }
 
   /**

@@ -28,7 +28,7 @@
  */
 
 import { ModuleId } from "../common/Symbol";
-import { SourceSpan, formatSpan } from "../common/Span";
+import { SourceSpan, formatSpan, isSyntheticSpan } from "../common/Span";
 
 /**
  * The severity of a {@link Diagnostic}.
@@ -300,21 +300,33 @@ export class DiagnosticEngine {
   /**
    * Format all collected diagnostics as a human-readable string.
    *
-   * Each diagnostic is rendered as `path:line:col: code: severity: message`,
-   * followed by any related-location traces indented beneath it.
+   * Source-located diagnostics are rendered as
+   * `path:line:col: code: severity: message`. Diagnostics whose span is
+   * {@link isSyntheticSpan | synthetic} (no physical source location — host
+   * linker failures, CLI/driver fatals, etc.) omit the location prefix and are
+   * rendered as `asterc: code: severity: message`, followed by any
+   * related-location traces indented beneath.
    *
    * @returns The formatted diagnostic report.
    */
   public formatAll(): string {
     const lines: string[] = [];
     for (const d of this.diagnostics) {
-      const path: string = this.fileResolver(d.span.file);
-      const loc: string = formatSpan(d.span, path);
-      lines.push(`${loc}: ${d.code}: ${d.severity}: ${d.message}`);
+      if (isSyntheticSpan(d.span)) {
+        lines.push(`asterc: ${d.code}: ${d.severity}: ${d.message}`);
+      } else {
+        const path: string = this.fileResolver(d.span.file);
+        const loc: string = formatSpan(d.span, path);
+        lines.push(`${loc}: ${d.code}: ${d.severity}: ${d.message}`);
+      }
       for (const t of d.related) {
-        const tpath: string = this.fileResolver(t.span.file);
-        const tloc: string = formatSpan(t.span, tpath);
-        lines.push(`  ${tloc}: note: ${t.message}`);
+        if (isSyntheticSpan(t.span)) {
+          lines.push(`  note: ${t.message}`);
+        } else {
+          const tpath: string = this.fileResolver(t.span.file);
+          const tloc: string = formatSpan(t.span, tpath);
+          lines.push(`  ${tloc}: note: ${t.message}`);
+        }
       }
     }
     return lines.join("\n");
@@ -324,25 +336,31 @@ export class DiagnosticEngine {
    * Format all collected diagnostics as a JSON array (for `--format json` and
    * the Studio UI / LSP consumers, §6.2).
    *
+   * Synthetic (no-location) spans serialize `file`/`line`/`column` as `null`
+   * so consumers do not treat `<unknown>:0:0` as a source anchor.
+   *
    * @returns A JSON string array of diagnostic objects.
    */
   public formatJson(): string {
     const arr: object[] = this.diagnostics.map((d) => {
-      const path: string = this.fileResolver(d.span.file);
+      const synthetic: boolean = isSyntheticSpan(d.span);
       return {
         severity: d.severity,
         code: d.code,
         message: d.message,
-        file: path,
-        line: d.span.line,
-        column: d.span.column,
+        file: synthetic ? null : this.fileResolver(d.span.file),
+        line: synthetic ? null : d.span.line,
+        column: synthetic ? null : d.span.column,
         length: d.span.length,
-        related: d.related.map((t) => ({
-          message: t.message,
-          file: this.fileResolver(t.span.file),
-          line: t.span.line,
-          column: t.span.column,
-        })),
+        related: d.related.map((t) => {
+          const tSynthetic: boolean = isSyntheticSpan(t.span);
+          return {
+            message: t.message,
+            file: tSynthetic ? null : this.fileResolver(t.span.file),
+            line: tSynthetic ? null : t.span.line,
+            column: tSynthetic ? null : t.span.column,
+          };
+        }),
       };
     });
     return JSON.stringify(arr);

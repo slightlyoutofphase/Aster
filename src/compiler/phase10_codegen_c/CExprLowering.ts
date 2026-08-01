@@ -43,6 +43,7 @@ import {
   mangleName,
   mangleTypeInfoAccessorName,
   mangleEnumVariantTag,
+  mangleStringLiteralName,
 } from "./CMangler";
 
 export type ProjectionTypeReason =
@@ -78,6 +79,20 @@ export type NamespaceResolver = (defId: DefId) => string | undefined;
  * @returns The mangled C identifier.
  */
 export type FunctionNameMangler = (defId: DefId, modulePath: string, itemName: string) => string;
+
+/**
+ * Optional resolver that maps a generic call site to its specialized
+ * MonoIr mangled C symbol (Master Plan §15.4 / §16 / §19).
+ *
+ * @param calleeDefId - Generic function DefId.
+ * @param argTypeIds  - Concrete argument types (receiver first).
+ * @returns Mangled specialized symbol, or `null` if no specialization.
+ */
+export type MonoCalleeResolver = (
+  calleeDefId: DefId,
+  argTypeIds: readonly TypeId[],
+  resultTypeId?: TypeId,
+) => string | null;
 
 /**
  * Reports an unrecoverable call-resolution failure to the codegen driver.
@@ -181,11 +196,32 @@ export class CExprLowering {
   /** Reports a direct call which has neither a DefId nor a function-pointer type. */
   private readonly reportUnresolvedCallee: UnresolvedCalleeReporter | null;
   /**
+   * Resolves generic call sites to specialized MonoIr mangled names
+   * (Master Plan §16).
+   */
+  private readonly monoCalleeResolver: MonoCalleeResolver | null;
+  /**
+   * Interface-method DefIds invoked on non-existential receivers (Tier
+   * 2/3 TypeVar / bound calls). CCodegen emits linkable stubs for these
+   * symbols so translation units compile before monomorphization
+   * rewrites them to concrete conform methods.
+   */
+  private readonly boundInterfaceCallees: Set<DefId> = new Set();
+  /**
    * The per-function local-type table (LocalId → TypeId), shared with
    * the {@link CStmtLowering}. Used by {@link lowerBinOp} to recover
    * a concrete type for operands whose own declared type is `Error`.
    */
   private localTypes: Map<number, TypeId> = new Map();
+
+  /**
+   * Interface-method DefIds that need stub definitions in this TU.
+   *
+   * @returns Read-only view of {@link boundInterfaceCallees}.
+   */
+  public getBoundInterfaceCallees(): ReadonlySet<DefId> {
+    return this.boundInterfaceCallees;
+  }
 
   /**
    * Construct an expression lowering.
@@ -212,6 +248,7 @@ export class CExprLowering {
    *                             expression lowerings that don't involve
    *                             TypeInfo accessor calls).
    * @param reportUnresolvedCallee - Receives unresolved direct-call failures.
+   * @param monoCalleeResolver - Optional MonoIr specialized-callee resolver.
    */
   public constructor(
     interner: TypeInterner,
@@ -223,6 +260,7 @@ export class CExprLowering {
     functionNameMangler: FunctionNameMangler | null = null,
     typeInfoAccessorCallees: ReadonlySet<DefId> = new Set<DefId>(),
     reportUnresolvedCallee: UnresolvedCalleeReporter | null = null,
+    monoCalleeResolver: MonoCalleeResolver | null = null,
   ) {
     this.interner = interner;
     this.layout = layout;
@@ -234,6 +272,7 @@ export class CExprLowering {
     this.functionNameMangler = functionNameMangler;
     this.typeInfoAccessorCallees = typeInfoAccessorCallees;
     this.reportUnresolvedCallee = reportUnresolvedCallee;
+    this.monoCalleeResolver = monoCalleeResolver;
   }
 
   /**
@@ -387,11 +426,7 @@ export class CExprLowering {
    */
   private lowerStringConstant(value: string): string {
     const index: number = this.internStringLiteral(value);
-    const funcName: string =
-      this.mirFunc.defId !== null && this.mirFunc.defId !== undefined
-        ? `f${this.mirFunc.defId}`
-        : "anon";
-    return `(const char*)_str_literal_${funcName}_${index}`;
+    return `(const char*)${this.stringLiteralSymbol(index)}`;
   }
 
   /**
@@ -405,8 +440,19 @@ export class CExprLowering {
   private lowerBytesConstant(value: Uint8Array): string {
     const text: string = Buffer.from(value).toString("latin1");
     const index: number = this.internStringLiteral(text);
-    const funcName: string = `f${this.mirFunc.defId}`;
-    return `(uint8_t*)_str_literal_${funcName}_${index}`;
+    return `(uint8_t*)${this.stringLiteralSymbol(index)}`;
+  }
+
+  /**
+   * §19-mangled symbol for a pooled string literal in this function.
+   *
+   * @param index - Literal pool index.
+   * @returns Mangled C identifier.
+   */
+  private stringLiteralSymbol(index: number): string {
+    const funcKey: string = `f${this.mirFunc.defId as number}`;
+    const modulePath: string = this.namespaceResolver(this.mirFunc.defId) ?? "_";
+    return mangleStringLiteralName(modulePath, funcKey, index);
   }
 
   /**
@@ -1696,7 +1742,11 @@ export class CExprLowering {
     // This prevents GCC's -Wpointer-to-int-cast warning when the
     // unresolved callee's void* result is cast to int32_t, uint8_t, etc.
     const operandExpr: string = this.lowerOperand(operand);
-    if (operandExpr.includes("unresolved callee") || operandExpr === "NULL") {
+    if (
+      operandExpr.includes("unresolved callee") ||
+      operandExpr.includes("__aster_unresolved_callee__") ||
+      operandExpr === "NULL"
+    ) {
       const targetRepr: TypeRepr = this.interner.resolve(type);
       const isTargetPointer: boolean = targetRepr.kind === "Ref" || targetRepr.kind === "Ptr";
       if (!isTargetPointer) {
@@ -1963,6 +2013,12 @@ export class CExprLowering {
     if (effectiveReprEarly.kind === "EnumVariant") {
       return this.lowerEnumVariantAggregate(effectiveReprEarly, fields);
     }
+    // Maybe[T] construction (Spec §6.5): empty fields → none; one field → some.
+    // Niche (pointer payload): `{ ._ptr = p }` / `{ ._ptr = NULL }`.
+    // Tagged: `{ ._tag = some, ._data = v }` / `{ ._tag = none }`.
+    if (effectiveReprEarly.kind === "Maybe") {
+      return this.lowerMaybeAggregate(effectiveReprEarly, fields);
+    }
     const record = this.layout.layoutOf(effectiveType);
     const cTypeName: string = record.cTypeName;
     if (fields.length === 0) {
@@ -2168,11 +2224,42 @@ export class CExprLowering {
     if (fields.length === 0) {
       return `((${parentRecord.cTypeName}){ ._tag = ${tagConst} })`;
     }
+    // Payload lives in a nested variant struct (`_0` / named fields).
+    // Always brace-init so a single scalar becomes `{ val }` rather than
+    // assigning a scalar to a struct-typed `_data.<variant>` member.
     const payloadExprs: string[] = fields.map((f: Operand) => this.lowerOperand(f));
     const variantField: string = sanitizeCIdent(repr.variantName);
-    const payloadInit: string =
-      payloadExprs.length === 1 ? payloadExprs[0]! : `{ ${payloadExprs.join(", ")} }`;
+    const payloadInit: string = `{ ${payloadExprs.join(", ")} }`;
     return `((${parentRecord.cTypeName}){ ._tag = ${tagConst}, ._data.${variantField} = ${payloadInit} })`;
+  }
+
+  /**
+   * Lower an Aggregate whose type is `Maybe[T]` (Spec §6.5).
+   *
+   * @param repr   - The Maybe TypeRepr.
+   * @param fields - Empty for `none`; one payload operand for `some`.
+   * @returns The C compound-literal expression.
+   */
+  private lowerMaybeAggregate(
+    repr: Extract<TypeRepr, { kind: "Maybe" }>,
+    fields: readonly Operand[],
+  ): string {
+    const maybeTypeId: TypeId = this.interner.intern(repr);
+    const record = this.layout.layoutOf(maybeTypeId);
+    const innerLayout = this.layout.layoutOf(repr.inner);
+    const niche: boolean = innerLayout.cTypeName.endsWith("*");
+    if (niche) {
+      if (fields.length === 0) {
+        return `((${record.cTypeName}){ ._ptr = ((${innerLayout.cTypeName})((void*)0)) })`;
+      }
+      const payload: string = this.lowerOperand(fields[0]!);
+      return `((${record.cTypeName}){ ._ptr = ((${innerLayout.cTypeName})(${payload})) })`;
+    }
+    if (fields.length === 0) {
+      return `((${record.cTypeName}){ ._tag = ${record.cTypeName}_tag_none })`;
+    }
+    const payload: string = this.lowerOperand(fields[0]!);
+    return `((${record.cTypeName}){ ._tag = ${record.cTypeName}_tag_some, ._data = (${payload}) })`;
   }
 
   /**
@@ -2467,6 +2554,8 @@ export class CExprLowering {
     args: readonly string[],
     funcOperand: Operand | null,
     recvTypeId?: TypeId,
+    argTypeIds?: readonly TypeId[],
+    resultTypeId?: TypeId,
   ): string {
     // Trait-object / existential (Any) vtable dispatch (Spec §6.9, Master Plan §17.8).
     // Per Spec §6.9.1, calls to interface methods are dynamic. When the
@@ -2481,31 +2570,58 @@ export class CExprLowering {
       if (entry !== undefined && entry.parentModule !== null) {
         const parentEntry: SymbolEntry | undefined = this.defTable.lookup(entry.parentModule);
         if (parentEntry !== undefined && parentEntry.kind === "interface") {
-          const methodName: string = sanitizeCIdent(entry.name);
-          const recvArg: string = args[0]!;
-          // Interface methods take `ref`/`mut Self`. On an existential
-          // receiver that is a pointer to the fat pointer
-          // (`any_Interface_t*`), so field access uses `->`. Fall back
-          // to `.` only when the signature's self parameter is by-value.
-          const methodSig: Signature = this.checker.signatureOf(calleeDefId);
-          const selfParam: TypeRepr | undefined = methodSig.params[0]?.ty;
-          const selfIsPtr: boolean =
-            selfParam !== undefined && (selfParam.kind === "Ref" || selfParam.kind === "Ptr");
-          const isPtr: boolean =
-            selfIsPtr ||
-            recvArg.includes("->") ||
-            recvArg.startsWith("&") ||
-            (recvArg.startsWith("(") && recvArg.includes("*)"));
-          const dataExpr: string = isPtr ? `(${recvArg})->_data` : `(${recvArg})._data`;
-          const vtField: string = this.existentialVtableFieldName(recvTypeId, entry.parentModule);
-          const vtableExpr: string = isPtr ? `(${recvArg})->${vtField}` : `(${recvArg}).${vtField}`;
-          const callArgs: string = [dataExpr, ...args.slice(1)].join(", ");
-          return `${vtableExpr}->${methodName}(${callArgs})`;
+          // Vtable dispatch only for existential (`any I`) receivers.
+          // Tier 2/3 calls on TypeVar / concrete receivers carry the
+          // interface method DefId as a placeholder until monomorphization;
+          // they must not read `->_vtable` from a non-fat pointer.
+          if (this.isExistentialReceiver(recvTypeId)) {
+            const methodName: string = sanitizeCIdent(entry.name);
+            const recvArg: string = args[0]!;
+            const methodSig: Signature = this.checker.signatureOf(calleeDefId);
+            const selfParam: TypeRepr | undefined = methodSig.params[0]?.ty;
+            const selfIsPtr: boolean =
+              selfParam !== undefined && (selfParam.kind === "Ref" || selfParam.kind === "Ptr");
+            const isPtr: boolean =
+              selfIsPtr ||
+              recvArg.includes("->") ||
+              recvArg.startsWith("&") ||
+              (recvArg.startsWith("(") && recvArg.includes("*)"));
+            const dataExpr: string = isPtr ? `(${recvArg})->_data` : `(${recvArg})._data`;
+            const vtField: string = this.existentialVtableFieldName(recvTypeId, entry.parentModule);
+            const vtableExpr: string = isPtr
+              ? `(${recvArg})->${vtField}`
+              : `(${recvArg}).${vtField}`;
+            const callArgs: string = [dataExpr, ...args.slice(1)].join(", ");
+            return `${vtableExpr}->${methodName}(${callArgs})`;
+          }
+          // Non-existential interface-method call: emit the mangled
+          // interface-method symbol. CCodegen emits matching stubs so
+          // generic Tier 2/3 sites link before monomorphization rewrites
+          // them to concrete conform methods.
+          this.boundInterfaceCallees.add(calleeDefId);
         }
       }
     }
 
     if (calleeDefId !== undefined) {
+      // Master Plan §16 / §19: generic callees MUST resolve to a
+      // specialized MonoIr symbol (`__<type_args>` / `__W<witness>`).
+      // Never emit an unspecialized template name — those are not C symbols.
+      const calleeSigForMono: Signature = this.checker.signatureOf(calleeDefId);
+      if (calleeSigForMono.genericParams.length > 0) {
+        if (this.monoCalleeResolver !== null) {
+          const monoName: string | null = this.monoCalleeResolver(
+            calleeDefId,
+            argTypeIds ?? (recvTypeId !== undefined ? [recvTypeId] : []),
+            resultTypeId,
+          );
+          if (monoName !== null) {
+            return `${monoName}(${args.join(", ")})`;
+          }
+        }
+        this.reportUnresolvedCallee?.();
+        return `/*E0901 unresolved callee*/0`;
+      }
       // @derive(RuntimeInfo) synthesis (Spec §17.3): when the callee
       // DefId is the type's DefId (not a function's), and the
       // CfgBuilder recorded it as a synthesized `Type::info()`
@@ -2613,13 +2729,10 @@ export class CExprLowering {
         }
       }
     }
-    // Poison / unresolved direct callees (CfgBuilder emits `Const(Null)` or a
-    // non-Fn `Use` when DefId extraction fails). Emit a null function-pointer
-    // placeholder so downstream C remains parseable while MIR callee
-    // extraction gaps are closed. When those sites are gone, switch this
-    // path to fail-closed `__aster_unresolved_callee__` + E0901 (Wave 3).
+    // Poison / unresolved direct callees. Fail closed: emit E0901 and do not
+    // produce a callable C expression (Master Plan §17 / Wave 3).
     this.reportUnresolvedCallee?.();
-    return `((void*)0) /* unresolved callee */`;
+    return `/*E0901 unresolved callee*/0`;
   }
 
   /**
@@ -2652,6 +2765,24 @@ export class CExprLowering {
       return "_vtable";
     }
     return `_vt_${idx}`;
+  }
+
+  /**
+   * Whether `recvTypeId` is an existential (`any I` / `any (A & B)`)
+   * after stripping Ref/Ptr wrappers.
+   *
+   * @param recvTypeId - Optional receiver type from statement lowering.
+   * @returns `true` when vtable dispatch is appropriate.
+   */
+  private isExistentialReceiver(recvTypeId: TypeId | undefined): boolean {
+    if (recvTypeId === undefined) {
+      return false;
+    }
+    let repr: TypeRepr = this.interner.resolve(recvTypeId);
+    while (repr.kind === "Ref" || repr.kind === "Ptr") {
+      repr = this.interner.resolve(repr.inner);
+    }
+    return repr.kind === "Any";
   }
 
   /**
@@ -2766,15 +2897,14 @@ export class CExprLowering {
     if (this.stringLiterals.length === 0) {
       return;
     }
-    const funcName: string = `f${this.mirFunc.defId}`;
+    const funcKey: string = `f${this.mirFunc.defId as number}`;
     emitter.appendBlank();
-    emitter.appendComment(`String-literal pool for function ${funcName}.`);
+    emitter.appendComment(`String-literal pool for function ${funcKey} (§19 mangled).`);
     for (let i: number = 0; i < this.stringLiterals.length; i += 1) {
       const value: string = this.stringLiterals[i]!;
       const escaped: string = this.escapeCString(value);
-      emitter.appendLine(
-        `static const char _str_literal_${funcName}_${i}[] __attribute__((unused)) = ${escaped};`,
-      );
+      const symbol: string = this.stringLiteralSymbol(i);
+      emitter.appendLine(`static const char ${symbol}[] __attribute__((unused)) = ${escaped};`);
     }
   }
 

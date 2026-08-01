@@ -2205,7 +2205,18 @@ export class MetaVm {
   private extractDefIdFromOperand(operand: Operand): DefId | null {
     if (operand.kind === "Const") {
       if (operand.value.kind === "Int") {
-        return operand.value.value as unknown as DefId;
+        // MIR Const(Int) stores DefIds as bigint (CfgBuilder) or as a
+        // numeric cast (CTFE MirBuilder). Normalize to a number DefId so
+        // Map lookups in funDeclByDefId / funKindProvider succeed
+        // (`Map.get(810n)` !== `Map.get(810)` → false E0403 on const funs).
+        const raw: bigint | number = operand.value.value;
+        const asNumber: number = typeof raw === "bigint" ? Number(raw) : Number(raw);
+        // Allow negative sentinel DefIds (QUOTE_SYNTH, AST constructors).
+        if (!Number.isSafeInteger(asNumber)) {
+          const absentBad: DefId | null = null;
+          return absentBad;
+        }
+        return asNumber as DefId;
       }
       const absent: DefId | null = null;
       return absent;

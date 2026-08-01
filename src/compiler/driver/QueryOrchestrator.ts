@@ -48,7 +48,13 @@ import { makeDiagnostic } from "./DiagnosticEngine";
 import type { Workspace } from "./Workspace";
 import { serializeAstJson, serializeMirJson } from "./JsonEmitter";
 import { SYNTHETIC_SPAN, span, type SourceSpan } from "../common/Span";
-import { makeModuleId, type DefId, type ModuleId, type SymbolKind } from "../common/Symbol";
+import {
+  makeModuleId,
+  type DefId,
+  type ModuleId,
+  type SymbolKind,
+  type SymbolEntry,
+} from "../common/Symbol";
 import { ok, err, type Result } from "../common/Result";
 import {
   PackageLoader,
@@ -121,6 +127,7 @@ import type {
   RawModule,
   Expr,
   TypeNode,
+  Stmt,
   ConformDecl,
   StructDecl,
   EnumDecl,
@@ -959,9 +966,12 @@ export class QueryOrchestrator {
     // registrations before this or any dependent signature is served.
     this.checker.prepareDelegationExpansion();
     // §18.5 signature_of AMU intercept: Sec3+Sec5 signature contract.
+    // Prefer the checker's cached signature after priming so an
+    // already-resolved AST signature is not replaced by a contract that
+    // allocated fresh generic-param DefIds (Master Plan §15.4 / §18.5).
     const amuSig: Signature | null = this.trySignatureOfAmuIntercept(defId as DefId);
     if (amuSig !== null) {
-      return ok<Signature, readonly Diagnostic[]>(amuSig);
+      return ok<Signature, readonly Diagnostic[]>(this.checker.signatureOf(defId as DefId));
     }
     const sig: Signature = this.checker.signatureOf(defId as DefId);
     return ok<Signature, readonly Diagnostic[]>(sig);
@@ -1148,7 +1158,7 @@ export class QueryOrchestrator {
           continue;
         }
         const defId: DefId | null = this.lookupDefId(resolved, funName);
-        if (defId !== null && this.checker !== null && !this.checker.isMetaFunction(defId)) {
+        if (defId !== null) {
           mirDemands.push(ctx.demand<number, MirOfResult>("mir_of", defId));
         }
       }
@@ -1290,20 +1300,13 @@ export class QueryOrchestrator {
       this.engine.emit(diag);
       return err<readonly Diagnostic[], MonoModuleStats>([diag]);
     }
-    // Collect all function DefIds declared in this module.
+    // Collect all function DefIds declared in this module (top-level
+    // Fun decls and emit-capable extend/conform methods).
     const moduleFunDefIds: DefId[] = [];
-    for (const rawMod of resolved.rawModules) {
-      for (const decl of rawMod.decls) {
-        if (decl.kind === "Fun") {
-          const funName: string | null = extractDeclName(decl);
-          if (funName === null) {
-            continue;
-          }
-          const funDefId: DefId | null = this.lookupDefId(resolved, funName);
-          if (funDefId !== null) {
-            moduleFunDefIds.push(funDefId);
-          }
-        }
+    for (const defId of resolved.topLevelDefIds) {
+      const entry = this.defTable.lookup(defId);
+      if (entry !== undefined && entry.kind === "function") {
+        moduleFunDefIds.push(defId);
       }
     }
     const lswrResolver: LswrResolver = new LswrResolver(resolved.conformanceEnv);
@@ -1505,9 +1508,9 @@ export class QueryOrchestrator {
     // that type-level unquote evaluation can fire the full demand chain.
     await this.demandSignatures(ctx);
 
-    // Meta funs lower via the internal CTFE MirBuilder (Quote → QUOTE_SYNTH).
+    // Meta funs lower via Phase 8 `mir_of` / CfgBuilder (`Quote` → `QUOTE_SYNTH`).
     // Wire declaration-order field indices so `spec.opts` / `opts.align`
-    // resolve correctly during print/println CTFE.
+    // resolve correctly during print/println CTFE expression lowering.
     this.wireCtfeFieldIndexResolver();
 
     await this.demandCtfeEval(ctx);
@@ -1580,13 +1583,25 @@ export class QueryOrchestrator {
       });
     }
     const codegenOutput: CCodegenOutput = this.runCCodegen(dag);
+    // Fail closed: if Phase 10 emitted errors (e.g. E0901 unresolved callee),
+    // do not treat the written `.c` as a successful codegen result and do not
+    // invoke the host compiler/linker.
+    if (this.engine.hasErrors()) {
+      const summary: string = this.buildSummary(null);
+      return ok<BuildResult, readonly Diagnostic[]>({
+        codegenOutput: null,
+        stdoutPayload: null,
+        summary,
+        exitCode: 1,
+      });
+    }
     // `--emit obj` / `--emit bin` (Master Plan §6.2.1 + Spec executable
     // packages): after writing `.c` files, invoke the host C compiler
     // (`--cc`, default `clang`) to produce native object files. Always
     // pass `-fno-strict-aliasing` so interior mutability does not
     // trigger TBAA UB (§17.17). `--emit bin` then links `.o` files into
     // a runnable native binary.
-    if ((this.config.emit === "obj" || this.config.emit === "bin") && !this.engine.hasErrors()) {
+    if (this.config.emit === "obj" || this.config.emit === "bin") {
       this.compileEmittedCToObjects(codegenOutput);
       if (this.config.emit === "bin" && !this.engine.hasErrors()) {
         this.linkEmittedObjects(codegenOutput);
@@ -2087,9 +2102,11 @@ export class QueryOrchestrator {
       }
     }
     const funKindProvider = (defId: DefId): "meta" | "const" | "runtime" | "extern" => {
-      const decl: FunDecl | undefined = this.funDeclByDefId.get(defId);
+      // MIR Call Const(Int) may carry a BigInt; Map keys are numbers.
+      const id: DefId = Number(defId) as DefId;
+      const decl: FunDecl | undefined = this.funDeclByDefId.get(id);
       if (decl === undefined) {
-        if (isBuiltinDefId(defId)) {
+        if (isBuiltinDefId(id)) {
           return "const";
         }
         return "runtime";
@@ -2193,6 +2210,9 @@ export class QueryOrchestrator {
       return mirResult.mir;
     });
     const ctfe: CtfeInterpreter = this.ctfe;
+    this.borrowChecker.setQuoteBodyRegistrar((body: readonly Stmt[]): number =>
+      ctfe.registerQuoteBody(body),
+    );
     const checker: SignatureChecker = this.checker;
     this.borrowChecker.setImplicitUnquoteExpander(
       (
@@ -2423,6 +2443,7 @@ export class QueryOrchestrator {
       staticMethodResolver,
     );
     for (const [, resolved] of this.resolvedModules) {
+      this.borrowChecker.registerConformanceEnv(resolved.conformanceEnv);
       for (const rawMod of resolved.rawModules) {
         for (const decl of rawMod.decls) {
           if (decl.kind === "Fun") {
@@ -2432,21 +2453,16 @@ export class QueryOrchestrator {
             }
             const defId: DefId | null = this.lookupDefId(resolved, funName);
             if (defId !== null) {
-              if (this.checker!.isMetaFunction(defId)) {
-                // Meta funs are not lowered to runtime MIR, but their
-                // module scope must be known so `@implicit_unquote`
-                // expansion can resolve quote identifiers at the
-                // declaration site (Spec §11.7).
-                this.borrowChecker.registerModuleScope(defId, resolved.moduleScope);
-              } else {
-                this.borrowChecker.registerFunDecl(
-                  defId,
-                  decl,
-                  resolved.moduleScope,
-                  resolved.extendStaticMethods,
-                  resolved.extendInstanceMethods,
-                );
-              }
+              // Meta funs must go through Phase 8 `mir_of` (Master Plan §12.1 /
+              // §18.2 Sec5) so CTFE executes CfgBuilder-lowered MIR, including
+              // `QUOTE_SYNTH` for quote blocks. Register them like other FunDecls.
+              this.borrowChecker.registerFunDecl(
+                defId,
+                decl,
+                resolved.moduleScope,
+                resolved.extendStaticMethods,
+                resolved.extendInstanceMethods,
+              );
             }
           }
         }
@@ -2495,7 +2511,7 @@ export class QueryOrchestrator {
               continue;
             }
             const defId: DefId | null = this.lookupDefId(resolved, funName);
-            if (defId !== null && !this.checker!.isMetaFunction(defId)) {
+            if (defId !== null) {
               const result = await ctx.demand<number, MirOfResult>("mir_of", defId);
               if (result.ok) {
                 this.accumulateMirStats(result.value);
@@ -3336,6 +3352,15 @@ export class QueryOrchestrator {
       const absent: MirOfResult | null = null;
       return absent;
     }
+    // Meta fun MIR may contain `QUOTE_SYNTH` Calls whose template indices are
+    // process-local QuoteExpander state (Spec §14.3: AMU must not store AST).
+    // Always lower meta funs from source via CfgBuilder so templates register
+    // for CTFE. Section 5 still *writes* meta MIR (Plan §18.2); this only
+    // skips the Sec5 *read* intercept for meta.
+    if (this.checker !== null && this.checker.isMetaFunction(defId)) {
+      const skipMeta: MirOfResult | null = null;
+      return skipMeta;
+    }
     const packageHash: bigint | null = this.packageHashForDefId(defId);
     if (packageHash === null) {
       const absentHash: MirOfResult | null = null;
@@ -3407,6 +3432,16 @@ export class QueryOrchestrator {
     if (sym === undefined) {
       const absent: string | null = null;
       return absent;
+    }
+    // Interface methods: `SymbolEntry.parentModule` is the interface
+    // DefId (allocated by {@link SignatureCheck.lookupInterfaceMethod}).
+    // Qualify as `Interface.method` so portable MIR DefId tables remain
+    // unambiguous across many same-named methods (`log`, `fmt`, …).
+    if (sym.parentModule !== null) {
+      const parent: SymbolEntry | undefined = this.defTable.lookup(sym.parentModule);
+      if (parent !== undefined && parent.kind === "interface") {
+        return `${parent.name}.${sym.name}`;
+      }
     }
     for (const [, resolved] of this.resolvedModules) {
       const staticParent: DefId | undefined = resolved.extendMethodToType.get(defId);
@@ -4193,19 +4228,63 @@ export class QueryOrchestrator {
     liveDefId: DefId,
     interner: TypeInterner,
   ): MirFunction {
+    // Bind portable TypeVar nodes to this function's live generic-param
+    // DefIds by name. `remapNominalDefId(..., "genericParam")` otherwise
+    // returns the first DefTable entry named `T`/`Self`/… from an
+    // unrelated declaration, desynchronizing MIR from `signatureOf`
+    // (Master Plan §15.4 / §18.5).
+    const typeVarRemap: Map<number, DefId> = new Map();
+    if (this.checker !== null) {
+      const liveSig: Signature = this.checker.signatureOf(liveDefId);
+      const gpsByName: Map<string, DefId> = new Map();
+      for (const gp of liveSig.genericParams) {
+        const gpEntry: SymbolEntry | undefined = this.defTable.lookup(gp);
+        if (gpEntry !== undefined) {
+          gpsByName.set(gpEntry.name, gp);
+        }
+      }
+      for (const t of types) {
+        if (t.kind === "TypeVar") {
+          const liveGp: DefId | undefined = gpsByName.get(t.name);
+          if (liveGp !== undefined) {
+            typeVarRemap.set(t.id, liveGp);
+          }
+        }
+      }
+    }
     const sessionIds: TypeId[] = types.map((t: AmuTypeNode): TypeId =>
-      interner.intern(this.amuTypeNodeToTypeRepr(t, interner)),
+      interner.intern(this.amuTypeNodeToTypeRepr(t, interner, typeVarRemap)),
     );
     const mapId = (tid: TypeId): TypeId => {
       const mapped: TypeId | undefined = sessionIds[tid];
       return mapped === undefined ? tid : mapped;
     };
-    const sessionDefs: DefId[] = defs.map(
-      (name: string): DefId => this.resolveMirDefName(name) ?? liveDefId,
+    // Portable MIR encodes DefIds as dense indices into `defs`. Never
+    // substitute an unresolved name with `liveDefId` except for the
+    // function's own slot — that fallback previously remapped ambiguous
+    // bare names like `log`/`flush` to the enclosing function DefId.
+    const portableFnIndex: number = mir.defId;
+    const sessionDefs: Array<DefId | null> = defs.map(
+      (name: string, index: number): DefId | null => {
+        const resolved: DefId | null = this.resolveMirDefName(name);
+        if (resolved !== null) {
+          return resolved;
+        }
+        if (index === portableFnIndex) {
+          return liveDefId;
+        }
+        const absent: DefId | null = null;
+        return absent;
+      },
     );
     const mapDef = (id: DefId): DefId => {
-      const mapped: DefId | undefined = sessionDefs[id as number];
-      return mapped === undefined ? id : mapped;
+      const mapped: DefId | null | undefined = sessionDefs[id as number];
+      if (mapped !== null && mapped !== undefined) {
+        return mapped;
+      }
+      // Unresolved portable index: leave the index unchanged rather than
+      // silently aliasing the enclosing function (codegen will fail closed).
+      return id;
     };
     const body: MirBody | null =
       mir.body === null ? null : this.remapMirBodyTypes(mir.body, mapId, mapDef);
@@ -4248,6 +4327,27 @@ export class QueryOrchestrator {
       }
       const absentBuiltin: DefId | null = null;
       return absentBuiltin;
+    }
+    // Qualified `Interface.method` (and Type.method) — interface methods
+    // are not always present in topLevelDefIds / extend maps.
+    const dot: number = name.lastIndexOf(".");
+    if (dot > 0 && this.checker !== null) {
+      const parentName: string = name.slice(0, dot);
+      const methodName: string = name.slice(dot + 1);
+      for (const [, resolved] of this.resolvedModules) {
+        const ifaceBinding = resolved.moduleScope.lookupLocal("type", parentName);
+        if (ifaceBinding === null) {
+          continue;
+        }
+        const ifaceSig: Signature = this.checker.signatureOf(ifaceBinding.defId);
+        if (ifaceSig.kind !== "interface") {
+          continue;
+        }
+        const methodLookup = this.checker.lookupInterfaceMethod(ifaceBinding.defId, methodName);
+        if (methodLookup.ok) {
+          return methodLookup.value.defId;
+        }
+      }
     }
     for (const [, resolved] of this.resolvedModules) {
       for (const defId of resolved.topLevelDefIds) {
@@ -5218,14 +5318,17 @@ function collectDeclsByDefId(
   const typeBinding = resolved.moduleScope.lookupLocal("type", name);
   const valueBinding = resolved.moduleScope.lookupLocal("value", name);
   const macroBinding = resolved.moduleScope.lookupLocal("macro", name);
-  const defId: DefId | null =
-    typeBinding !== null
-      ? typeBinding.defId
-      : valueBinding !== null
-        ? valueBinding.defId
-        : macroBinding !== null
-          ? macroBinding.defId
-          : null;
+  // Prefer the namespace the declaration actually binds into. Preferring
+  // the type namespace for every decl previously desynchronized
+  // `funDeclByDefId` from MIR Call DefIds whenever a same-named type
+  // binding existed — `const fun` then looked like `runtime` to CTFE
+  // (E0403 on recursive/`Fib10 = compute_fib(10)` evaluation).
+  const defId: DefId | null = resolveDeclBindingDefId(
+    decl,
+    typeBinding,
+    valueBinding,
+    macroBinding,
+  );
   if (defId === null) {
     return;
   }
@@ -5238,6 +5341,74 @@ function collectDeclsByDefId(
     staticDeclByDefId.set(defId, decl);
   }
   void defTable;
+}
+
+/**
+ * Pick the DefId for a declaration from the namespace it actually binds.
+ *
+ * @param decl - The declaration.
+ * @param typeBinding - Type-namespace binding, if any.
+ * @param valueBinding - Value-namespace binding, if any.
+ * @param macroBinding - Macro-namespace binding, if any.
+ * @returns The DefId, or `null` if unbound.
+ */
+function resolveDeclBindingDefId(
+  decl: Decl,
+  typeBinding: { readonly defId: DefId } | null,
+  valueBinding: { readonly defId: DefId } | null,
+  macroBinding: { readonly defId: DefId } | null,
+): DefId | null {
+  const absent: DefId | null = null;
+  if (decl.kind === "Fun") {
+    let isMeta: boolean = false;
+    for (const mod of decl.modifiers) {
+      if (mod.kind === "Meta") {
+        isMeta = true;
+        break;
+      }
+    }
+    if (isMeta) {
+      if (macroBinding !== null) {
+        return macroBinding.defId;
+      }
+      if (valueBinding !== null) {
+        return valueBinding.defId;
+      }
+      if (typeBinding !== null) {
+        return typeBinding.defId;
+      }
+      return absent;
+    }
+    if (valueBinding !== null) {
+      return valueBinding.defId;
+    }
+    if (macroBinding !== null) {
+      return macroBinding.defId;
+    }
+    if (typeBinding !== null) {
+      return typeBinding.defId;
+    }
+    return absent;
+  }
+  if (decl.kind === "Const" || decl.kind === "Static") {
+    if (valueBinding !== null) {
+      return valueBinding.defId;
+    }
+    if (typeBinding !== null) {
+      return typeBinding.defId;
+    }
+    return absent;
+  }
+  if (typeBinding !== null) {
+    return typeBinding.defId;
+  }
+  if (valueBinding !== null) {
+    return valueBinding.defId;
+  }
+  if (macroBinding !== null) {
+    return macroBinding.defId;
+  }
+  return absent;
 }
 
 /**

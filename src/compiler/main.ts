@@ -898,9 +898,9 @@ function walkAsterFiles(rootDir: string, currDir: string, out: Map<string, Uint8
 export async function main(argv: readonly string[] = process.argv.slice(2)): Promise<number> {
   const parsed = parseArgs(argv);
   if (!parsed.ok) {
-    // CLI usage / flag errors have no source location. Do not route them
-    // through DiagnosticEngine's `path:line:col:` formatter — that yields
-    // the nonsensical `<unknown>:0:0: F0012: …` form for synthetic spans.
+    // CLI usage / flag errors occur before a DiagnosticEngine exists. Match
+    // the synthetic-span human format used by DiagnosticEngine.formatAll
+    // (`asterc: CODE: …`) so non-source messages stay location-free.
     const code: string = parsed.code ?? "F0012";
     process.stderr.write(`asterc: ${code}: ${parsed.error}\n`);
     process.stderr.write(`usage: asterc build <target> [options]\n`);

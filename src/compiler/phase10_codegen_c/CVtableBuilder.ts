@@ -32,6 +32,7 @@ import type {
   Signature,
   TypeRepr,
 } from "../phase5_signature_type/SignatureCheck";
+import { BUILTINS_BY_DEFID } from "../common/Builtins";
 import type { NamespaceResolver, FunctionNameMangler } from "./CExprLowering";
 import type { CTypeLayout } from "./CTypeLayout";
 import {
@@ -170,9 +171,9 @@ export class CVtableBuilder {
       return absent;
     }
     return mangleVtableInstanceName(
+      this.modulePathOf(interfaceDefId),
       sanitizeCIdent(concreteEntry.name),
       sanitizeCIdent(interfaceEntry.name),
-      this.modulePathOf(interfaceDefId),
     );
   }
 
@@ -209,6 +210,22 @@ export class CVtableBuilder {
     if (concreteEntry === undefined || interfaceEntry === undefined) {
       return;
     }
+    // Generic concrete types (`Heap[T]`, `Task[T]`, …) and intrinsic
+    // generics (`Maybe`, `MutBypass`, …) must not emit unspecialized
+    // trampolines that call non-existent template symbols. Per Master
+    // Plan §17.8 / §19, vtable instances for those concretes are
+    // monomorphized under
+    // `_aster_<module>__<item>[__<type_args>][__W<witness_uuid_short>]`
+    // and demanded from existential coercion sites. Skip the
+    // unspecialized pair here.
+    const concreteTypeSig: Signature = this.checker.signatureOf(pair.concreteDefId);
+    const builtinEntry = BUILTINS_BY_DEFID.get(pair.concreteDefId);
+    if (
+      concreteTypeSig.genericParams.length > 0 ||
+      (builtinEntry !== undefined && builtinEntry.genericParamNames.length > 0)
+    ) {
+      return;
+    }
     const concreteName: string = sanitizeCIdent(concreteEntry.name);
     const interfaceName: string = sanitizeCIdent(interfaceEntry.name);
     // Emit the vtable typedef for this interface (if not already emitted).
@@ -232,10 +249,10 @@ export class CVtableBuilder {
       const methodName: string = sanitizeCIdent(field.name);
       const interfaceModulePath: string = this.modulePathOf(pair.interfaceDefId);
       const trampolineName: string = mangleTrampolineName(
+        interfaceModulePath,
         concreteName,
         interfaceName,
         methodName,
-        interfaceModulePath,
       );
       const fieldRepr: TypeRepr = field.ty;
       let retCType: string = "void";
@@ -277,16 +294,22 @@ export class CVtableBuilder {
           methodDefId = found.defId;
         }
       }
+      let concreteSig: Signature | null = null;
+      if (methodDefId !== undefined) {
+        concreteSig = this.checker.signatureOf(methodDefId);
+        // Generic methods are only valid as MonoIr specializations under
+        // §19 (`[__<type_args>][__W<witness_uuid_short>]`). Do not emit an
+        // unspecialized trampoline that names a non-existent template.
+        if (concreteSig.genericParams.length > 0) {
+          continue;
+        }
+      }
+
       const concreteModulePath: string = this.modulePathOf(pair.concreteDefId);
       const mangledConcreteFn: string =
         methodDefId !== undefined && this.functionNameMangler !== null
           ? this.functionNameMangler(methodDefId, this.modulePathOf(methodDefId), methodName)
           : `_aster_${concreteModulePath.split(/\.|::/).join("__")}__${concreteName}__${methodName}`;
-
-      let concreteSig: Signature | null = null;
-      if (methodDefId !== undefined) {
-        concreteSig = this.checker.signatureOf(methodDefId);
-      }
 
       if (this.layout !== null && fieldRepr.kind === "Fn") {
         const retLayout = this.layout.layoutOf(fieldRepr.ret);
@@ -391,9 +414,9 @@ export class CVtableBuilder {
     // `external_b.ExtService` both named `ExtService`).
     const interfaceModulePath: string = this.modulePathOf(pair.interfaceDefId);
     const vtableInstance: string = mangleVtableInstanceName(
+      interfaceModulePath,
       concreteName,
       interfaceName,
-      interfaceModulePath,
     );
     if (trampolineNames.length === 0) {
       emitter.appendLine(

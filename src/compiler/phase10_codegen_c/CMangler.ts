@@ -82,14 +82,15 @@ export interface ManglableName {
   /** The item's source name (e.g. `Maybe_some`, `add`, `point_x`). */
   readonly itemName: string;
   /**
-   * Optional canonical type-argument fingerprints, in declaration order.
+   * §19 `[__<type_args>]` fingerprints, in declaration order.
    * Each entry is the result of `WitnessStamper.fingerprintTypeRepr` for
-   * the corresponding generic argument.
+   * the corresponding generic argument. Empty when the item has no
+   * type arguments.
    */
   readonly typeArgFingerprints: readonly string[];
   /**
-   * Optional short witness UUID (8 hex chars). `null` for non-interface
-   * instantiations.
+   * §19 `__W<witness_uuid_short>` — 8 hex digits (truncated SHA-256 of
+   * the full witness UUID). `null` only when no witness applies.
    */
   readonly witnessShort: string | null;
 }
@@ -363,30 +364,53 @@ export function mangleBlockLabel(blockIndex: number): string {
 }
 
 /**
- * Mangle a string-literal static-array symbol.
+ * Mangle a string-literal static-array symbol (Master Plan §17.2 / §19).
  *
- * Per §17.2, Aster string literals compile to `static const uint8_t[]`
- * arrays in `.rodata`. The mangled name is unique per literal pool entry
- * so duplicate literals deduplicate at the C compiler level.
+ * Aster string literals compile to `static const uint8_t[]` arrays in
+ * `.rodata`. The symbol follows §19:
+ * `_aster_<module_path>__str_literal_<functionKey>_<N>`.
  *
+ * @param modulePath   - Owning module path.
+ * @param functionKey  - Stable per-function key (e.g. `f<DefId>`).
  * @param literalIndex - The literal pool index.
  * @returns The mangled literal-array symbol name.
  */
-export function mangleStringLiteralName(literalIndex: number): string {
-  return `_str_literal_${literalIndex}`;
+export function mangleStringLiteralName(
+  modulePath: string,
+  functionKey: string,
+  literalIndex: number,
+): string {
+  return mangleName({
+    modulePath,
+    itemName: `str_literal_${functionKey}_${literalIndex}`,
+    typeArgFingerprints: [],
+    witnessShort: null,
+  });
 }
 
 /**
- * Mangle a Text-literal struct symbol.
+ * Mangle a Text-literal struct symbol (Master Plan §17.2 / §19).
  *
- * Per §17.2, Aster `Text` literals compile to `static const aster_text_t`
- * structs in `.rodata`, wrapping the underlying byte array.
+ * Aster `Text` literals compile to `static const aster_text_t` structs
+ * in `.rodata`. The symbol follows §19:
+ * `_aster_<module_path>__text_literal_<functionKey>_<N>`.
  *
+ * @param modulePath   - Owning module path.
+ * @param functionKey  - Stable per-function key (e.g. `f<DefId>`).
  * @param literalIndex - The literal pool index.
  * @returns The mangled Text-literal struct symbol name.
  */
-export function mangleTextLiteralName(literalIndex: number): string {
-  return `_text_literal_${literalIndex}`;
+export function mangleTextLiteralName(
+  modulePath: string,
+  functionKey: string,
+  literalIndex: number,
+): string {
+  return mangleName({
+    modulePath,
+    itemName: `text_literal_${functionKey}_${literalIndex}`,
+    typeArgFingerprints: [],
+    witnessShort: null,
+  });
 }
 
 /**
@@ -536,59 +560,64 @@ export function mangleExistentialTypeName(modulePath: string, interfaceName: str
 
 /**
  * Mangle a trampoline function name for a single (Concrete, Interface)
- * conformance pair.
+ * conformance pair (Master Plan §17.8 / §19).
  *
- * Per §17.8, each conformance emits a static trampoline that casts the
- * erased `void*` back to the known concrete layout and forwards the call.
+ * Format: `_aster_<module_path>__<Concrete>__<Interface>__<method>__trampoline`
+ * under Master Plan §19:
+ * `_aster_<module_path>__<item_name>[__<type_args>][__W<witness_uuid_short>]`.
  *
- * @param concreteName - The concrete type's source name.
+ * @param modulePath    - Defining module path for the conformance.
+ * @param concreteName  - The concrete type's source name.
  * @param interfaceName - The interface's source name.
  * @param methodName    - The interface method's source name.
+ * @param typeArgFingerprints - Monomorphization type-arg fingerprints (§19).
+ * @param witnessShort  - `__W` witness UUID short (8 hex digits, §19).
  * @returns The mangled trampoline function name.
  */
 export function mangleTrampolineName(
+  modulePath: string,
   concreteName: string,
   interfaceName: string,
   methodName: string,
-  interfaceModule: string = "",
+  typeArgFingerprints: readonly string[] = [],
+  witnessShort: string | null = null,
 ): string {
-  if (interfaceModule.length > 0) {
-    const sanitizedModule: string = interfaceModule.replace(/[.]/g, "_");
-    return `_${concreteName}_${sanitizedModule}__${interfaceName}_${methodName}_trampoline`;
-  }
-  return `_${concreteName}_${interfaceName}_${methodName}_trampoline`;
+  return mangleName({
+    modulePath,
+    itemName: `${concreteName}__${interfaceName}__${methodName}__trampoline`,
+    typeArgFingerprints,
+    witnessShort,
+  });
 }
 
 /**
- * Mangle a vtable instance name for a single (Concrete, Interface) pair.
+ * Mangle a vtable instance name for a single (Concrete, Interface) pair
+ * (Master Plan §17.8 / §19).
  *
- * Per §17.8, the vtable instance is emitted into `.rodata` and referenced
- * by the existential coercion site.
+ * Format: `_aster_<module_path>__<Concrete>__<Interface>__vtable`
+ * under Master Plan §19:
+ * `_aster_<module_path>__<item_name>[__<type_args>][__W<witness_uuid_short>]`.
  *
- * The instance name includes the interface's module path to avoid
- * collisions when two different modules define interfaces with the
- * same source name (e.g. `external_a.ExtService` and
- * `external_b.ExtService`). Without the module qualifier, both
- * would produce `_Target_ExtService_vtable` and trigger a
- * `conflicting types` error in gcc.
- *
- * @param concreteName     - The concrete type's source name.
- * @param interfaceName    - The interface's source name.
- * @param interfaceModule  - The interface's module namespace path
- *                           (e.g. `"external_a"`). May be empty for
- *                           the root module.
+ * @param modulePath    - Interface (or conformance) module path.
+ * @param concreteName  - The concrete type's source name.
+ * @param interfaceName - The interface's source name.
+ * @param typeArgFingerprints - Monomorphization type-arg fingerprints (§19).
+ * @param witnessShort  - `__W` witness UUID short (8 hex digits, §19).
  * @returns The mangled vtable-instance name.
  */
 export function mangleVtableInstanceName(
+  modulePath: string,
   concreteName: string,
   interfaceName: string,
-  interfaceModule: string = "",
+  typeArgFingerprints: readonly string[] = [],
+  witnessShort: string | null = null,
 ): string {
-  if (interfaceModule.length > 0) {
-    const sanitizedModule: string = interfaceModule.replace(/[.]/g, "_");
-    return `_${concreteName}_${sanitizedModule}__${interfaceName}_vtable`;
-  }
-  return `_${concreteName}_${interfaceName}_vtable`;
+  return mangleName({
+    modulePath,
+    itemName: `${concreteName}__${interfaceName}__vtable`,
+    typeArgFingerprints,
+    witnessShort,
+  });
 }
 
 /**
@@ -605,9 +634,8 @@ export function mangleCleanupLabel(cleanupIndex: number): string {
 }
 
 /**
- * Mangle a result-struct typedef name for a `raises` function.
- *
- * Per §17.10, `raises` functions return a tagged result struct.
+ * Mangle a result-struct typedef name for a `raises` function
+ * (Master Plan §17.10 / §19).
  *
  * @param okTypeName  - The Ok payload's C type name.
  * @param errTypeName - The Err payload's C type name.
@@ -616,7 +644,12 @@ export function mangleCleanupLabel(cleanupIndex: number): string {
 export function mangleResultTypeName(okTypeName: string, errTypeName: string): string {
   const okSan: string = sanitizeSegment(okTypeName);
   const errSan: string = sanitizeSegment(errTypeName);
-  return `_result_${okSan}_${errSan}_t`;
+  return `${mangleName({
+    modulePath: "_",
+    itemName: `result_${okSan}_${errSan}`,
+    typeArgFingerprints: [],
+    witnessShort: null,
+  })}_t`;
 }
 
 /**

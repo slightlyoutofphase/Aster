@@ -74,6 +74,7 @@ import {
   BUILTINS_BY_NAME,
   builtinDefIdByName,
   builtinDefIdForPrim,
+  isBuiltinDefId,
   type BuiltinEntry,
 } from "../common/Builtins";
 import { signatureHasDeriveRuntimeInfo } from "../phase5_signature_type/SignatureCheck";
@@ -1288,20 +1289,14 @@ export class ExprChecker {
   /**
    * Typecheck a struct expression `Path { field: expr, ... }`.
    *
-   * When the struct's name shadows a builtin intrinsic type that has a
-   * dedicated `TypeRepr` variant (Task, Maybe, MutBypass, Span — per
-   * Spec §4.1: "Task[T] is a core primitive... treated intrinsically by
-   * the compiler"), the canonical result type is the builtin intrinsic
-   * `TypeRepr` variant, not the user-declared `Struct` variant. This is
-   * because Phase 5's `resolvePathTypeRepr` resolves `Task[T]` in
-   * type-annotation position to the builtin intrinsic (it checks
-   * `BUILTINS_BY_NAME` before the local scope). For consistency,
-   * value-position struct literals on builtin intrinsic names must
-   * produce the same `TypeRepr` variant, otherwise the body type would
-   * mismatch the declared return type (E0631).
+   * When the struct's name matches a builtin intrinsic that was NOT
+   * shadowed by a concrete aggregate (binding still the builtin DefId),
+   * emit the dedicated TypeRepr variant. When `struct Task[T]` shadows
+   * the builtin, emit the Struct TypeRepr so it matches Phase 5's
+   * annotation resolution (Master Plan §15.4).
    *
-   * The inner type `T` of the builtin intrinsic is resolved in priority
-   * order (mirroring `tryBuiltinSumVariant`):
+   * The inner type `T` of an unshadowed builtin intrinsic is resolved in
+   * priority order (mirroring `tryBuiltinSumVariant`):
    *  1. Extracted from the `expected` type via bidirectional inference
    *     (e.g. when the struct literal is the function body's trailing
    *     expression and the declared return type is `Task[T]`).
@@ -1405,15 +1400,19 @@ export class ExprChecker {
         });
       }
     }
-    // Compute the result type. When the struct's name shadows a builtin
-    // intrinsic type with a dedicated TypeRepr variant (Task, Maybe,
-    // MutBypass, Span), the canonical result is the builtin intrinsic
-    // variant — Phase 5's type-annotation resolver produces the same
-    // variant for `-> Task[T]` etc., so the body must match. The inner
-    // type is resolved via bidirectional inference from `expected`
-    // (priority 1) or the path's explicit generic arg (priority 2).
+    // Compute the result type. When the path name is a builtin
+    // intrinsic AND the binding is still the builtin DefId (no
+    // concrete `struct` shadow), emit the dedicated TypeRepr variant
+    // so annotations and literals agree. When `struct Task[T]` shadows
+    // the builtin, fall through to the regular Struct path (Phase 5
+    // now resolves `Task[T]` annotations to that Struct — Master Plan
+    // §15.4).
     const builtinEntry: BuiltinEntry | undefined = BUILTINS_BY_NAME.get(name);
-    if (builtinEntry !== undefined && builtinEntry.kind === "intrinsicType") {
+    if (
+      builtinEntry !== undefined &&
+      builtinEntry.kind === "intrinsicType" &&
+      isBuiltinDefId(typeBinding.defId)
+    ) {
       let innerType: TypeId = this.errorTypeId;
       // Priority 1: bidirectional inference from `expected`.
       if (expected !== null) {

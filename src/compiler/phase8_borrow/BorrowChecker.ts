@@ -48,6 +48,7 @@ import type { TypeId } from "../common/Types";
 import { TypeInterner, voidType } from "../common/Types";
 import type { SignatureChecker, Signature } from "../phase5_signature_type/SignatureCheck";
 import type { Scope } from "../phase4_resolve/DefTable";
+import type { ConformanceEnv, WitnessEntry } from "../phase4_resolve/ConformanceEnv";
 import type { BodyChecker } from "../phase7_body_type/BodyChecker";
 import { isBuiltinDefId } from "../common/Builtins";
 import type { MirFunction, MirBody } from "../mir/MirNodes";
@@ -57,6 +58,7 @@ import {
   type BorrowSite,
   type CrossModuleStaticMethodResolver,
   type ImplicitUnquoteExpander,
+  type QuoteBodyRegistrar,
   nullCrossModuleStaticMethodResolver,
 } from "./CfgBuilder";
 import { LoanTracker, type LoanDiagnostic, makeOriginId } from "./LoanTracker";
@@ -170,11 +172,12 @@ export class BorrowChecker {
    * declares the `extend`/`conform` block.
    *
    * Only registered methods are included because only their bodies are
-   * emitted to C. Non-view instance methods on non-emit-capable targets
-   * (interface default methods, Task) are NOT emitted — resolving a
-   * call to one would produce a link error (undefined symbol). The
-   * body typechecker uses its own map (which includes all methods) for
-   * diagnostic purposes — see BodyChecker.mergeExtendInstanceMethods.
+   * lowered / eligible for codegen. Interface default methods
+   * (`extend Iface`) are emit-capable as generic templates and are
+   * monomorphized for concrete receivers (Master Plan §15.4). Task
+   * remains excluded. The body typechecker uses its own map (which
+   * includes all methods) for diagnostics — see
+   * BodyChecker.mergeExtendInstanceMethods.
    */
   private readonly globalExtendInstanceMethods: Map<string, DefId> = new Map();
   /**
@@ -184,10 +187,23 @@ export class BorrowChecker {
    */
   private readonly globalExtendStaticMethods: Map<string, DefId> = new Map();
   /**
+   * Global union of every registered module's ConformanceEnv witnesses
+   * (Spec §8.4 Tier 1.5: `extend Iface` methods on conforming receivers).
+   */
+  private readonly globalConformanceWitnesses: WitnessEntry[] = [];
+  /** Deduplicate {@link globalConformanceWitnesses} by witness id. */
+  private readonly seenWitnessIds: Set<string> = new Set();
+  /**
    * Expands `@implicit_unquote` runtime calls during MIR construction.
    * Wired by the query orchestrator after the CtfeInterpreter is ready.
    */
   private implicitUnquoteExpander: ImplicitUnquoteExpander | null = null;
+  /**
+   * Registers quote templates for MetaVm `QUOTE_SYNTH` during Phase 8
+   * lowering (Master Plan §12.3). Wired from the CtfeInterpreter's
+   * {@link QuoteExpander}.
+   */
+  private quoteBodyRegistrar: QuoteBodyRegistrar | null = null;
   /** The lookup from DefId -> signature type (for the MirFunction record). */
   private readonly signatureTypes: Map<number, TypeId> = new Map();
 
@@ -228,6 +244,16 @@ export class BorrowChecker {
   }
 
   /**
+   * Wire the quote-template registrar used when lowering `quote do … end`
+   * inside `meta fun` bodies (Master Plan §12.3 / §12.1 `mir_of`).
+   *
+   * @param registrar - {@link QuoteExpander.registerQuoteBody}, or `null`.
+   */
+  public setQuoteBodyRegistrar(registrar: QuoteBodyRegistrar | null): void {
+    this.quoteBodyRegistrar = registrar;
+  }
+
+  /**
    * Record the declaring module scope for a DefId without registering a
    * runtime function body. Used for `@implicit_unquote` / `meta fun`
    * declarations so MIR lowering of their expanded AST can resolve
@@ -238,6 +264,22 @@ export class BorrowChecker {
    */
   public registerModuleScope(defId: DefId, moduleScope: Scope): void {
     this.moduleScopes.set(defId, moduleScope);
+  }
+
+  /**
+   * Merge a module's ConformanceEnv Σ into the global witness list used
+   * by Spec §8.4 Tier 1.5 (`extend Iface` methods on conforming types).
+   *
+   * @param env - The module's conformance environment.
+   */
+  public registerConformanceEnv(env: ConformanceEnv): void {
+    for (const w of env.all) {
+      if (this.seenWitnessIds.has(w.id)) {
+        continue;
+      }
+      this.seenWitnessIds.add(w.id);
+      this.globalConformanceWitnesses.push(w);
+    }
   }
 
   /**
@@ -308,6 +350,15 @@ export class BorrowChecker {
   }
 
   /**
+   * Global `${typeDefId}::${methodName}` → method DefId map used by
+   * Phase 9 witness rewriting when monomorphizing `extend Iface`
+   * default methods (Master Plan §15.4).
+   */
+  public get extendInstanceMethodsRef(): ReadonlyMap<string, DefId> {
+    return this.globalExtendInstanceMethods;
+  }
+
+  /**
    * The number of lowered functions in the cache.
    */
   public get cachedCount(): number {
@@ -322,6 +373,14 @@ export class BorrowChecker {
    * @param result - The precomputed MIR result.
    */
   public primeMir(result: MirOfResult): void {
+    // Do not overwrite a body already lowered from AST in this session.
+    // Mid-build AMU round-trips (write then mono intercept) must not
+    // replace live MIR with a remapped copy — that previously corrupted
+    // Tier-3 interface-method callees into the enclosing function DefId.
+    const existing: MirOfResult | undefined = this.cache.get(result.defId);
+    if (existing !== undefined && existing.mir.body !== null) {
+      return;
+    }
     this.cache.set(result.defId, result);
   }
 
@@ -503,6 +562,8 @@ export class BorrowChecker {
       defId,
       this.implicitUnquoteExpander,
       (d: DefId): Scope | undefined => this.moduleScopes.get(d),
+      this.globalConformanceWitnesses,
+      this.quoteBodyRegistrar,
     );
     const body: MirBody = builder.build();
     // Construct the loan tracker.

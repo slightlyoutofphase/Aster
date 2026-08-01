@@ -56,8 +56,9 @@
  * with the enclosing function's type parameters.
  */
 
-import type { DefId } from "../common/Symbol";
+import type { DefId, SymbolEntry } from "../common/Symbol";
 import type { TypeId, TypeRepr, TypeInterner } from "../common/Types";
+import { voidType } from "../common/Types";
 import type { SignatureChecker, Signature } from "../phase5_signature_type/SignatureCheck";
 import type { BorrowChecker, MirOfResult } from "../phase8_borrow/BorrowChecker";
 import type {
@@ -476,23 +477,32 @@ export class Monomorphizer {
     }
     // Step 4: Substitute types in the MIR body.
     const substitutedBody: MirBody = this.substituteMirBody(sourceMir.mir.body, substs);
+    // Step 4b: Rewrite interface-method Calls to concrete conformance
+    // methods once Self (and other type params) are concrete — required
+    // for `extend Iface` default methods (Spec §6.9 / §8.4, Master Plan
+    // §15.4 LSWR witness binding of interface method DefIds).
+    const rewrittenBody: MirBody = this.rewriteInterfaceCallsToWitnesses(
+      substitutedBody,
+      defId,
+      substs,
+    );
     // Step 5: Stamp with the resolved witness (if any interface bound).
     const stamp: WitnessStamp | null = this.stampInstantiation(defId, substs, callSpan);
     if (stamp !== null && this.amuCache !== null) {
       this.amuCache.recordWitnessStamp(witnessStampToUuidBytes(stamp), defId);
     }
     // Step 6: Detect nested generic call sites.
-    const nestedCallCount: number = this.detectNestedGenericCallSites(defId, substitutedBody);
+    const nestedCallCount: number = this.detectNestedGenericCallSites(defId, rewrittenBody);
     // Step 7: Construct the substituted MirFunction.
     const sig: Signature = this.signatureChecker.signatureOf(defId);
     const sigType: TypeId = this.interner.intern(sig.selfType);
     const substitutedMir: MirFunction = {
       defId,
       signatureType: sigType,
-      body: substitutedBody,
+      body: rewrittenBody,
     };
     let instrCount: number = 0;
-    for (const block of substitutedBody.blocks) {
+    for (const block of rewrittenBody.blocks) {
       instrCount += block.instructions.length;
     }
     return {
@@ -502,7 +512,7 @@ export class Monomorphizer {
       key,
       stamp,
       amuIntercepted,
-      blockCount: substitutedBody.blocks.length,
+      blockCount: rewrittenBody.blocks.length,
       instrCount,
       nestedGenericCallCount: nestedCallCount,
     };
@@ -755,6 +765,178 @@ export class Monomorphizer {
     // At this point, `rv` is statically `never`.
     const _exhaustiveRv: never = rv;
     return _exhaustiveRv;
+  }
+
+  /**
+   * Rewrite Call callees that still reference interface method DefIds
+   * to the concrete conformance / extend bodies for the substituted
+   * Self type (Master Plan §15.4, Spec §8.4 Tier 1.5 / LSWR).
+   *
+   * @param body         - MIR body after type substitution.
+   * @param sourceDefId  - Generic function being monomorphized.
+   * @param substs       - Concrete substitutions (must bind Self).
+   * @returns Rewritten MIR body.
+   */
+  private rewriteInterfaceCallsToWitnesses(
+    body: MirBody,
+    sourceDefId: DefId,
+    substs: Substs,
+  ): MirBody {
+    // Collect every concrete nominal type from Self and all type substs
+    // (e.g. `process_generic_stream[T]` binds `T = FileLogger` with no
+    // Self param — Master Plan §15.4 / Spec §8.4 Tier 3).
+    const concreteDefIds: DefId[] = [];
+    const selfTypeId: TypeId | null = this.selfTypeFromSubsts(sourceDefId, substs);
+    if (selfTypeId !== null) {
+      const selfDef: DefId | null = this.typeDefIdOf(selfTypeId);
+      if (selfDef !== null) {
+        concreteDefIds.push(selfDef);
+      }
+    }
+    for (const tid of substs.types.values()) {
+      const d: DefId | null = this.typeDefIdOf(tid);
+      if (d !== null && !concreteDefIds.includes(d)) {
+        concreteDefIds.push(d);
+      }
+    }
+    for (const local of body.locals) {
+      const d: DefId | null = this.typeDefIdOf(local.type);
+      if (d !== null && !concreteDefIds.includes(d)) {
+        concreteDefIds.push(d);
+      }
+    }
+    if (concreteDefIds.length === 0) {
+      return body;
+    }
+    const extendMethods: ReadonlyMap<string, DefId> = this.borrowChecker.extendInstanceMethodsRef;
+    const newBlocks: BasicBlock[] = body.blocks.map((b: BasicBlock) => ({
+      id: b.id,
+      instructions: b.instructions.map((instr: MirInstr) => {
+        if (instr.kind !== "Call") {
+          return instr;
+        }
+        const calleeDefId: DefId | null = this.extractCalleeDefId(instr.func);
+        if (calleeDefId === null) {
+          return instr;
+        }
+        let concreteCallee: DefId | null = null;
+        for (const concreteDefId of concreteDefIds) {
+          concreteCallee = this.resolveWitnessMethod(calleeDefId, concreteDefId, extendMethods);
+          if (concreteCallee !== null && concreteCallee !== calleeDefId) {
+            break;
+          }
+          concreteCallee = null;
+        }
+        if (concreteCallee === null || concreteCallee === calleeDefId) {
+          return instr;
+        }
+        return {
+          ...instr,
+          func: {
+            kind: "Const",
+            value: {
+              kind: "Int",
+              value: BigInt(concreteCallee),
+              type: this.interner.intern(voidType()),
+            },
+          },
+        };
+      }),
+    }));
+    return {
+      locals: body.locals,
+      argCount: body.argCount,
+      blocks: newBlocks,
+    };
+  }
+
+  /**
+   * Resolve `Self`'s concrete TypeId from the substitution map.
+   *
+   * @param sourceDefId - Generic function DefId.
+   * @param substs      - Substitutions.
+   * @returns Concrete Self TypeId, or null.
+   */
+  private selfTypeFromSubsts(sourceDefId: DefId, substs: Substs): TypeId | null {
+    const sig: Signature = this.signatureChecker.signatureOf(sourceDefId);
+    for (const gp of sig.genericParams) {
+      const entry: SymbolEntry | undefined = this.signatureChecker.defTableRef.lookup(gp);
+      if (entry !== undefined && entry.name === "Self") {
+        const bound: TypeId | undefined = substs.types.get(gp);
+        if (bound !== undefined) {
+          return bound;
+        }
+        const absent: TypeId | null = null;
+        return absent;
+      }
+    }
+    // Fall back: first type substitution (common for single-param generics).
+    if (substs.types.size === 1) {
+      const only: TypeId | undefined = substs.types.values().next().value;
+      if (only !== undefined) {
+        return only;
+      }
+    }
+    const absent: TypeId | null = null;
+    return absent;
+  }
+
+  /**
+   * Map a concrete TypeId to its nominal type DefId (Struct/Enum/…).
+   *
+   * @param typeId - Concrete type.
+   * @returns DefId or null.
+   */
+  private typeDefIdOf(typeId: TypeId): DefId | null {
+    let repr: TypeRepr = this.interner.resolve(typeId);
+    while (repr.kind === "Ref" || repr.kind === "Ptr" || repr.kind === "MutBypass") {
+      repr = this.interner.resolve(repr.inner);
+    }
+    if (
+      repr.kind === "Struct" ||
+      repr.kind === "Enum" ||
+      repr.kind === "Union" ||
+      repr.kind === "Opaque"
+    ) {
+      return repr.defId;
+    }
+    const absent: DefId | null = null;
+    return absent;
+  }
+
+  /**
+   * If `calleeDefId` is an interface method, resolve the concrete
+   * `${concreteType}::${methodName}` body via Σ / extendInstanceMethods.
+   *
+   * @param calleeDefId    - Current Call callee.
+   * @param concreteDefId  - Implementing type DefId (Self).
+   * @param extendMethods  - Global instance-method map.
+   * @returns Concrete method DefId, or null if not an interface call.
+   */
+  private resolveWitnessMethod(
+    calleeDefId: DefId,
+    concreteDefId: DefId,
+    extendMethods: ReadonlyMap<string, DefId>,
+  ): DefId | null {
+    const entry: SymbolEntry | undefined = this.signatureChecker.defTableRef.lookup(calleeDefId);
+    if (entry === undefined || entry.parentModule === null) {
+      const absent: DefId | null = null;
+      return absent;
+    }
+    const parent: SymbolEntry | undefined = this.signatureChecker.defTableRef.lookup(
+      entry.parentModule,
+    );
+    if (parent === undefined || parent.kind !== "interface") {
+      const absent: DefId | null = null;
+      return absent;
+    }
+    const key: string = `${concreteDefId as number}::${entry.name}`;
+    const concrete: DefId | undefined = extendMethods.get(key);
+    if (concrete !== undefined) {
+      return concrete;
+    }
+    const absent: DefId | null = null;
+    return absent;
   }
 
   /**
@@ -1118,7 +1300,14 @@ export class Monomorphizer {
       const value: DefId | null = null;
       return value;
     }
-    return func.value.value as unknown as DefId;
+    // CfgBuilder encodes DefIds as Int values that may be `number` or
+    // `bigint` depending on literal vs cast paths; normalize for DefTable.
+    const n: number = Number(func.value.value);
+    if (!Number.isSafeInteger(n) || n < 0) {
+      const value: DefId | null = null;
+      return value;
+    }
+    return n as DefId;
   }
 
   /**
@@ -1169,30 +1358,26 @@ export class Monomorphizer {
   }
 
   /**
-   * Infer the substitution map for a generic call site by mapping the
-   * callee's generic parameters positionally to the call site's
-   * argument types.
+   * Infer the substitution map for a generic call site by binding
+   * the callee's generic parameters to concrete argument types.
    *
-   * Since the MIR `Call` instruction's `args` are operands (places or
-   * constants), we resolve each argument's type from the operand and
-   * bind it positionally to the corresponding generic parameter in
-   * the callee's signature.
+   * `Self` (Spec §6.9) is taken from the receiver (first argument)
+   * after stripping Ref/Ptr/MutBypass wrappers. Remaining type
+   * parameters are unified from each parameter TypeRepr against the
+   * corresponding argument type. Where-clause `Self: Iface` bounds
+   * populate the witness substitution via Σ (Master Plan §15.1 / §15.4).
    *
    * @param site - The generic call site.
    * @returns The inferred substitution map.
    */
   private inferSubstsFromCallSite(site: GenericCallSite): Substs {
-    const types: TypeSubst = new Map();
-    const consts: ConstSubst = new Map();
-    const witnesses: WitnessSubst = new Map();
-    // Look up the call site's MIR to extract the argument operands.
     const callerMir: MirOfResult = this.borrowChecker.mirOf(site.callerDefId);
     if (callerMir.mir.body === null) {
-      return { types, consts, witnesses };
+      return emptySubsts();
     }
-    // Find the first Call instruction matching the callee DefId.
+    const callerBody: MirBody = callerMir.mir.body;
     let argTypes: TypeId[] = [];
-    for (const block of callerMir.mir.body.blocks) {
+    for (const block of callerBody.blocks) {
       let found: boolean = false;
       for (const instr of block.instructions) {
         if (instr.kind !== "Call") {
@@ -1200,7 +1385,7 @@ export class Monomorphizer {
         }
         const callee: DefId | null = this.extractCalleeDefId(instr.func);
         if (callee === site.calleeDefId) {
-          argTypes = instr.args.map((op: Operand) => this.operandTypeId(op));
+          argTypes = instr.args.map((op: Operand) => this.operandTypeId(op, callerBody));
           found = true;
           break;
         }
@@ -1209,38 +1394,361 @@ export class Monomorphizer {
         break;
       }
     }
-    // Bind positionally. The callee's genericParams are in declaration
-    // order; the call site's argument types are in call order. We bind
-    // the i-th generic param to the i-th argument type.
-    for (let i: number = 0; i < site.calleeGenericParams.length && i < argTypes.length; i += 1) {
-      types.set(site.calleeGenericParams[i] as number, argTypes[i]!);
+    return this.inferSubstsFromArgTypes(site.calleeDefId, argTypes, site.calleeGenericParams);
+  }
+
+  /**
+   * Infer `Substs` for `monomorphize(DefId, Substs)` from concrete
+   * argument TypeIds (Master Plan §15.4). Used by Phase 10 when
+   * demanding specializations at call sites.
+   *
+   * @param calleeDefId    - Generic callee DefId.
+   * @param argTypes       - Concrete argument types (receiver first).
+   * @param genericParams  - Optional explicit generic param list
+   *                         (defaults to the callee signature's).
+   * @returns Inferred substitution map.
+   */
+  public inferSubstsFromArgTypes(
+    calleeDefId: DefId,
+    argTypes: readonly TypeId[],
+    genericParams?: readonly DefId[],
+    resultTypeId?: TypeId,
+  ): Substs {
+    const types: TypeSubst = new Map();
+    const consts: ConstSubst = new Map();
+    const witnesses: WitnessSubst = new Map();
+    const calleeSig: Signature = this.signatureChecker.signatureOf(calleeDefId);
+    const gps: readonly DefId[] = genericParams ?? calleeSig.genericParams;
+    for (const gp of gps) {
+      const entry: SymbolEntry | undefined = this.signatureChecker.defTableRef.lookup(gp);
+      if (entry !== undefined && entry.name === "Self" && argTypes.length > 0) {
+        types.set(gp, this.stripWrappers(argTypes[0]!));
+      }
+    }
+    for (let i: number = 0; i < calleeSig.params.length && i < argTypes.length; i += 1) {
+      this.unifyTypeVarsInto(calleeSig.params[i]!.ty, this.interner.resolve(argTypes[i]!), types);
+    }
+    // Also unify the declared return type against the call's destination
+    // type — required when type params appear only in the result
+    // (e.g. `with_c_path[R](...)` where R is not recoverable from a
+    // closure argument whose MIR type is still Error / opaque).
+    if (resultTypeId !== undefined && calleeSig.returnType !== null) {
+      this.unifyTypeVarsInto(calleeSig.returnType, this.interner.resolve(resultTypeId), types);
+    }
+    const extendTarget: DefId | undefined =
+      this.signatureChecker.extendMethodToTypeMap.get(calleeDefId);
+    if (extendTarget !== undefined) {
+      const targetSig: Signature = this.signatureChecker.signatureOf(extendTarget);
+      // Bind the extended type's generic params from the receiver's
+      // concrete type args (e.g. Drop of `Heap[i32]` → T=i32 for
+      // `conform Heap to Finalizer::finalize`).
+      if (argTypes.length > 0 && targetSig.genericParams.length > 0) {
+        const recvRepr: TypeRepr = this.interner.resolve(this.stripWrappers(argTypes[0]!));
+        if (
+          (recvRepr.kind === "Struct" ||
+            recvRepr.kind === "Enum" ||
+            recvRepr.kind === "Union" ||
+            recvRepr.kind === "Opaque") &&
+          recvRepr.defId === extendTarget
+        ) {
+          const n: number = Math.min(targetSig.genericParams.length, recvRepr.args.length);
+          for (let i: number = 0; i < n; i += 1) {
+            const gp: DefId = targetSig.genericParams[i]!;
+            if (!types.has(gp)) {
+              types.set(gp, recvRepr.args[i]!);
+            }
+          }
+        }
+      }
+      if (targetSig.kind === "interface") {
+        let selfTid: TypeId | undefined = undefined;
+        for (const gp of gps) {
+          const entry: SymbolEntry | undefined = this.signatureChecker.defTableRef.lookup(gp);
+          if (entry !== undefined && entry.name === "Self") {
+            selfTid = types.get(gp);
+            break;
+          }
+        }
+        if (selfTid !== undefined) {
+          const concreteDefId: DefId | null = this.typeDefIdOf(selfTid);
+          if (concreteDefId !== null) {
+            for (const w of this.conformanceEnv.all) {
+              if (w.targetType === concreteDefId && w.interfaceType === extendTarget) {
+                witnesses.set(w.interfaceType, w.id);
+                break;
+              }
+            }
+          }
+        }
+      }
     }
     return { types, consts, witnesses };
   }
 
   /**
-   * Resolve the `TypeId` of an `Operand`. For `Use` operands, this is
-   * the type of the place's base local. For `Const` operands, this is
-   * the constant's type.
+   * Strip Ref / Ptr / MutBypass wrappers, returning the inner TypeId.
    *
-   * @param op - The operand.
+   * @param typeId - Possibly wrapped type.
+   * @returns Innermost TypeId.
+   */
+  private stripWrappers(typeId: TypeId): TypeId {
+    let cur: TypeId = typeId;
+    let repr: TypeRepr = this.interner.resolve(cur);
+    while (repr.kind === "Ref" || repr.kind === "Ptr" || repr.kind === "MutBypass") {
+      cur = repr.inner;
+      repr = this.interner.resolve(cur);
+    }
+    return cur;
+  }
+
+  /**
+   * Unify TypeVars appearing in `paramRepr` against `argRepr`, writing
+   * bindings into `types`.
+   *
+   * @param paramRepr - Parameter type (may contain TypeVars).
+   * @param argRepr   - Concrete argument type.
+   * @param types     - Substitution accumulator.
+   */
+  private unifyTypeVarsInto(paramRepr: TypeRepr, argRepr: TypeRepr, types: TypeSubst): void {
+    if (paramRepr.kind === "TypeVar") {
+      if (!types.has(paramRepr.id)) {
+        // `stripWrappersRepr` already returns an interned TypeId.
+        types.set(paramRepr.id, this.stripWrappersRepr(argRepr));
+      }
+      return;
+    }
+    // Unwrap MutBypass on the parameter side before Ref/Ptr auto-deref so
+    // Self / type-arg inference sees the inner payload type.
+    if (paramRepr.kind === "MutBypass") {
+      const paramInner: TypeRepr = this.interner.resolve(paramRepr.inner);
+      if (argRepr.kind === "MutBypass" || argRepr.kind === "Ref" || argRepr.kind === "Ptr") {
+        this.unifyTypeVarsInto(paramInner, this.interner.resolve(argRepr.inner), types);
+      } else {
+        this.unifyTypeVarsInto(paramInner, argRepr, types);
+      }
+      return;
+    }
+    // Auto-deref through Ref/Ptr on either side (method receivers).
+    if (paramRepr.kind === "Ref" || paramRepr.kind === "Ptr") {
+      const paramInner: TypeRepr = this.interner.resolve(paramRepr.inner);
+      if (argRepr.kind === "Ref" || argRepr.kind === "Ptr" || argRepr.kind === "MutBypass") {
+        this.unifyTypeVarsInto(paramInner, this.interner.resolve(argRepr.inner), types);
+      } else {
+        this.unifyTypeVarsInto(paramInner, argRepr, types);
+      }
+      return;
+    }
+    if (argRepr.kind === "Ref" || argRepr.kind === "Ptr" || argRepr.kind === "MutBypass") {
+      this.unifyTypeVarsInto(paramRepr, this.interner.resolve(argRepr.inner), types);
+      return;
+    }
+    if (paramRepr.kind === "Maybe" && argRepr.kind === "Maybe") {
+      this.unifyTypeVarsInto(
+        this.interner.resolve(paramRepr.inner),
+        this.interner.resolve(argRepr.inner),
+        types,
+      );
+      return;
+    }
+    if (paramRepr.kind === "Span" && argRepr.kind === "Span") {
+      this.unifyTypeVarsInto(
+        this.interner.resolve(paramRepr.elem),
+        this.interner.resolve(argRepr.elem),
+        types,
+      );
+      return;
+    }
+    if (paramRepr.kind === "Task" && argRepr.kind === "Task") {
+      this.unifyTypeVarsInto(
+        this.interner.resolve(paramRepr.result),
+        this.interner.resolve(argRepr.result),
+        types,
+      );
+      return;
+    }
+    // Cross-unify user `struct Task[T]` / `Maybe[T]` / … with the
+    // intrinsic TypeRepr variants produced by spawn / failable ops
+    // (Master Plan §15.4 subst inference).
+    if (this.unifyNominalIntrinsic(paramRepr, argRepr, types)) {
+      return;
+    }
+    if (paramRepr.kind === "Fn" && argRepr.kind === "Fn") {
+      const n: number = Math.min(paramRepr.params.length, argRepr.params.length);
+      for (let i: number = 0; i < n; i += 1) {
+        this.unifyTypeVarsInto(
+          this.interner.resolve(paramRepr.params[i]!),
+          this.interner.resolve(argRepr.params[i]!),
+          types,
+        );
+      }
+      this.unifyTypeVarsInto(
+        this.interner.resolve(paramRepr.ret),
+        this.interner.resolve(argRepr.ret),
+        types,
+      );
+      const rn: number = Math.min(paramRepr.raises.length, argRepr.raises.length);
+      for (let i: number = 0; i < rn; i += 1) {
+        this.unifyTypeVarsInto(
+          this.interner.resolve(paramRepr.raises[i]!),
+          this.interner.resolve(argRepr.raises[i]!),
+          types,
+        );
+      }
+      return;
+    }
+    if (paramRepr.kind === "Array" && argRepr.kind === "Array") {
+      this.unifyTypeVarsInto(
+        this.interner.resolve(paramRepr.elem),
+        this.interner.resolve(argRepr.elem),
+        types,
+      );
+      return;
+    }
+    if (
+      (paramRepr.kind === "Struct" ||
+        paramRepr.kind === "Enum" ||
+        paramRepr.kind === "Union" ||
+        paramRepr.kind === "Opaque") &&
+      argRepr.kind === paramRepr.kind &&
+      paramRepr.defId === argRepr.defId
+    ) {
+      const n: number = Math.min(paramRepr.args.length, argRepr.args.length);
+      for (let i: number = 0; i < n; i += 1) {
+        this.unifyTypeVarsInto(
+          this.interner.resolve(paramRepr.args[i]!),
+          this.interner.resolve(argRepr.args[i]!),
+          types,
+        );
+      }
+    }
+  }
+
+  /**
+   * Unify a nominal aggregate (`struct Task[T]`, `Maybe`, …) against the
+   * matching intrinsic TypeRepr (`Task` / `Maybe` / `Span` / `MutBypass`)
+   * so monomorphization can bind `T` when spawn / failable ops produce
+   * intrinsics while method signatures use the user/core struct form.
+   *
+   * @param paramRepr - Parameter type.
+   * @param argRepr   - Argument type.
+   * @param types     - Substitution accumulator.
+   * @returns `true` when a cross-form unification was performed.
+   */
+  private unifyNominalIntrinsic(paramRepr: TypeRepr, argRepr: TypeRepr, types: TypeSubst): boolean {
+    const pair = (nominal: TypeRepr, intrinsic: TypeRepr): boolean => {
+      if (
+        (nominal.kind !== "Struct" &&
+          nominal.kind !== "Enum" &&
+          nominal.kind !== "Union" &&
+          nominal.kind !== "Opaque") ||
+        nominal.args.length === 0
+      ) {
+        return false;
+      }
+      const entry: SymbolEntry | undefined = this.signatureChecker.defTableRef.lookup(
+        nominal.defId,
+      );
+      if (entry === undefined) {
+        return false;
+      }
+      if (entry.name === "Task" && intrinsic.kind === "Task") {
+        this.unifyTypeVarsInto(
+          this.interner.resolve(nominal.args[0]!),
+          this.interner.resolve(intrinsic.result),
+          types,
+        );
+        return true;
+      }
+      if (entry.name === "Maybe" && intrinsic.kind === "Maybe") {
+        this.unifyTypeVarsInto(
+          this.interner.resolve(nominal.args[0]!),
+          this.interner.resolve(intrinsic.inner),
+          types,
+        );
+        return true;
+      }
+      if (entry.name === "Span" && intrinsic.kind === "Span") {
+        this.unifyTypeVarsInto(
+          this.interner.resolve(nominal.args[0]!),
+          this.interner.resolve(intrinsic.elem),
+          types,
+        );
+        return true;
+      }
+      if (entry.name === "MutBypass" && intrinsic.kind === "MutBypass") {
+        this.unifyTypeVarsInto(
+          this.interner.resolve(nominal.args[0]!),
+          this.interner.resolve(intrinsic.inner),
+          types,
+        );
+        return true;
+      }
+      return false;
+    };
+    if (pair(paramRepr, argRepr) || pair(argRepr, paramRepr)) {
+      return true;
+    }
+    return false;
+  }
+
+  /**
+   * Strip Ref/Ptr/MutBypass from a TypeRepr, returning the inner TypeId
+   * (or the original repr re-interned).
+   *
+   * @param repr - Possibly wrapped type.
+   * @returns Innermost TypeId.
+   */
+  private stripWrappersRepr(repr: TypeRepr): TypeId {
+    let cur: TypeRepr = repr;
+    while (cur.kind === "Ref" || cur.kind === "Ptr" || cur.kind === "MutBypass") {
+      cur = this.interner.resolve(cur.inner);
+    }
+    return this.interner.intern(cur);
+  }
+
+  /**
+   * Resolve the `TypeId` of an `Operand` using the enclosing MIR body's
+   * local declarations (Master Plan §15.4 subst inference).
+   *
+   * @param op   - The operand.
+   * @param body - Enclosing MIR body.
    * @returns The TypeId, or the `Error` type if not resolvable.
    */
-  private operandTypeId(op: Operand): TypeId {
+  private operandTypeId(op: Operand, body: MirBody): TypeId {
     if (op.kind === "Const") {
       if (op.value.kind === "Int" || op.value.kind === "Float" || op.value.kind === "Null") {
         return op.value.type;
       }
-      // Bool/Char/Str/Bytes constants have no inline type; use Error.
+      if (op.value.kind === "GlobalRef") {
+        return op.value.type;
+      }
       return this.interner.intern({ kind: "Error" });
     }
-    // Use: the place's type. For a base local, look it up in the caller's
-    // local declarations. We don't have direct access to the caller's
-    // locals here (the Operand doesn't carry type info), so we return
-    // the Error type as a conservative fallback. This means generic
-    // argument inference is best-effort; the substitution map may be
-    // incomplete for some call sites.
+    const localId: number = op.place.local;
+    for (const local of body.locals) {
+      if (local.id === localId) {
+        return local.type;
+      }
+    }
     return this.interner.intern({ kind: "Error" });
+  }
+
+  /**
+   * All cached monomorphization results (Master Plan §16 MonoIr input).
+   */
+  public get allResults(): readonly MonoResult[] {
+    return Array.from(this.cache.values());
+  }
+
+  /**
+   * Whether `substs` carries any type / const / witness bindings
+   * (i.e. a true specialization, not an empty identity mono).
+   *
+   * @param substs - Substitution map.
+   * @returns `true` when specialized.
+   */
+  public static isSpecialized(substs: Substs): boolean {
+    return substs.types.size > 0 || substs.consts.size > 0 || substs.witnesses.size > 0;
   }
 
   /**
