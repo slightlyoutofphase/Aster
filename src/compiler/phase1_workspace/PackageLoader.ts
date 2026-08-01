@@ -48,7 +48,11 @@ import { SYNTHETIC_SPAN, makeFileId } from "../common/Span";
 import { makeModuleId, type ModuleId } from "../common/Symbol";
 import type { DiagnosticEngine, Diagnostic } from "../driver/DiagnosticEngine";
 import type { Workspace, PackageManifest } from "../driver/Workspace";
-import { parseManifest, synthesizeEphemeralManifest } from "./ManifestParser";
+import {
+  parseManifest,
+  synthesizeEphemeralManifest,
+  type EphemeralMetaCapabilityOverrides,
+} from "./ManifestParser";
 import { SriValidator, type PackageFileInput } from "./SriValidator";
 
 /**
@@ -140,6 +144,11 @@ export class PackageLoader {
   private readonly sri: SriValidator;
   /** The search paths for third-party packages (defaults to `src/libaster`). */
   private readonly searchPaths: readonly string[];
+  /**
+   * CLI `--allow-meta-*` overrides applied only to Spec §14.6.4 ephemeral
+   * root packages (Phase 9 item 3). Never applied to physical manifests.
+   */
+  private readonly ephemeralMetaOverrides: EphemeralMetaCapabilityOverrides;
 
   /**
    * Construct a `PackageLoader`.
@@ -149,16 +158,20 @@ export class PackageLoader {
    * @param searchPaths - Optional override for the third-party package search
    *                      paths. Defaults to `[<workspace>/src/libaster]` plus
    *                      any paths in the `ASTER_PATH` environment variable.
+   * @param ephemeralMetaOverrides - CLI capability overrides for single-file
+   *                      ephemeral packages only (Phase 9 item 3 / §14.6.4).
    */
   public constructor(
     workspace: Workspace,
     diagnostics: DiagnosticEngine,
     searchPaths?: readonly string[],
+    ephemeralMetaOverrides: EphemeralMetaCapabilityOverrides = {},
   ) {
     this.workspace = workspace;
     this.diagnostics = diagnostics;
     this.sri = new SriValidator();
     this.searchPaths = searchPaths ?? defaultSearchPaths();
+    this.ephemeralMetaOverrides = ephemeralMetaOverrides;
   }
 
   /**
@@ -217,7 +230,11 @@ export class PackageLoader {
    */
   private loadEphemeral(filePath: string): Result<WorkspaceDag, readonly Diagnostic[]> {
     const baseName: string = basename(filePath, ".aster");
-    const manifest: PackageManifest = synthesizeEphemeralManifest(baseName);
+    // Phase 9 item 3: apply CLI `--allow-meta-*` only to this ephemeral root.
+    const manifest: PackageManifest = synthesizeEphemeralManifest(
+      baseName,
+      this.ephemeralMetaOverrides,
+    );
     const read: Result<{ text: string; bytes: Uint8Array }, Diagnostic> = readFileUtf8(filePath);
     if (!read.ok) {
       this.diagnostics.emit(read.error);

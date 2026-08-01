@@ -663,8 +663,14 @@ export class Parser {
   private parseDeclIdent(): DeclIdent {
     const t: Token = this.peek();
     if (t.kind === "#{") {
-      const expr: Expr = this.parseUnquoteExpr();
-      return { kind: "Unquote", expr, span: expr.span };
+      // Store the *inner* operand of `#{...}`, not a nested Unquote Expr.
+      // DeclIdent.kind === "Unquote" already means the name is unquoted;
+      // wrapping again would make QuoteExpander/CfgBuilder see residual
+      // Unquote Expr nodes outside quote-child lowering (E0400).
+      const start: Token = this.advance(); // consume `#{`
+      const expr: Expr = this.parseExpr();
+      this.expect("}", "expected `}` to close unquote");
+      return { kind: "Unquote", expr, span: this.spanFrom(start.span) };
     }
     if (OPERATOR_TOKEN_KINDS.has(t.kind)) {
       this.recordError(

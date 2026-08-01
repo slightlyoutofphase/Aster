@@ -31,6 +31,7 @@ import {
   AMU_ITEM_KIND_FROM_BYTE,
   AMU_MAGIC,
   AMU_QUERY_EDGE_SIZE,
+  AMU_MIR_NODE_SIZE,
   AMU_SEC5_KIND_MIR,
   AMU_SEC5_KIND_SIGNATURE,
   type AmuAttributeEntry,
@@ -38,8 +39,10 @@ import {
   type AmuDependencyEntry,
   type AmuExportEntry,
   type AmuForeignSymbolEntry,
+  type AmuFunKind,
   type AmuHeader,
   type AmuItemKind,
+  type AmuPackageCapabilities,
   type AmuQueryEdge,
   type AmuSigField,
   type AmuSigLayout,
@@ -47,6 +50,7 @@ import {
   type AmuSignatureBlob,
   type AmuSignatureContract,
   type AmuTypeNode,
+  type AmuVisibility,
   type AmuWhereClause,
 } from "./AmuFormat";
 import {
@@ -55,7 +59,6 @@ import {
   type BlockId,
   makeBlockId,
   makeLocalId,
-  type Constant,
   type LocalDecl,
   type MirBody,
   type MirFunction,
@@ -69,6 +72,7 @@ import {
 } from "../mir/MirNodes";
 import { makeDefId } from "../common/Symbol";
 import { makeTypeId } from "../common/Types";
+import { createHash } from "node:crypto";
 
 /** MirInstr kind opcodes (mirror of AmuWriter). */
 const INSTR_OP_FROM_BYTE: ReadonlyMap<number, MirInstr["kind"]> = new Map([
@@ -82,48 +86,6 @@ const INSTR_OP_FROM_BYTE: ReadonlyMap<number, MirInstr["kind"]> = new Map([
   [0x08, "Return"],
   [0x09, "Drop"],
   [0x0a, "Suspend"],
-]);
-
-/** Rvalue kind opcodes (mirror of AmuWriter). */
-const RVALUE_OP_FROM_BYTE: ReadonlyMap<number, Rvalue["kind"]> = new Map([
-  [0x10, "Use"],
-  [0x11, "BinOp"],
-  [0x12, "UnaryOp"],
-  [0x13, "Cast"],
-  [0x14, "Ref"],
-  [0x15, "Ptr"],
-  [0x16, "Len"],
-  [0x17, "Discriminant"],
-  [0x18, "Aggregate"],
-  [0x19, "Repeat"],
-  [0x1a, "Null"],
-]);
-
-/** Operand kind opcodes (mirror of AmuWriter). */
-const OPERAND_OP_FROM_BYTE: ReadonlyMap<number, Operand["kind"]> = new Map([
-  [0x20, "Use"],
-  [0x21, "Const"],
-]);
-
-/** Constant kind opcodes (mirror of AmuWriter). */
-const CONST_OP_FROM_BYTE: ReadonlyMap<number, Constant["kind"]> = new Map([
-  [0x30, "Int"],
-  [0x31, "Float"],
-  [0x32, "Bool"],
-  [0x33, "Char"],
-  [0x34, "Null"],
-  [0x35, "Str"],
-  [0x36, "Bytes"],
-  [0x37, "GlobalRef"],
-]);
-
-/** Projection kind opcodes (mirror of AmuWriter). */
-const PROJECTION_OP_FROM_BYTE: ReadonlyMap<number, Projection["kind"]> = new Map([
-  [0x40, "Field"],
-  [0x41, "Deref"],
-  [0x42, "Index"],
-  [0x43, "Subslice"],
-  [0x44, "Downcast"],
 ]);
 
 /** BinaryOp opcode lookup (mirror of AmuWriter). */
@@ -314,345 +276,510 @@ class ByteSource {
   }
 }
 
+/** Fixed-node kinds (must match AmuWriter). */
+const NODE_KIND_INSTR: number = 0x01;
+const NODE_KIND_LOCAL: number = 0x03;
+const NODE_KIND_BLOCK_HDR: number = 0x04;
+
 /**
- * Decode a {@link Projection} from a {@link ByteSource}.
- *
- * @param src - The byte source.
- * @returns The decoded projection.
+ * One decoded fixed-width MIR node (Phase 8 item 7).
  */
-function decodeProjection(src: ByteSource): Projection {
-  const op: number = src.readU8();
-  const kind: Projection["kind"] | undefined = PROJECTION_OP_FROM_BYTE.get(op);
-  if (kind === undefined) {
-    return { kind: "Deref" };
-  }
-  switch (kind) {
-    case "Field":
-      return { kind: "Field", index: src.readU32() };
-    case "Deref":
-      return { kind: "Deref" };
-    case "Index":
-      return { kind: "Index", offset: decodeOperand(src) };
-    case "Subslice":
-      return {
-        kind: "Subslice",
-        from: decodeOperand(src),
-        to: decodeOperand(src),
-      };
-    case "Downcast":
-      return { kind: "Downcast", variantIndex: src.readU32() };
-  }
+interface MirNodeView {
+  readonly kind: number;
+  readonly opcode: number;
+  readonly overflow: number;
+  readonly a: number;
+  readonly b: number;
+  readonly c: number;
 }
 
 /**
- * Decode a {@link Place} from a {@link ByteSource}.
+ * Read one 16-byte MIR node.
  *
- * @param src - The byte source.
- * @returns The decoded place.
+ * @param src - Byte source.
+ * @returns Node view, or null if truncated.
  */
-function decodePlace(src: ByteSource): Place {
-  const local: number = src.readU32();
-  const count: number = src.readU32();
-  const projections: Projection[] = [];
-  for (let i: number = 0; i < count; i++) {
-    projections.push(decodeProjection(src));
+function readMirNode(src: ByteSource): MirNodeView | null {
+  if (src.remaining < AMU_MIR_NODE_SIZE) {
+    const absent: MirNodeView | null = null;
+    return absent;
   }
-  return { local: makeLocalId(local), projections };
+  const kind: number = src.readU8();
+  const opcode: number = src.readU8();
+  const overflowLo: number = src.readU8();
+  const overflowHi: number = src.readU8();
+  const overflow: number = overflowLo | (overflowHi << 8);
+  const a: number = src.readU32();
+  const b: number = src.readU32();
+  const c: number = src.readU32();
+  return { kind, opcode, overflow, a, b, c };
 }
 
 /**
- * Decode a {@link Constant} from a {@link ByteSource}.
- *
- * @param src - The byte source.
- * @returns The decoded constant.
+ * Cursor over a flat MIR node array for structured decode (Phase 8 item 8).
  */
-function decodeConstant(src: ByteSource): Constant {
-  const op: number = src.readU8();
-  const kind: Constant["kind"] | undefined = CONST_OP_FROM_BYTE.get(op);
-  if (kind === undefined) {
-    return { kind: "Null", type: makeTypeId(0) };
+class MirNodeCursor {
+  private readonly nodes: readonly MirNodeView[];
+  private idx: number = 0;
+
+  public constructor(nodes: readonly MirNodeView[]) {
+    this.nodes = nodes;
   }
-  switch (kind) {
-    case "Int": {
-      const type: number = src.readU32();
-      const sign: number = src.readU8();
-      const len: number = src.readU32();
-      const bytes: Uint8Array = src.readBytes(len);
-      let magnitude: bigint = 0n;
-      for (let i: number = 0; i < bytes.length; i++) {
-        magnitude = (magnitude << 8n) | BigInt(bytes[i] as number);
+
+  public get remaining(): number {
+    return this.nodes.length - this.idx;
+  }
+
+  public take(): MirNodeView | null {
+    if (this.idx >= this.nodes.length) {
+      const absent: MirNodeView | null = null;
+      return absent;
+    }
+    const n = this.nodes[this.idx]!;
+    this.idx += 1;
+    return n;
+  }
+
+  public takeN(n: number): MirNodeView[] {
+    const out: MirNodeView[] = [];
+    for (let i: number = 0; i < n; i++) {
+      const v = this.take();
+      if (v === null) {
+        break;
       }
-      const value: bigint = sign === 1 ? -magnitude : magnitude;
-      return { kind: "Int", value, type: makeTypeId(type) };
+      out.push(v);
     }
-    case "Float": {
-      const type: number = src.readU32();
-      const value: number = src.readF64();
-      return { kind: "Float", value, type: makeTypeId(type) };
-    }
-    case "Bool": {
-      const value: boolean = src.readU8() !== 0;
-      return { kind: "Bool", value };
-    }
-    case "Char": {
-      const value: number = src.readU32();
-      return { kind: "Char", value };
-    }
-    case "Null": {
-      const type: number = src.readU32();
-      return { kind: "Null", type: makeTypeId(type) };
-    }
-    case "Str": {
-      const len: number = src.readU32();
-      const bytes: Uint8Array = src.readBytes(len);
-      const value: string = new TextDecoder().decode(bytes);
-      return { kind: "Str", value };
-    }
-    case "Bytes": {
-      const len: number = src.readU32();
-      const value: Uint8Array = src.readBytes(len);
-      return { kind: "Bytes", value };
-    }
-    case "GlobalRef": {
-      const type: number = src.readU32();
-      const defId: number = src.readU32();
-      return { kind: "GlobalRef", defId: makeDefId(defId), type: makeTypeId(type) };
-    }
+    return out;
   }
 }
 
 /**
- * Decode an {@link Operand} from a {@link ByteSource}.
+ * Decode an operand starting at the current cursor position.
  *
- * @param src - The byte source.
- * @returns The decoded operand.
+ * @param cur - Node cursor.
+ * @returns Operand.
  */
-function decodeOperand(src: ByteSource): Operand {
-  const op: number = src.readU8();
-  const kind: Operand["kind"] | undefined = OPERAND_OP_FROM_BYTE.get(op);
-  if (kind === undefined) {
+function decodeOperandFromNodes(cur: MirNodeCursor): Operand {
+  const head = cur.take();
+  if (head === null) {
     return { kind: "Use", place: { local: makeLocalId(0), projections: [] } };
   }
-  switch (kind) {
-    case "Use":
-      return { kind: "Use", place: decodePlace(src) };
-    case "Const":
-      return { kind: "Const", value: decodeConstant(src) };
+  if (head.opcode === 0x20) {
+    // Place use: a=local, b=projCount, overflow=proj nodes.
+    const projNodes = cur.takeN(head.overflow);
+    const projections = decodeProjectionsFromNodes(projNodes);
+    return {
+      kind: "Use",
+      place: { local: makeLocalId(head.a), projections },
+    };
+  }
+  // Const kinds 0x30–0x37.
+  switch (head.opcode) {
+    case 0x30: {
+      const lo = BigInt(head.b >>> 0);
+      const hiRaw = head.c >>> 0;
+      const sign = (hiRaw & 0x8000_0000) !== 0 ? -1n : 1n;
+      const hi = BigInt(hiRaw & 0x7fff_ffff);
+      const magnitude = lo | (hi << 32n);
+      return {
+        kind: "Const",
+        value: { kind: "Int", value: sign * magnitude, type: makeTypeId(head.a) },
+      };
+    }
+    case 0x31: {
+      const buf = new ArrayBuffer(8);
+      const view = new DataView(buf);
+      view.setUint32(0, head.b, true);
+      view.setUint32(4, head.c, true);
+      return {
+        kind: "Const",
+        value: { kind: "Float", value: view.getFloat64(0, true), type: makeTypeId(head.a) },
+      };
+    }
+    case 0x32:
+      return { kind: "Const", value: { kind: "Bool", value: head.a !== 0 } };
+    case 0x33:
+      return { kind: "Const", value: { kind: "Char", value: head.a } };
+    case 0x34:
+      return { kind: "Const", value: { kind: "Null", type: makeTypeId(head.a) } };
+    case 0x35: {
+      if (head.b === 1) {
+        // StringIndex form `#sN`.
+        return { kind: "Const", value: { kind: "Str", value: `#s${head.a}` } };
+      }
+      const payload = cur.takeN(head.overflow);
+      const bytes: number[] = [];
+      const total = head.a;
+      for (const n of payload) {
+        const slots = [n.a, n.b, n.c];
+        for (const s of slots) {
+          bytes.push(s & 0xff, (s >>> 8) & 0xff, (s >>> 16) & 0xff, (s >>> 24) & 0xff);
+        }
+      }
+      const sliced = new Uint8Array(bytes.slice(0, total));
+      return {
+        kind: "Const",
+        value: { kind: "Str", value: new TextDecoder().decode(sliced) },
+      };
+    }
+    case 0x36: {
+      const payload = cur.takeN(head.overflow);
+      const bytes: number[] = [];
+      const total = head.a;
+      for (const n of payload) {
+        const slots = [n.a, n.b, n.c];
+        for (const s of slots) {
+          bytes.push(s & 0xff, (s >>> 8) & 0xff, (s >>> 16) & 0xff, (s >>> 24) & 0xff);
+        }
+      }
+      return {
+        kind: "Const",
+        value: { kind: "Bytes", value: new Uint8Array(bytes.slice(0, total)) },
+      };
+    }
+    case 0x37:
+      return {
+        kind: "Const",
+        value: {
+          kind: "GlobalRef",
+          defId: makeDefId(head.b),
+          type: makeTypeId(head.a),
+        },
+      };
+    default:
+      return { kind: "Const", value: { kind: "Null", type: makeTypeId(0) } };
   }
 }
 
 /**
- * Decode a {@link Rvalue} from a {@link ByteSource}.
+ * Decode projections from a flat overflow-node sequence.
  *
- * @param src - The byte source.
- * @returns The decoded rvalue.
+ * @param nodes - Projection nodes.
+ * @returns Projection list.
  */
-function decodeRvalue(src: ByteSource): Rvalue {
-  const op: number = src.readU8();
-  const kind: Rvalue["kind"] | undefined = RVALUE_OP_FROM_BYTE.get(op);
-  if (kind === undefined) {
+function decodeProjectionsFromNodes(nodes: readonly MirNodeView[]): Projection[] {
+  const cur = new MirNodeCursor(nodes);
+  const out: Projection[] = [];
+  while (cur.remaining > 0) {
+    const head = cur.take();
+    if (head === null) {
+      break;
+    }
+    switch (head.opcode) {
+      case 0x40:
+        out.push({ kind: "Field", index: head.a });
+        break;
+      case 0x41:
+        out.push({ kind: "Deref" });
+        break;
+      case 0x42: {
+        const nested = new MirNodeCursor(cur.takeN(head.overflow));
+        out.push({ kind: "Index", offset: decodeOperandFromNodes(nested) });
+        break;
+      }
+      case 0x43: {
+        const nestedNodes = cur.takeN(head.overflow);
+        const nested = new MirNodeCursor(nestedNodes);
+        const from = decodeOperandFromNodes(nested);
+        const to = decodeOperandFromNodes(nested);
+        out.push({ kind: "Subslice", from, to });
+        break;
+      }
+      case 0x44:
+        out.push({ kind: "Downcast", variantIndex: head.a });
+        break;
+      default:
+        break;
+    }
+  }
+  return out;
+}
+
+/**
+ * Decode a place from nodes.
+ *
+ * @param cur - Cursor.
+ * @returns Place.
+ */
+function decodePlaceFromNodes(cur: MirNodeCursor): Place {
+  const head = cur.take();
+  if (head === null || head.opcode !== 0x50) {
+    return { local: makeLocalId(0), projections: [] };
+  }
+  const projNodes = cur.takeN(head.overflow);
+  return {
+    local: makeLocalId(head.a),
+    projections: decodeProjectionsFromNodes(projNodes),
+  };
+}
+
+/**
+ * Decode an rvalue from nodes.
+ *
+ * @param cur - Cursor.
+ * @returns Rvalue.
+ */
+function decodeRvalueFromNodes(cur: MirNodeCursor): Rvalue {
+  const head = cur.take();
+  if (head === null) {
     return { kind: "Null", type: makeTypeId(0) };
   }
-  switch (kind) {
-    case "Use":
-      return { kind: "Use", operand: decodeOperand(src) };
-    case "BinOp": {
-      const opByte: number = src.readU8();
-      const opResolved: BinaryOp | undefined = BINARY_OP_FROM_BYTE.get(opByte);
-      const op: BinaryOp = opResolved === undefined ? "Add" : opResolved;
-      const lhs: Operand = decodeOperand(src);
-      const rhs: Operand = decodeOperand(src);
-      const type: number = src.readU32();
+  switch (head.opcode) {
+    case 0x10: {
+      const nested = new MirNodeCursor(cur.takeN(head.overflow));
+      return { kind: "Use", operand: decodeOperandFromNodes(nested) };
+    }
+    case 0x11: {
+      const nested = new MirNodeCursor(cur.takeN(head.overflow));
+      const lhs = decodeOperandFromNodes(nested);
+      const rhs = decodeOperandFromNodes(nested);
+      const opResolved: BinaryOp | undefined = BINARY_OP_FROM_BYTE.get(head.a);
       return {
         kind: "BinOp",
-        op,
+        op: opResolved === undefined ? "Add" : opResolved,
         lhs,
         rhs,
-        type: makeTypeId(type),
+        type: makeTypeId(head.b),
       };
     }
-    case "UnaryOp": {
-      const opByte: number = src.readU8();
-      const opResolved: UnaryOp | undefined = UNARY_OP_FROM_BYTE.get(opByte);
-      const op: UnaryOp = opResolved === undefined ? "Neg" : opResolved;
-      const operand: Operand = decodeOperand(src);
-      const type: number = src.readU32();
+    case 0x12: {
+      const nested = new MirNodeCursor(cur.takeN(head.overflow));
+      const operand = decodeOperandFromNodes(nested);
+      const opResolved: UnaryOp | undefined = UNARY_OP_FROM_BYTE.get(head.a);
       return {
         kind: "UnaryOp",
-        op,
+        op: opResolved === undefined ? "Neg" : opResolved,
         operand,
-        type: makeTypeId(type),
+        type: makeTypeId(head.b),
       };
     }
-    case "Cast": {
-      const operand: Operand = decodeOperand(src);
-      const type: number = src.readU32();
-      return { kind: "Cast", operand, type: makeTypeId(type) };
+    case 0x13: {
+      const nested = new MirNodeCursor(cur.takeN(head.overflow));
+      return {
+        kind: "Cast",
+        operand: decodeOperandFromNodes(nested),
+        type: makeTypeId(head.a),
+      };
     }
-    case "Ref": {
-      const place: Place = decodePlace(src);
-      const mutable: boolean = src.readU8() !== 0;
-      return { kind: "Ref", place, mutable };
+    case 0x14: {
+      const nested = new MirNodeCursor(cur.takeN(head.overflow));
+      return {
+        kind: "Ref",
+        place: decodePlaceFromNodes(nested),
+        mutable: head.a !== 0,
+      };
     }
-    case "Ptr":
-      return { kind: "Ptr", place: decodePlace(src) };
-    case "Len":
-      return { kind: "Len", operand: decodeOperand(src) };
-    case "Discriminant":
-      return { kind: "Discriminant", operand: decodeOperand(src) };
-    case "Aggregate": {
-      const ty: number = src.readU32();
-      const count: number = src.readU32();
+    case 0x15: {
+      const nested = new MirNodeCursor(cur.takeN(head.overflow));
+      return { kind: "Ptr", place: decodePlaceFromNodes(nested) };
+    }
+    case 0x16: {
+      const nested = new MirNodeCursor(cur.takeN(head.overflow));
+      return { kind: "Len", operand: decodeOperandFromNodes(nested) };
+    }
+    case 0x17: {
+      const nested = new MirNodeCursor(cur.takeN(head.overflow));
+      return { kind: "Discriminant", operand: decodeOperandFromNodes(nested) };
+    }
+    case 0x18: {
+      const nested = new MirNodeCursor(cur.takeN(head.overflow));
       const fields: Operand[] = [];
-      for (let i: number = 0; i < count; i++) {
-        fields.push(decodeOperand(src));
+      for (let i = 0; i < head.b && nested.remaining > 0; i++) {
+        fields.push(decodeOperandFromNodes(nested));
       }
-      return { kind: "Aggregate", ty: makeTypeId(ty), fields };
+      return { kind: "Aggregate", ty: makeTypeId(head.a), fields };
     }
-    case "Repeat": {
-      const operand: Operand = decodeOperand(src);
-      const count: bigint = src.readI64();
-      const type: number = src.readU32();
-      return { kind: "Repeat", operand, count, type: makeTypeId(type) };
+    case 0x19: {
+      const nested = new MirNodeCursor(cur.takeN(head.overflow));
+      const count = BigInt(head.b >>> 0) | (BigInt(head.c >>> 0) << 32n);
+      return {
+        kind: "Repeat",
+        operand: decodeOperandFromNodes(nested),
+        count,
+        type: makeTypeId(head.a),
+      };
     }
-    case "Null": {
-      const type: number = src.readU32();
-      return { kind: "Null", type: makeTypeId(type) };
-    }
+    case 0x1a:
+      return { kind: "Null", type: makeTypeId(head.a) };
+    default:
+      return { kind: "Null", type: makeTypeId(0) };
   }
 }
 
 /**
- * Decode a single {@link MirInstr} from a {@link ByteSource}.
+ * Decode one instruction (primary + overflow) from a cursor.
  *
- * @param src - The byte source.
- * @returns The decoded instruction.
+ * @param cur - Cursor positioned on INSTR node.
+ * @returns Instruction, or null if invalid.
  */
-function decodeInstr(src: ByteSource): MirInstr {
-  const op: number = src.readU8();
-  const kind: MirInstr["kind"] | undefined = INSTR_OP_FROM_BYTE.get(op);
+function decodeInstrFromNodes(cur: MirNodeCursor): MirInstr | null {
+  const head = cur.take();
+  if (head === null || head.kind !== NODE_KIND_INSTR) {
+    const absent: MirInstr | null = null;
+    return absent;
+  }
+  const kind: MirInstr["kind"] | undefined = INSTR_OP_FROM_BYTE.get(head.opcode);
   if (kind === undefined) {
     return { kind: "Goto", target: makeBlockId(0) };
   }
+  const overflowNodes = cur.takeN(head.overflow);
+  const nested = new MirNodeCursor(overflowNodes);
   switch (kind) {
-    case "Assign":
-      return { kind: "Assign", place: decodePlace(src), rvalue: decodeRvalue(src) };
-    case "Borrow": {
-      const dest: Place = decodePlace(src);
-      const place: Place = decodePlace(src);
-      const mode: "Shared" | "Unique" = src.readU8() !== 0 ? "Unique" : "Shared";
-      return { kind: "Borrow", dest, place, mode };
+    case "Assign": {
+      const place = decodePlaceFromNodes(nested);
+      const rvalue = decodeRvalueFromNodes(nested);
+      return { kind: "Assign", place, rvalue };
     }
-    case "Move":
-      return { kind: "Move", dest: decodePlace(src), src: decodePlace(src) };
-    case "Copy":
-      return { kind: "Copy", dest: decodePlace(src), src: decodePlace(src) };
+    case "Borrow": {
+      const dest = decodePlaceFromNodes(nested);
+      const place = decodePlaceFromNodes(nested);
+      return {
+        kind: "Borrow",
+        dest,
+        place,
+        mode: head.a !== 0 ? "Unique" : "Shared",
+      };
+    }
+    case "Move": {
+      const dest = decodePlaceFromNodes(nested);
+      const srcPlace = decodePlaceFromNodes(nested);
+      return { kind: "Move", dest, src: srcPlace };
+    }
+    case "Copy": {
+      const dest = decodePlaceFromNodes(nested);
+      const srcPlace = decodePlaceFromNodes(nested);
+      return { kind: "Copy", dest, src: srcPlace };
+    }
     case "Call": {
-      const dest: Place = decodePlace(src);
-      const func: Operand = decodeOperand(src);
-      const argc: number = src.readU32();
+      // First overflow node is layout header.
+      const layout = nested.take();
+      const destLen = layout?.a ?? 0;
+      const funcLen = layout?.b ?? 0;
+      const destNodes = nested.takeN(destLen);
+      const funcNodes = nested.takeN(funcLen);
+      const argNodes = nested.takeN(nested.remaining);
+      const dest = decodePlaceFromNodes(new MirNodeCursor(destNodes));
+      const func = decodeOperandFromNodes(new MirNodeCursor(funcNodes));
+      const argCur = new MirNodeCursor(argNodes);
+      const argc = (head.b >>> 8) & 0xff;
       const args: Operand[] = [];
-      for (let i: number = 0; i < argc; i++) {
-        args.push(decodeOperand(src));
+      for (let i = 0; i < argc && argCur.remaining > 0; i++) {
+        args.push(decodeOperandFromNodes(argCur));
       }
-      const next: number = src.readU32();
-      const hasUnwind: number = src.readU8();
-      const unwind: BlockId | null = hasUnwind === 0 ? null : makeBlockId(src.readU32());
-      return { kind: "Call", dest, func, args, next: makeBlockId(next), unwind };
+      const unwindFlag = head.b & 0xff;
+      const unwind: BlockId | null = unwindFlag === 0 ? null : makeBlockId(head.c);
+      return {
+        kind: "Call",
+        dest,
+        func,
+        args,
+        next: makeBlockId(head.a),
+        unwind,
+      };
     }
     case "Goto":
-      return { kind: "Goto", target: makeBlockId(src.readU32()) };
+      return { kind: "Goto", target: makeBlockId(head.a) };
     case "Branch": {
-      const cond: Operand = decodeOperand(src);
-      const thenId: number = src.readU32();
-      const elseId: number = src.readU32();
+      const cond = decodeOperandFromNodes(nested);
       return {
         kind: "Branch",
         cond,
-        then: makeBlockId(thenId),
-        else: makeBlockId(elseId),
+        then: makeBlockId(head.a),
+        else: makeBlockId(head.b),
       };
     }
     case "Return":
-      return { kind: "Return", value: decodeOperand(src) };
+      return { kind: "Return", value: decodeOperandFromNodes(nested) };
     case "Drop":
-      return { kind: "Drop", place: decodePlace(src) };
+      return { kind: "Drop", place: decodePlaceFromNodes(nested) };
     case "Suspend":
-      return { kind: "Suspend", resumeBlock: makeBlockId(src.readU32()) };
+      return { kind: "Suspend", resumeBlock: makeBlockId(head.a) };
+    default:
+      return { kind: "Goto", target: makeBlockId(0) };
   }
 }
 
 /**
- * Decode a {@link BasicBlock} from a {@link ByteSource}.
+ * Decode a {@link MirBody} from fixed-width 16-byte nodes (Phase 8 items 7–8).
+ *
+ * Validates block payload lengths, node counts, and overflow counts.
  *
  * @param src - The byte source.
- * @returns The decoded block.
- */
-function decodeBlock(src: ByteSource): BasicBlock {
-  const id: number = src.readU32();
-  const count: number = src.readU32();
-  const instructions: MirInstr[] = [];
-  for (let i: number = 0; i < count; i++) {
-    instructions.push(decodeInstr(src));
-  }
-  return { id: makeBlockId(id), instructions };
-}
-
-/**
- * Decode a {@link LocalDecl} from a {@link ByteSource}.
- *
- * @param src - The byte source.
- * @returns The decoded local declaration.
- */
-function decodeLocalDecl(src: ByteSource): LocalDecl {
-  const id: number = src.readU32();
-  const type: number = src.readU32();
-  const mutable: boolean = src.readU8() !== 0;
-  return { id: makeLocalId(id), type: makeTypeId(type), mutable };
-}
-
-/**
- * Decode a {@link MirBody} from a {@link ByteSource}.
- *
- * @param src - The byte source.
- * @returns The decoded body.
+ * @returns The decoded body, or an empty body on hard validation failure.
  */
 function decodeBody(src: ByteSource): MirBody {
   const localCount: number = src.readU32();
   const locals: LocalDecl[] = [];
   for (let i: number = 0; i < localCount; i++) {
-    locals.push(decodeLocalDecl(src));
+    const n = readMirNode(src);
+    if (n === null || n.kind !== NODE_KIND_LOCAL) {
+      return { locals: [], argCount: 0, blocks: [] };
+    }
+    locals.push({
+      id: makeLocalId(n.a),
+      type: makeTypeId(n.b),
+      mutable: n.c !== 0,
+    });
   }
   const argCount: number = src.readU32();
   const blockCount: number = src.readU32();
   const blocks: BasicBlock[] = [];
-  for (let i: number = 0; i < blockCount; i++) {
-    blocks.push(decodeBlock(src));
+  for (let bi: number = 0; bi < blockCount; bi++) {
+    if (src.remaining < 4) {
+      break;
+    }
+    const payloadByteLen: number = src.readU32();
+    // Phase 8 item 8: payload length must be a multiple of the node size.
+    if (payloadByteLen % AMU_MIR_NODE_SIZE !== 0 || payloadByteLen > src.remaining) {
+      return { locals, argCount, blocks };
+    }
+    const nodeCount: number = payloadByteLen / AMU_MIR_NODE_SIZE;
+    const nodes: MirNodeView[] = [];
+    for (let ni: number = 0; ni < nodeCount; ni++) {
+      const n = readMirNode(src);
+      if (n === null) {
+        return { locals, argCount, blocks };
+      }
+      nodes.push(n);
+    }
+    const cur = new MirNodeCursor(nodes);
+    const hdr = cur.take();
+    if (hdr === null || hdr.kind !== NODE_KIND_BLOCK_HDR) {
+      return { locals, argCount, blocks };
+    }
+    const instrCount: number = hdr.b;
+    const instructions: MirInstr[] = [];
+    for (let ii: number = 0; ii < instrCount; ii++) {
+      const instr = decodeInstrFromNodes(cur);
+      if (instr === null) {
+        break;
+      }
+      instructions.push(instr);
+    }
+    blocks.push({ id: makeBlockId(hdr.a), instructions });
   }
   return { locals, argCount, blocks };
 }
 
 /**
- * Decode a {@link MirFunction} and its leading portable type / DefId-name
- * tables from a Section 5 MIR payload (after length+kind framing).
+ * Decode a {@link MirFunction} and its leading portable type table from a
+ * Section 5 MIR payload (after length+kind framing).
+ *
+ * Phase 7 item 5: no DefId-name table. `defId` / GlobalRefs are partitioned
+ * Canonical IDs resolved by the orchestrator through the AMU reader.
  *
  * @param src - The byte source positioned at the type-table count.
- * @returns The decoded function, type table, and DefId-name table.
+ * @returns The decoded function and portable type table. Call linkage uses
+ *   partitioned Canonical IDs on `GlobalRef` only (Phase 7 item 5).
  */
 function decodeMirFunction(src: ByteSource): {
   mir: MirFunction;
   types: AmuTypeNode[];
-  defs: string[];
 } {
   const typeCount: number = src.readU32();
   const types: AmuTypeNode[] = [];
   for (let i: number = 0; i < typeCount; i++) {
     types.push(decodeAmuTypeNode(src));
-  }
-  const defCount: number = src.readU32();
-  const defs: string[] = [];
-  for (let i: number = 0; i < defCount; i++) {
-    defs.push(src.readCString());
   }
   const defId: number = src.readU32();
   const signatureType: number = src.readU32();
@@ -665,7 +792,6 @@ function decodeMirFunction(src: ByteSource): {
       body,
     },
     types,
-    defs,
   };
 }
 
@@ -701,6 +827,31 @@ export class AmuReader {
    */
   public get header(): AmuHeader {
     return this.headerInfo;
+  }
+
+  /**
+   * Return the parsed Section 0 header (Phase 7 / Phase 10 dump path).
+   *
+   * Prefer this over reaching into internal fields. {@link AmuHeader.moduleHash}
+   * is the package identity hash (Merkle root lock) used for dependency SRI
+   * and Sec2b / cold-boot Canonical-ID package identity.
+   *
+   * @returns The parsed header.
+   */
+  public readHeader(): AmuHeader {
+    return this.headerInfo;
+  }
+
+  /**
+   * Package identity hash from Section 0 (`moduleHash` / Merkle root lock).
+   *
+   * Phase 7 items 4 / 7 and Phase 8 item 3: dependency and defining-package
+   * identity for Sec2b Foreign resolution and capability metadata.
+   *
+   * @returns The 64-bit package identity hash.
+   */
+  public get moduleHash(): bigint {
+    return this.headerInfo.moduleHash;
   }
 
   /**
@@ -975,36 +1126,33 @@ export class AmuReader {
   }
 
   /**
-   * Deserialize a single MIR function (and its portable type / DefId-name
-   * tables) at an absolute file byte offset.
+   * Deserialize a single MIR function (and its portable type table) at an
+   * absolute file byte offset.
    *
    * @param absoluteOffset - Absolute file offset of the length prefix, or
    *   {@link AMU_IR_BLOCK_SENTINEL}.
-   * @returns The decoded MIR + tables, or `null` if sentinel/missing/wrong kind.
-   *   TypeIds / DefIds inside `mir` are dense indices into `types` / `defs`.
+   * @returns The decoded MIR + type table, or `null` if sentinel/missing/wrong kind.
+   *   TypeIds inside `mir` are dense indices into `types`. Call targets use
+   *   partitioned Canonical IDs (Intrinsic / Local / Foreign).
    */
-  public readIrBlockAt(
-    absoluteOffset: number,
-  ): { mir: MirFunction; types: AmuTypeNode[]; defs: string[] } | null {
+  public readIrBlockAt(absoluteOffset: number): { mir: MirFunction; types: AmuTypeNode[] } | null {
     if (absoluteOffset === AMU_IR_BLOCK_SENTINEL || absoluteOffset === 0) {
-      const absentSentinel: { mir: MirFunction; types: AmuTypeNode[]; defs: string[] } | null =
-        null;
+      const absentSentinel: { mir: MirFunction; types: AmuTypeNode[] } | null = null;
       return absentSentinel;
     }
     if (absoluteOffset >= this.bytes.length) {
-      const absentBounds: { mir: MirFunction; types: AmuTypeNode[]; defs: string[] } | null = null;
+      const absentBounds: { mir: MirFunction; types: AmuTypeNode[] } | null = null;
       return absentBounds;
     }
     const src: ByteSource = new ByteSource(this.bytes, absoluteOffset);
     const len: number = src.readU32();
     const kind: number = src.readU8();
     if (kind !== AMU_SEC5_KIND_MIR) {
-      const absentKind: { mir: MirFunction; types: AmuTypeNode[]; defs: string[] } | null = null;
+      const absentKind: { mir: MirFunction; types: AmuTypeNode[] } | null = null;
       return absentKind;
     }
     const blockStart: number = src.position;
-    const decoded: { mir: MirFunction; types: AmuTypeNode[]; defs: string[] } =
-      decodeMirFunction(src);
+    const decoded: { mir: MirFunction; types: AmuTypeNode[] } = decodeMirFunction(src);
     const consumed: number = src.position - blockStart;
     // len includes the kind byte already consumed.
     const expectedPayload: number = len - 1;
@@ -1015,12 +1163,49 @@ export class AmuReader {
   }
 
   /**
+   * Hash the raw Section 5 MIR payload bytes at an absolute offset
+   * (Phase 8 item 13). Does not decode MIR — hashes canonical bytes only.
+   *
+   * @param absoluteOffset - Absolute file offset of the Sec5 length prefix.
+   * @returns Low-64 SHA-256 of the MIR payload (excluding framing), or null.
+   */
+  public hashIrPayloadAt(absoluteOffset: number): bigint | null {
+    if (
+      absoluteOffset === AMU_IR_BLOCK_SENTINEL ||
+      absoluteOffset === 0 ||
+      absoluteOffset >= this.bytes.length
+    ) {
+      const absent: bigint | null = null;
+      return absent;
+    }
+    const src: ByteSource = new ByteSource(this.bytes, absoluteOffset);
+    if (src.remaining < 5) {
+      const short: bigint | null = null;
+      return short;
+    }
+    const len: number = src.readU32();
+    const kind: number = src.readU8();
+    if (kind !== AMU_SEC5_KIND_MIR) {
+      const wrong: bigint | null = null;
+      return wrong;
+    }
+    const payloadLen: number = len - 1;
+    if (payloadLen < 0 || src.remaining < payloadLen) {
+      const bad: bigint | null = null;
+      return bad;
+    }
+    const payload: Uint8Array = this.bytes.subarray(src.position, src.position + payloadLen);
+    const digest = createHash("sha256").update(payload).digest();
+    return digest.readBigUInt64LE(digest.length - 8);
+  }
+
+  /**
    * Read all MIR blocks (Section 5 kind=MIR), skipping signature chunks.
    *
-   * @returns Decoded MIR functions paired with their portable tables.
+   * @returns Decoded MIR functions paired with their portable type tables.
    */
-  public readIrBlocks(): { mir: MirFunction; types: AmuTypeNode[]; defs: string[] }[] {
-    const blocks: { mir: MirFunction; types: AmuTypeNode[]; defs: string[] }[] = [];
+  public readIrBlocks(): { mir: MirFunction; types: AmuTypeNode[] }[] {
+    const blocks: { mir: MirFunction; types: AmuTypeNode[] }[] = [];
     const src: ByteSource = new ByteSource(this.bytes, this.headerInfo.sec5Offset);
     while (src.position < this.headerInfo.sec6Offset) {
       const chunkStart: number = src.position;
@@ -1028,8 +1213,7 @@ export class AmuReader {
       const kind: number = src.readU8();
       if (kind === AMU_SEC5_KIND_MIR) {
         const blockStart: number = src.position;
-        const decoded: { mir: MirFunction; types: AmuTypeNode[]; defs: string[] } =
-          decodeMirFunction(src);
+        const decoded: { mir: MirFunction; types: AmuTypeNode[] } = decodeMirFunction(src);
         const consumed: number = src.position - blockStart;
         const expectedPayload: number = len - 1;
         if (consumed !== expectedPayload) {
@@ -1107,8 +1291,7 @@ export class AmuReader {
     if (this.cachedModule !== null) {
       return this.cachedModule;
     }
-    const irDecoded: { mir: MirFunction; types: AmuTypeNode[]; defs: string[] }[] =
-      this.readIrBlocks();
+    const irDecoded: { mir: MirFunction; types: AmuTypeNode[] }[] = this.readIrBlocks();
     const module: MirModule = {
       moduleHash: this.headerInfo.moduleHash,
       version: this.headerInfo.version,
@@ -1120,7 +1303,6 @@ export class AmuReader {
       signatureBlobs: this.readSignatureBlobs(),
       irBlocks: irDecoded.map((b) => b.mir),
       irTypeTables: irDecoded.map((b) => b.types),
-      irDefTables: irDecoded.map((b) => b.defs),
       queryEdges: this.readQueryEdges(),
     };
     this.cachedModule = module;
@@ -1386,6 +1568,24 @@ function decodeAmuSignatureContract(src: ByteSource): AmuSignatureContract {
     attributes.push(decodeAmuAttributeEntry(src));
   }
   const isVariadic: boolean = src.remaining > 0 ? src.readU8() !== 0 : false;
+  // Phase 8 item 3: execution metadata (defaults for truncated payloads).
+  const funKind: AmuFunKind = src.remaining > 0 ? decodeFunKindByte(src.readU8()) : "ordinary";
+  const visibility: AmuVisibility =
+    src.remaining > 0 && src.readU8() === 0x00 ? "non_importable" : "public";
+  let intrinsicName: string | null = null;
+  if (src.remaining > 0) {
+    const hasIntrinsic: number = src.readU8();
+    if (hasIntrinsic !== 0 && src.remaining > 0) {
+      intrinsicName = src.readCString();
+    }
+  }
+  const definingPackageHash: bigint = src.remaining >= 8 ? src.readU64() : 0n;
+  const definingModulePathStringIndex: number = src.remaining >= 4 ? src.readU32() : 0;
+  const definingCapabilities: AmuPackageCapabilities = {
+    readEnv: src.remaining > 0 ? src.readU8() !== 0 : false,
+    filesystem: src.remaining > 0 ? src.readU8() !== 0 : false,
+    network: src.remaining > 0 ? src.readU8() !== 0 : false,
+  };
   return {
     defId,
     itemKind: itemKind === undefined ? "function" : itemKind,
@@ -1401,7 +1601,32 @@ function decodeAmuSignatureContract(src: ByteSource): AmuSignatureContract {
     whereClauses,
     attributes,
     isVariadic,
+    funKind,
+    visibility,
+    intrinsicName,
+    definingPackageHash,
+    definingModulePathStringIndex,
+    definingCapabilities,
   };
+}
+
+/**
+ * Decode {@link AmuFunKind} from a stable byte (mirrors AmuWriter).
+ *
+ * @param b - Discriminant byte.
+ * @returns Function classification.
+ */
+function decodeFunKindByte(b: number): AmuFunKind {
+  switch (b) {
+    case 0x01:
+      return "const";
+    case 0x02:
+      return "meta";
+    case 0x03:
+      return "extern";
+    default:
+      return "ordinary";
+  }
 }
 
 /**

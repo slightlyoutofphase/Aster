@@ -106,6 +106,15 @@ export interface Attribute {
   /** Optional argument expressions. */
   readonly args: readonly Expr[];
   readonly span: SourceSpan;
+  /**
+   * Hygiene id when this attribute name was macro-synthesized (§12.3.1 /
+   * remediation Phase 6 item 7). Absent / `0` means untagged.
+   */
+  readonly hygieneId?: number;
+  /**
+   * Origin module id of the synthesizing macro (Phase 6 item 7).
+   */
+  readonly originModuleId?: number;
 }
 
 /**
@@ -501,6 +510,15 @@ export type Pattern =
       readonly byRef: boolean;
       readonly byMove: boolean;
       readonly span: SourceSpan;
+      /**
+       * Hygiene id of the synthesizing macro invocation (§12.3.1 /
+       * Phase 6 item 7). Absent / `0` means untagged.
+       */
+      readonly hygieneId?: number;
+      /**
+       * Origin module id of the synthesizing macro (Phase 6 item 7).
+       */
+      readonly originModuleId?: number;
     }
   | { readonly kind: "Literal"; readonly value: Expr; readonly span: SourceSpan }
   | {
@@ -818,15 +836,15 @@ export type Expr =
       readonly span: SourceSpan;
     }
   | {
-      readonly kind: "Match";
-      readonly scrutinee: Expr;
-      readonly cases: readonly MatchCase[];
-      readonly elseBody: readonly Stmt[] | null;
-      readonly span: SourceSpan;
-    }
-  | {
       readonly kind: "While";
       readonly label: string | null;
+      /**
+       * Hygiene id for a macro-synthesized loop label (Phase 6 item 7).
+       * Absent / `0` means untagged.
+       */
+      readonly labelHygieneId?: number;
+      /** Origin module for a macro-synthesized loop label. */
+      readonly labelOriginModuleId?: number;
       readonly condition: Condition;
       readonly body: readonly Stmt[];
       readonly elseBody: readonly Stmt[] | null;
@@ -835,6 +853,10 @@ export type Expr =
   | {
       readonly kind: "For";
       readonly label: string | null;
+      /** Hygiene id for a macro-synthesized loop label (Phase 6 item 7). */
+      readonly labelHygieneId?: number;
+      /** Origin module for a macro-synthesized loop label. */
+      readonly labelOriginModuleId?: number;
       readonly iterMode: IterMode;
       readonly pattern: Pattern;
       readonly iterable: Expr;
@@ -845,6 +867,10 @@ export type Expr =
   | {
       readonly kind: "Loop";
       readonly label: string | null;
+      /** Hygiene id for a macro-synthesized loop label (Phase 6 item 7). */
+      readonly labelHygieneId?: number;
+      /** Origin module for a macro-synthesized loop label. */
+      readonly labelOriginModuleId?: number;
       readonly body: readonly Stmt[];
       readonly span: SourceSpan;
     }
@@ -853,13 +879,32 @@ export type Expr =
   | {
       readonly kind: "Break";
       readonly label: string | null;
+      /** Hygiene id for a macro-synthesized break label (Phase 6 item 7). */
+      readonly labelHygieneId?: number;
+      /** Origin module for a macro-synthesized break label. */
+      readonly labelOriginModuleId?: number;
       readonly value: Expr | null;
       readonly span: SourceSpan;
     }
-  | { readonly kind: "Continue"; readonly label: string | null; readonly span: SourceSpan }
+  | {
+      readonly kind: "Continue";
+      readonly label: string | null;
+      /** Hygiene id for a macro-synthesized continue label (Phase 6 item 7). */
+      readonly labelHygieneId?: number;
+      /** Origin module for a macro-synthesized continue label. */
+      readonly labelOriginModuleId?: number;
+      readonly span: SourceSpan;
+    }
   | { readonly kind: "Raise"; readonly value: Expr; readonly span: SourceSpan }
   | { readonly kind: "Panic"; readonly value: Expr | null; readonly span: SourceSpan }
   | { readonly kind: "Try"; readonly expr: Expr; readonly span: SourceSpan }
+  | {
+      readonly kind: "Match";
+      readonly scrutinee: Expr;
+      readonly cases: readonly MatchCase[];
+      readonly elseBody: readonly Stmt[] | null;
+      readonly span: SourceSpan;
+    }
   | {
       readonly kind: "Handle";
       readonly expr: Expr;

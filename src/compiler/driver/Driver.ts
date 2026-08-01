@@ -35,7 +35,12 @@ import type { CacheManager } from "./CacheManager";
 import type { DiagnosticEngine, Diagnostic } from "./DiagnosticEngine";
 import { err, ok, type Result } from "../common/Result";
 import { SYNTHETIC_SPAN } from "../common/Span";
-import type { ModuleId } from "../common/Symbol";
+import {
+  type DefId,
+  type ModuleId,
+  DefIdAllocator,
+  FIRST_EPHEMERAL_DEF_ID,
+} from "../common/Symbol";
 
 /**
  * The interned string key for a query invocation.
@@ -82,6 +87,15 @@ export interface QueryContext {
    * @returns The demanded query's `Result`.
    */
   demand<K, V>(queryName: string, key: K): Promise<Result<V, readonly Diagnostic[]>>;
+
+  /**
+   * Allocate a fresh ephemeral {@link DefId} for expression-level macro
+   * expansion bindings and query-local synthetic bodies (Master Plan
+   * §3.4 / §12.2.2). Ephemeral IDs are never serialized to AMU.
+   *
+   * @returns A unique negative DefId from the driver's shared ephemeral allocator.
+   */
+  allocEphemeralDefId(): DefId;
 }
 
 /**
@@ -123,6 +137,15 @@ export class Driver {
   private readonly cache: CacheManager;
   /** The diagnostic engine (for cycle diagnostics and taint). */
   private readonly diagnostics: DiagnosticEngine;
+  /**
+   * Shared ephemeral DefId allocator for expression-level macro expansion
+   * and query-local synthetic bodies (Master Plan §3.4 / §12.2.2).
+   * Counts downwards from {@link FIRST_EPHEMERAL_DEF_ID}; never serialized.
+   */
+  private readonly ephemeralAllocator: DefIdAllocator = new DefIdAllocator(
+    FIRST_EPHEMERAL_DEF_ID,
+    true,
+  );
 
   /**
    * Construct a `Driver`.
@@ -196,6 +219,7 @@ export class Driver {
         const queryKey: QueryKey = internKey(queryName, key);
         return this.evaluate<V2>(queryName, queryKey, key, callerKey, callStack, module);
       },
+      allocEphemeralDefId: (): DefId => this.ephemeralAllocator.alloc(),
     };
   }
 
@@ -333,8 +357,11 @@ export class Driver {
   }
 
   /**
-   * Clear the entire query memo database (rare; used between independent
-   * compilations in the same process).
+   * Clear the entire query memo database.
+   *
+   * Used by the test harness between independent package builds in one
+   * Node process. Production CLI runs construct a fresh Driver per
+   * invocation; cross-build reuse is the on-disk `.amu` cache, not this map.
    */
   public clearDatabase(): void {
     this.database.clear();

@@ -86,6 +86,7 @@ import type { SourceSpan } from "../common/Span";
 import { SYNTHETIC_SPAN } from "../common/Span";
 import type { DefId } from "../common/Symbol";
 import type { SymbolEntry } from "../common/Symbol";
+import { isCanonical } from "../common/Symbol";
 import type { TypeId, TypeRepr } from "../common/Types";
 import { TypeInterner, errorType, voidType, neverType, primType } from "../common/Types";
 import { ok, err, type Result } from "../common/Result";
@@ -98,6 +99,7 @@ import type {
 import type { Namespace, Scope, ScopeBinding } from "../phase4_resolve/DefTable";
 import { lookupInScopeChain } from "../phase4_resolve/DefTable";
 import {
+  AST_ARENA_CONSTRUCT_DEFID,
   BUILTINS_BY_NAME,
   builtinDefIdForPrim,
   isBuiltinDefId,
@@ -120,8 +122,15 @@ import type {
 } from "../mir/MirNodes";
 import { makeBlockId, makeLocalId, place } from "../mir/MirNodes";
 import type { LoanDiagnostic } from "./LoanTracker";
-import { collectQuoteUnquoteExprs } from "../phase6_meta_ctfe/QuoteExpander";
-import { QUOTE_SYNTH_DEFID } from "../phase6_meta_ctfe/MetaVm";
+import type { TypedBody } from "../phase7_body_type/BodyChecker";
+import {
+  QuoteExpander,
+  resolveQuoteCategory,
+  type QuoteMirEmitter,
+  type QuoteCategoryCodeValue,
+} from "../phase6_meta_ctfe/QuoteExpander";
+import type { AstHandleId } from "../phase6_meta_ctfe/MetaVm";
+import { UNTAGGED_HYGIENE_ID } from "../phase6_meta_ctfe/HygieneContext";
 
 /**
  * A callback used by the CfgBuilder to resolve cross-module
@@ -143,36 +152,6 @@ export type CrossModuleStaticMethodResolver = (
   typeName: string,
   methodName: string,
 ) => DefId | null;
-
-/**
- * Callback that expands a runtime call targeting an `@implicit_unquote`
- * meta fun into the spliced runtime {@link Expr} (Spec §14.3 /
- * Master Plan §10.2). Returns `null` when expansion fails.
- *
- * @param call         - The call expression.
- * @param calleeDefId  - DefId of the `@implicit_unquote` meta fun.
- * @param contextDefId - Enclosing function DefId.
- * @returns The expanded Expr, or `null` on failure.
- */
-export type ImplicitUnquoteExpander = (
-  call: Extract<Expr, { kind: "Call" }>,
-  calleeDefId: DefId,
-  contextDefId: DefId,
-) => Expr | null;
-
-/**
- * Registers a `quote do … end` template for MetaVm `QUOTE_SYNTH` execution
- * (Master Plan §12.3). Wired to {@link QuoteExpander.registerQuoteBody} so
- * Phase 8 `mir_of` of `meta fun` bodies shares the CTFE quote side-table.
- *
- * Quote templates are process-local CTFE state registered while lowering from
- * source; they are not part of the AMU binary layout (Spec §14.3 forbids
- * storing AST in `.amu`).
- *
- * @param body - Quote template statements.
- * @returns Side-table index passed as the first `QUOTE_SYNTH` argument.
- */
-export type QuoteBodyRegistrar = (body: readonly Stmt[]) => number;
 
 /**
  * Resolves the enclosing module {@link Scope} for a DefId (the module
@@ -353,26 +332,21 @@ export class CfgBuilder {
    */
   private readonly crossModuleStaticMethodResolver: CrossModuleStaticMethodResolver;
   /**
-   * Expands runtime calls to `@implicit_unquote` meta funs into spliced
-   * Expr ASTs before MIR lowering (Spec §14.3 / Master Plan §10.2).
-   * `null` when CTFE is not wired (e.g. unit tests).
+   * Quote-to-MIR compiler (remediation Phase 4). CfgBuilder's `Quote` arm
+   * delegates here with no quote-specific side-table state.
    */
-  private readonly implicitUnquoteExpander: ImplicitUnquoteExpander | null;
+  private readonly quoteExpander: QuoteExpander;
   /**
-   * Registers quote templates for MetaVm `QUOTE_SYNTH` (Master Plan §12.3).
-   * Required when lowering `meta fun` bodies that contain `quote do … end`.
+   * Phase 7 typed-body facts (expression TypeIds, expected types, resolved
+   * callees). Consumed instead of re-guessing semantics from raw AST
+   * (remediation Phase 2 item 1).
    */
-  private readonly quoteBodyRegistrar: QuoteBodyRegistrar | null;
-  /**
-   * Maps a DefId to its declaring module scope (for hygienic expansion).
-   * `null` when not wired (unit tests).
-   */
-  private readonly moduleScopeOfDef: ModuleScopeOfDef | null;
+  private readonly typedBody: TypedBody | null;
   /**
    * While non-null, module-level Path lookups also consult this scope
-   * (the `@implicit_unquote` meta fun's home module) after the caller's
-   * {@link moduleScope}. Implements Spec §11.7 declaration-site
-   * resolution for quote-synthesized identifiers.
+   * (macro expansion origin module) after the caller's {@link moduleScope}.
+   * Spec §11.7 declaration-site resolution for quote-synthesized
+   * identifiers; set when TypedBody carries expansion provenance (Phase 6).
    */
   private expansionOriginScope: Scope | null;
   /**
@@ -489,13 +463,8 @@ export class CfgBuilder {
    *                                         Tier 1, §8.5). Defaults to an
    *                                         empty map when not provided.
    * @param defId                           - Enclosing function DefId.
-   * @param implicitUnquoteExpander         - `@implicit_unquote` expander.
-   * @param moduleScopeOfDef                - Maps DefIds to declaring
-   *                                         module scopes for hygienic
-   *                                         expansion lowering.
    * @param conformanceWitnesses            - Global conformance witnesses.
-   * @param quoteBodyRegistrar              - Quote template registrar for
-   *                                         `QUOTE_SYNTH` (meta fun MIR).
+   * @param typedBody                       - Phase 7 typed-body facts.
    */
   public constructor(
     decl: FunDecl | null,
@@ -506,10 +475,8 @@ export class CfgBuilder {
     crossModuleStaticMethodResolver: CrossModuleStaticMethodResolver = nullCrossModuleStaticMethodResolver(),
     extendInstanceMethods: ReadonlyMap<string, DefId> = new Map<string, DefId>(),
     defId: DefId | null = null,
-    implicitUnquoteExpander: ImplicitUnquoteExpander | null = null,
-    moduleScopeOfDef: ModuleScopeOfDef | null = null,
     conformanceWitnesses: readonly import("../phase4_resolve/ConformanceEnv").WitnessEntry[] = [],
-    quoteBodyRegistrar: QuoteBodyRegistrar | null = null,
+    typedBody: TypedBody | null = null,
   ) {
     this.decl = decl;
     this.interner = interner;
@@ -519,10 +486,27 @@ export class CfgBuilder {
     this.crossModuleStaticMethodResolver = crossModuleStaticMethodResolver;
     this.extendInstanceMethods = extendInstanceMethods;
     this.defId = defId;
-    this.implicitUnquoteExpander = implicitUnquoteExpander;
-    this.moduleScopeOfDef = moduleScopeOfDef;
     this.conformanceWitnesses = conformanceWitnesses;
-    this.quoteBodyRegistrar = quoteBodyRegistrar;
+    this.typedBody = typedBody;
+    // Arena callbacks are unused during MIR emission; MetaVm owns real
+    // arena allocation when executing constructor MIR (Phase 5).
+    this.quoteExpander = new QuoteExpander(
+      (
+        _payload: unknown,
+        _hygieneId: typeof UNTAGGED_HYGIENE_ID,
+        _origin: unknown,
+      ): AstHandleId => {
+        void _payload;
+        void _hygieneId;
+        void _origin;
+        return 0 as AstHandleId;
+      },
+      (_id: AstHandleId) => {
+        void _id;
+        const absent: { readonly payload: unknown } | null = null;
+        return absent;
+      },
+    );
     this.expansionOriginScope = null;
     this.expectedReturnTypeId = undefined;
     if (defId !== null) {
@@ -1024,6 +1008,25 @@ export class CfgBuilder {
       this.emitReturn(
         this.makeConstOperand({ kind: "Null", type: this.interner.intern(voidType()) }),
       );
+      this.finishBlock();
+    }
+    return this.finalize();
+  }
+
+  /**
+   * Lower a standalone expression body to MIR using the same lowering
+   * implementation as {@link build} (remediation Phase 2 item 5). Used
+   * for query-local ephemeral initializer / unquote expression bodies.
+   *
+   * @param expr           - The expression to lower as the function body.
+   * @param expectedReturn - Optional expected result type.
+   * @returns The lowered `MirBody`.
+   */
+  public buildExpressionBody(expr: Expr, expectedReturn?: TypeId): MirBody {
+    const expected: TypeId | undefined = expectedReturn ?? this.expectedReturnTypeId;
+    const operand: Operand = this.lowerExpr(expr, expected);
+    if (!this.isTerminated(this.currentInstrs)) {
+      this.emitReturn(operand, expr.span);
       this.finishBlock();
     }
     return this.finalize();
@@ -1650,8 +1653,14 @@ export class CfgBuilder {
   private lowerExpr(expr: Expr, expectedType?: TypeId): Operand {
     const prevSpan = this.currentSpan;
     this.currentSpan = expr.span;
+    const typing = this.typedBody?.exprTyping.get(expr);
+    const effectiveExpected: TypeId | undefined =
+      expectedType ??
+      (typing?.expectedTypeId !== null && typing?.expectedTypeId !== undefined
+        ? typing.expectedTypeId
+        : undefined);
     try {
-      return this.lowerExprInternal(expr, expectedType);
+      return this.lowerExprInternal(expr, effectiveExpected);
     } finally {
       this.currentSpan = prevSpan;
     }
@@ -1769,68 +1778,103 @@ export class CfgBuilder {
       case "Quote":
         return this.lowerQuoteExpr(expr);
       case "Unquote":
-        // Standalone unquote evaluates its operand in the parent frame
-        // (Master Plan §12.3). Nested unquotes inside quote templates are
-        // collected by {@link collectQuoteUnquoteExprs} and lowered as
-        // `QUOTE_SYNTH` trailing args instead.
-        return this.lowerExpr(expr.expr);
+        // Phase 3 item 6 / gate: ordinary Unquote outside Quote is an
+        // internal compiler error and a tainted query result — not an
+        // expansion mechanism and not a Null placeholder.
+        this.diagnostics.push({
+          code: "E0400",
+          message: `internal compiler error: Unquote reached MIR lowering outside Quote; expand via ctfe_eval during typecheck_body`,
+          span: expr.span,
+          trace: `Fatal MIR lowering error: residual Unquote outside QuoteExpander delegation`,
+        });
+        return this.makeConstOperand({
+          kind: "Null",
+          type: this.interner.intern(errorType()),
+        });
       case "ErrorExpr":
         return this.makeConstOperand({ kind: "Null", type: this.interner.intern(errorType()) });
     }
   }
 
   /**
-   * Lower `quote do … end` to a MetaVm `QUOTE_SYNTH` intrinsic Call
-   * (Master Plan §12.3).
-   *
-   * Plan §12.3 requires quote blocks to become MIR that invokes compiler
-   * intrinsics; `QUOTE_SYNTH` is that intrinsic (Intrinsic Space sentinel).
-   * The template is registered with the CTFE {@link QuoteExpander} while
-   * lowering from source — templates are not stored in AMU (Spec §14.3).
+   * Lower `quote do … end` by delegating to {@link QuoteExpander.compileQuote}
+   * (remediation Phase 4 item 12). No quote-specific state is retained on
+   * CfgBuilder beyond constructing the {@link QuoteMirEmitter} adapter.
    *
    * @param expr - The quote expression.
-   * @returns Operand holding the synthesized AST handle local.
+   * @returns Operand holding the final typed handle / AstList local.
    */
   private lowerQuoteExpr(expr: Extract<Expr, { kind: "Quote" }>): Operand {
-    if (this.quoteBodyRegistrar === null) {
-      this.diagnostics.push({
-        code: "E0400",
-        message: `quote expression reached MIR construction without a QuoteExpander registrar; meta CTFE was not wired`,
-        span: expr.span,
-        trace: `Fatal MIR lowering error: quote requires Phase 6 QuoteExpander registration`,
-      });
-      return this.makeConstOperand({ kind: "Null", type: this.interner.intern(errorType()) });
-    }
-    const quoteIndex: number = this.quoteBodyRegistrar(expr.body);
-    const unquoteExprs: Expr[] = collectQuoteUnquoteExprs(expr.body);
-    const unquoteOperands: Operand[] = unquoteExprs.map((uq: Expr): Operand => this.lowerExpr(uq));
-    const dest: LocalId = this.allocLocal(this.interner.intern(errorType()));
-    const nextBlock: number = this.allocBlockId();
-    this.callCount += 1;
-    this.pushInstr({
-      kind: "Call",
-      dest: place(dest),
-      func: this.makeConstOperand({
-        kind: "Int",
-        value: QUOTE_SYNTH_DEFID as unknown as bigint,
-        type: this.interner.intern(voidType()),
-      }),
-      args: [
-        this.makeConstOperand({
-          kind: "Int",
-          value: BigInt(quoteIndex),
-          type: this.interner.intern(voidType()),
-        }),
-        ...unquoteOperands,
-      ],
-      next: makeBlockId(nextBlock),
-      unwind: this.currentUnwindBlockId !== null ? makeBlockId(this.currentUnwindBlockId) : null,
-      span: expr.span,
-    });
-    this.finishBlock();
-    this.currentBlockId = nextBlock;
-    this.currentInstrs = [];
-    return { kind: "Use", place: place(dest) };
+    const category = resolveQuoteCategory(
+      this.typedBody?.exprTyping.get(expr)?.quoteCategory ?? null,
+    );
+    return this.quoteExpander.compileQuote(expr, category, this.makeQuoteMirEmitter());
+  }
+
+  /**
+   * Build the typed MIR-emission adapter used by {@link QuoteExpander}
+   * (remediation Phase 4 item 3 / item 12).
+   *
+   * @returns Quote MIR emitter bound to this CfgBuilder.
+   */
+  private makeQuoteMirEmitter(): QuoteMirEmitter {
+    const handleTypeId: TypeId = this.interner.intern(errorType());
+    const voidTid: TypeId = this.interner.intern(voidType());
+    return {
+      allocTemp: (typeId: TypeId): LocalId => this.allocLocal(typeId),
+      emitAssign: (dest: LocalId, rvalue: Rvalue): void => {
+        this.emitAssign(place(dest), rvalue);
+      },
+      emitArenaConstruct: (
+        category: QuoteCategoryCodeValue,
+        variant: string,
+        fields: readonly Operand[],
+        dest: LocalId,
+        span: SourceSpan,
+      ): void => {
+        const nextBlock: number = this.allocBlockId();
+        this.callCount += 1;
+        this.pushInstr({
+          kind: "Call",
+          dest: place(dest),
+          func: this.makeGlobalRefOperand(AST_ARENA_CONSTRUCT_DEFID, voidTid),
+          args: [
+            this.makeConstOperand({
+              kind: "Int",
+              value: BigInt(category),
+              type: voidTid,
+            }),
+            this.makeConstOperand({ kind: "Str", value: variant }),
+            ...fields,
+          ],
+          next: makeBlockId(nextBlock),
+          unwind:
+            this.currentUnwindBlockId !== null ? makeBlockId(this.currentUnwindBlockId) : null,
+          span,
+        });
+        this.finishBlock();
+        this.currentBlockId = nextBlock;
+        this.currentInstrs = [];
+      },
+      lowerUnquoteExpr: (inner: Expr): Operand => this.lowerExpr(inner),
+      constInt: (value: bigint, typeId: TypeId): Operand =>
+        this.makeConstOperand({ kind: "Int", value, type: typeId }),
+      constStr: (value: string): Operand => this.makeConstOperand({ kind: "Str", value }),
+      constBool: (value: boolean): Operand => this.makeConstOperand({ kind: "Bool", value }),
+      constNull: (typeId: TypeId): Operand => this.makeConstOperand({ kind: "Null", type: typeId }),
+      constBytes: (value: Uint8Array): Operand => this.makeConstOperand({ kind: "Bytes", value }),
+      reportDiagnostic: (code: string, message: string, span: SourceSpan): void => {
+        this.diagnostics.push({
+          code,
+          message,
+          span,
+          trace: `QuoteExpander MIR emission diagnostic`,
+        });
+      },
+      handleTypeId,
+      voidTypeId: voidTid,
+      arenaConstructDefId: AST_ARENA_CONSTRUCT_DEFID,
+    };
   }
 
   /**
@@ -1888,6 +1932,11 @@ export class CfgBuilder {
    * @returns The inferred `TypeId` (or `Error` if unresolvable).
    */
   private inferExprType(expr: Expr): TypeId {
+    // Prefer Phase 7 typed facts when available (remediation Phase 2 item 1).
+    const typed: TypeId | undefined = this.typedBody?.exprTyping.get(expr)?.typeId;
+    if (typed !== undefined) {
+      return typed;
+    }
     switch (expr.kind) {
       case "IntLit":
         return this.inferIntLitType(expr);
@@ -2478,6 +2527,10 @@ export class CfgBuilder {
    *          be statically resolved.
    */
   private inferCallType(expr: Extract<Expr, { kind: "Call" }>): TypeId {
+    const typedInfo = this.typedBody?.exprTyping.get(expr);
+    if (typedInfo !== undefined) {
+      return typedInfo.typeId;
+    }
     const savedPending: Place | null = this.pendingInstanceReceiver;
     const savedEnumPath: Path | null = this.pendingEnumVariantReceiverPath;
     this.pendingInstanceReceiver = null;
@@ -3213,11 +3266,10 @@ export class CfgBuilder {
     }
     const lhsOperand: Operand = this.lowerExpr(expr.lhs);
     const rhsOperand: Operand = this.lowerExpr(expr.rhs);
-    const funcOperand: Operand = this.makeConstOperand({
-      kind: "Int",
-      value: calleeDefId as unknown as bigint,
-      type: this.interner.intern(voidType()),
-    });
+    const funcOperand: Operand = this.makeGlobalRefOperand(
+      calleeDefId,
+      this.interner.intern(voidType()),
+    );
     let resultType: TypeRepr = errorType();
     const sig: Signature = this.signatureChecker.signatureOf(calleeDefId);
     if (sig.returnType !== null) {
@@ -3362,48 +3414,10 @@ export class CfgBuilder {
     readonly args: readonly Arg[];
     readonly span: SourceSpan;
   }): Operand {
-    // Spec §14.3 / Master Plan §10.2: runtime calls targeting
-    // `@implicit_unquote` meta funs are expanded via CTFE into the
-    // spliced runtime Expr before MIR lowering. Expansion is fully
-    // attribute-driven — never keyed off individual macro names.
+    // Macro / `@implicit_unquote` expansion is completed during
+    // `typecheck_body` via `ctfe_eval` (Phase 3). Phase 8 never expands.
     this.pendingInstanceReceiver = null;
     this.pendingEnumVariantReceiverPath = null;
-    const earlyCalleeDefId: DefId | null = this.extractCalleeDefId(expr.callee);
-    if (
-      earlyCalleeDefId !== null &&
-      this.signatureChecker.isImplicitUnquoteFunction(earlyCalleeDefId) &&
-      this.implicitUnquoteExpander !== null &&
-      this.defId !== null
-    ) {
-      const callExpr: Extract<Expr, { kind: "Call" }> = {
-        kind: "Call",
-        callee: expr.callee,
-        args: expr.args,
-        span: expr.span,
-      };
-      const expanded: Expr | null = this.implicitUnquoteExpander(
-        callExpr,
-        earlyCalleeDefId,
-        this.defId,
-      );
-      if (expanded !== null) {
-        const savedOrigin: Scope | null = this.expansionOriginScope;
-        const origin: Scope | undefined = this.moduleScopeOfDef?.(earlyCalleeDefId);
-        this.expansionOriginScope = origin ?? null;
-        try {
-          return this.lowerExpr(expanded);
-        } finally {
-          this.expansionOriginScope = savedOrigin;
-        }
-      }
-      this.diagnostics.push({
-        code: "E0400",
-        message: `Failed to expand @implicit_unquote call during MIR construction`,
-        span: expr.span,
-        trace: `Fatal MIR lowering error: @implicit_unquote meta expansion returned no Expr`,
-      });
-      return this.makeConstOperand({ kind: "Null", type: this.interner.intern(voidType()) });
-    }
     // Spec §6.5 / §8.5: path-shaped calls that construct values —
     // `Maybe.some(x)`, `Enum.Variant(payload)`, `TupleStruct(args)` —
     // are Aggregates, not function Calls. Lower them before DefId
@@ -3429,7 +3443,15 @@ export class CfgBuilder {
     // side effect when the call resolves to an instance method.
     this.pendingInstanceReceiver = null;
     this.pendingEnumVariantReceiverPath = null;
-    let calleeDefId: DefId | null = this.extractCalleeDefId(expr.callee);
+    // Phase 7 may record ephemeral local DefIds for function-pointer /
+    // closure parameters (e.g. `action` in `with_c_path`). Those must
+    // lower as indirect calls through the local, never as GlobalRef —
+    // ephemeral IDs are not serializable / linkable symbols.
+    const typedCalleeRaw: DefId | null =
+      this.typedBody?.exprTyping.get(expr as Expr)?.resolvedCalleeDefId ?? null;
+    const typedCallee: DefId | null =
+      typedCalleeRaw !== null && isCanonical(typedCalleeRaw) ? typedCalleeRaw : null;
+    let calleeDefId: DefId | null = typedCallee ?? this.extractCalleeDefId(expr.callee);
     // Spec §8.4 Tier 2 qualified form: `Interface::method(recv, args…)`
     // and `Package.Interface::method(recv, args…)`. Resolve the concrete
     // conformance witness via the first argument's type and the global
@@ -3585,11 +3607,7 @@ export class CfgBuilder {
     }
     const funcOperand: Operand =
       calleeDefId !== null
-        ? this.makeConstOperand({
-            kind: "Int",
-            value: BigInt(calleeDefId),
-            type: this.interner.intern(voidType()),
-          })
+        ? this.makeGlobalRefOperand(calleeDefId, this.interner.intern(voidType()))
         : this.lowerExpr(expr.callee);
     // Allocate a destination local for the call's result. The local's
     // type is the callee's declared return type, looked up via the
@@ -3829,11 +3847,7 @@ export class CfgBuilder {
     }
     const funcOperand: Operand =
       calleeDefId !== null
-        ? this.makeConstOperand({
-            kind: "Int",
-            value: BigInt(calleeDefId),
-            type: this.interner.intern(voidType()),
-          })
+        ? this.makeGlobalRefOperand(calleeDefId, this.interner.intern(voidType()))
         : this.makeConstOperand({ kind: "Null", type: this.interner.intern(errorType()) });
     // Allocate a destination local for the method call's result.
     // The local's type is the callee's declared return type when
@@ -8926,6 +8940,19 @@ export class CfgBuilder {
    */
   private makeConstOperand(value: Constant): Operand {
     return { kind: "Const", value };
+  }
+
+  /**
+   * Construct a `GlobalRef` operand for a statically resolved direct callee
+   * (Phase 7 item 1). Integer constants must never carry DefIds.
+   *
+   * @param defId - Session DefId of the callee (or Intrinsic Canonical ID
+   *                for compiler primitives such as AST_ARENA_CONSTRUCT).
+   * @param type  - Operand type (typically Void for call func slots).
+   * @returns A `Const(GlobalRef)` operand.
+   */
+  private makeGlobalRefOperand(defId: DefId, type: TypeId): Operand {
+    return this.makeConstOperand({ kind: "GlobalRef", defId, type });
   }
 }
 

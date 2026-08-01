@@ -38,7 +38,12 @@ import type { DiagnosticEngine } from "./DiagnosticEngine";
 import { writeAmuBuffer } from "../amu/AmuWriter";
 import { AmuReader } from "../amu/AmuReader";
 import type { MirModule } from "../mir/MirNodes";
-import { AMU_CURRENT_VERSION, AMU_MAGIC, type AmuQueryEdge } from "../amu/AmuFormat";
+import {
+  AMU_CURRENT_VERSION,
+  AMU_IR_BLOCK_SENTINEL,
+  AMU_MAGIC,
+  type AmuQueryEdge,
+} from "../amu/AmuFormat";
 import type { ModuleId } from "../common/Symbol";
 import { ok, err, type Result } from "../common/Result";
 
@@ -382,6 +387,63 @@ export class CacheManager {
       }
     }
     return changed;
+  }
+
+  /**
+   * Diff executable Section 5 MIR body hashes independently of signature
+   * hashes (Phase 8 item 13). A meta-body-only change returns only those
+   * Canonical IDs whose Sec5 MIR payload bytes changed.
+   *
+   * @param previous - Previous AMU reader, or `null`.
+   * @param next - Newly written AMU reader.
+   * @returns Canonical IDs whose IR bodies changed.
+   */
+  public diffIrHashes(previous: AmuReader | null, next: AmuReader): number[] {
+    if (previous === null) {
+      return [];
+    }
+    const prevById: Map<number, bigint> = new Map();
+    for (const e of previous.readExports()) {
+      if (e.irBlockOffset === AMU_IR_BLOCK_SENTINEL) {
+        continue;
+      }
+      const h: bigint | null = previous.hashIrPayloadAt(e.irBlockOffset);
+      if (h !== null) {
+        prevById.set(e.canonicalId, h);
+      }
+    }
+    const changed: number[] = [];
+    for (const e of next.readExports()) {
+      if (e.irBlockOffset === AMU_IR_BLOCK_SENTINEL) {
+        if (prevById.has(e.canonicalId)) {
+          changed.push(e.canonicalId);
+        }
+        continue;
+      }
+      const h: bigint | null = next.hashIrPayloadAt(e.irBlockOffset);
+      if (h === null) {
+        continue;
+      }
+      const prev: bigint | undefined = prevById.get(e.canonicalId);
+      if (prev === undefined || prev !== h) {
+        changed.push(e.canonicalId);
+      }
+    }
+    return changed;
+  }
+
+  /**
+   * Invalidate only reverse dependents of IR-body Canonical IDs
+   * (Phase 8 item 13). Does not treat the body IDs themselves as signature
+   * roots beyond recording them; callers still clear query keys for the set.
+   *
+   * @param changedIrCanonicalIds - Canonical IDs whose Sec5 MIR changed.
+   * @returns Invalidated Canonical IDs (roots + reverse dependents).
+   */
+  public invalidateByIrChange(changedIrCanonicalIds: readonly number[]): number[] {
+    // Same reverse-DAG walk as signature invalidation: anyone who demanded
+    // the body (ctfe_eval → mir_of edges) must re-run.
+    return this.invalidateBySignatureChange(changedIrCanonicalIds);
   }
 
   /**

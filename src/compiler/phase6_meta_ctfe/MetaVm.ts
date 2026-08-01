@@ -63,30 +63,41 @@ import {
   type UnaryOp,
   makeBlockId,
 } from "../mir/MirNodes";
-import { type DefId, makeDefId } from "../common/Symbol";
+import { type DefId, makeModuleId } from "../common/Symbol";
 import { type TypeId } from "../common/Types";
 import { type Result, ok, err } from "../common/Result";
 import { SYNTHETIC_SPAN } from "../common/Span";
+import { AST_ARENA_CONSTRUCT_DEFID } from "../common/Builtins";
 import { type MetaCapabilities } from "../driver/Workspace";
 import {
   HygieneContext,
   type HygieneId,
   type HygienicIdent,
+  type ExpansionContext,
+  type SyntaxProvenance,
   UNTAGGED_HYGIENE_ID,
   E0401_META_CAPABILITY_VIOLATION,
   E0402_CTFE_STEP_LIMIT,
   E0403_META_CALLS_NON_CONST,
   E0405_MACRO_RECURSION_LIMIT,
+  E0501_UNSAFE_UNVERIFIABLE_IN_CTFE,
+  E0502_CONST_VALUE_LEAKS_CTFE_PTR,
   makeHygieneId,
   makeUntaggedIdent,
+  makeSynthesizedProvenance,
+  makeExplicitArgumentProvenance,
+  type OriginModuleId,
 } from "./HygieneContext";
+import type { QuoteExpander } from "./QuoteExpander";
+import type { SourceSpan } from "../common/Span";
 
 /**
  * A handle to a synthesized AST node held inside the MetaVm's arena.
  *
  * Handles are opaque to the rest of the compiler; only the MetaVm can
  * dereference them. The arena is per-compilation: handles are not stable
- * across `asterc build` invocations.
+ * across `asterc build` invocations and must never be serialized into AMU
+ * (remediation Phase 5 item 6).
  */
 export type AstHandleId = number & { readonly __brand: "AstHandleId" };
 
@@ -101,87 +112,30 @@ export function makeAstHandleId(raw: number): AstHandleId {
 }
 
 /**
- * The reserved sentinel `DefId` for the quote-synthesis pseudo-intrinsic.
+ * Profiling counters for one `const`/`meta` call when `--profile-meta` is
+ * enabled (Master Plan §12.1 / remediation Phase 10 items 1–2).
  *
- * Per §11.1 / §12.3, a `quote do ... end` expression must synthesize an AST
- * handle into the MetaVm arena when executed. Because the MIR `Constant` type
- * cannot carry arena handles directly, the {@link MirBuilder} (in
- * `CtfeInterpreter.ts`) lowers a `Quote` expression to a `Call` instruction
- * whose callee is this sentinel DefId and whose sole argument is an `Int`
- * index into the CtfeInterpreter's quote-body side-table.
- *
- * The {@link MetaVm.nestedEvalCall} method recognizes this sentinel BEFORE the
- * meta→const call-discipline check and delegates to
- * {@link MetaVm.handleQuoteSynthesis}, which the {@link CtfeInterpreter}
- * overrides to allocate the body's AST into the arena and return the
- * appropriate `MetaValue` handle (`TypeHandle` for type-position quotes,
- * `ExprHandle` / `DeclHandle` / `AstList` otherwise).
- *
- * The value is a deeply-negative ephemeral id that cannot collide with any
- * real allocated DefId (canonical ids are `>= 0`; ephemeral ids descend from
- * `-1`).
+ * Totals are exact measured per-function aggregates across nested source and
+ * AMU-loaded meta/const execution. Sorted by canonical function identity
+ * (DefId ascending) for deterministic emission.
  */
-export const QUOTE_SYNTH_DEFID: DefId = makeDefId(-1_000_000);
-
-/**
- * Sentinel DefId for `Ident::new` / `@intrinsic("ast_ident_new")` when the
- * call is recognized by path during MIR lowering (before the extend-method
- * DefId is available in the CTFE name map).
- */
-export const AST_IDENT_NEW_DEFID: DefId = makeDefId(-1_000_001);
-
-/**
- * Sentinel DefId for `Expr::from_text` / `@intrinsic("expr_from_text")`.
- */
-export const EXPR_FROM_TEXT_DEFID: DefId = makeDefId(-1_000_002);
-
-/**
- * Sentinel DefIds for `Expr` / `AstList` meta-AST methods recognized by
- * path during MIR lowering before extend-method DefIds are available in
- * the CTFE name map. Dispatched via {@link MetaVm.tryInterceptIntrinsicByName}.
- */
-export const EXPR_IS_TUPLE_DEFID: DefId = makeDefId(-1_000_003);
-export const EXPR_UNWRAP_TUPLE_DEFID: DefId = makeDefId(-1_000_004);
-export const EXPR_INTO_LIST_DEFID: DefId = makeDefId(-1_000_005);
-export const AST_LIST_LEN_DEFID: DefId = makeDefId(-1_000_006);
-export const AST_LIST_GET_DEFID: DefId = makeDefId(-1_000_007);
-export const EXPR_FROM_USIZE_DEFID: DefId = makeDefId(-1_000_008);
-export const EXPR_FROM_BYTE_DEFID: DefId = makeDefId(-1_000_009);
-export const EXPR_FROM_BOOL_DEFID: DefId = makeDefId(-1_000_010);
-
-/**
- * Map a CTFE sentinel DefId to its meta-intrinsic name.
- *
- * @param fnDefId - Callee DefId from a MIR Call.
- * @returns The intrinsic name, or `null` if not a known sentinel.
- */
-export function sentinelDefIdToIntrinsicName(fnDefId: DefId): string | null {
-  if (fnDefId === EXPR_IS_TUPLE_DEFID) {
-    return "expr_is_tuple";
-  }
-  if (fnDefId === EXPR_UNWRAP_TUPLE_DEFID) {
-    return "expr_unwrap_tuple";
-  }
-  if (fnDefId === EXPR_INTO_LIST_DEFID) {
-    return "expr_into_list";
-  }
-  if (fnDefId === AST_LIST_LEN_DEFID) {
-    return "ast_list_len";
-  }
-  if (fnDefId === AST_LIST_GET_DEFID) {
-    return "ast_list_get";
-  }
-  if (fnDefId === EXPR_FROM_USIZE_DEFID) {
-    return "expr_from_usize";
-  }
-  if (fnDefId === EXPR_FROM_BYTE_DEFID) {
-    return "expr_from_byte";
-  }
-  if (fnDefId === EXPR_FROM_BOOL_DEFID) {
-    return "expr_from_bool";
-  }
-  const absent: string | null = null;
-  return absent;
+export interface MetaCallProfileEntry {
+  /**
+   * Canonical function identity (session DefId, or AMU Canonical ID when the
+   * callee was loaded from Section 5).
+   */
+  readonly defId: DefId;
+  /** Number of times this DefId was entered (including nested calls). */
+  callCount: number;
+  /** Cumulative wall-clock milliseconds spent in this callee (inclusive). */
+  elapsedMs: number;
+  /** Cumulative MIR steps charged to this callee. */
+  steps: number;
+  /**
+   * Number of times evaluation of this DefId (or a nested tick while it was
+   * the active frame) hit the CTFE step limit (E0402 / Phase 10 item 1).
+   */
+  stepLimitFailures: number;
 }
 
 /**
@@ -236,14 +190,24 @@ export interface MetaTypeInfo {
  * The {@link Unit} variant represents the void value produced by `Void`
  * expressions and side-effect-only statements.
  */
+/**
+ * Runtime value type used by the MetaVm.
+ *
+ * Primitive scalar wrappers (`Int`/`Bool`/`Text`) intentionally expose
+ * mutable payload fields so the interpreter can mutate them in-place
+ * during tight CTFE loops (Master Plan §12.4 / Phase 5 item 9) without
+ * allocating a fresh MetaValue object per arithmetic/store update.
+ * Aggregate kinds keep mutable `items` arrays for the same reason.
+ * Handle kinds remain opaque compilation-local arena references.
+ */
 export type MetaValue =
   | { readonly kind: "DeclHandle"; readonly id: AstHandleId }
   | { readonly kind: "ExprHandle"; readonly id: AstHandleId }
   | { readonly kind: "TypeHandle"; readonly id: AstHandleId }
   | { readonly kind: "PatHandle"; readonly id: AstHandleId }
-  | { readonly kind: "Int"; readonly n: bigint }
-  | { readonly kind: "Bool"; readonly b: boolean }
-  | { readonly kind: "Text"; readonly s: string }
+  | { readonly kind: "Int"; n: bigint }
+  | { readonly kind: "Bool"; b: boolean }
+  | { readonly kind: "Text"; s: string }
   | { readonly kind: "Bytes"; readonly data: Uint8Array }
   | { readonly kind: "Array"; readonly items: MetaValue[] }
   | { readonly kind: "TypeInfo"; readonly info: MetaTypeInfo }
@@ -291,6 +255,52 @@ export function metaUnit(): MetaValue {
 }
 
 /**
+ * Mutate an existing primitive MetaValue wrapper in-place when the
+ * destination local already holds a matching kind (Master Plan §12.4).
+ * Falls back to returning `src` when kinds differ so the caller can
+ * replace the slot.
+ *
+ * @param dest - Existing local slot value (may be mutated).
+ * @param src  - Computed source value.
+ * @returns The value that should occupy the local slot.
+ */
+export function assignMetaValueInPlace(dest: MetaValue | undefined, src: MetaValue): MetaValue {
+  if (dest === undefined) {
+    return src;
+  }
+  if (dest.kind === "Int" && src.kind === "Int") {
+    dest.n = src.n;
+    return dest;
+  }
+  if (dest.kind === "Bool" && src.kind === "Bool") {
+    dest.b = src.b;
+    return dest;
+  }
+  if (dest.kind === "Text" && src.kind === "Text") {
+    dest.s = src.s;
+    return dest;
+  }
+  return src;
+}
+
+/**
+ * Whether a CTFE {@link MetaValue} carries a heap allocation that must not
+ * cross the CTFE→runtime boundary (Spec §6.4.1 / Phase 9 item 8 / E0502).
+ *
+ * @param value - MetaValue to inspect.
+ * @returns `true` if the value leaks CTFE heap state.
+ */
+export function metaValueLeaksCtfePointer(value: MetaValue): boolean {
+  if (value.kind === "Bytes") {
+    return true;
+  }
+  if (value.kind === "Array" || value.kind === "AstList") {
+    return value.items.some(metaValueLeaksCtfePointer);
+  }
+  return false;
+}
+
+/**
  * The error type returned by the MetaVm.
  *
  * Per AGENTS.md and the master plan, all error handling uses `Result<T, E>`
@@ -326,6 +336,11 @@ export interface ArenaEntry {
   readonly hygieneId: HygieneId;
   /** The origin module of the macro that synthesized this node. */
   readonly originModule: unknown;
+  /**
+   * Syntax provenance (Phase 6): synthesized vs explicit-argument.
+   * Absent on legacy entries is treated as synthesized.
+   */
+  readonly provenance?: SyntaxProvenance;
 }
 
 /**
@@ -348,11 +363,83 @@ type InstrOutcome =
  * and shared across all `meta fun` and `const fun` evaluations in that
  * compilation.
  */
+/**
+ * Capability bits granted to a package's meta functions (Phase 9 item 1).
+ * Alias of {@link MetaCapabilities} kept local for MetaVm call sites.
+ */
+export type MetaCapabilitySet = MetaCapabilities;
+
+/**
+ * Provider that returns the defining package's meta capability set for a
+ * function DefId (Phase 9 item 1). Capabilities follow the defining package,
+ * never the build-root package.
+ */
+export type CapabilitiesForDefProvider = (defId: DefId) => MetaCapabilities;
+
+/**
+ * Provider that validates dependency SRI before meta MIR from a package may
+ * execute (Phase 9 item 2). Returns `true` when SRI is valid or not required.
+ */
+export type SriValidationProvider = (defId: DefId) => boolean;
+
+/**
+ * Async reflection demand provider (Phase 9 items 5–6). Routes Type.info /
+ * layout / bounds through `QueryContext.demand` so Sec6 edges and cycles are
+ * recorded identically for source and AMU-loaded macros.
+ */
+export type ReflectTypeInfoProvider = (
+  typeNodePayload: unknown,
+  callerDefId: DefId | null,
+) => Promise<MetaTypeInfo | null>;
+
+/**
+ * Denied capability set used when no defining package can be resolved.
+ */
+export const DENIED_META_CAPABILITIES: MetaCapabilities = {
+  readEnv: false,
+  filesystem: false,
+  network: false,
+};
+
 export class MetaVm {
   /** The AST arena (handles assigned monotonically). */
   private readonly arena: ArenaEntry[] = [];
-  /** The granted meta capabilities (per the root package's manifest). */
-  private readonly capabilities: MetaCapabilities;
+  /**
+   * Fallback capability set used only when no defining-package provider is
+   * wired or the provider cannot resolve a DefId (all-denied by default).
+   * Active capabilities always come from the defining package stack
+   * (Phase 9 item 1).
+   */
+  private readonly fallbackCapabilities: MetaCapabilities;
+  /**
+   * Stack of active capability sets for nested meta/const evaluation
+   * (Phase 9 item 1). Top of stack is the defining package of the currently
+   * executing function.
+   */
+  private readonly capabilityStack: MetaCapabilities[] = [];
+  /**
+   * Optional provider mapping a DefId to its defining package capabilities.
+   */
+  private capabilitiesForDefProvider: CapabilitiesForDefProvider | null = null;
+  /**
+   * Optional SRI gate invoked before executing dependency meta MIR
+   * (Phase 9 item 2).
+   */
+  private sriValidationProvider: SriValidationProvider | null = null;
+  /**
+   * Optional async reflection provider that demands signature/layout queries
+   * through the active query context (Phase 9 items 5–6).
+   */
+  private reflectTypeInfoProvider: ReflectTypeInfoProvider | null = null;
+  /**
+   * Optional synchronous TypeHandle → MetaTypeInfo fallback used when no
+   * query-context reflection provider is wired (legacy/tests).
+   */
+  private typeInfoProvider: ((typeNodePayload: unknown) => MetaTypeInfo | null) | null = null;
+  /**
+   * Optional provider classifying a DefId as `unsafe` for E0501 (Phase 9 item 8).
+   */
+  private unsafeFunctionProvider: ((defId: DefId) => boolean) | null = null;
   /** The hygiene context (shared with the {@link QuoteExpander}). */
   public readonly hygiene: HygieneContext;
   /** The step limit (per `--ctfe-step-limit`, default 10,000,000). */
@@ -386,15 +473,56 @@ export class MetaVm {
   public clearYieldRequest(): void {
     this.yieldRequested = false;
   }
-  /** The error accumulator. */
-  private readonly errors: MetaVmError[] = [];
+
+  /**
+   * Optional provider mapping a function DefId to its defining workspace
+   * ModuleId for declaration-site visibility tagging (§12.3.1).
+   */
+  private moduleIdProvider: ((defId: DefId) => number | null) | null = null;
+
+  /**
+   * Pending expansion identity for the next meta `evalCall` (Phase 6).
+   * Set by the query orchestrator from the interned `ctfe_eval` key so
+   * HygieneIds are deterministic across parallel scheduling.
+   */
+  private pendingExpansionIdentity: {
+    readonly invocationId: string;
+    readonly invocationSpan: SourceSpan;
+    readonly explicitArgSpanKeys: ReadonlySet<string>;
+    readonly explicitArgHandleIds: ReadonlySet<number>;
+  } | null = null;
+
+  /**
+   * Optional QuoteExpander owner for typed arena construction (Phase 5).
+   * Wired by {@link CtfeInterpreter} so AST_ARENA_CONSTRUCT delegates to
+   * QuoteExpander with MIR-evaluated operands only.
+   */
+  private arenaConstructOwner: QuoteExpander | null = null;
+
+  /**
+   * Whether `--profile-meta` counters are collected (Phase 10 items 1-2).
+   */
+  private profileMetaEnabled: boolean = false;
+
+  /**
+   * Per-DefId profiling counters when {@link profileMetaEnabled} is set.
+   */
+  private readonly metaProfile: Map<number, MetaCallProfileEntry> = new Map();
+
+  /**
+   * Stack of DefIds currently being evaluated (for step-limit attribution
+   * under nested meta/const calls — Phase 10 item 1).
+   */
+  private readonly evalDefIdStack: DefId[] = [];
+
   /**
    * The lookup callback for resolving a `DefId` to its `MirFunction`.
    *
-   * Per §12.1, the `ctfe_eval` query demands `mir_of(DefId)`; the lookup
-   * callback is the bridge to the demand-driven query engine.
+   * Per §12.1 / remediation Phase 2, this awaits `mir_of` through the
+   * active query context — never a private AST→MIR builder.
    */
-  private readonly mirProvider: (defId: DefId) => MirFunction | null;
+  private readonly mirProvider: (defId: DefId) => Promise<MirFunction | null>;
+
   /**
    * The lookup callback for determining whether a `DefId` refers to a
    * `meta fun`, a `const fun`, or a plain runtime `fun`.
@@ -403,51 +531,197 @@ export class MetaVm {
    */
   protected readonly funKindProvider: (defId: DefId) => "meta" | "const" | "runtime" | "extern";
 
-  /**
-   * Optional provider mapping a function DefId to its defining workspace
-   * {@link ModuleId} for declaration-site visibility tagging (§12.3.1).
-   */
-  private moduleIdProvider: ((defId: DefId) => number | null) | null = null;
-
-  /**
-   * Stack of active macro-expansion tags (hygiene + origin module).
-   * Pushed for each `meta fun` `evalCall` frame.
-   */
-  private readonly expansionTagStack: {
-    readonly hygieneId: HygieneId;
-    readonly originModuleId: number | null;
-  }[] = [];
-
-  /**
-   * Optional provider that materializes {@link MetaTypeInfo} from a
-   * TypeHandle arena payload (typically a {@link TypeNode}). Wired by the
-   * query orchestrator after Phase 5 so reflection intrinsics demand
-   * `signature_of` rather than returning empty stubs (§12.1).
-   */
-  private typeInfoProvider: ((typeNodePayload: unknown) => MetaTypeInfo | null) | null = null;
+  /** The error accumulator. */
+  private readonly errors: MetaVmError[] = [];
 
   /**
    * Construct a `MetaVm`.
    *
-   * @param capabilities     - The granted meta capabilities.
-   * @param mirProvider      - The callback that resolves a DefId to its
-   *                           lowered `MirFunction` (or `null` if unavailable).
-   * @param funKindProvider  - The callback that classifies a function DefId
-   *                           as `meta`/`const`/`runtime`/`extern`.
-   * @param stepLimit        - The CTFE step limit (default 10,000,000).
+   * @param capabilities - Fallback capabilities when no defining-package
+   *   provider is available (should be all-denied except ephemeral CLI
+   *   overrides applied at the package layer — Phase 9 items 1 / 3).
+   * @param mirProvider - Async callback that resolves a DefId to its
+   *   lowered `MirFunction` via `mir_of` (or `null`).
+   * @param funKindProvider - Classifies a function DefId as
+   *   `meta`/`const`/`runtime`/`extern`.
+   * @param stepLimit - The CTFE step limit (default 10,000,000).
    */
   public constructor(
     capabilities: MetaCapabilities,
-    mirProvider: (defId: DefId) => MirFunction | null,
+    mirProvider: (defId: DefId) => Promise<MirFunction | null>,
     funKindProvider: (defId: DefId) => "meta" | "const" | "runtime" | "extern",
     stepLimit: number = 10_000_000,
   ) {
-    this.capabilities = capabilities;
+    this.fallbackCapabilities = capabilities;
     this.mirProvider = mirProvider;
     this.funKindProvider = funKindProvider;
     this.stepLimit = stepLimit;
     this.steps = 0;
     this.hygiene = new HygieneContext();
+  }
+
+  /**
+   * Install the defining-package capability provider (Phase 9 item 1).
+   *
+   * @param provider - Maps a function DefId to its package capability bits.
+   */
+  public setCapabilitiesForDefProvider(provider: CapabilitiesForDefProvider | null): void {
+    this.capabilitiesForDefProvider = provider;
+  }
+
+  /**
+   * Install the dependency SRI validation gate (Phase 9 item 2).
+   *
+   * @param provider - Returns `false` when SRI validation fails (blocks MIR).
+   */
+  public setSriValidationProvider(provider: SriValidationProvider | null): void {
+    this.sriValidationProvider = provider;
+  }
+
+  /**
+   * Install the async reflection provider that demands signature/layout
+   * queries through `QueryContext` (Phase 9 items 5–6).
+   *
+   * @param provider - Async TypeHandle payload → MetaTypeInfo.
+   */
+  public setReflectTypeInfoProvider(provider: ReflectTypeInfoProvider | null): void {
+    this.reflectTypeInfoProvider = provider;
+  }
+
+  /**
+   * Install the unsafe-function classifier for E0501 (Phase 9 item 8).
+   *
+   * @param provider - Returns `true` when the DefId is an `unsafe fun`.
+   */
+  public setUnsafeFunctionProvider(provider: ((defId: DefId) => boolean) | null): void {
+    this.unsafeFunctionProvider = provider;
+  }
+
+  /**
+   * Active capability set for the currently executing meta/const function
+   * (Phase 9 item 1). Falls back to the constructor fallback set.
+   *
+   * @returns Capability bits of the defining package on the stack top.
+   */
+  public activeCapabilities(): MetaCapabilities {
+    const top: MetaCapabilities | undefined = this.capabilityStack[this.capabilityStack.length - 1];
+    return top ?? this.fallbackCapabilities;
+  }
+
+  /**
+   * Push defining-package capabilities for a nested evaluation frame.
+   *
+   * @param caps - Capability set of the function about to execute.
+   */
+  private pushCapabilities(caps: MetaCapabilities): void {
+    this.capabilityStack.push(caps);
+  }
+
+  /**
+   * Pop the capability frame pushed by {@link pushCapabilities}.
+   */
+  private popCapabilities(): void {
+    if (this.capabilityStack.length > 0) {
+      this.capabilityStack.pop();
+    }
+  }
+
+  /**
+   * Resolve capabilities for a DefId via the wired provider.
+   *
+   * @param defId - Function DefId.
+   * @returns Defining-package capabilities, or the denied fallback.
+   */
+  private resolveCapabilitiesForDef(defId: DefId): MetaCapabilities {
+    if (this.capabilitiesForDefProvider !== null) {
+      return this.capabilitiesForDefProvider(defId);
+    }
+    return this.fallbackCapabilities;
+  }
+
+  /**
+   * Wire the QuoteExpander that owns typed arena construction (Phase 5).
+   *
+   * @param owner - QuoteExpander instance sharing this VM's arena callbacks.
+   */
+  public setArenaConstructOwner(owner: QuoteExpander): void {
+    this.arenaConstructOwner = owner;
+  }
+
+  /**
+   * Enable or disable `--profile-meta` counters (Phase 10 items 1-2).
+   *
+   * @param enabled - True when the CLI flag is set.
+   */
+  public setProfileMeta(enabled: boolean): void {
+    this.profileMetaEnabled = enabled;
+  }
+
+  /**
+   * Snapshot of profiling counters accumulated during this compilation,
+   * sorted deterministically by canonical function identity (DefId ascending)
+   * (Phase 10 item 2).
+   *
+   * @returns Readonly list of per-DefId profile entries (may be empty).
+   */
+  public getMetaProfileEntries(): readonly MetaCallProfileEntry[] {
+    const entries: MetaCallProfileEntry[] = Array.from(this.metaProfile.values());
+    entries.sort((a, b) => (a.defId as number) - (b.defId as number));
+    return entries;
+  }
+
+  /**
+   * Format profiling records for human diagnostic output (Phase 10 item 2).
+   *
+   * @returns Multi-line human-readable profile report (empty when disabled
+   *   or no callees were recorded).
+   */
+  public formatMetaProfileHuman(): string {
+    const entries: readonly MetaCallProfileEntry[] = this.getMetaProfileEntries();
+    if (entries.length === 0) {
+      return "profile-meta: 0 const/meta callee(s)";
+    }
+    const outLines: string[] = [
+      `profile-meta: ${entries.length} const/meta callee(s) (sorted by canonical DefId)`,
+    ];
+    for (const e of entries) {
+      outLines.push(
+        `  DefId ${e.defId as number}: calls=${e.callCount} elapsedMs=${e.elapsedMs} steps=${e.steps} stepLimitFailures=${e.stepLimitFailures}`,
+      );
+    }
+    return outLines.join("\n");
+  }
+
+  /**
+   * Format profiling records as a JSON array for `--format json`
+   * (Phase 10 item 2).
+   *
+   * @returns JSON string of sorted profile entries.
+   */
+  public formatMetaProfileJson(): string {
+    const entries: readonly MetaCallProfileEntry[] = this.getMetaProfileEntries();
+    const payload: readonly {
+      readonly defId: number;
+      readonly callCount: number;
+      readonly elapsedMs: number;
+      readonly steps: number;
+      readonly stepLimitFailures: number;
+    }[] = entries.map((e) => ({
+      defId: e.defId,
+      callCount: e.callCount,
+      elapsedMs: e.elapsedMs,
+      steps: e.steps,
+      stepLimitFailures: e.stepLimitFailures,
+    }));
+    return JSON.stringify(payload, null, 2);
+  }
+
+  /**
+   * Clear profiling counters (e.g. between independent CTFE sessions).
+   */
+  public clearMetaProfile(): void {
+    this.metaProfile.clear();
+    this.evalDefIdStack.length = 0;
   }
 
   /**
@@ -466,16 +740,53 @@ export class MetaVm {
   }
 
   /**
+   * Install the expansion identity for the next meta `evalCall`
+   * (Phase 6 items 1–2). Derived from the interned `ctfe_eval` key.
+   *
+   * @param invocationId - Deterministic interned key string.
+   * @param invocationSpan - Macro call-site span.
+   * @param explicitArgSpanKeys - Span fingerprints of explicit arguments.
+   * @param explicitArgHandleIds - Arena handles of explicit-argument syntax.
+   */
+  public setPendingExpansionIdentity(
+    invocationId: string,
+    invocationSpan: SourceSpan,
+    explicitArgSpanKeys: ReadonlySet<string> = new Set(),
+    explicitArgHandleIds: ReadonlySet<number> = new Set(),
+  ): void {
+    this.pendingExpansionIdentity = {
+      invocationId,
+      invocationSpan,
+      explicitArgSpanKeys,
+      explicitArgHandleIds,
+    };
+  }
+
+  /**
+   * Clear any pending expansion identity (after the call consumes it).
+   */
+  public clearPendingExpansionIdentity(): void {
+    this.pendingExpansionIdentity = null;
+  }
+
+  /**
    * Allocate a fresh AST arena handle and store the payload.
    *
    * @param payload      - The AST node's serialized form.
    * @param hygieneId    - The hygiene id of the synthesizing macro.
    * @param originModule - The origin module of the synthesizing macro.
+   * @param provenance   - Optional syntax provenance (Phase 6).
    * @returns The newly-assigned `AstHandleId`.
    */
-  public allocAst(payload: unknown, hygieneId: HygieneId, originModule: unknown): AstHandleId {
+  public allocAst(
+    payload: unknown,
+    hygieneId: HygieneId,
+    originModule: unknown,
+    provenance?: SyntaxProvenance,
+  ): AstHandleId {
     const id: AstHandleId = makeAstHandleId(this.arena.length);
-    this.arena.push({ id, payload, hygieneId, originModule });
+    const prov: SyntaxProvenance = provenance ?? makeSynthesizedProvenance(SYNTHETIC_SPAN);
+    this.arena.push({ id, payload, hygieneId, originModule, provenance: prov });
     return id;
   }
 
@@ -517,26 +828,78 @@ export class MetaVm {
   }
 
   /**
-   * Check the given capability and emit `E0401` if not granted.
+   * Check the given capability against the **defining package** of the
+   * currently executing meta function (Phase 9 items 1 / 4) and emit
+   * `E0401` if not granted.
    *
-   * @param capability - The capability to check.
+   * @param capability - The capability to check (`readEnv` / `filesystem` /
+   *   `network`). Subprocess is always denied (Phase 9 item 4).
    * @param defId      - The DefId of the executing meta fun.
    * @returns `true` if the capability is granted; `false` (with `E0401`
    *          emitted) otherwise.
    */
   public checkCapability(
-    capability: "readEnv" | "filesystem" | "network",
+    capability: "readEnv" | "filesystem" | "network" | "subprocess",
     defId: DefId | null,
   ): boolean {
-    if (this.capabilities[capability]) {
+    if (capability === "subprocess") {
+      this.emitError(
+        E0401_META_CAPABILITY_VIOLATION,
+        `Meta capability violation: "subprocess" is not granted by the package manifest`,
+        defId,
+      );
+      return false;
+    }
+    const caps: MetaCapabilities = this.activeCapabilities();
+    if (caps[capability]) {
       return true;
     }
     this.emitError(
       E0401_META_CAPABILITY_VIOLATION,
-      `Meta capability violation: "${capability}" is not granted by the package manifest`,
+      `Meta capability violation: "${capability}" is not granted by the defining package manifest`,
       defId,
     );
     return false;
+  }
+
+  /**
+   * Trap unauthorized environment access (Phase 9 item 4).
+   *
+   * @param defId - Executing meta fun DefId.
+   * @returns `true` when `readEnv` is granted.
+   */
+  public allowReadEnv(defId: DefId | null): boolean {
+    return this.checkCapability("readEnv", defId);
+  }
+
+  /**
+   * Trap unauthorized filesystem access (Phase 9 item 4).
+   *
+   * @param defId - Executing meta fun DefId.
+   * @returns `true` when `filesystem` is granted.
+   */
+  public allowFilesystem(defId: DefId | null): boolean {
+    return this.checkCapability("filesystem", defId);
+  }
+
+  /**
+   * Trap unauthorized network access (Phase 9 item 4).
+   *
+   * @param defId - Executing meta fun DefId.
+   * @returns `true` when `network` is granted.
+   */
+  public allowNetwork(defId: DefId | null): boolean {
+    return this.checkCapability("network", defId);
+  }
+
+  /**
+   * Trap unauthorized subprocess spawn (Phase 9 item 4). Always fails closed.
+   *
+   * @param defId - Executing meta fun DefId.
+   * @returns Always `false` after emitting E0401.
+   */
+  public allowSubprocess(defId: DefId | null): boolean {
+    return this.checkCapability("subprocess", defId);
   }
 
   /**
@@ -551,10 +914,18 @@ export class MetaVm {
   public tick(): boolean {
     this.steps += 1;
     if (this.steps > this.stepLimit) {
+      const activeDef: DefId | null =
+        this.evalDefIdStack.length > 0
+          ? (this.evalDefIdStack[this.evalDefIdStack.length - 1] ?? null)
+          : null;
+      // Phase 10 item 1: attribute step-limit failures to the active frame.
+      if (this.profileMetaEnabled && activeDef !== null) {
+        this.recordStepLimitFailure(activeDef);
+      }
       this.emitError(
         E0402_CTFE_STEP_LIMIT,
         `CTFE step limit (${this.stepLimit}) exceeded in meta function`,
-        null,
+        activeDef,
       );
       return false;
     }
@@ -589,38 +960,31 @@ export class MetaVm {
   }
 
   /**
-   * Evaluate a `meta fun` or `const fun` call.
+   * Evaluate a `meta fun` or `const fun` by DefId (async entry).
    *
-   * This is the public entry point invoked by the `ctfe_eval` query.
+   * Resolves MIR via {@link mirProvider}, enforces meta→const call discipline
+   * (§11.8), pushes Phase 6 expansion context (meta) or const depth frame,
+   * executes the MIR body, and records optional `--profile-meta` counters.
    *
-   * @param defId - The DefId of the target function.
-   * @param args  - The compile-time-known arguments.
-   * @returns `ok(MetaValue)` on success; `err(MetaVmError[])` on failure.
+   * @param defId - Target function DefId.
+   * @param args  - Compile-time argument MetaValues.
+   * @returns `ok(result)` on success; `err(diagnostics)` otherwise.
    */
   public async evalCall(
     defId: DefId,
     args: readonly MetaValue[],
   ): Promise<Result<MetaValue, readonly MetaVmError[]>> {
-    const mir: MirFunction | null = this.mirProvider(defId);
-    if (mir === null) {
+    // Phase 9 item 2: no dependency meta MIR executes before SRI validation.
+    if (this.sriValidationProvider !== null && !this.sriValidationProvider(defId)) {
       this.emitError(
         E0403_META_CALLS_NON_CONST,
-        `Cannot evaluate DefId ${defId}: no MIR available (function not yet lowered)`,
+        `Cannot evaluate DefId ${defId}: dependency SRI validation failed before meta MIR execution`,
         defId,
       );
       return err(this.errors.slice());
     }
-    if (mir.body === null) {
-      this.emitError(
-        E0403_META_CALLS_NON_CONST,
-        `Cannot evaluate DefId ${defId}: function has no body (extern declaration)`,
-        defId,
-      );
-      return err(this.errors.slice());
-    }
-    // Check the meta→const call discipline (§11.8). A `meta fun` may call
-    // only `meta fun` or `const fun` targets; a `const fun` may call only
-    // other `const fun`s.
+    // Phase 9 item 7: E0403 from serialized function-kind metadata (AMU or
+    // source) when meta/const would call ordinary runtime or extern.
     const targetKind = this.funKindProvider(defId);
     if (targetKind === "runtime" || targetKind === "extern") {
       this.emitError(
@@ -630,38 +994,233 @@ export class MetaVm {
       );
       return err(this.errors.slice());
     }
-    // Push a fresh macro-expansion frame for hygiene depth tracking.
-    this.hygiene.pushFrame();
-    if (this.hygiene.isDepthExceeded()) {
+    // Phase 9 item 8: unverifiable unsafe CTFE operations are E0501.
+    if (this.unsafeFunctionProvider !== null && this.unsafeFunctionProvider(defId)) {
       this.emitError(
-        E0405_MACRO_RECURSION_LIMIT,
-        `Infinite recursion in macro AST synthesis (depth > 100)`,
+        E0501_UNSAFE_UNVERIFIABLE_IN_CTFE,
+        `unsafe operation is unverifiable in CTFE (DefId ${defId})`,
         defId,
       );
-      this.hygiene.popFrame();
       return err(this.errors.slice());
     }
-    const pushedExpansionTags: boolean = targetKind === "meta";
-    if (pushedExpansionTags) {
+    // Phase 9 item 1: active capabilities = defining package of this callee.
+    const definingCaps: MetaCapabilities = this.resolveCapabilitiesForDef(defId);
+    this.pushCapabilities(definingCaps);
+    const mir: MirFunction | null = await Promise.resolve(this.mirProvider(defId));
+    if (mir === null) {
+      this.popCapabilities();
+      this.emitError(
+        E0403_META_CALLS_NON_CONST,
+        `Cannot evaluate DefId ${defId}: no MIR available (function not yet lowered)`,
+        defId,
+      );
+      return err(this.errors.slice());
+    }
+    if (mir.body === null) {
+      this.popCapabilities();
+      this.emitError(
+        E0403_META_CALLS_NON_CONST,
+        `Cannot evaluate DefId ${defId}: MIR body is null (extern or abstract)`,
+        defId,
+      );
+      return err(this.errors.slice());
+    }
+
+    let pushedExpansion = false;
+    let pushedConstFrame = false;
+    if (targetKind === "meta") {
+      const pending = this.pendingExpansionIdentity;
+      this.pendingExpansionIdentity = null;
       const originModuleId: number | null =
         this.moduleIdProvider !== null ? this.moduleIdProvider(defId) : null;
-      this.expansionTagStack.push({
-        hygieneId: this.hygiene.freshHygieneId(),
-        originModuleId,
-      });
+      const invocationId: string =
+        pending?.invocationId ?? `meta:${String(defId)}:depth${this.hygiene.currentDepth()}`;
+      const invocationSpan: SourceSpan = pending?.invocationSpan ?? SYNTHETIC_SPAN;
+      const explicitSpans: ReadonlySet<string> = pending?.explicitArgSpanKeys ?? new Set<string>();
+      const explicitHandles: ReadonlySet<number> =
+        pending?.explicitArgHandleIds ?? new Set<number>();
+      // Mark argument AST handles as explicit-argument provenance (Phase 6 item 6).
+      this.tagExplicitArgumentArgs(args, invocationId);
+      const origin: OriginModuleId = originModuleId === null ? null : makeModuleId(originModuleId);
+      const ctx: ExpansionContext = this.hygiene.pushExpansion(
+        invocationId,
+        origin,
+        invocationSpan,
+        explicitSpans,
+        explicitHandles,
+      );
+      pushedExpansion = true;
+      if (this.hygiene.isDepthExceeded()) {
+        this.emitError(
+          E0405_MACRO_RECURSION_LIMIT,
+          `Infinite recursion in macro AST synthesis (depth > 100)`,
+          defId,
+        );
+        this.hygiene.popExpansion();
+        this.popCapabilities();
+        return err(this.errors.slice());
+      }
+      if (this.arenaConstructOwner !== null) {
+        this.arenaConstructOwner.setExpansionContext(ctx);
+      }
+    } else {
+      this.hygiene.pushFrame();
+      pushedConstFrame = true;
+      if (this.hygiene.isDepthExceeded()) {
+        this.emitError(
+          E0405_MACRO_RECURSION_LIMIT,
+          `Infinite recursion in macro AST synthesis (depth > 100)`,
+          defId,
+        );
+        this.hygiene.popFrame();
+        this.popCapabilities();
+        return err(this.errors.slice());
+      }
     }
+
+    // Phase 10 item 1: nested source and AMU-loaded frames share this stack
+    // so step-limit failures attribute to the active callee identity.
+    this.evalDefIdStack.push(defId);
+    const profileStartMs: number = this.profileMetaEnabled ? Date.now() : 0;
+    const profileStartSteps: number = this.profileMetaEnabled ? this.steps : 0;
     try {
       const result: MetaValue = await this.execBody(mir.body, args, defId);
+      // Phase 9 item 8: E0502 at the CTFE→runtime value boundary for every
+      // successful meta/const return that would leak CTFE heap state.
+      if (metaValueLeaksCtfePointer(result)) {
+        this.emitError(
+          E0502_CONST_VALUE_LEAKS_CTFE_PTR,
+          "const value cannot contain runtime pointer to CTFE allocation",
+          defId,
+        );
+        return err(this.errors.slice());
+      }
       return ok(result);
     } catch (e: unknown) {
       const msg: string = e instanceof Error ? e.message : String(e);
       this.emitError(E0403_META_CALLS_NON_CONST, `MetaVm execution threw: ${msg}`, defId);
       return err(this.errors.slice());
     } finally {
-      if (pushedExpansionTags) {
-        this.expansionTagStack.pop();
+      this.evalDefIdStack.pop();
+      if (this.profileMetaEnabled) {
+        this.recordMetaProfile(defId, Date.now() - profileStartMs, this.steps - profileStartSteps);
       }
-      this.hygiene.popFrame();
+      if (pushedExpansion) {
+        this.hygiene.popExpansion();
+        // Nested meta calls (e.g. `println` → `print`) must restore the
+        // outer expansion tags so subsequent quote construction in the
+        // parent still stamps free names with the defining module origin
+        // (Phase 6 item 4 / item 8). Clearing unconditionally dropped
+        // origin on the outer frame and left residual `stdout` paths
+        // unresolvable at expansion sites that only imported the meta fun.
+        if (this.arenaConstructOwner !== null) {
+          const parentCtx: ExpansionContext | null = this.hygiene.currentExpansion();
+          if (parentCtx !== null) {
+            this.arenaConstructOwner.setExpansionContext(parentCtx);
+          } else {
+            this.arenaConstructOwner.clearExpansionTags();
+          }
+        }
+      }
+      if (pushedConstFrame) {
+        this.hygiene.popFrame();
+      }
+      this.popCapabilities();
+    }
+  }
+
+  /**
+   * Accumulate `--profile-meta` counters for one completed call
+   * (Phase 10 item 1: exact measured call count, elapsed time, steps).
+   *
+   * @param defId     - Callee DefId (canonical function identity).
+   * @param elapsedMs - Wall-clock milliseconds for this invocation.
+   * @param steps     - MIR steps charged during this invocation.
+   */
+  private recordMetaProfile(defId: DefId, elapsedMs: number, steps: number): void {
+    const key: number = defId;
+    const existing: MetaCallProfileEntry | undefined = this.metaProfile.get(key);
+    if (existing === undefined) {
+      this.metaProfile.set(key, {
+        defId,
+        callCount: 1,
+        elapsedMs,
+        steps,
+        stepLimitFailures: 0,
+      });
+      return;
+    }
+    existing.callCount += 1;
+    existing.elapsedMs += elapsedMs;
+    existing.steps += steps;
+  }
+
+  /**
+   * Record a CTFE step-limit failure against a canonical function identity
+   * (Phase 10 item 1).
+   *
+   * @param defId - Active callee DefId when the limit was exceeded.
+   */
+  private recordStepLimitFailure(defId: DefId): void {
+    const key: number = defId;
+    const existing: MetaCallProfileEntry | undefined = this.metaProfile.get(key);
+    if (existing === undefined) {
+      this.metaProfile.set(key, {
+        defId,
+        callCount: 0,
+        elapsedMs: 0,
+        steps: 0,
+        stepLimitFailures: 1,
+      });
+      return;
+    }
+    existing.stepLimitFailures += 1;
+  }
+
+  /**
+   * Tag call-argument MetaValues as explicit-argument provenance
+   * (Phase 6 item 6).
+   *
+   * @param args         - Call arguments.
+   * @param invocationId - Receiving invocation identity.
+   */
+  private tagExplicitArgumentArgs(args: readonly MetaValue[], invocationId: string): void {
+    for (const a of args) {
+      this.tagExplicitArgumentValue(a, invocationId);
+    }
+  }
+
+  /**
+   * Recursively tag handle/list MetaValues as explicit arguments.
+   *
+   * @param v            - MetaValue.
+   * @param invocationId - Receiving invocation identity.
+   */
+  private tagExplicitArgumentValue(v: MetaValue, invocationId: string): void {
+    if (
+      v.kind === "DeclHandle" ||
+      v.kind === "ExprHandle" ||
+      v.kind === "TypeHandle" ||
+      v.kind === "PatHandle"
+    ) {
+      const entry: ArenaEntry | null = this.derefAst(v.id);
+      if (entry === null) {
+        return;
+      }
+      // Mutate provenance in place on the arena entry record.
+      const mutable = entry as {
+        provenance?: SyntaxProvenance;
+      };
+      mutable.provenance = makeExplicitArgumentProvenance(
+        invocationId,
+        entry.provenance?.sourceSpan ?? SYNTHETIC_SPAN,
+      );
+      return;
+    }
+    if (v.kind === "AstList" || v.kind === "Array") {
+      for (const item of v.items) {
+        this.tagExplicitArgumentValue(item, invocationId);
+      }
     }
   }
 
@@ -752,82 +1311,6 @@ export class MetaVm {
   }
 
   /**
-   * Blocking MIR execution for sync Phase-5 / Phase-8 CTFE callbacks.
-   *
-   * Shares the step limit and yield-request flag with {@link execBody}, but
-   * clears the flag without awaiting the event loop. The cooperative
-   * `await` yield path (§12.4) is provided by {@link evalCall} /
-   * {@link execBody} for `ctfe_eval` and other async entry points.
-   *
-   * @param body - The MIR body to execute.
-   * @param args - The argument values (one per parameter local).
-   * @param defId - The DefId of the executing function (for diagnostics).
-   * @returns The returned `MetaValue`.
-   */
-  protected execBodyBlocking(body: MirBody, args: readonly MetaValue[], defId: DefId): MetaValue {
-    const locals: MetaValue[] = new Array<MetaValue>(body.locals.length);
-    locals[0] = metaUnit();
-    for (let i: number = 0; i < args.length && i < body.argCount; i++) {
-      const paramIdx: number = i + 1;
-      if (paramIdx < locals.length) {
-        locals[paramIdx] = args[i] ?? metaUnit();
-      }
-    }
-    for (let i: number = body.argCount + 1; i < body.locals.length; i++) {
-      locals[i] = metaUnit();
-    }
-    let currentBlock: BlockId = makeBlockId(0);
-    while (true) {
-      if (!this.tick()) {
-        return metaUnit();
-      }
-      if (this.shouldYield) {
-        // Sync callers cannot await; clear the flag and continue under the
-        // step limit. Async {@link execBody} performs the real yield.
-        this.clearYieldRequest();
-      }
-      const block: BasicBlock | undefined = body.blocks[currentBlock];
-      if (block === undefined) {
-        this.emitError(
-          E0403_META_CALLS_NON_CONST,
-          `MetaVm jumped to invalid block ${currentBlock}`,
-          defId,
-        );
-        return metaUnit();
-      }
-      let nextBlock: BlockId | null = null;
-      let returnValue: MetaValue | null = null;
-      for (const instr of block.instructions) {
-        const outcome: InstrOutcome = this.execInstrBlocking(instr, locals, defId);
-        if (outcome.kind === "jump") {
-          nextBlock = outcome.target;
-          break;
-        }
-        if (outcome.kind === "return") {
-          returnValue = outcome.value;
-          break;
-        }
-        if (outcome.kind === "error") {
-          return metaUnit();
-        }
-      }
-      if (returnValue !== null) {
-        return returnValue;
-      }
-      if (nextBlock !== null) {
-        currentBlock = nextBlock;
-        continue;
-      }
-      this.emitError(
-        E0403_META_CALLS_NON_CONST,
-        `MetaVm reached end of block ${currentBlock} without a terminator`,
-        defId,
-      );
-      return metaUnit();
-    }
-  }
-
-  /**
    * Execute a single MIR instruction.
    *
    * @param instr  - The instruction.
@@ -861,36 +1344,7 @@ export class MetaVm {
   }
 
   /**
-   * Blocking instruction execution for {@link execBodyBlocking}.
-   *
-   * @param instr  - The instruction.
-   * @param locals - The locals array (mutated in place).
-   * @param defId  - The DefId of the executing function.
-   * @returns The outcome: jump, return, or continue.
-   */
-  private execInstrBlocking(instr: MirInstr, locals: MetaValue[], defId: DefId): InstrOutcome {
-    if (instr.kind === "Call") {
-      const argValues: MetaValue[] = instr.args.map((op: Operand): MetaValue =>
-        this.evalOperand(op, locals),
-      );
-      const fnDefId: DefId | null = this.extractDefIdFromOperand(instr.func);
-      if (fnDefId === null) {
-        this.emitError(
-          E0403_META_CALLS_NON_CONST,
-          `MetaVm Call: cannot extract DefId from operand`,
-          defId,
-        );
-        return { kind: "error" };
-      }
-      const result: MetaValue = this.nestedEvalCallBlocking(fnDefId, argValues, defId);
-      this.storePlace(instr.dest, result, locals);
-      return { kind: "jump", target: instr.next };
-    }
-    return this.execInstrNonCall(instr, locals, defId);
-  }
-
-  /**
-   * Non-`Call` MIR instruction execution shared by async and blocking paths.
+   * Non-`Call` MIR instruction execution.
    *
    * @param instr  - The instruction (must not be `Call`).
    * @param locals - The locals array (mutated in place).
@@ -914,7 +1368,7 @@ export class MetaVm {
       case "Call":
         this.emitError(
           E0403_META_CALLS_NON_CONST,
-          `MetaVm Call must be handled by async/blocking Call dispatch`,
+          `MetaVm Call must be handled by async Call dispatch`,
           defId,
         );
         return { kind: "error" };
@@ -1446,10 +1900,11 @@ export class MetaVm {
     if (place.projections.length === 0) {
       const localIdx: number = place.local;
       if (localIdx >= 0 && localIdx < locals.length) {
-        // In-place mutation for primitive wrappers (per §12.4): we replace
-        // the slot, but the MetaValue itself is immutable so this is
-        // safe.
-        locals[localIdx] = value;
+        // Master Plan §12.4 / Phase 5 item 9: mutate primitive MetaValue
+        // wrappers in-place when the destination kind matches, so tight
+        // CTFE loops (e.g. `i += 1`) do not allocate a fresh object per
+        // store.
+        locals[localIdx] = assignMetaValueInPlace(locals[localIdx], value);
       }
       return;
     }
@@ -1521,39 +1976,25 @@ export class MetaVm {
     args: readonly MetaValue[],
     callerDefId: DefId,
   ): Promise<MetaValue> {
-    // Quote-synthesis pseudo-intrinsic (§11.1 / §12.3). Recognized BEFORE
-    // the meta→const call-discipline check so the sentinel never reaches
-    // `funKindProvider` (which would reject an unknown id as runtime). The
-    // CtfeInterpreter overrides {@link handleQuoteSynthesis} to allocate
-    // the quote body's AST into the arena and return the handle.
-    if (fnDefId === QUOTE_SYNTH_DEFID) {
-      return this.handleQuoteSynthesis(args, callerDefId);
+    // Single compiler-internal arena-construction primitive (Phase 5 item 3).
+    // Recognized by Intrinsic-Space Canonical ID before fun-kind checks.
+    if (fnDefId === AST_ARENA_CONSTRUCT_DEFID) {
+      return this.executeArenaConstructCall(args, callerDefId);
     }
-    if (fnDefId === AST_IDENT_NEW_DEFID || fnDefId === EXPR_FROM_TEXT_DEFID) {
-      const iname: string = fnDefId === AST_IDENT_NEW_DEFID ? "ast_ident_new" : "expr_from_text";
-      const intercepted: MetaValue | null = this.tryInterceptIntrinsicByName(
-        iname,
-        args,
-        callerDefId,
-      );
-      if (intercepted !== null) {
-        return intercepted;
-      }
-      return metaUnit();
+    // Intercept source-declared `@intrinsic` functions by canonical DefId
+    // and serialized signature metadata (Phase 5 item 2) BEFORE fun-kind
+    // rejection so const-safe intrinsics remain callable. Reflection
+    // intrinsics may await QueryContext.demand (Phase 9 items 5–6).
+    const intrinsicResult: MetaValue | null = await this.tryInterceptIntrinsic(
+      fnDefId,
+      args,
+      callerDefId,
+    );
+    if (intrinsicResult !== null) {
+      return intrinsicResult;
     }
-    const sentinelIntrinsic: string | null = sentinelDefIdToIntrinsicName(fnDefId);
-    if (sentinelIntrinsic !== null) {
-      const intercepted: MetaValue | null = this.tryInterceptIntrinsicByName(
-        sentinelIntrinsic,
-        args,
-        callerDefId,
-      );
-      if (intercepted !== null) {
-        return intercepted;
-      }
-      return metaUnit();
-    }
-    // Check meta→const call discipline (§11.8).
+    // Phase 9 item 7: E0403 from serialized function-kind metadata when a
+    // meta function calls an ordinary runtime or extern function.
     const targetKind = this.funKindProvider(fnDefId);
     if (targetKind === "runtime" || targetKind === "extern") {
       this.emitError(
@@ -1563,17 +2004,9 @@ export class MetaVm {
       );
       return metaUnit();
     }
-    // Intercept meta intrinsics (§12.1).
-    const intrinsicResult: MetaValue | null = this.tryInterceptIntrinsic(
-      fnDefId,
-      args,
-      callerDefId,
-    );
-    if (intrinsicResult !== null) {
-      return intrinsicResult;
-    }
     // Nested calls await the public evalCall path so hygiene frames, the
-    // step counter, and §12.4 event-loop yields stay consistent.
+    // shared step counter, §12.4 event-loop yields, and profiling stay
+    // consistent (Phase 5 items 8 / 10).
     const r: Result<MetaValue, readonly MetaVmError[]> = await this.evalCall(fnDefId, args);
     if (r.ok) {
       return r.value;
@@ -1582,159 +2015,50 @@ export class MetaVm {
   }
 
   /**
-   * Blocking nested call for {@link execBodyBlocking}.
+   * Execute {@link AST_ARENA_CONSTRUCT_DEFID}: `(category: Int, variant: Text, ...fields)`.
    *
-   * @param fnDefId - Callee DefId.
-   * @param args - Arguments.
-   * @param callerDefId - Caller DefId for diagnostics.
-   * @returns Call result.
+   * Delegates to {@link QuoteExpander.executeArenaConstruct} with only
+   * MIR-evaluated operands and the active expansion context (Phase 5 item 3).
+   *
+   * @param args        - Call arguments.
+   * @param callerDefId - Calling function DefId.
+   * @returns Constructed handle / AstList MetaValue.
    */
-  private nestedEvalCallBlocking(
-    fnDefId: DefId,
-    args: readonly MetaValue[],
-    callerDefId: DefId,
-  ): MetaValue {
-    if (fnDefId === QUOTE_SYNTH_DEFID) {
-      return this.handleQuoteSynthesis(args, callerDefId);
-    }
-    if (fnDefId === AST_IDENT_NEW_DEFID || fnDefId === EXPR_FROM_TEXT_DEFID) {
-      const iname: string = fnDefId === AST_IDENT_NEW_DEFID ? "ast_ident_new" : "expr_from_text";
-      const intercepted: MetaValue | null = this.tryInterceptIntrinsicByName(
-        iname,
-        args,
-        callerDefId,
-      );
-      if (intercepted !== null) {
-        return intercepted;
-      }
-      return metaUnit();
-    }
-    const sentinelIntrinsic: string | null = sentinelDefIdToIntrinsicName(fnDefId);
-    if (sentinelIntrinsic !== null) {
-      const intercepted: MetaValue | null = this.tryInterceptIntrinsicByName(
-        sentinelIntrinsic,
-        args,
-        callerDefId,
-      );
-      if (intercepted !== null) {
-        return intercepted;
-      }
-      return metaUnit();
-    }
-    const targetKind = this.funKindProvider(fnDefId);
-    if (targetKind === "runtime" || targetKind === "extern") {
+  private executeArenaConstructCall(args: readonly MetaValue[], callerDefId: DefId): MetaValue {
+    if (this.arenaConstructOwner === null) {
       this.emitError(
         E0403_META_CALLS_NON_CONST,
-        `Meta function (DefId ${callerDefId}) cannot call non-const runtime function (DefId ${fnDefId})`,
+        `AST_ARENA_CONSTRUCT: QuoteExpander owner is not wired`,
         callerDefId,
       );
       return metaUnit();
     }
-    const intrinsicResult: MetaValue | null = this.tryInterceptIntrinsic(
-      fnDefId,
-      args,
-      callerDefId,
-    );
-    if (intrinsicResult !== null) {
-      return intrinsicResult;
-    }
-    const r: Result<MetaValue, readonly MetaVmError[]> = this.evalCallBlocking(fnDefId, args);
-    if (r.ok) {
-      return r.value;
-    }
-    return metaUnit();
-  }
-
-  /**
-   * Blocking `evalCall` for sync Phase-5 / Phase-8 CTFE entry points.
-   *
-   * @param defId - Target function DefId.
-   * @param args - Compile-time arguments.
-   * @returns Evaluation result.
-   */
-  public evalCallBlocking(
-    defId: DefId,
-    args: readonly MetaValue[],
-  ): Result<MetaValue, readonly MetaVmError[]> {
-    const mir: MirFunction | null = this.mirProvider(defId);
-    if (mir === null) {
+    if (args.length < 2) {
       this.emitError(
         E0403_META_CALLS_NON_CONST,
-        `Cannot evaluate DefId ${defId}: no MIR available (function not yet lowered)`,
-        defId,
+        `AST_ARENA_CONSTRUCT: expected category Int and variant Text`,
+        callerDefId,
       );
-      return err(this.errors.slice());
+      return metaUnit();
     }
-    if (mir.body === null) {
+    const catArg: MetaValue = args[0]!;
+    const varArg: MetaValue = args[1]!;
+    if (catArg.kind !== "Int" || varArg.kind !== "Text") {
       this.emitError(
         E0403_META_CALLS_NON_CONST,
-        `Cannot evaluate DefId ${defId}: function has no body (extern declaration)`,
-        defId,
+        `AST_ARENA_CONSTRUCT: category must be Int and variant must be Text`,
+        callerDefId,
       );
-      return err(this.errors.slice());
+      return metaUnit();
     }
-    const targetKind = this.funKindProvider(defId);
-    if (targetKind === "runtime" || targetKind === "extern") {
-      this.emitError(
-        E0403_META_CALLS_NON_CONST,
-        `Meta function cannot call non-const runtime function (DefId ${defId})`,
-        defId,
-      );
-      return err(this.errors.slice());
+    const category: number = Number(catArg.n);
+    const variant: string = varArg.s;
+    const fields: readonly MetaValue[] = args.slice(2);
+    // Charge one step for the construction itself under the shared counter.
+    if (!this.tick()) {
+      return metaUnit();
     }
-    this.hygiene.pushFrame();
-    if (this.hygiene.isDepthExceeded()) {
-      this.emitError(
-        E0405_MACRO_RECURSION_LIMIT,
-        `Infinite recursion in macro AST synthesis (depth > 100)`,
-        defId,
-      );
-      this.hygiene.popFrame();
-      return err(this.errors.slice());
-    }
-    const pushedExpansionTags: boolean = targetKind === "meta";
-    if (pushedExpansionTags) {
-      const originModuleId: number | null =
-        this.moduleIdProvider !== null ? this.moduleIdProvider(defId) : null;
-      this.expansionTagStack.push({
-        hygieneId: this.hygiene.freshHygieneId(),
-        originModuleId,
-      });
-    }
-    try {
-      const result: MetaValue = this.execBodyBlocking(mir.body, args, defId);
-      return ok(result);
-    } catch (e: unknown) {
-      const msg: string = e instanceof Error ? e.message : String(e);
-      this.emitError(E0403_META_CALLS_NON_CONST, `MetaVm execution threw: ${msg}`, defId);
-      return err(this.errors.slice());
-    } finally {
-      if (pushedExpansionTags) {
-        this.expansionTagStack.pop();
-      }
-      this.hygiene.popFrame();
-    }
-  }
-
-  /**
-   * Quote-synthesis hook, invoked when {@link nestedEvalCall} recognizes the
-   * {@link QUOTE_SYNTH_DEFID} sentinel.
-   *
-   * The base implementation returns `Unit`; the {@link CtfeInterpreter}
-   * overrides this to read the quote-body index from `args[0]`, look up the
-   * registered `Stmt[]` body, synthesize the corresponding AST handle(s)
-   * into the arena via {@link allocAst}, and return the appropriate
-   * `MetaValue` (`TypeHandle` / `ExprHandle` / `DeclHandle` / `AstList`).
-   *
-   * @param args        - The call arguments. `args[0]` is an `Int` index into
-   *                      the CtfeInterpreter's quote-body side-table.
-   * @param callerDefId - The DefId of the calling function (for diagnostics).
-   * @returns The synthesized `MetaValue` handle. The base returns `Unit`.
-   */
-  protected handleQuoteSynthesis(args: readonly MetaValue[], callerDefId: DefId): MetaValue {
-    void args;
-    void callerDefId;
-    return metaUnit();
+    return this.arenaConstructOwner.executeArenaConstruct(category, variant, fields);
   }
 
   /**
@@ -1751,11 +2075,11 @@ export class MetaVm {
    * @returns The result `MetaValue`, or `null` if the call is not an
    *          intrinsic.
    */
-  private tryInterceptIntrinsic(
+  private async tryInterceptIntrinsic(
     fnDefId: DefId,
     args: readonly MetaValue[],
     callerDefId: DefId,
-  ): MetaValue | null {
+  ): Promise<MetaValue | null> {
     // The intrinsic name is looked up via the builtin table. We use the
     // DefId to find the name, then dispatch.
     const name: string | null = this.lookupIntrinsicName(fnDefId);
@@ -1774,11 +2098,11 @@ export class MetaVm {
    * @param callerDefId - Calling function DefId.
    * @returns The result, or `null` when the name is not an intrinsic.
    */
-  private tryInterceptIntrinsicByName(
+  private async tryInterceptIntrinsicByName(
     name: string,
     args: readonly MetaValue[],
     callerDefId: DefId,
-  ): MetaValue | null {
+  ): Promise<MetaValue | null> {
     switch (name) {
       // Literal constructor intrinsics (core.meta.ast Expr::from_*).
       case "expr_from_text": {
@@ -1802,7 +2126,9 @@ export class MetaVm {
         return { kind: "ExprHandle", id: handle };
       }
       case "ast_ident_new": {
-        // `ast.Ident::new`: Text → untagged DeclHandle Ident (§11.7).
+        // `ast.Ident::new`: Text → untagged DeclHandle Ident (§11.7 /
+        // Phase 6 item 5). Untagged hygiene with the creating macro's
+        // origin retained; does NOT become an explicit argument.
         if (args.length < 1 || args[0] === undefined) {
           return metaUnit();
         }
@@ -1815,9 +2141,30 @@ export class MetaVm {
           );
           return metaUnit();
         }
+        const active: ExpansionContext | null = this.hygiene.currentExpansion();
+        const originNum: number | null =
+          active !== null && active.originModuleId !== null
+            ? active.originModuleId
+            : this.moduleIdProvider !== null
+              ? this.moduleIdProvider(callerDefId)
+              : null;
+        const originModule: OriginModuleId = originNum === null ? null : makeModuleId(originNum);
         const hygieneId: HygieneId = UNTAGGED_HYGIENE_ID;
-        const ident: HygienicIdent = makeUntaggedIdent(textArg.s, null);
-        const handle: AstHandleId = this.allocAst({ kind: "Ident", ident }, hygieneId, null);
+        const ident: HygienicIdent = makeUntaggedIdent(textArg.s, originModule);
+        // Also store as DeclIdent.Name so NameBinder/quote conversion see tags.
+        const declIdent = {
+          kind: "Name" as const,
+          name: textArg.s,
+          span: active?.invocationSpan ?? SYNTHETIC_SPAN,
+          hygieneId: 0,
+          ...(originNum !== null ? { originModuleId: originNum } : {}),
+        };
+        const handle: AstHandleId = this.allocAst(
+          { kind: "Ident", ident, declIdent },
+          hygieneId,
+          originModule,
+          makeSynthesizedProvenance(active?.invocationSpan ?? SYNTHETIC_SPAN),
+        );
         return { kind: "DeclHandle", id: handle };
       }
       case "expr_from_usize": {
@@ -1935,7 +2282,8 @@ export class MetaVm {
         }
         return list.items[Number(idx.n)] ?? metaUnit();
       }
-      // Reflection intrinsics.
+      // Reflection intrinsics (Phase 9 items 5–6 / Spec §11.10). Prefer the
+      // async QueryContext-demand provider so Sec6 edges match source and AMU.
       case "type_info": {
         if (args.length < 1 || args[0] === undefined) {
           return metaUnit();
@@ -1958,15 +2306,20 @@ export class MetaVm {
           );
           return metaUnit();
         }
-        if (this.typeInfoProvider === null) {
+        let info: MetaTypeInfo | null;
+        if (this.reflectTypeInfoProvider !== null) {
+          info = await this.reflectTypeInfoProvider(entry.payload, callerDefId);
+        } else if (this.typeInfoProvider !== null) {
+          // Synchronous fallback when no query context is active.
+          info = this.typeInfoProvider(entry.payload);
+        } else {
           this.emitError(
             E0403_META_CALLS_NON_CONST,
-            `type_info: SignatureProvider is not wired`,
+            `type_info: reflection provider is not wired`,
             callerDefId,
           );
           return metaUnit();
         }
-        const info: MetaTypeInfo | null = this.typeInfoProvider(entry.payload);
         if (info === null) {
           this.emitError(
             E0403_META_CALLS_NON_CONST,
@@ -2093,7 +2446,106 @@ export class MetaVm {
       }
       case "size_of":
       case "align_of":
+      case "offset_of": {
+        // Phase 9 items 5–6: layout queries demand signature/layout via the
+        // reflection provider when a TypeHandle is supplied.
+        if (args.length < 1 || args[0] === undefined) {
+          return metaInt(0n);
+        }
+        const layoutArg: MetaValue = args[0];
+        if (layoutArg.kind === "TypeInfo") {
+          if (name === "size_of") {
+            return metaInt(BigInt(layoutArg.info.size));
+          }
+          if (name === "align_of") {
+            return metaInt(BigInt(layoutArg.info.align));
+          }
+          // offset_of requires a field index/name as second arg.
+          if (args.length >= 2 && args[1] !== undefined) {
+            const fieldKey: MetaValue = args[1];
+            if (fieldKey.kind === "Int") {
+              const fi: number = Number(fieldKey.n);
+              const f = layoutArg.info.fields[fi];
+              return metaInt(BigInt(f?.offset ?? 0));
+            }
+            if (fieldKey.kind === "Text") {
+              const f = layoutArg.info.fields.find((x) => x.name === fieldKey.s);
+              return metaInt(BigInt(f?.offset ?? 0));
+            }
+          }
+          return metaInt(0n);
+        }
+        if (layoutArg.kind === "TypeHandle") {
+          const entry: ArenaEntry | null = this.derefAst(layoutArg.id);
+          if (entry === null) {
+            return metaInt(0n);
+          }
+          let info: MetaTypeInfo | null = null;
+          if (this.reflectTypeInfoProvider !== null) {
+            info = await this.reflectTypeInfoProvider(entry.payload, callerDefId);
+          } else if (this.typeInfoProvider !== null) {
+            info = this.typeInfoProvider(entry.payload);
+          }
+          if (info === null) {
+            return metaInt(0n);
+          }
+          if (name === "size_of") {
+            return metaInt(BigInt(info.size));
+          }
+          if (name === "align_of") {
+            return metaInt(BigInt(info.align));
+          }
+          if (args.length >= 2 && args[1] !== undefined) {
+            const fieldKey: MetaValue = args[1];
+            if (fieldKey.kind === "Int") {
+              const fi: number = Number(fieldKey.n);
+              const f = info.fields[fi];
+              return metaInt(BigInt(f?.offset ?? 0));
+            }
+            if (fieldKey.kind === "Text") {
+              const f = info.fields.find((x) => x.name === fieldKey.s);
+              return metaInt(BigInt(f?.offset ?? 0));
+            }
+          }
+          return metaInt(0n);
+        }
         return metaInt(0n);
+      }
+      // Phase 9 item 4: capability-gated host operations. Always trap when
+      // the defining package has not granted the bit (E0401).
+      case "env_get":
+      case "env_var":
+      case "read_env": {
+        if (!this.allowReadEnv(callerDefId)) {
+          return metaUnit();
+        }
+        // Capability granted: still no host I/O in this host-safe CTFE —
+        // return empty rather than reading process.env (deterministic).
+        return metaText("");
+      }
+      case "fs_read":
+      case "fs_write":
+      case "file_read":
+      case "file_write": {
+        if (!this.allowFilesystem(callerDefId)) {
+          return metaUnit();
+        }
+        return metaUnit();
+      }
+      case "net_fetch":
+      case "http_get":
+      case "network_request": {
+        if (!this.allowNetwork(callerDefId)) {
+          return metaUnit();
+        }
+        return metaUnit();
+      }
+      case "subprocess_spawn":
+      case "process_spawn":
+      case "exec": {
+        void this.allowSubprocess(callerDefId);
+        return metaUnit();
+      }
       case "panic":
         this.emitError(
           E0403_META_CALLS_NON_CONST,
@@ -2160,7 +2612,8 @@ export class MetaVm {
   }
 
   /**
-   * Active expansion tags for the innermost `meta fun` frame, if any.
+   * Active expansion tags for the innermost `meta fun` frame, if any
+   * (Phase 6 full expansion context).
    *
    * @returns Hygiene id and origin module, or null when not expanding.
    */
@@ -2168,14 +2621,27 @@ export class MetaVm {
     readonly hygieneId: HygieneId;
     readonly originModuleId: number | null;
   } | null {
-    if (this.expansionTagStack.length === 0) {
+    const ctx: ExpansionContext | null = this.hygiene.currentExpansion();
+    if (ctx === null) {
       const absent: {
         readonly hygieneId: HygieneId;
         readonly originModuleId: number | null;
       } | null = null;
       return absent;
     }
-    return this.expansionTagStack[this.expansionTagStack.length - 1]!;
+    return {
+      hygieneId: ctx.hygieneId,
+      originModuleId: ctx.originModuleId,
+    };
+  }
+
+  /**
+   * Active full expansion context (Phase 6), or null.
+   *
+   * @returns ExpansionContext or null.
+   */
+  public currentExpansionContext(): ExpansionContext | null {
+    return this.hygiene.currentExpansion();
   }
 
   /**
@@ -2195,35 +2661,24 @@ export class MetaVm {
   /**
    * Extract a `DefId` from a `Call` instruction's `func` operand.
    *
-   * The operand is either a `Use` of a place that holds a function pointer
-   * (whose DefId we stored as a constant), or a `Const` of kind `Int`
-   * carrying the DefId directly.
+   * Phase 7 item 1: statically resolved direct callees are
+   * `Const(GlobalRef)`. Integer constants are never DefId carriers.
+   * Portable AMU MIR may also carry partitioned Canonical IDs on
+   * `GlobalRef.defId`; those are session-remapped before MetaVm execution.
    *
    * @param operand - The operand.
    * @returns The DefId, or `null` if not extractable.
    */
   private extractDefIdFromOperand(operand: Operand): DefId | null {
     if (operand.kind === "Const") {
-      if (operand.value.kind === "Int") {
-        // MIR Const(Int) stores DefIds as bigint (CfgBuilder) or as a
-        // numeric cast (CTFE MirBuilder). Normalize to a number DefId so
-        // Map lookups in funDeclByDefId / funKindProvider succeed
-        // (`Map.get(810n)` !== `Map.get(810)` → false E0403 on const funs).
-        const raw: bigint | number = operand.value.value;
-        const asNumber: number = typeof raw === "bigint" ? Number(raw) : Number(raw);
-        // Allow negative sentinel DefIds (QUOTE_SYNTH, AST constructors).
-        if (!Number.isSafeInteger(asNumber)) {
-          const absentBad: DefId | null = null;
-          return absentBad;
-        }
-        return asNumber as DefId;
+      if (operand.value.kind === "GlobalRef") {
+        return operand.value.defId;
       }
-      const absent: DefId | null = null;
-      return absent;
+      // Phase 7 item 5: no special Const(Int) callee path.
+      const absentInt: DefId | null = null;
+      return absentInt;
     }
-    // Use: look up the place's value. For a function reference, the
-    // lowering would have stored the DefId as an Int MetaValue.
-    // For the minimal interpreter, we rely on the Const path.
+    // Use: function-pointer / indirect call — not a static DefId.
     const absent: DefId | null = null;
     return absent;
   }

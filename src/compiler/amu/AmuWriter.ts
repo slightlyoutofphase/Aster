@@ -23,19 +23,20 @@ import {
   AMU_ITEM_KIND_BYTES,
   AMU_IR_BLOCK_SENTINEL,
   AMU_MAGIC,
+  AMU_MIR_NODE_SIZE,
   AMU_SEC5_KIND_MIR,
   AMU_SEC5_KIND_SIGNATURE,
   type AmuAttributeEntry,
   type AmuConformanceEntry,
   type AmuExportEntry,
+  type AmuFunKind,
+  type AmuPackageCapabilities,
   type AmuSignatureContract,
   type AmuTypeNode,
+  type AmuVisibility,
   type AmuWhereClause,
 } from "./AmuFormat";
 import {
-  type BasicBlock,
-  type Constant,
-  type LocalDecl,
   type MirBody,
   type MirFunction,
   type MirInstr,
@@ -45,6 +46,7 @@ import {
   type Projection,
   type Rvalue,
 } from "../mir/MirNodes";
+import { createHash } from "node:crypto";
 
 /**
  * A growable little-endian byte buffer used while serializing an AMU file.
@@ -206,332 +208,427 @@ const INSTR_OP: ReadonlyMap<MirInstr["kind"], number> = new Map([
   ["Suspend", 0x0a],
 ]);
 
-/** Rvalue kind opcodes. */
-const RVALUE_OP: ReadonlyMap<Rvalue["kind"], number> = new Map([
-  ["Use", 0x10],
-  ["BinOp", 0x11],
-  ["UnaryOp", 0x12],
-  ["Cast", 0x13],
-  ["Ref", 0x14],
-  ["Ptr", 0x15],
-  ["Len", 0x16],
-  ["Discriminant", 0x17],
-  ["Aggregate", 0x18],
-  ["Repeat", 0x19],
-  ["Null", 0x1a],
-]);
+/**
+ * One fixed-width MIR node builder slot (Phase 8 item 7).
+ * Layout: `u8 kind | u8 opcode | u16 overflow | u32 a | u32 b | u32 c` = 16 bytes.
+ */
+interface MirNodeSlots {
+  readonly kind: number;
+  readonly opcode: number;
+  readonly overflow: number;
+  readonly a: number;
+  readonly b: number;
+  readonly c: number;
+}
 
-/** Operand kind opcodes. */
-const OPERAND_OP: ReadonlyMap<Operand["kind"], number> = new Map([
-  ["Use", 0x20],
-  ["Const", 0x21],
-]);
-
-/** Constant kind opcodes. */
-const CONST_OP: ReadonlyMap<Constant["kind"], number> = new Map([
-  ["Int", 0x30],
-  ["Float", 0x31],
-  ["Bool", 0x32],
-  ["Char", 0x33],
-  ["Null", 0x34],
-  ["Str", 0x35],
-  ["Bytes", 0x36],
-  ["GlobalRef", 0x37],
-]);
-
-/** Projection kind opcodes. */
-const PROJECTION_OP: ReadonlyMap<Projection["kind"], number> = new Map([
-  ["Field", 0x40],
-  ["Deref", 0x41],
-  ["Index", 0x42],
-  ["Subslice", 0x43],
-  ["Downcast", 0x44],
-]);
+/** Node kind: primary instruction. */
+const NODE_KIND_INSTR: number = 0x01;
+/** Node kind: overflow payload for a preceding primary. */
+const NODE_KIND_OVERFLOW: number = 0x02;
+/** Node kind: local declaration. */
+const NODE_KIND_LOCAL: number = 0x03;
+/** Node kind: block header (id + instr count). */
+const NODE_KIND_BLOCK_HDR: number = 0x04;
 
 /**
- * Encode a {@link Projection} into the sink.
+ * Append one 16-byte MIR node to a sink.
  *
- * @param sink - The byte sink.
- * @param p    - The projection.
+ * @param sink - Destination.
+ * @param n - Node slots.
  */
-function encodeProjection(sink: ByteSink, p: Projection): void {
-  const op: number | undefined = PROJECTION_OP.get(p.kind);
-  if (op === undefined) {
-    sink.writeU8(0xff);
-    return;
-  }
-  sink.writeU8(op);
-  switch (p.kind) {
-    case "Field":
-      sink.writeU32(p.index);
-      break;
-    case "Deref":
-      break;
-    case "Index":
-      encodeOperand(sink, p.offset);
-      break;
-    case "Subslice":
-      encodeOperand(sink, p.from);
-      encodeOperand(sink, p.to);
-      break;
-    case "Downcast":
-      sink.writeU32(p.variantIndex);
-      break;
-  }
+function writeMirNode(sink: ByteSink, n: MirNodeSlots): void {
+  sink.writeU8(n.kind & 0xff);
+  sink.writeU8(n.opcode & 0xff);
+  sink.writeU8(n.overflow & 0xff);
+  sink.writeU8((n.overflow >>> 8) & 0xff);
+  sink.writeU32(n.a >>> 0);
+  sink.writeU32(n.b >>> 0);
+  sink.writeU32(n.c >>> 0);
 }
 
 /**
- * Encode a {@link Place} into the sink.
+ * Build a node-slot record.
  *
- * @param sink  - The byte sink.
- * @param place - The place.
+ * @param kind - Node kind.
+ * @param opcode - Opcode / discriminant.
+ * @param overflow - Following overflow-node count.
+ * @param a - Payload slot A.
+ * @param b - Payload slot B.
+ * @param c - Payload slot C.
+ * @returns Slot record.
  */
-function encodePlace(sink: ByteSink, place: Place): void {
-  sink.writeU32(place.local);
-  sink.writeU32(place.projections.length);
-  for (const p of place.projections) {
-    encodeProjection(sink, p);
-  }
+function mirNode(
+  kind: number,
+  opcode: number,
+  overflow: number,
+  a: number = 0,
+  b: number = 0,
+  c: number = 0,
+): MirNodeSlots {
+  return { kind, opcode, overflow, a, b, c };
 }
 
 /**
- * Encode a {@link Constant} into the sink.
+ * Encode an operand as a sequence of MIR nodes (primary + optional overflow).
  *
- * @param sink - The byte sink.
- * @param c    - The constant.
+ * Primary overflow count is the number of *additional* overflow nodes.
+ *
+ * @param op - Operand.
+ * @returns Node sequence (length ≥ 1).
  */
-function encodeConstant(sink: ByteSink, c: Constant): void {
-  const op: number | undefined = CONST_OP.get(c.kind);
-  if (op === undefined) {
-    sink.writeU8(0xff);
-    return;
+function encodeOperandNodes(op: Operand): MirNodeSlots[] {
+  if (op.kind === "Use") {
+    const place = op.place;
+    const projNodes: MirNodeSlots[] = [];
+    for (const p of place.projections) {
+      projNodes.push(...encodeProjectionNodes(p));
+    }
+    return [
+      mirNode(NODE_KIND_OVERFLOW, 0x20, projNodes.length, place.local, place.projections.length, 0),
+      ...projNodes,
+    ];
   }
-  sink.writeU8(op);
+  // Const
+  const c = op.value;
   switch (c.kind) {
     case "Int": {
-      sink.writeU32(c.type);
-      // c.value is typed as bigint, but some MIR constants (e.g. DefId
-      // casts in Call func operands via `as unknown as bigint`) arrive
-      // as regular numbers at runtime. Convert defensively.
       const rawVal: bigint | number = c.value;
       const bigVal: bigint = typeof rawVal === "bigint" ? rawVal : BigInt(rawVal);
-      const magnitude: bigint = bigVal < 0n ? -bigVal : bigVal;
+      const lo: number = Number(bigVal & 0xffff_ffffn) >>> 0;
+      const hi: number = Number((bigVal >> 32n) & 0xffff_ffffn) >>> 0;
       const sign: number = bigVal < 0n ? 1 : 0;
-      const bytes: Uint8Array = magnitude === 0n ? new Uint8Array(0) : bigUintToBytes(magnitude);
-      sink.writeU8(sign);
-      sink.writeU32(bytes.length);
-      sink.writeBytes(bytes);
-      break;
+      return [mirNode(NODE_KIND_OVERFLOW, 0x30, 0, c.type, lo, (hi & 0x7fff_ffff) | (sign << 31))];
     }
     case "Float": {
-      sink.writeU32(c.type);
-      sink.writeF64(c.value);
-      break;
+      const buf = new ArrayBuffer(8);
+      new DataView(buf).setFloat64(0, c.value, true);
+      const view = new DataView(buf);
+      return [
+        mirNode(
+          NODE_KIND_OVERFLOW,
+          0x31,
+          0,
+          c.type,
+          view.getUint32(0, true),
+          view.getUint32(4, true),
+        ),
+      ];
     }
-    case "Bool": {
-      sink.writeU8(c.value ? 1 : 0);
-      break;
-    }
-    case "Char": {
-      sink.writeU32(c.value);
-      break;
-    }
-    case "Null": {
-      sink.writeU32(c.type);
-      break;
-    }
+    case "Bool":
+      return [mirNode(NODE_KIND_OVERFLOW, 0x32, 0, c.value ? 1 : 0, 0, 0)];
+    case "Char":
+      return [mirNode(NODE_KIND_OVERFLOW, 0x33, 0, c.value, 0, 0)];
+    case "Null":
+      return [mirNode(NODE_KIND_OVERFLOW, 0x34, 0, c.type, 0, 0)];
     case "Str": {
-      const encoded: Uint8Array = new TextEncoder().encode(c.value);
-      sink.writeU32(encoded.length);
-      sink.writeBytes(encoded);
-      break;
+      // Phase 7/8: Str is `#sN` StringIndex or raw text hashed into slots.
+      if (c.value.startsWith("#s")) {
+        const idx: number = Number(c.value.slice(2));
+        return [mirNode(NODE_KIND_OVERFLOW, 0x35, 0, idx >>> 0, 1, 0)];
+      }
+      // Fallback: store char codes in overflow nodes (deterministic).
+      const bytes = new TextEncoder().encode(c.value);
+      const overflowNodes: MirNodeSlots[] = [];
+      for (let i: number = 0; i < bytes.length; i += 12) {
+        const a =
+          (bytes[i] ?? 0) |
+          ((bytes[i + 1] ?? 0) << 8) |
+          ((bytes[i + 2] ?? 0) << 16) |
+          ((bytes[i + 3] ?? 0) << 24);
+        const b =
+          (bytes[i + 4] ?? 0) |
+          ((bytes[i + 5] ?? 0) << 8) |
+          ((bytes[i + 6] ?? 0) << 16) |
+          ((bytes[i + 7] ?? 0) << 24);
+        const cSlot =
+          (bytes[i + 8] ?? 0) |
+          ((bytes[i + 9] ?? 0) << 8) |
+          ((bytes[i + 10] ?? 0) << 16) |
+          ((bytes[i + 11] ?? 0) << 24);
+        overflowNodes.push(mirNode(NODE_KIND_OVERFLOW, 0x35, 0, a >>> 0, b >>> 0, cSlot >>> 0));
+      }
+      return [
+        mirNode(NODE_KIND_OVERFLOW, 0x35, overflowNodes.length, bytes.length, 0, 0),
+        ...overflowNodes,
+      ];
     }
     case "Bytes": {
-      sink.writeU32(c.value.length);
-      sink.writeBytes(c.value);
-      break;
+      const overflowNodes: MirNodeSlots[] = [];
+      for (let i: number = 0; i < c.value.length; i += 12) {
+        const a =
+          (c.value[i] ?? 0) |
+          ((c.value[i + 1] ?? 0) << 8) |
+          ((c.value[i + 2] ?? 0) << 16) |
+          ((c.value[i + 3] ?? 0) << 24);
+        const b =
+          (c.value[i + 4] ?? 0) |
+          ((c.value[i + 5] ?? 0) << 8) |
+          ((c.value[i + 6] ?? 0) << 16) |
+          ((c.value[i + 7] ?? 0) << 24);
+        const cSlot =
+          (c.value[i + 8] ?? 0) |
+          ((c.value[i + 9] ?? 0) << 8) |
+          ((c.value[i + 10] ?? 0) << 16) |
+          ((c.value[i + 11] ?? 0) << 24);
+        overflowNodes.push(mirNode(NODE_KIND_OVERFLOW, 0x36, 0, a >>> 0, b >>> 0, cSlot >>> 0));
+      }
+      return [
+        mirNode(NODE_KIND_OVERFLOW, 0x36, overflowNodes.length, c.value.length, 0, 0),
+        ...overflowNodes,
+      ];
     }
-    case "GlobalRef": {
-      sink.writeU32(c.type);
-      sink.writeU32(c.defId);
-      break;
+    case "GlobalRef":
+      return [mirNode(NODE_KIND_OVERFLOW, 0x37, 0, c.type, c.defId, 0)];
+    default: {
+      const _e: never = c;
+      void _e;
+      return [mirNode(NODE_KIND_OVERFLOW, 0xff, 0, 0, 0, 0)];
     }
   }
 }
 
 /**
- * Encode an {@link Operand} into the sink.
+ * Encode a place projection as nodes.
  *
- * @param sink - The byte sink.
- * @param o    - The operand.
+ * @param p - Projection.
+ * @returns Node sequence.
  */
-function encodeOperand(sink: ByteSink, o: Operand): void {
-  const op: number | undefined = OPERAND_OP.get(o.kind);
-  if (op === undefined) {
-    sink.writeU8(0xff);
-    return;
-  }
-  sink.writeU8(op);
-  switch (o.kind) {
-    case "Use":
-      encodePlace(sink, o.place);
-      break;
-    case "Const":
-      encodeConstant(sink, o.value);
-      break;
+function encodeProjectionNodes(p: Projection): MirNodeSlots[] {
+  switch (p.kind) {
+    case "Field":
+      return [mirNode(NODE_KIND_OVERFLOW, 0x40, 0, p.index, 0, 0)];
+    case "Deref":
+      return [mirNode(NODE_KIND_OVERFLOW, 0x41, 0, 0, 0, 0)];
+    case "Index": {
+      const off = encodeOperandNodes(p.offset);
+      return [mirNode(NODE_KIND_OVERFLOW, 0x42, off.length, 0, 0, 0), ...off];
+    }
+    case "Subslice": {
+      const from = encodeOperandNodes(p.from);
+      const to = encodeOperandNodes(p.to);
+      return [
+        mirNode(NODE_KIND_OVERFLOW, 0x43, from.length + to.length, from.length, 0, 0),
+        ...from,
+        ...to,
+      ];
+    }
+    case "Downcast":
+      return [mirNode(NODE_KIND_OVERFLOW, 0x44, 0, p.variantIndex, 0, 0)];
+    default: {
+      const _e: never = p;
+      void _e;
+      return [mirNode(NODE_KIND_OVERFLOW, 0xff, 0, 0, 0, 0)];
+    }
   }
 }
 
 /**
- * Encode a {@link Rvalue} into the sink.
+ * Encode a place as nodes.
  *
- * @param sink - The byte sink.
- * @param r    - The rvalue.
+ * @param place - Place.
+ * @returns Node sequence.
  */
-function encodeRvalue(sink: ByteSink, r: Rvalue): void {
-  const op: number | undefined = RVALUE_OP.get(r.kind);
-  if (op === undefined) {
-    sink.writeU8(0xff);
-    return;
+function encodePlaceNodes(place: Place): MirNodeSlots[] {
+  const projNodes: MirNodeSlots[] = [];
+  for (const p of place.projections) {
+    projNodes.push(...encodeProjectionNodes(p));
   }
-  sink.writeU8(op);
+  return [
+    mirNode(NODE_KIND_OVERFLOW, 0x50, projNodes.length, place.local, place.projections.length, 0),
+    ...projNodes,
+  ];
+}
+
+/**
+ * Encode an rvalue as nodes.
+ *
+ * @param r - Rvalue.
+ * @returns Node sequence.
+ */
+function encodeRvalueNodes(r: Rvalue): MirNodeSlots[] {
   switch (r.kind) {
-    case "Use":
-      encodeOperand(sink, r.operand);
-      break;
+    case "Use": {
+      const ops = encodeOperandNodes(r.operand);
+      return [mirNode(NODE_KIND_OVERFLOW, 0x10, ops.length, 0, 0, 0), ...ops];
+    }
     case "BinOp": {
-      sink.writeU8(binaryOpCode(r.op));
-      encodeOperand(sink, r.lhs);
-      encodeOperand(sink, r.rhs);
-      sink.writeU32(r.type);
-      break;
+      const lhs = encodeOperandNodes(r.lhs);
+      const rhs = encodeOperandNodes(r.rhs);
+      return [
+        mirNode(
+          NODE_KIND_OVERFLOW,
+          0x11,
+          lhs.length + rhs.length,
+          binaryOpCode(r.op),
+          r.type,
+          lhs.length,
+        ),
+        ...lhs,
+        ...rhs,
+      ];
     }
     case "UnaryOp": {
-      sink.writeU8(unaryOpCode(r.op));
-      encodeOperand(sink, r.operand);
-      sink.writeU32(r.type);
-      break;
+      const ops = encodeOperandNodes(r.operand);
+      return [mirNode(NODE_KIND_OVERFLOW, 0x12, ops.length, unaryOpCode(r.op), r.type, 0), ...ops];
     }
-    case "Cast":
-      encodeOperand(sink, r.operand);
-      sink.writeU32(r.type);
-      break;
-    case "Ref":
-      encodePlace(sink, r.place);
-      sink.writeU8(r.mutable ? 1 : 0);
-      break;
-    case "Ptr":
-      encodePlace(sink, r.place);
-      break;
-    case "Len":
-      encodeOperand(sink, r.operand);
-      break;
-    case "Discriminant":
-      encodeOperand(sink, r.operand);
-      break;
+    case "Cast": {
+      const ops = encodeOperandNodes(r.operand);
+      return [mirNode(NODE_KIND_OVERFLOW, 0x13, ops.length, r.type, 0, 0), ...ops];
+    }
+    case "Ref": {
+      const pl = encodePlaceNodes(r.place);
+      return [mirNode(NODE_KIND_OVERFLOW, 0x14, pl.length, r.mutable ? 1 : 0, 0, 0), ...pl];
+    }
+    case "Ptr": {
+      const pl = encodePlaceNodes(r.place);
+      return [mirNode(NODE_KIND_OVERFLOW, 0x15, pl.length, 0, 0, 0), ...pl];
+    }
+    case "Len": {
+      const ops = encodeOperandNodes(r.operand);
+      return [mirNode(NODE_KIND_OVERFLOW, 0x16, ops.length, 0, 0, 0), ...ops];
+    }
+    case "Discriminant": {
+      const ops = encodeOperandNodes(r.operand);
+      return [mirNode(NODE_KIND_OVERFLOW, 0x17, ops.length, 0, 0, 0), ...ops];
+    }
     case "Aggregate": {
-      sink.writeU32(r.ty);
-      sink.writeU32(r.fields.length);
+      const fieldNodes: MirNodeSlots[] = [];
       for (const f of r.fields) {
-        encodeOperand(sink, f);
+        fieldNodes.push(...encodeOperandNodes(f));
       }
-      break;
+      return [
+        mirNode(NODE_KIND_OVERFLOW, 0x18, fieldNodes.length, r.ty, r.fields.length, 0),
+        ...fieldNodes,
+      ];
     }
     case "Repeat": {
-      encodeOperand(sink, r.operand);
-      sink.writeI64(r.count);
-      sink.writeU32(r.type);
-      break;
+      const ops = encodeOperandNodes(r.operand);
+      const lo: number = Number(r.count & 0xffff_ffffn) >>> 0;
+      const hi: number = Number((r.count >> 32n) & 0xffff_ffffn) >>> 0;
+      return [mirNode(NODE_KIND_OVERFLOW, 0x19, ops.length, r.type, lo, hi), ...ops];
     }
     case "Null":
-      sink.writeU32(r.type);
-      break;
+      return [mirNode(NODE_KIND_OVERFLOW, 0x1a, 0, r.type, 0, 0)];
+    default: {
+      const _e: never = r;
+      void _e;
+      return [mirNode(NODE_KIND_OVERFLOW, 0xff, 0, 0, 0, 0)];
+    }
   }
 }
 
 /**
- * Encode a single {@link MirInstr} into the sink.
+ * Encode one MIR instruction as a primary node + overflow nodes
+ * (Phase 8 item 7).
  *
- * @param sink - The byte sink.
- * @param instr - The instruction.
+ * @param instr - Instruction.
+ * @returns Node sequence starting with a primary INSTR node.
  */
-function encodeInstr(sink: ByteSink, instr: MirInstr): void {
+function encodeInstrNodes(instr: MirInstr): MirNodeSlots[] {
   const op: number | undefined = INSTR_OP.get(instr.kind);
-  if (op === undefined) {
-    sink.writeU8(0xff);
-    return;
-  }
-  sink.writeU8(op);
+  const opcode: number = op === undefined ? 0xff : op;
   switch (instr.kind) {
-    case "Assign":
-      encodePlace(sink, instr.place);
-      encodeRvalue(sink, instr.rvalue);
-      break;
-    case "Borrow":
-      encodePlace(sink, instr.dest);
-      encodePlace(sink, instr.place);
-      sink.writeU8(instr.mode === "Unique" ? 1 : 0);
-      break;
+    case "Assign": {
+      const pl = encodePlaceNodes(instr.place);
+      const rv = encodeRvalueNodes(instr.rvalue);
+      const overflow = pl.length + rv.length;
+      return [mirNode(NODE_KIND_INSTR, opcode, overflow, pl.length, 0, 0), ...pl, ...rv];
+    }
+    case "Borrow": {
+      const dest = encodePlaceNodes(instr.dest);
+      const pl = encodePlaceNodes(instr.place);
+      return [
+        mirNode(
+          NODE_KIND_INSTR,
+          opcode,
+          dest.length + pl.length,
+          instr.mode === "Unique" ? 1 : 0,
+          dest.length,
+          0,
+        ),
+        ...dest,
+        ...pl,
+      ];
+    }
     case "Move":
-      encodePlace(sink, instr.dest);
-      encodePlace(sink, instr.src);
-      break;
-    case "Copy":
-      encodePlace(sink, instr.dest);
-      encodePlace(sink, instr.src);
-      break;
+    case "Copy": {
+      const dest = encodePlaceNodes(instr.dest);
+      const src = encodePlaceNodes(instr.src);
+      return [
+        mirNode(NODE_KIND_INSTR, opcode, dest.length + src.length, dest.length, 0, 0),
+        ...dest,
+        ...src,
+      ];
+    }
     case "Call": {
-      encodePlace(sink, instr.dest);
-      encodeOperand(sink, instr.func);
-      sink.writeU32(instr.args.length);
+      const dest = encodePlaceNodes(instr.dest);
+      const func = encodeOperandNodes(instr.func);
+      const argNodes: MirNodeSlots[] = [];
       for (const a of instr.args) {
-        encodeOperand(sink, a);
+        argNodes.push(...encodeOperandNodes(a));
       }
-      sink.writeU32(instr.next);
-      if (instr.unwind === null) {
-        sink.writeU8(0);
-      } else {
-        sink.writeU8(1);
-        sink.writeU32(instr.unwind);
-      }
-      break;
+      const unwindFlag: number = instr.unwind === null ? 0 : 1;
+      const unwindId: number = instr.unwind === null ? 0 : instr.unwind;
+      // Layout header overflow node: a=destLen, b=funcLen, c=argNodesLen.
+      const layoutHdr = mirNode(
+        NODE_KIND_OVERFLOW,
+        0x05,
+        0,
+        dest.length,
+        func.length,
+        argNodes.length,
+      );
+      const overflow = 1 + dest.length + func.length + argNodes.length;
+      return [
+        mirNode(
+          NODE_KIND_INSTR,
+          opcode,
+          overflow,
+          instr.next,
+          unwindFlag | ((instr.args.length & 0xff) << 8),
+          unwindId,
+        ),
+        layoutHdr,
+        ...dest,
+        ...func,
+        ...argNodes,
+      ];
     }
     case "Goto":
-      sink.writeU32(instr.target);
-      break;
-    case "Branch":
-      encodeOperand(sink, instr.cond);
-      sink.writeU32(instr.then);
-      sink.writeU32(instr.else);
-      break;
-    case "Return":
-      encodeOperand(sink, instr.value);
-      break;
-    case "Drop":
-      encodePlace(sink, instr.place);
-      break;
+      return [mirNode(NODE_KIND_INSTR, opcode, 0, instr.target, 0, 0)];
+    case "Branch": {
+      const cond = encodeOperandNodes(instr.cond);
+      return [mirNode(NODE_KIND_INSTR, opcode, cond.length, instr.then, instr.else, 0), ...cond];
+    }
+    case "Return": {
+      const val = encodeOperandNodes(instr.value);
+      return [mirNode(NODE_KIND_INSTR, opcode, val.length, 0, 0, 0), ...val];
+    }
+    case "Drop": {
+      const pl = encodePlaceNodes(instr.place);
+      return [mirNode(NODE_KIND_INSTR, opcode, pl.length, 0, 0, 0), ...pl];
+    }
     case "Suspend":
-      sink.writeU32(instr.resumeBlock);
-      break;
+      return [mirNode(NODE_KIND_INSTR, opcode, 0, instr.resumeBlock, 0, 0)];
+    default: {
+      const _e: never = instr;
+      void _e;
+      return [mirNode(NODE_KIND_INSTR, 0xff, 0, 0, 0, 0)];
+    }
   }
 }
 
 /**
- * Encode a {@link BasicBlock} into the sink.
+ * Encode a {@link MirBody} as fixed-width 16-byte nodes (Phase 8 item 7).
  *
- * @param sink  - The byte sink.
- * @param block - The block.
- */
-function encodeBlock(sink: ByteSink, block: BasicBlock): void {
-  sink.writeU32(block.id);
-  sink.writeU32(block.instructions.length);
-  for (const instr of block.instructions) {
-    encodeInstr(sink, instr);
-  }
-}
-
-/**
- * Encode a {@link MirBody} into the sink.
+ * Layout:
+ * - `u32 localCount`
+ * - `localCount` LOCAL nodes
+ * - `u32 argCount`
+ * - `u32 blockCount`
+ * - per block:
+ *   - `u32 payloadByteLen` (exact byte length of following nodes)
+ *   - BLOCK_HDR node + instruction primary/overflow nodes
  *
  * @param sink - The byte sink.
  * @param body - The body.
@@ -539,54 +636,44 @@ function encodeBlock(sink: ByteSink, block: BasicBlock): void {
 function encodeBody(sink: ByteSink, body: MirBody): void {
   sink.writeU32(body.locals.length);
   for (const local of body.locals) {
-    encodeLocalDecl(sink, local);
+    writeMirNode(sink, mirNode(NODE_KIND_LOCAL, 0, 0, local.id, local.type, local.mutable ? 1 : 0));
   }
   sink.writeU32(body.argCount);
   sink.writeU32(body.blocks.length);
   for (const block of body.blocks) {
-    encodeBlock(sink, block);
+    const nodes: MirNodeSlots[] = [
+      mirNode(NODE_KIND_BLOCK_HDR, 0, 0, block.id, block.instructions.length, 0),
+    ];
+    for (const instr of block.instructions) {
+      nodes.push(...encodeInstrNodes(instr));
+    }
+    const payloadByteLen: number = nodes.length * AMU_MIR_NODE_SIZE;
+    sink.writeU32(payloadByteLen);
+    for (const n of nodes) {
+      writeMirNode(sink, n);
+    }
   }
 }
 
 /**
- * Encode a {@link LocalDecl} into the sink.
+ * Encode a {@link MirFunction} with its portable type table.
  *
- * @param sink  - The byte sink.
- * @param local - The local declaration.
- */
-function encodeLocalDecl(sink: ByteSink, local: LocalDecl): void {
-  sink.writeU32(local.id);
-  sink.writeU32(local.type);
-  sink.writeU8(local.mutable ? 1 : 0);
-}
-
-/**
- * Encode a {@link MirFunction} with its portable type and DefId-name tables.
+ * Layout (Phase 7 item 5 — no DefId-name table):
+ * `u32 typeCount` + `AmuTypeNode × typeCount` +
+ * `defId(u32 Canonical ID)` + `signatureType(u32)` + `hasBody(u8)` + body?
  *
- * Layout: `u32 typeCount` + `AmuTypeNode × typeCount` +
- * `u32 defCount` + `cstring × defCount` + `defId(u32)` +
- * `signatureType(u32)` + `hasBody(u8)` + body?
+ * TypeIds inside `fn` are dense indices into `types`. DefIds / GlobalRefs
+ * are partitioned Spec §14.3.1 Canonical IDs.
  *
- * TypeIds / DefIds inside `fn` are dense indices into `types` / `defs`.
- *
- * @param fn    - The function (TypeIds/DefIds are table indices).
+ * @param fn    - The function (TypeIds are table indices; DefIds are Canonical).
  * @param types - Portable type table for `fn`.
- * @param defs  - Qualified DefId names for `fn`.
  * @returns The serialized bytes.
  */
-function encodeMirFunction(
-  fn: MirFunction,
-  types: readonly AmuTypeNode[],
-  defs: readonly string[],
-): Uint8Array {
+function encodeMirFunction(fn: MirFunction, types: readonly AmuTypeNode[]): Uint8Array {
   const sink: ByteSink = new ByteSink(64);
   sink.writeU32(types.length);
   for (const t of types) {
     encodeAmuTypeNode(sink, t);
-  }
-  sink.writeU32(defs.length);
-  for (const d of defs) {
-    sink.writeCString(d);
   }
   sink.writeU32(fn.defId);
   sink.writeU32(fn.signatureType);
@@ -651,29 +738,6 @@ function binaryOpCode(op: string): number {
 function unaryOpCode(op: string): number {
   const v: number | undefined = UNARY_OP_CODES.get(op);
   return v === undefined ? 0xff : v;
-}
-
-/**
- * Convert a non-negative bigint to a minimal big-endian byte array.
- *
- * @param v - The value (must be non-negative).
- * @returns The big-endian bytes.
- */
-function bigUintToBytes(v: bigint): Uint8Array {
-  // Ensure v is a proper bigint. Some MIR constants (e.g. DefId casts
-  // in Call func operands) may arrive as regular numbers due to
-  // `as unknown as bigint` casts in CfgBuilder. Convert defensively.
-  const bigV: bigint = typeof v === "bigint" ? v : BigInt(v);
-  if (bigV === 0n) {
-    return new Uint8Array(0);
-  }
-  const bytes: number[] = [];
-  let x: bigint = bigV;
-  while (x > 0n) {
-    bytes.unshift(Number(x & 0xffn));
-    x >>= 8n;
-  }
-  return new Uint8Array(bytes);
 }
 
 /**
@@ -963,7 +1027,94 @@ export function encodeAmuSignatureContract(contract: AmuSignatureContract): Uint
     encodeAmuAttributeEntry(sink, attr);
   }
   sink.writeU8(contract.isVariadic ? 1 : 0);
+  // Phase 8 item 3: execution metadata (no AST).
+  sink.writeU8(encodeFunKindByte(contract.funKind));
+  sink.writeU8(contract.visibility === "public" ? 0x01 : 0x00);
+  if (contract.intrinsicName === null) {
+    sink.writeU8(0);
+  } else {
+    sink.writeU8(1);
+    sink.writeCString(contract.intrinsicName);
+  }
+  sink.writeU64(contract.definingPackageHash);
+  sink.writeU32(contract.definingModulePathStringIndex);
+  sink.writeU8(contract.definingCapabilities.readEnv ? 1 : 0);
+  sink.writeU8(contract.definingCapabilities.filesystem ? 1 : 0);
+  sink.writeU8(contract.definingCapabilities.network ? 1 : 0);
   return sink.toBytes();
+}
+
+/**
+ * Compute a stable 64-bit IR hash over canonical Section 5 MIR payload
+ * bytes (Phase 8 item 13). Independent of Section 3 signature hashes.
+ *
+ * @param mirPayloadBytes - Encoded MIR function bytes (no Sec5 framing).
+ * @returns Low 64 bits of SHA-256 of the payload.
+ */
+export function computeIrHash(mirPayloadBytes: Uint8Array): bigint {
+  const digest: Buffer = createHash("sha256").update(mirPayloadBytes).digest();
+  return digest.readBigUInt64LE(digest.length - 8);
+}
+
+/**
+ * Encode {@link AmuFunKind} as a single stable byte.
+ *
+ * @param kind - Function classification.
+ * @returns Discriminant byte.
+ */
+function encodeFunKindByte(kind: AmuFunKind): number {
+  switch (kind) {
+    case "ordinary":
+      return 0x00;
+    case "const":
+      return 0x01;
+    case "meta":
+      return 0x02;
+    case "extern":
+      return 0x03;
+    default: {
+      const _exhaustive: never = kind;
+      void _exhaustive;
+      return 0x00;
+    }
+  }
+}
+
+/**
+ * Decode {@link AmuFunKind} from a byte.
+ *
+ * @param b - Discriminant byte.
+ * @returns Function classification.
+ */
+export function decodeFunKindByte(b: number): AmuFunKind {
+  switch (b) {
+    case 0x01:
+      return "const";
+    case 0x02:
+      return "meta";
+    case 0x03:
+      return "extern";
+    default:
+      return "ordinary";
+  }
+}
+
+/**
+ * Default package capabilities (all denied) for contracts that omit bits.
+ *
+ * @returns Zeroed capability set.
+ */
+export function defaultAmuCapabilities(): AmuPackageCapabilities {
+  return { readEnv: false, filesystem: false, network: false };
+}
+
+/**
+ * Default visibility for legacy-shaped synthetic contracts.
+ *
+ * @returns `"public"`.
+ */
+export function defaultAmuVisibility(): AmuVisibility {
+  return "public";
 }
 
 /**
@@ -1001,7 +1152,7 @@ export function writeAmu(module: MirModule): Uint8Array {
   );
 
   const irBlockBytes: Uint8Array[] = module.irBlocks.map((fn: MirFunction, i: number): Uint8Array =>
-    encodeMirFunction(fn, module.irTypeTables[i] ?? [], module.irDefTables[i] ?? []),
+    encodeMirFunction(fn, module.irTypeTables[i] ?? []),
   );
   const sigBlobs = module.signatureBlobs;
 

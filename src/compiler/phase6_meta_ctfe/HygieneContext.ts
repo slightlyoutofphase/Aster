@@ -27,6 +27,7 @@
  */
 
 import { type ModuleId } from "../common/Symbol";
+import { type SourceSpan, SYNTHETIC_SPAN } from "../common/Span";
 
 /**
  * An opaque identifier for a single macro invocation's hygiene context.
@@ -191,77 +192,378 @@ export const E0502_CONST_VALUE_LEAKS_CTFE_PTR: string = "E0502";
 export const E0404_DECL_SITE_VISIBILITY_VIOLATION: string = "E0404";
 
 /**
- * The macro-expansion hygiene and depth-tracking allocator.
+ * Provenance of a piece of syntax relative to a macro invocation
+ * (remediation Phase 6).
+ *
+ * - `Synthesized` — constructed by quote MIR / `Ident.new` inside the macro.
+ * - `ExplicitArgument` — supplied by the caller via an unquote/meta argument
+ *   at this specific invocation (E0404 exception).
+ */
+export type SyntaxProvenanceKind = "Synthesized" | "ExplicitArgument";
+
+/**
+ * Provenance record attached to arena entries and identifier-bearing AST
+ * nodes (Phase 6 item 1 / item 6).
+ */
+export interface SyntaxProvenance {
+  /** Provenance kind. */
+  readonly kind: SyntaxProvenanceKind;
+  /**
+   * Invocation identity that received this syntax as an explicit argument.
+   * Required when `kind === "ExplicitArgument"`; null otherwise.
+   */
+  readonly invocationId: string | null;
+  /** Original source span preserved from the caller (when known). */
+  readonly sourceSpan: SourceSpan;
+}
+
+/**
+ * Full expansion context for one meta invocation (Phase 6 item 1).
+ *
+ * Contains no process-global mutable identity whose value depends on
+ * parallel query completion order. HygieneIds are derived from the
+ * deterministic {@link invocationId} (interned `ctfe_eval` key).
+ */
+export interface ExpansionContext {
+  /** Fresh hygiene id for this invocation (deterministic from invocationId). */
+  readonly hygieneId: HygieneId;
+  /**
+   * Deterministic invocation identity — the interned `ctfe_eval` key string
+   * (or a stable fingerprint thereof). Parallel scheduling cannot change it.
+   */
+  readonly invocationId: string;
+  /** Macro definition origin module. */
+  readonly originModuleId: OriginModuleId;
+  /** Macro invocation call-site span. */
+  readonly invocationSpan: SourceSpan;
+  /** Parent invocation identity, or null at the outermost meta call. */
+  readonly parentInvocationId: string | null;
+  /** Nesting depth (1 = outermost active expansion). */
+  readonly depth: number;
+  /**
+   * Span fingerprints of syntax explicitly passed as arguments at this
+   * invocation (used by E0404 / NameBinder).
+   */
+  readonly explicitArgSpanKeys: ReadonlySet<string>;
+  /**
+   * Arena handle ids marked as explicit-argument provenance for this
+   * invocation (Phase 6 item 6 / item 9).
+   */
+  readonly explicitArgHandleIds: ReadonlySet<number>;
+}
+
+/**
+ * Fingerprint a {@link SourceSpan} for provenance / explicit-arg sets.
+ *
+ * @param span - Source span.
+ * @returns Deterministic key string.
+ */
+export function fingerprintProvenanceSpan(span: SourceSpan): string {
+  return `${span.file}:${span.line}:${span.column}:${span.length}`;
+}
+
+/**
+ * Build a synthesized-provenance record for quote-constructed syntax.
+ *
+ * @param span - Call-site or synthetic span.
+ * @returns Provenance record.
+ */
+export function makeSynthesizedProvenance(span: SourceSpan = SYNTHETIC_SPAN): SyntaxProvenance {
+  return { kind: "Synthesized", invocationId: null, sourceSpan: span };
+}
+
+/**
+ * Build an explicit-argument provenance record for caller-supplied syntax.
+ *
+ * @param invocationId - The receiving invocation's identity.
+ * @param span         - Original caller source span.
+ * @returns Provenance record.
+ */
+export function makeExplicitArgumentProvenance(
+  invocationId: string,
+  span: SourceSpan,
+): SyntaxProvenance {
+  return { kind: "ExplicitArgument", invocationId, sourceSpan: span };
+}
+
+/**
+ * Derive a deterministic positive {@link HygieneId} from an invocation
+ * identity string (Phase 6 item 2).
+ *
+ * Uses FNV-1a 32-bit hashing so parallel query scheduling cannot change
+ * generated AST identity or AMU bytes. Id `0` is reserved for untagged.
+ *
+ * @param invocationId - Interned ctfe_eval key / stable fingerprint.
+ * @returns A branded HygieneId in `[1, 0x7fffffff]`.
+ */
+export function hygieneIdFromInvocationId(invocationId: string): HygieneId {
+  // FNV-1a 32-bit
+  let hash: number = 0x811c9dc5;
+  for (let i: number = 0; i < invocationId.length; i++) {
+    hash ^= invocationId.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  // Force positive non-zero (untagged is 0).
+  const raw: number = (hash >>> 0) % 0x7fffffff;
+  const id: number = raw === 0 ? 1 : raw;
+  return makeHygieneId(id);
+}
+
+/**
+ * The macro-expansion hygiene, depth-tracking, and expansion-context stack.
  *
  * A single instance is shared across the compilation. The {@link MetaVm}
- * consults it whenever a `meta fun` invocation begins (to allocate a fresh
- * {@link HygieneId}) and whenever macro synthesis recurses (to push/pop the
- * nesting depth).
+ * pushes a fresh {@link ExpansionContext} for every meta invocation and
+ * pops it deterministically on success or failure (Phase 6 item 3).
+ *
+ * HygieneIds are derived from deterministic invocation identities rather
+ * than concurrent completion order (Phase 6 item 2). The monotonic
+ * {@link freshHygieneId} counter remains only as a fallback for contexts
+ * that lack an invocation identity (should not occur for meta calls).
  */
 export class HygieneContext {
-  /** The next hygiene id to allocate. */
+  /** Fallback monotonic hygiene id allocator (non-meta / legacy paths). */
   private nextId: number;
-  /** The current macro-expansion nesting depth. */
-  private depth: number;
   /** Whether the maximum nesting depth has been exceeded. */
   private depthExceeded: boolean;
+  /**
+   * Stack of active expansion contexts (Phase 6 item 1 / item 3).
+   * Length contributes to the nested synthesis depth.
+   */
+  private readonly expansionStack: ExpansionContext[] = [];
+  /**
+   * Extra depth frames for non-meta const recursion (Phase 6 item 11).
+   * Combined with expansionStack.length for the 100-limit check.
+   */
+  private constDepth: number;
+  /**
+   * HygieneIds already issued in this compilation (collision avoidance for
+   * deterministic derivation).
+   */
+  private readonly issuedHygieneIds: Set<number> = new Set();
 
   /**
    * Construct a fresh {@link HygieneContext} with no active macro invocations.
    */
   public constructor() {
     this.nextId = FIRST_HYGIENIC_ID;
-    this.depth = 0;
     this.depthExceeded = false;
+    this.constDepth = 0;
   }
 
   /**
-   * Allocate a fresh {@link HygieneId} for a new `meta fun` invocation.
+   * Allocate a fresh {@link HygieneId} for a new `meta fun` invocation when
+   * no deterministic invocation identity is available.
    *
-   * Each call returns a previously-unissued id. Ids are never reused within
-   * a single compilation.
+   * Prefer {@link hygieneIdForInvocation} for meta calls so parallel
+   * scheduling cannot change generated AST identity.
    *
    * @returns A fresh, unique `HygieneId`.
    */
   public freshHygieneId(): HygieneId {
-    const id: HygieneId = this.nextId as HygieneId;
+    while (this.issuedHygieneIds.has(this.nextId)) {
+      this.nextId += 1;
+    }
+    const id: HygieneId = makeHygieneId(this.nextId);
+    this.issuedHygieneIds.add(this.nextId);
     this.nextId += 1;
     return id;
   }
 
   /**
-   * Push a new macro-expansion frame on the depth stack.
+   * Derive (or re-issue) a HygieneId from a deterministic invocation identity
+   * (Phase 6 item 2). Linear-probes on collision within this compilation.
    *
-   * Per §12.2.3, if the nesting depth exceeds
-   * {@link MAX_MACRO_NESTING_DEPTH}, subsequent synthesis is aborted.
-   *
-   * @returns The new depth (one greater than before).
+   * @param invocationId - Interned ctfe_eval key string.
+   * @returns Deterministic HygieneId unique within this compilation.
    */
-  public pushFrame(): number {
-    this.depth += 1;
-    if (this.depth > MAX_MACRO_NESTING_DEPTH) {
+  public hygieneIdForInvocation(invocationId: string): HygieneId {
+    let candidate: number = hygieneIdFromInvocationId(invocationId);
+    // Probe forward on collision so two different keys never share an id
+    // within one compilation, while remaining deterministic for a given
+    // prior set of issued ids (memoized ctfe_eval keys are unique).
+    let guard: number = 0;
+    while (this.issuedHygieneIds.has(candidate) && guard < 0x10000) {
+      candidate = candidate >= 0x7ffffffe ? 1 : candidate + 1;
+      guard += 1;
+    }
+    this.issuedHygieneIds.add(candidate);
+    if (candidate >= this.nextId) {
+      this.nextId = candidate + 1;
+    }
+    return makeHygieneId(candidate);
+  }
+
+  /**
+   * Push a fresh expansion context for a meta invocation (Phase 6 item 3).
+   *
+   * @param invocationId   - Deterministic interned ctfe_eval key.
+   * @param originModuleId - Macro definition module.
+   * @param invocationSpan - Call-site span.
+   * @param explicitArgSpanKeys - Span keys of explicit arguments.
+   * @param explicitArgHandleIds - Arena handles of explicit arguments.
+   * @returns The pushed context.
+   */
+  public pushExpansion(
+    invocationId: string,
+    originModuleId: OriginModuleId,
+    invocationSpan: SourceSpan,
+    explicitArgSpanKeys: ReadonlySet<string> = new Set(),
+    explicitArgHandleIds: ReadonlySet<number> = new Set(),
+  ): ExpansionContext {
+    const parent: ExpansionContext | null =
+      this.expansionStack.length === 0
+        ? null
+        : this.expansionStack[this.expansionStack.length - 1]!;
+    const depth: number = this.expansionStack.length + 1 + this.constDepth;
+    if (depth > MAX_MACRO_NESTING_DEPTH) {
       this.depthExceeded = true;
     }
-    return this.depth;
+    const hygieneId: HygieneId = this.hygieneIdForInvocation(invocationId);
+    const ctx: ExpansionContext = {
+      hygieneId,
+      invocationId,
+      originModuleId,
+      invocationSpan,
+      parentInvocationId: parent === null ? null : parent.invocationId,
+      depth,
+      explicitArgSpanKeys,
+      explicitArgHandleIds,
+    };
+    this.expansionStack.push(ctx);
+    return ctx;
   }
 
   /**
-   * Pop a macro-expansion frame from the depth stack.
+   * Pop the innermost expansion context (Phase 6 item 3). Deterministic on
+   * both success and failure paths.
    *
-   * Calling `popFrame` without a matching `pushFrame` is undefined behavior
-   * and indicates a compiler bug.
+   * @returns The popped context, or null if the stack was empty.
+   */
+  public popExpansion(): ExpansionContext | null {
+    if (this.expansionStack.length === 0) {
+      const absent: ExpansionContext | null = null;
+      return absent;
+    }
+    return this.expansionStack.pop() ?? null;
+  }
+
+  /**
+   * The current (innermost) expansion context, or null when not expanding.
+   *
+   * @returns Active ExpansionContext or null.
+   */
+  public currentExpansion(): ExpansionContext | null {
+    if (this.expansionStack.length === 0) {
+      const absent: ExpansionContext | null = null;
+      return absent;
+    }
+    return this.expansionStack[this.expansionStack.length - 1]!;
+  }
+
+  /**
+   * Build related diagnostic traces for the active expansion chain
+   * (Phase 6 item 10): invocation span plus parent chain.
+   *
+   * @returns Trace list (may be empty).
+   */
+  public expansionDiagnosticTraces(): ReadonlyArray<{
+    readonly message: string;
+    readonly span: SourceSpan;
+  }> {
+    const traces: { readonly message: string; readonly span: SourceSpan }[] = [];
+    for (let i: number = this.expansionStack.length - 1; i >= 0; i--) {
+      const ctx: ExpansionContext = this.expansionStack[i]!;
+      traces.push({
+        message:
+          i === this.expansionStack.length - 1
+            ? `macro invocation (depth ${ctx.depth}, origin module ${String(ctx.originModuleId)})`
+            : `enclosing macro invocation (depth ${ctx.depth}, origin module ${String(ctx.originModuleId)})`,
+        span: ctx.invocationSpan,
+      });
+    }
+    return traces;
+  }
+
+  /**
+   * Whether a private DefId resolution is authorized under E0404 for the
+   * given use-site tags (Phase 6 item 9).
+   *
+   * A macro from module A may resolve a private declaration of module B only
+   * when the resolved syntax is proven to originate from an explicit argument
+   * at the current invocation.
+   *
+   * @param useOriginModuleId - Origin module tagged on the use-site syntax.
+   * @param useSpan           - Span of the use-site identifier.
+   * @param useProvenance     - Optional provenance on the use-site node.
+   * @param targetModuleId    - Module owning the private declaration.
+   * @returns True when the access is allowed.
+   */
+  public allowsPrivateAccess(
+    useOriginModuleId: number | undefined,
+    useSpan: SourceSpan,
+    useProvenance: SyntaxProvenance | undefined,
+    targetModuleId: number,
+  ): boolean {
+    // Untagged / non-macro syntax: ordinary visibility rules apply elsewhere.
+    if (useOriginModuleId === undefined) {
+      return true;
+    }
+    if (useOriginModuleId === targetModuleId) {
+      return true;
+    }
+    const active: ExpansionContext | null = this.currentExpansion();
+    // Explicit-argument provenance for the active invocation.
+    if (
+      useProvenance !== undefined &&
+      useProvenance.kind === "ExplicitArgument" &&
+      active !== null &&
+      useProvenance.invocationId === active.invocationId
+    ) {
+      return true;
+    }
+    // Span parentage: argument span recorded at this invocation.
+    if (active !== null) {
+      const key: string = fingerprintProvenanceSpan(useSpan);
+      if (active.explicitArgSpanKeys.has(key)) {
+        return true;
+      }
+      const srcKey: string = fingerprintProvenanceSpan(useProvenance?.sourceSpan ?? useSpan);
+      if (active.explicitArgSpanKeys.has(srcKey)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Push a depth frame for non-meta const recursion (Phase 6 item 11).
+   * Meta invocations should use {@link pushExpansion} instead.
+   *
+   * @returns The new total depth.
+   */
+  public pushFrame(): number {
+    this.constDepth += 1;
+    if (this.currentDepth() > MAX_MACRO_NESTING_DEPTH) {
+      this.depthExceeded = true;
+    }
+    return this.currentDepth();
+  }
+
+  /**
+   * Pop a non-meta const depth frame.
    */
   public popFrame(): void {
-    if (this.depth > 0) {
-      this.depth -= 1;
+    if (this.constDepth > 0) {
+      this.constDepth -= 1;
     }
   }
 
   /**
-   * The current macro-expansion nesting depth (0 = no active expansion).
+   * The current nested synthesis depth across meta expansions and const frames.
    */
   public currentDepth(): number {
-    return this.depth;
+    return this.expansionStack.length + this.constDepth;
   }
 
   /**
@@ -270,7 +572,7 @@ export class HygieneContext {
    * When `true`, the query engine must abort with `E0405`.
    */
   public isDepthExceeded(): boolean {
-    return this.depthExceeded;
+    return this.depthExceeded || this.currentDepth() > MAX_MACRO_NESTING_DEPTH;
   }
 
   /**
@@ -294,7 +596,8 @@ export class HygieneContext {
    *      the untagged escape hatch ({@link UNTAGGED_HYGIENE_ID}).
    *
    * Per Spec §11.7, the untagged escape hatch is the ONLY mechanism for
-   * producing non-hygienic names.
+   * producing non-hygienic names. Untagged names may bind in caller scope
+   * but do not become “explicit arguments” (Phase 6 item 5).
    *
    * @param a - The first identifier.
    * @param b - The second identifier.
@@ -308,6 +611,26 @@ export class HygieneContext {
       return true;
     }
     return a.hygieneId === b.hygieneId;
+  }
+
+  /**
+   * Whether a use-site hygiene id is compatible with a binding's hygiene id
+   * (Phase 6 item 8).
+   *
+   * @param useHygieneId - Hygiene on the use site (0 / absent = untagged).
+   * @param bindingHygieneId - Hygiene on the binding (0 / absent = untagged).
+   * @returns True when binding is allowed under §11.7.
+   */
+  public static hygieneCompatible(
+    useHygieneId: number | undefined,
+    bindingHygieneId: number | undefined,
+  ): boolean {
+    const useH: number = useHygieneId ?? 0;
+    const bindH: number = bindingHygieneId ?? 0;
+    if (useH === 0 || bindH === 0) {
+      return true;
+    }
+    return useH === bindH;
   }
 }
 

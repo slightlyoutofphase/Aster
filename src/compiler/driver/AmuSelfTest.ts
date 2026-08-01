@@ -337,6 +337,12 @@ function buildSyntheticModule(): MirModule {
           whereClauses: [],
           attributes: [],
           isVariadic: false,
+          funKind: "const",
+          visibility: "public",
+          intrinsicName: null,
+          definingPackageHash: 0x0123_4567_89ab_cdefn,
+          definingModulePathStringIndex: 0,
+          definingCapabilities: { readEnv: false, filesystem: false, network: false },
         }),
       },
       {
@@ -358,6 +364,12 @@ function buildSyntheticModule(): MirModule {
           whereClauses: [],
           attributes: [],
           isVariadic: false,
+          funKind: "ordinary",
+          visibility: "public",
+          intrinsicName: null,
+          definingPackageHash: 0x0123_4567_89ab_cdefn,
+          definingModulePathStringIndex: 0,
+          definingCapabilities: { readEnv: false, filesystem: false, network: false },
         }),
       },
     ],
@@ -387,8 +399,6 @@ function buildSyntheticModule(): MirModule {
         { kind: "Primitive", prim: "F64" },
       ] satisfies readonly AmuTypeNode[],
     ],
-    // DefId 42 is portable index 0 in this synthetic MIR function.
-    irDefTables: [["synthetic_roundtrip_fn"]],
     queryEdges: [{ callerCanonicalId: 42, demandedCanonicalId: 100 }],
   };
 }

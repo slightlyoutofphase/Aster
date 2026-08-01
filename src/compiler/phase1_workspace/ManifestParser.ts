@@ -957,6 +957,20 @@ export function parseManifest(src: string): Result<PackageManifest, ManifestPars
 }
 
 /**
+ * Optional CLI capability overrides for an ephemeral package boundary
+ * (Spec §14.6.4 / Phase 9 item 3). Only applied to single-file scripts —
+ * never to physical `package.manifest` packages.
+ */
+export interface EphemeralMetaCapabilityOverrides {
+  /** Grant `read_env` when `--allow-meta-read-env` is set. */
+  readonly allowMetaReadEnv?: boolean;
+  /** Grant `filesystem` when `--allow-meta-filesystem` is set. */
+  readonly allowMetaFilesystem?: boolean;
+  /** Grant `network` when `--allow-meta-network` is set. */
+  readonly allowMetaNetwork?: boolean;
+}
+
+/**
  * Synthesize an ephemeral {@link PackageManifest} for a single-file script
  * (Spec §14.6.4).
  *
@@ -965,19 +979,26 @@ export function parseManifest(src: string): Result<PackageManifest, ManifestPars
  * memory:
  *  - `name` = the file's basename (without extension)
  *  - `modules` = `[basename]`
- *  - All `meta_capabilities = false`
+ *  - All `meta_capabilities = false` unless CLI `--allow-meta-*` overrides
+ *    are supplied (Phase 9 item 3)
  *  - No dependencies (ephemeral scripts may only import from `core` and `std`)
  *  - `hash` = `null` (computed by the {@link SriValidator} from the file's
  *    UTF-8 bytes)
  *
  * @param basename - The file's basename (without extension), e.g. `"script"`.
+ * @param overrides - Optional CLI `--allow-meta-*` bits (ephemeral root only).
  * @returns The synthesized ephemeral manifest.
  */
-export function synthesizeEphemeralManifest(basename: string): PackageManifest {
+export function synthesizeEphemeralManifest(
+  basename: string,
+  overrides: EphemeralMetaCapabilityOverrides = {},
+): PackageManifest {
+  // Spec §14.6.4 Zero-Trust: defaults all false; CLI flags may open bits
+  // only on this ephemeral boundary (Phase 9 item 3).
   const caps: MetaCapabilities = {
-    readEnv: false,
-    filesystem: false,
-    network: false,
+    readEnv: overrides.allowMetaReadEnv === true,
+    filesystem: overrides.allowMetaFilesystem === true,
+    network: overrides.allowMetaNetwork === true,
   };
   return {
     name: basename,

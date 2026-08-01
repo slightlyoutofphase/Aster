@@ -189,11 +189,11 @@ export class CCodegen {
   private readonly finalizerMethods: FinalizerMethodMap;
   /**
    * Map from each top-level `const`/`static` DefId to its CTFE-resolved
-   * initializer value. Populated by the driver (main.ts) by calling
-   * `CtfeInterpreter.evalConstInitializer` for every const/static in
-   * the workspace. Used by {@link emitModuleConstStaticDefinitions} to
-   * emit the actual compile-time-resolved value as the C initializer
-   * (instead of the fallback `{0}` zero-initializer).
+   * initializer value. Populated by the driver via `ctfe_eval` → `mir_of`
+   * for every const/static in the workspace. Used by
+   * {@link emitModuleConstStaticDefinitions} to emit the actual
+   * compile-time-resolved value as the C initializer (instead of the
+   * fallback `{0}` zero-initializer).
    */
   private readonly constValues: Map<number, MetaValue>;
   /**
@@ -2921,7 +2921,7 @@ export class CCodegen {
    * @returns Reporter passed to {@link CExprLowering}.
    */
   private makeUnresolvedCalleeReporter(enclosingDefId: DefId): UnresolvedCalleeReporter {
-    return (): void => {
+    return (detail?: string): void => {
       const entry: SymbolEntry | undefined = this.defTable.lookup(enclosingDefId);
       const funName: string = entry !== undefined ? entry.name : `DefId(${enclosingDefId})`;
       let moduleId: ModuleId = makeModuleId(0);
@@ -2930,12 +2930,22 @@ export class CCodegen {
           moduleId = makeModuleId(mid);
           break;
         }
+        if (resolved.extendStaticMethodDecls.has(enclosingDefId)) {
+          moduleId = makeModuleId(mid);
+          break;
+        }
+        if (resolved.extendInstanceMethodDecls.has(enclosingDefId)) {
+          moduleId = makeModuleId(mid);
+          break;
+        }
       }
+      const suffix: string =
+        detail !== undefined && detail.length > 0 ? ` (callee: ${detail})` : "";
       this.engine.emit(
         makeDiagnostic(
           "error",
           E0901_UNRESOLVED_CALLEE,
-          `unresolved callee while emitting C for '${funName}'`,
+          `unresolved callee while emitting C for '${funName}'${suffix}`,
           entry !== undefined ? entry.span : SYNTHETIC_SPAN,
           moduleId,
         ),

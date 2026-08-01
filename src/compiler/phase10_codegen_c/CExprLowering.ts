@@ -101,7 +101,12 @@ export type MonoCalleeResolver = (
  * engine, so the driver supplies this callback and prevents tainted C output
  * from being treated as a successful build.
  */
-export type UnresolvedCalleeReporter = () => void;
+/**
+ * Fail-closed reporter for unresolved direct callees during C emission.
+ *
+ * @param detail - Optional human-readable detail (callee name / DefId).
+ */
+export type UnresolvedCalleeReporter = (detail?: string) => void;
 
 /**
  * Diagnostic code for an unresolved direct callee during C emission
@@ -2619,7 +2624,12 @@ export class CExprLowering {
             return `${monoName}(${args.join(", ")})`;
           }
         }
-        this.reportUnresolvedCallee?.();
+        const calEntry: SymbolEntry | undefined = this.defTable.lookup(calleeDefId);
+        const calName: string =
+          calEntry !== undefined ? calEntry.name : `DefId(${calleeDefId as number})`;
+        this.reportUnresolvedCallee?.(
+          `generic mono failed for ${calName} args=${(argTypeIds ?? []).length} result=${resultTypeId ?? "none"}`,
+        );
         return `/*E0901 unresolved callee*/0`;
       }
       // @derive(RuntimeInfo) synthesis (Spec §17.3): when the callee
@@ -2731,7 +2741,22 @@ export class CExprLowering {
     }
     // Poison / unresolved direct callees. Fail closed: emit E0901 and do not
     // produce a callable C expression (Master Plan §17 / Wave 3).
-    this.reportUnresolvedCallee?.();
+    const funcKind: string =
+      funcOperand === null
+        ? "null-func"
+        : funcOperand.kind === "Const"
+          ? `Const(${funcOperand.value.kind})`
+          : funcOperand.kind;
+    let calDetail: string;
+    if (calleeDefId !== undefined) {
+      const ce: SymbolEntry | undefined = this.defTable.lookup(calleeDefId);
+      const nm: string = ce !== undefined ? ce.name : "?";
+      const kind: string = ce !== undefined ? ce.kind : "?";
+      calDetail = `DefId(${calleeDefId as number}) name=${nm} kind=${kind} via ${funcKind}`;
+    } else {
+      calDetail = `no DefId via ${funcKind}`;
+    }
+    this.reportUnresolvedCallee?.(calDetail);
     return `/*E0901 unresolved callee*/0`;
   }
 

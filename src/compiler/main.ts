@@ -13,6 +13,7 @@
  *   [--ctfe-step-limit <number>] [--max-errors <number>]
  *   [-Werror] [-Wno-<warning-code>] [--format human|json]
  * asterc pkg lock <package.manifest_or_dir>
+ * asterc dump <file.amu>
  * asterc selftest
  * asterc help | --help | -h
  * ```
@@ -34,6 +35,7 @@ import { CacheManager } from "./driver/CacheManager";
 import { Driver } from "./driver/Driver";
 import { Workspace } from "./driver/Workspace";
 import { QueryOrchestrator, type BuildResult } from "./driver/QueryOrchestrator";
+import { dumpAmuFile } from "./amu/AmuDumper";
 import { runAmuSelfTest } from "./driver/AmuSelfTest";
 import { SYNTHETIC_SPAN } from "./common/Span";
 import { makeModuleId } from "./common/Symbol";
@@ -66,11 +68,14 @@ export type PanicStrategy = "abort" | "unwind";
  * The fully-parsed CLI configuration value object.
  */
 export interface CompilerConfig {
-  /** The subcommand: `build`, `pkg`, `selftest`, or `help`. */
-  readonly command: "build" | "pkg" | "selftest" | "help";
+  /** The subcommand: `build`, `pkg`, `dump`, `selftest`, or `help`. */
+  readonly command: "build" | "pkg" | "dump" | "selftest" | "help";
   /** For `pkg`, the sub-subcommand (`lock`). */
   readonly pkgSubcommand: "lock" | null;
-  /** The target manifest or `.aster` path (for `build` / `pkg lock`). */
+  /**
+   * The target path: package manifest / `.aster` for `build` / `pkg lock`,
+   * or a `.amu` file for `dump` (Phase 10 item 3).
+   */
   readonly target: string | null;
   /** The `--output` directory. */
   readonly output: string | null;
@@ -152,7 +157,7 @@ export function parseArgs(
   if (argv.length === 0) {
     return {
       ok: false,
-      error: "no subcommand given; expected `build`, `pkg`, `selftest`, or `help`",
+      error: "no subcommand given; expected `build`, `pkg`, `dump`, `selftest`, or `help`",
       code: "F0012",
     };
   }
@@ -160,10 +165,10 @@ export function parseArgs(
   if (command === "help" || command === "--help" || command === "-h") {
     return { ok: true, config: { ...DEFAULT_CONFIG, command: "help" } };
   }
-  if (command !== "build" && command !== "pkg" && command !== "selftest") {
+  if (command !== "build" && command !== "pkg" && command !== "dump" && command !== "selftest") {
     return {
       ok: false,
-      error: `unknown subcommand "${command}"; expected build|pkg|selftest|help`,
+      error: `unknown subcommand "${command}"; expected build|pkg|dump|selftest|help`,
       code: "F0012",
     };
   }
@@ -174,6 +179,37 @@ export function parseArgs(
   };
 
   if (command === "selftest") {
+    return { ok: true, config: cfg };
+  }
+
+  // Phase 10 item 3: `asterc dump <file.amu>`.
+  if (command === "dump") {
+    const dumpTarget: string | undefined = argv[1];
+    if (dumpTarget === undefined || dumpTarget.startsWith("-")) {
+      return {
+        ok: false,
+        error: "dump requires a path to a .amu file",
+        code: "F0012",
+      };
+    }
+    cfg.target = dumpTarget;
+    // Optional `--format` is accepted for symmetry; dump body is always text.
+    for (let i: number = 2; i < argv.length; i++) {
+      const a: string = argv[i] ?? "";
+      if (a === "--format") {
+        const v: string | undefined = argv[i + 1];
+        const res: Result<OutputFormat, string> = parseFormat(v);
+        if (!res.ok) {
+          return { ok: false, error: res.error, code: "F0012" };
+        }
+        cfg.format = res.value;
+        i += 1;
+      } else if (a.startsWith("-")) {
+        return { ok: false, error: `unrecognised dump flag "${a}"`, code: "F0012" };
+      } else {
+        return { ok: false, error: `unexpected positional argument "${a}"`, code: "F0012" };
+      }
+    }
     return { ok: true, config: cfg };
   }
 
@@ -395,6 +431,52 @@ function runSelftest(_config: CompilerConfig, engine: DiagnosticEngine): number 
   process.stderr.write(`${engine.formatAll()}\n`);
   return 1;
 }
+
+/**
+ * Run the `dump` subcommand: print a human-readable AMU report via
+ * {@link dumpAmuFile} / {@link AmuReader} only (Phase 10 items 3–5).
+ * Never parses an AST or reconstructs a source module.
+ *
+ * @param config - Parsed config (`target` is the `.amu` path).
+ * @param engine - Diagnostic engine.
+ * @returns Process exit code.
+ */
+function runDump(config: CompilerConfig, engine: DiagnosticEngine): number {
+  if (config.target === null) {
+    engine.emit(
+      makeDiagnostic("fatal", "F0010", "dump requires a path to a .amu file", SYNTHETIC_SPAN, null),
+    );
+    flushDiagnostics(config, engine);
+    return 1;
+  }
+  const amuPath: string = resolve(config.target);
+  if (!existsSync(amuPath)) {
+    engine.emit(
+      makeDiagnostic("fatal", "F0010", `AMU file does not exist: ${amuPath}`, SYNTHETIC_SPAN, null),
+    );
+    flushDiagnostics(config, engine);
+    return 1;
+  }
+  const dumpResult = dumpAmuFile(amuPath, (path: string): Uint8Array => {
+    return new Uint8Array(readFileSync(path));
+  });
+  if (!dumpResult.ok) {
+    engine.emit(
+      makeDiagnostic(
+        "error",
+        "E9002",
+        dumpResult.error ?? `failed to dump ${amuPath}`,
+        SYNTHETIC_SPAN,
+        null,
+      ),
+    );
+    flushDiagnostics(config, engine);
+    return 1;
+  }
+  // Phase 10: dump body goes to stdout (machine- and human-readable text).
+  process.stdout.write(`${dumpResult.text}\n`);
+  return 0;
+}
 /**
  * Run the `build` subcommand via the demand-driven query orchestrator.
  *
@@ -455,6 +537,18 @@ async function runBuild(
     // error/fatal diagnostics and the test runner can parse the counts
     // from the captured output.
     process.stdout.write(`${result.summary}\n`);
+  }
+  // Phase 10 items 1–2: when `--profile-meta` is set, emit exact measured
+  // per-function totals. Human mode appends to stdout; JSON mode emits a
+  // separate JSON array on stdout after the summary (or alone on failure).
+  if (config.profileMeta) {
+    if (config.format === "json") {
+      process.stdout.write(`${orchestrator.formatMetaProfileJson()}\n`);
+    } else if (result.exitCode !== 0 || result.stdoutPayload !== null) {
+      // Summary already embeds profile lines on success; on failure or
+      // json-emit modes print the standalone human report.
+      process.stdout.write(`${orchestrator.formatMetaProfileHuman()}\n`);
+    }
   }
   // For error cases (exitCode 1, no stdoutPayload): only diagnostics go
   // to stderr (via flushDiagnostics). No summary on stdout.
@@ -898,13 +992,10 @@ function walkAsterFiles(rootDir: string, currDir: string, out: Map<string, Uint8
 export async function main(argv: readonly string[] = process.argv.slice(2)): Promise<number> {
   const parsed = parseArgs(argv);
   if (!parsed.ok) {
-    // CLI usage / flag errors occur before a DiagnosticEngine exists. Match
-    // the synthetic-span human format used by DiagnosticEngine.formatAll
-    // (`asterc: CODE: …`) so non-source messages stay location-free.
-    const code: string = parsed.code ?? "F0012";
-    process.stderr.write(`asterc: ${code}: ${parsed.error}\n`);
+    process.stderr.write(`error[${parsed.code}]: ${parsed.error}\n`);
     process.stderr.write(`usage: asterc build <target> [options]\n`);
     process.stderr.write(`       asterc pkg lock <target> [options]\n`);
+    process.stderr.write(`       asterc dump <file.amu>\n`);
     process.stderr.write(`       asterc selftest\n`);
     process.stderr.write(`       asterc help\n`);
     process.stderr.write(`run \`asterc help\` for full option documentation.\n`);
@@ -923,6 +1014,8 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
       return 0;
     case "selftest":
       return runSelftest(config, engine);
+    case "dump":
+      return runDump(config, engine);
     case "build":
       return await runBuild(config, workspace, engine);
     case "pkg":
@@ -933,15 +1026,16 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
 }
 
 /**
- * Print CLI help to stdout.
+ * Print full CLI help to stdout (Phase 10: includes `dump` and profile-meta docs).
  */
 function printHelp(): void {
-  const lines: readonly string[] = [
+  const helpLines: readonly string[] = [
     "asterc — Aster to C transpiler",
     "",
     "Usage:",
     "  asterc build <package.manifest | file.aster> [options]",
     "  asterc pkg lock <package.manifest | dir> [--recursive]",
+    "  asterc dump <file.amu>",
     "  asterc selftest",
     "  asterc help | --help | -h",
     "",
@@ -956,7 +1050,9 @@ function printHelp(): void {
     "  --output <dir>    Output directory (default: <package>/build)",
     "  --cc <path>       Host C compiler (default: clang)",
     "  --panic abort|unwind",
-    "  --profile-meta    Profile meta / CTFE evaluation",
+    "  --profile-meta    Profile meta / CTFE evaluation (per-function steps,",
+    "                    elapsed ms, call counts, step-limit failures;",
+    "                    sorted by canonical DefId; human or --format json)",
     "  --allow-meta-read-env | --allow-meta-filesystem | --allow-meta-network",
     "  --ctfe-step-limit <n>   CTFE operation cap (default: 10000000)",
     "  --max-errors <n>        Abort after N errors (default: 50)",
@@ -964,15 +1060,21 @@ function printHelp(): void {
     "  -Wno-<code>             Suppress a warning code",
     "  --format human|json     Diagnostic format (default: human)",
     "",
+    "Dump (Phase 10):",
+    "  asterc dump <file.amu>  Print AMU header, dependencies, foreign symbols,",
+    "                          exported signatures, execution kinds, conformances,",
+    "                          query edges, and unresolved Section 5 MIR via AmuReader",
+    "                          (never parses AST or reconstructs source modules).",
+    "",
     "Environment:",
     "  ASTER_PATH   Colon-separated package search path for dependencies",
     "",
     "Notes:",
     "  Always-On AMU cache lives under ./.aster-cache/<package-hash>/module.amu.",
-    "  Rebuild summaries report amu: resolve/signature/mir/mono intercept counts;",
-    "  mono 'cache hit(s)' are in-process memoization within a single CLI run.",
+    "  Rebuild summaries report amu: resolve/signature/mir/mono disk-AMU intercepts;",
+    "  mono 'cache hit(s)' are monomorphize memoization inside one CLI invocation only.",
   ];
-  process.stdout.write(`${lines.join("\n")}\n`);
+  process.stdout.write(`${helpLines.join("\n")}\n`);
 }
 
 /**

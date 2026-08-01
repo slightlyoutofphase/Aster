@@ -101,6 +101,11 @@ export interface BodyTypeError {
   readonly message: string;
   /** Source span of the offending construct. */
   readonly span: SourceSpan;
+  /**
+   * Related-location traces (Phase 6 item 10): macro definition and nested
+   * expansion chain when the primary span is the macro invocation site.
+   */
+  readonly related?: ReadonlyArray<{ readonly message: string; readonly span: SourceSpan }>;
 }
 
 // ---------------------------------------------------------------------------
@@ -307,6 +312,30 @@ export class ExprChecker {
   private readonly labeledLoopStack: { label: string; breakType: TypeId | null }[] = [];
 
   /**
+   * Per-expression typing facts for {@link TypedBody.exprTyping}
+   * (remediation Phase 2 item 1).
+   */
+  private readonly exprTyping: Map<
+    Expr,
+    {
+      typeId: TypeId;
+      expectedTypeId: TypeId | null;
+      resolvedCalleeDefId: DefId | null;
+      quoteCategory: import("./BodyChecker").QuoteCategory | null;
+    }
+  > = new Map();
+
+  /**
+   * Active macro expansion context for Phase 6 item 10 diagnostic
+   * attribution. When set, diagnostics on generated syntax are attributed
+   * to the macro invocation span with related expansion-chain traces.
+   */
+  private diagnosticExpansion: {
+    readonly invocationSpan: SourceSpan;
+    readonly related: ReadonlyArray<{ readonly message: string; readonly span: SourceSpan }>;
+  } | null = null;
+
+  /**
    * Construct an `ExprChecker`.
    *
    * @param interner          - The type interner.
@@ -327,6 +356,175 @@ export class ExprChecker {
     this.errorTypeId = makeErrorTypeId(interner);
     this.voidTypeId = makeVoidTypeId(interner);
     this.neverTypeId = makeNeverTypeId(interner);
+  }
+
+  /**
+   * Install expansion diagnostic attribution (Phase 6 item 10).
+   *
+   * @param invocationSpan - Primary macro call-site span.
+   * @param related        - Definition / nested-expansion related traces.
+   */
+  public setDiagnosticExpansion(
+    invocationSpan: SourceSpan | null,
+    related: ReadonlyArray<{ readonly message: string; readonly span: SourceSpan }> = [],
+  ): void {
+    if (invocationSpan === null) {
+      this.diagnosticExpansion = null;
+      return;
+    }
+    this.diagnosticExpansion = { invocationSpan, related };
+  }
+
+  /**
+   * Emit a body-type diagnostic, rewriting the primary span to the active
+   * macro invocation when expansion attribution is installed (Phase 6 item 10).
+   *
+   * @param code    - Diagnostic code.
+   * @param message - Human-readable message.
+   * @param span    - Offending construct span (becomes related when rewritten).
+   */
+  public emitBodyDiag(code: string, message: string, span: SourceSpan): void {
+    if (this.diagnosticExpansion === null) {
+      this.diagnostics.push({ code, message, span });
+      return;
+    }
+    const related: { readonly message: string; readonly span: SourceSpan }[] = [
+      { message: "generated syntax that produced this diagnostic", span },
+      ...this.diagnosticExpansion.related,
+    ];
+    this.diagnostics.push({
+      code,
+      message,
+      span: this.diagnosticExpansion.invocationSpan,
+      related,
+    });
+  }
+
+  /**
+   * Snapshot and clear the per-expression typing map for the enclosing
+   * TypedBody.
+   *
+   * @returns A frozen copy of recorded expression typing facts.
+   */
+  public takeExprTyping(): ReadonlyMap<
+    Expr,
+    {
+      readonly typeId: TypeId;
+      readonly expectedTypeId: TypeId | null;
+      readonly resolvedCalleeDefId: DefId | null;
+      readonly quoteCategory: import("./BodyChecker").QuoteCategory | null;
+    }
+  > {
+    const snapshot: Map<
+      Expr,
+      {
+        readonly typeId: TypeId;
+        readonly expectedTypeId: TypeId | null;
+        readonly resolvedCalleeDefId: DefId | null;
+        readonly quoteCategory: import("./BodyChecker").QuoteCategory | null;
+      }
+    > = new Map();
+    for (const [expr, info] of this.exprTyping) {
+      snapshot.set(expr, {
+        typeId: info.typeId,
+        expectedTypeId: info.expectedTypeId,
+        resolvedCalleeDefId: info.resolvedCalleeDefId,
+        quoteCategory: info.quoteCategory,
+      });
+    }
+    this.exprTyping.clear();
+    return snapshot;
+  }
+
+  /**
+   * Record or update the resolved callee for a call expression.
+   *
+   * @param expr  - The call / method-call expression.
+   * @param defId - The resolved callee DefId.
+   */
+  public noteResolvedCallee(expr: Expr, defId: DefId): void {
+    const existing = this.exprTyping.get(expr);
+    if (existing !== undefined) {
+      existing.resolvedCalleeDefId = defId;
+      return;
+    }
+    this.exprTyping.set(expr, {
+      typeId: this.errorTypeId,
+      expectedTypeId: null,
+      resolvedCalleeDefId: defId,
+      quoteCategory: null,
+    });
+  }
+
+  /**
+   * Record typing facts for an expression after bidirectional checking.
+   *
+   * @param expr     - The expression node.
+   * @param typeId   - Resolved type.
+   * @param expected - Expected type pushed inward, or `null`.
+   */
+  private recordExprTyping(expr: Expr, typeId: TypeId, expected: TypeId | null): void {
+    const existing = this.exprTyping.get(expr);
+    if (existing !== undefined) {
+      existing.typeId = typeId;
+      existing.expectedTypeId = expected;
+      if (expr.kind === "Quote" && existing.quoteCategory === null) {
+        existing.quoteCategory = this.quoteCategoryFromExpected(expected);
+      }
+      return;
+    }
+    this.exprTyping.set(expr, {
+      typeId,
+      expectedTypeId: expected,
+      resolvedCalleeDefId: null,
+      quoteCategory: expr.kind === "Quote" ? this.quoteCategoryFromExpected(expected) : null,
+    });
+  }
+
+  /**
+   * Map an expected TypeId to a {@link QuoteCategory} (Phase 4 item 8).
+   *
+   * @param expected - Expected type, or `null`.
+   * @returns Quote category, or `null` when undetermined.
+   */
+  private quoteCategoryFromExpected(
+    expected: TypeId | null,
+  ): import("./BodyChecker").QuoteCategory | null {
+    if (expected === null) {
+      const absent: import("./BodyChecker").QuoteCategory | null = null;
+      return absent;
+    }
+    const repr: TypeRepr = this.interner.resolve(expected);
+    if (
+      repr.kind !== "Opaque" &&
+      repr.kind !== "Struct" &&
+      repr.kind !== "Enum" &&
+      repr.kind !== "Union"
+    ) {
+      const absent: import("./BodyChecker").QuoteCategory | null = null;
+      return absent;
+    }
+    const name: string | undefined = this.signatureChecker.defTableRef.lookup(repr.defId)?.name;
+    if (name === "Decl") {
+      return "Decl";
+    }
+    if (name === "Expr") {
+      return "Expr";
+    }
+    if (name === "TypeNode") {
+      return "TypeNode";
+    }
+    if (name === "Pattern") {
+      return "Pattern";
+    }
+    if (name === "Ident") {
+      return "DeclIdent";
+    }
+    if (name === "AstList") {
+      return "AstList";
+    }
+    const absent: import("./BodyChecker").QuoteCategory | null = null;
+    return absent;
   }
 
   /**
@@ -419,6 +617,19 @@ export class ExprChecker {
    * @returns The resolved `TypeId` (or `Error` on failure).
    */
   public checkExpr(expr: Expr, expected: TypeId | null): TypeId {
+    const typeId: TypeId = this.checkExprDispatch(expr, expected);
+    this.recordExprTyping(expr, typeId, expected);
+    return typeId;
+  }
+
+  /**
+   * Dispatch bidirectional checking without recording (internal).
+   *
+   * @param expr     - The expression to typecheck.
+   * @param expected - The expected type (or `null` for pull-mode).
+   * @returns The resolved `TypeId`.
+   */
+  private checkExprDispatch(expr: Expr, expected: TypeId | null): TypeId {
     switch (expr.kind) {
       case "IntLit":
         return this.checkIntLit(expr, expected);
@@ -510,11 +721,16 @@ export class ExprChecker {
       case "With":
         return this.checkWith(expr, expected);
       case "Quote":
-        return this.checkQuote(expr);
+        return this.checkQuote(expr, expected);
       case "Unquote":
-        // Unquotes are splicing points; their type is whatever the
-        // spliced MetaValue evaluates to. The body typechecker cannot
-        // resolve this without consulting the MetaVm.
+        // Phase 3: expression unquotes are expanded via `ctfe_eval` during
+        // `typecheck_body` before this checker runs. A residual Unquote is
+        // an internal error (expansion failed or was skipped).
+        this.diagnostics.push({
+          code: "E0400",
+          message: `internal: Unquote reached typechecking; expand via ctfe_eval before typecheck_body`,
+          span: expr.span,
+        });
         return this.errorTypeId;
       case "Ref":
         return this.checkRef(expr);
@@ -1057,6 +1273,35 @@ export class ExprChecker {
     if (moduleMacro !== null && path.segments.length === 1) {
       return this.typeIdOfDefId(moduleMacro.defId);
     }
+    // Phase 6 item 8: expanded quote free names tagged with originModuleId
+    // resolve against the synthesizing macro's defining module (e.g.
+    // `stdout` / `Formatter` inside `std.println`'s quote body).
+    if (path.segments.length === 1) {
+      // Builtin unit type used as a value expression (`Void` at end of
+      // println expansion) is always available without import.
+      if (first === "Void") {
+        return this.voidTypeId;
+      }
+      const originId: number | undefined = path.segments[0]!.originModuleId;
+      if (originId !== undefined) {
+        const originDef: DefId | null = this.bodyContext.resolveOriginModuleName(
+          originId,
+          first,
+          "value",
+        );
+        if (originDef !== null) {
+          return this.typeIdOfDefId(originDef);
+        }
+        const originType: DefId | null = this.bodyContext.resolveOriginModuleName(
+          originId,
+          first,
+          "type",
+        );
+        if (originType !== null) {
+          return this.typeIdOfDefId(originType);
+        }
+      }
+    }
     // Builtin sum-type variant constructor: `Maybe[T].none` (Spec §4.1,
     // §6.5). Recognized syntactically because `Maybe` is a builtin type
     // whose variants are not in the value namespace. This must run
@@ -1100,11 +1345,19 @@ export class ExprChecker {
     if (path.segments.length === 2) {
       const enumName: string = path.segments[0]!.name;
       const variantName: string = path.segments[1]!.name;
+      const originId: number | undefined =
+        path.segments[0]!.originModuleId ?? path.segments[1]!.originModuleId;
+      const originTypeDef: DefId | null =
+        originId !== undefined
+          ? this.bodyContext.resolveOriginModuleName(originId, enumName, "type")
+          : null;
       const typeBinding =
         lookupInScopeChain(this.bodyContext.currentScope, "type", enumName) ??
-        this.bodyContext.moduleScope.lookupLocal("type", enumName);
+        this.bodyContext.moduleScope.lookupLocal("type", enumName) ??
+        (originTypeDef !== null ? { defId: originTypeDef } : null);
       if (typeBinding !== null) {
-        const sig: Signature = this.signatureChecker.signatureOf(typeBinding.defId);
+        const typeDefId: DefId = typeBinding.defId;
+        const sig: Signature = this.signatureChecker.signatureOf(typeDefId);
         if (sig.kind === "enum") {
           // Look up the variant in the value namespace of the enum's
           // module scope. We accept any variant name and
@@ -1120,7 +1373,7 @@ export class ExprChecker {
         // (populated during the Phase 4 declaration pass) keyed by
         // `${typeDefId}::${methodName}` (Spec §6.6, §6.10).
         if (this.bodyContext.extendStaticMethods !== null) {
-          const key: string = `${typeBinding.defId as number}::${variantName}`;
+          const key: string = `${typeDefId as number}::${variantName}`;
           const staticMethodDefId: DefId | undefined =
             this.bodyContext.extendStaticMethods.get(key);
           if (staticMethodDefId !== undefined) {
@@ -1135,6 +1388,17 @@ export class ExprChecker {
           this.bodyContext.moduleScope.lookupLocal("value", variantName);
         if (staticBinding !== null) {
           return this.typeIdOfDefId(staticBinding.defId);
+        }
+        // Origin-module value fallback (e.g. expand-site lacks the name).
+        if (originId !== undefined) {
+          const originVal: DefId | null = this.bodyContext.resolveOriginModuleName(
+            originId,
+            variantName,
+            "value",
+          );
+          if (originVal !== null) {
+            return this.typeIdOfDefId(originVal);
+          }
         }
       }
     }
@@ -2120,97 +2384,6 @@ export class ExprChecker {
   ]);
 
   /**
-   * Typecheck a runtime call to an `@implicit_unquote` meta fun
-   * (Spec §14.3).
-   *
-   * Arguments whose formal type is the AST opaque `Expr` are checked as
-   * ordinary values (they will be quoted into AST handles during meta
-   * expansion). Other formals (e.g. `const fmt_str: Text`) are checked
-   * against their declared types. The call's runtime type is `Void`
-   * because `@implicit_unquote` macros expand to statement blocks that
-   * evaluate to `Void`.
-   *
-   * @param expr     - The call expression.
-   * @param calleeId - DefId of the `@implicit_unquote` meta fun.
-   * @param expected - Contextual expected type (unused; Void is returned).
-   * @returns The runtime type of the expanded splice (`Void`).
-   */
-  private checkImplicitUnquoteCall(
-    expr: Extract<Expr, { kind: "Call" }>,
-    calleeId: DefId,
-    expected: TypeId | null,
-  ): TypeId {
-    void expected;
-    const calleeSig: Signature = this.signatureChecker.signatureOf(calleeId);
-    const params: readonly ParamInfo[] = calleeSig.params;
-    // Allow trailing value args to pack into a single trailing `Expr`
-    // formal (e.g. `macro("{}", a, b)` → trailing formal is `(a, b)`).
-    const minArgs: number = params.length === 0 ? 0 : params.length - 1;
-    const lastIsExpr: boolean =
-      params.length > 0 && this.isAstExprType(this.interner.intern(params[params.length - 1]!.ty));
-    if (lastIsExpr) {
-      if (expr.args.length < minArgs) {
-        this.diagnostics.push({
-          code: E0622_ARG_ARITY_MISMATCH,
-          message: `function expects at least ${minArgs} argument(s) but got ${expr.args.length}`,
-          span: expr.span,
-        });
-      }
-    } else if (expr.args.length !== params.length) {
-      this.diagnostics.push({
-        code: E0622_ARG_ARITY_MISMATCH,
-        message: `function expects ${params.length} argument(s) but got ${expr.args.length}`,
-        span: expr.span,
-      });
-    }
-    for (let i: number = 0; i < expr.args.length; i++) {
-      const arg: Arg = expr.args[i]!;
-      if (i < params.length) {
-        const paramTy: TypeId = this.interner.intern(params[i]!.ty);
-        if (this.isAstExprType(paramTy)) {
-          // Remaining args (including this one) are quoted into one Expr.
-          for (let j: number = i; j < expr.args.length; j++) {
-            void this.checkExpr(expr.args[j]!.expr, null);
-          }
-          break;
-        }
-        const argType: TypeId = this.checkExpr(arg.expr, paramTy);
-        void this.coerceOrCheck(argType, paramTy, arg.expr.span);
-      } else if (lastIsExpr) {
-        void this.checkExpr(arg.expr, null);
-      } else {
-        void this.checkExpr(arg.expr, null);
-      }
-    }
-    this.effectChecker.propagateCallRaises(
-      calleeSig.raises.map((r): TypeId => this.interner.intern(r)),
-      expr.span,
-    );
-    return this.voidTypeId;
-  }
-
-  /**
-   * Whether a type is the compile-time AST opaque `Expr`
-   * (`core.meta.ast.Expr`).
-   *
-   * @param typeId - The type to inspect.
-   * @returns `true` iff the type names the `Expr` AST handle.
-   */
-  private isAstExprType(typeId: TypeId): boolean {
-    const repr: TypeRepr = this.interner.resolve(typeId);
-    if (
-      repr.kind !== "Opaque" &&
-      repr.kind !== "Struct" &&
-      repr.kind !== "Enum" &&
-      repr.kind !== "Union"
-    ) {
-      return false;
-    }
-    const sym = this.signatureChecker.defTableRef.lookup(repr.defId);
-    return sym !== undefined && sym.name === "Expr";
-  }
-
-  /**
    * Attempt to typecheck a Call expression as a C-Like compiler
    * intrinsic (Master Plan §16.3.1, Spec §2.1 line 52).
    *
@@ -2873,18 +3046,22 @@ export class ExprChecker {
           });
         }
       }
-      // Spec §14.3 / Master Plan §10.2: `@implicit_unquote` meta funs
-      // invoked from runtime (or const) bodies are auto-wrapped as
-      // unquotes. Value args that feed `Expr` parameters are quoted;
-      // the expanded splice is a runtime statement typed as Void, not
-      // as the meta signature's `Expr`.
+      // Spec §14.3 / remediation Phase 3: `@implicit_unquote` calls are
+      // wrapped as `Unquote` during name resolution and expanded via
+      // `ctfe_eval` before this Call path runs. A residual Call to such a
+      // meta fun in a non-meta body means wrapping/expansion failed.
       if (
         unsafeCalleeDefId !== null &&
         !this.bodyContext.isMetaFun &&
         this.signatureChecker.isMetaFunction(unsafeCalleeDefId) &&
         this.signatureChecker.isImplicitUnquoteFunction(unsafeCalleeDefId)
       ) {
-        return this.checkImplicitUnquoteCall(expr, unsafeCalleeDefId, expected);
+        this.diagnostics.push({
+          code: "E0400",
+          message: `internal: @implicit_unquote call was not wrapped/expanded before typecheck_body`,
+          span: expr.span,
+        });
+        return this.errorTypeId;
       }
     }
     // Builtin sum-type variant constructor: `Maybe[T].some(payload)`
@@ -3461,6 +3638,7 @@ export class ExprChecker {
     if (expr.callee.kind === "Path") {
       const calleeDefId: DefId | null = this.resolveValuePathDefId(expr.callee.path);
       if (calleeDefId !== null) {
+        this.noteResolvedCallee(expr, calleeDefId);
         const calleeSig: Signature = this.signatureChecker.signatureOf(calleeDefId);
         if (calleeSig.kind === "function" && calleeSig.genericParams.length > 0) {
           calleeSigForWhere = calleeSig;
@@ -3751,6 +3929,7 @@ export class ExprChecker {
         }
       }
       if (methodDefId !== undefined) {
+        this.noteResolvedCallee(expr, methodDefId);
         const methodSig: Signature = this.signatureChecker.signatureOf(methodDefId);
         if (methodSig.kind === "function") {
           // Determine the parameter slice that corresponds to the
@@ -6026,14 +6205,19 @@ export class ExprChecker {
    * escape hatch. Nested members inside `conform` / `extend` may keep
    * bare names (they bind to interface/extend contracts).
    */
-  private checkQuote(expr: Extract<Expr, { kind: "Quote" }>): TypeId {
+  private checkQuote(expr: Extract<Expr, { kind: "Quote" }>, expected: TypeId | null): TypeId {
     for (const stmt of expr.body) {
       if (stmt.kind === "Decl") {
         this.rejectRawTopLevelQuoteDeclName(stmt.decl);
       }
     }
-    // Quote blocks evaluate to AST handles in the MetaVm; the body
-    // typechecker treats the value as an opaque meta product.
+    // Quote category is selected by the expected Phase-7 type
+    // (DeclHandle / ExprHandle / TypeHandle / PatHandle / AstList).
+    // When no expected type is available, record Error so MIR lowering
+    // fails closed rather than guessing from quote syntax.
+    if (expected !== null) {
+      return expected;
+    }
     return this.errorTypeId;
   }
 
@@ -7719,11 +7903,23 @@ export class ExprChecker {
         this.bodyContext.moduleScope.lookupLocal("value", name) ??
         lookupInScopeChain(this.bodyContext.currentScope, "macro", name) ??
         this.bodyContext.moduleScope.lookupLocal("macro", name);
-      if (binding === null) {
-        const absent: DefId | null = null;
-        return absent;
+      if (binding !== null) {
+        return binding.defId;
       }
-      return binding.defId;
+      // Origin-module free names from expanded quote AST (Phase 6 item 8).
+      const originId: number | undefined = path.segments[0]!.originModuleId;
+      if (originId !== undefined) {
+        const originDef: DefId | null = this.bodyContext.resolveOriginModuleName(
+          originId,
+          name,
+          "value",
+        );
+        if (originDef !== null) {
+          return originDef;
+        }
+      }
+      const absent: DefId | null = null;
+      return absent;
     }
     // Multi-segment package-qualified value (`core.unsafe_detach`):
     // look up the final segment in the value namespace (imports flatten
@@ -9043,8 +9239,17 @@ export function formatTypeReprForError(
       }
       return `{ ${fields.join(", ")}${repr.open ? ", ..." : ""} }`;
     }
-    case "Any":
-      return "any";
+    case "Any": {
+      if (repr.interfaces.length === 0) {
+        return "any";
+      }
+      const ifaceNames: string[] = repr.interfaces.map((iface) => {
+        const argsStr: string =
+          iface.args.length === 0 ? "" : `[${iface.args.map(fmtTid).join(", ")}]`;
+        return `${nominalName(iface.defId)}${argsStr}`;
+      });
+      return ifaceNames.length === 1 ? `any ${ifaceNames[0]!}` : `any (${ifaceNames.join(" & ")})`;
+    }
     case "Never":
       return "Never";
     case "Void":

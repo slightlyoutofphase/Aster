@@ -110,6 +110,18 @@ export function place(local: LocalId, projections: readonly Projection[] = []): 
  *
  * The `type` field is the interned {@link TypeId} of the constant, which the
  * C code generator needs to emit correctly-typed C literals.
+ *
+ * Phase 7 item 1: every statically resolved direct callee is
+ * {@link Constant} `GlobalRef`. `Int` constants are numeric values only —
+ * never overloaded as DefId / Canonical ID carriers.
+ *
+ * In session MIR (CfgBuilder → MetaVm / C codegen), `GlobalRef.defId` is a
+ * session {@link DefId}. In portable AMU Section 5 MIR, `GlobalRef.defId`
+ * is a partitioned Spec §14.3.1 Canonical ID (Intrinsic / Local / Foreign).
+ *
+ * `Str` constants in portable AMU MIR may carry a Section 1 `StringIndex`
+ * encoded as a decimal string prefixed with `#s` (writer/reader contract);
+ * session MIR always carries the literal UTF-8 text.
  */
 export type Constant =
   | { readonly kind: "Int"; readonly value: bigint; readonly type: TypeId }
@@ -365,12 +377,6 @@ export interface MirModule {
    * `irBlocks[i]` TypeIds are indices into `irTypeTables[i]`.
    */
   readonly irTypeTables: readonly (readonly AmuTypeNode[])[];
-  /**
-   * Parallel DefId name tables for {@link irBlocks}: same length, where
-   * `irBlocks[i]` DefIds (function self + `GlobalRef` callees) are dense
-   * indices into `irDefTables[i]` (qualified export / builtin names).
-   */
-  readonly irDefTables: readonly (readonly string[])[];
   /** The query dependency graph (Section 6). */
   readonly queryEdges: readonly AmuQueryEdge[];
 }

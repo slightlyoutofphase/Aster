@@ -57,7 +57,7 @@ import type { TypeId, TypeRepr } from "../common/Types";
 import { TypeInterner, voidType, neverType } from "../common/Types";
 import type { Scope } from "../phase4_resolve/DefTable";
 import { Scope as ScopeClass, lookupInScopeChain } from "../phase4_resolve/DefTable";
-import type { ConformanceEnv } from "../phase4_resolve/ConformanceEnv";
+import { ConformanceEnv } from "../phase4_resolve/ConformanceEnv";
 import type { SignatureChecker, Signature } from "../phase5_signature_type/SignatureCheck";
 import type { EffectChecker, EffectContext, EffectError } from "./EffectChecker";
 import { EffectChecker as EffectCheckerClass } from "./EffectChecker";
@@ -76,7 +76,11 @@ import { LinearTypeChecker } from "./LinearTypeChecker";
 import { WhereSolver } from "./WhereSolver";
 import { isBuiltinDefId, BUILTINS_BY_NAME } from "../common/Builtins";
 import { resolveTypeNodeWithScope } from "./TypeNodeResolver";
-import { E0502_CONST_VALUE_LEAKS_CTFE_PTR } from "../phase6_meta_ctfe/HygieneContext";
+import {
+  E0502_CONST_VALUE_LEAKS_CTFE_PTR,
+  type ExpansionContext,
+  type HygieneContext,
+} from "../phase6_meta_ctfe/HygieneContext";
 
 /** E0410: `Nat` used as a runtime value type (audit §10.8). */
 const E0410_NAT_RUNTIME_TYPE: string = "E0410";
@@ -191,6 +195,41 @@ export function nullCrossModuleTypeResolver(): CrossModuleTypeResolver {
  * the count of typechecked statements, the accumulated diagnostics,
  * and the count of `defer` expressions registered for cleanup.
  */
+/**
+ * Per-expression typing facts produced by Phase 7 for consumption by
+ * Phase 8 {@link CfgBuilder} (remediation Phase 2 item 1). CfgBuilder
+ * must not re-guess these semantic facts from raw AST alone.
+ */
+export interface TypedExprInfo {
+  /** Resolved type of the expression. */
+  readonly typeId: TypeId;
+  /** Expected type pushed inward, or `null` in pull mode. */
+  readonly expectedTypeId: TypeId | null;
+  /**
+   * Resolved callee DefId for `Call` / `MethodCall` expressions, or
+   * `null` when the expression is not a resolved call.
+   */
+  readonly resolvedCalleeDefId: DefId | null;
+  /**
+   * Quote result category from Phase 7 expected-type selection
+   * (remediation Phase 4 item 8). `null` when the expression is not a
+   * `Quote` or the category could not be determined.
+   */
+  readonly quoteCategory: QuoteCategory | null;
+}
+
+/**
+ * Quote result category selected by Phase 7 typed expected types
+ * (remediation Phase 4 / Master Plan §12.3).
+ */
+export type QuoteCategory = "Decl" | "Expr" | "TypeNode" | "Pattern" | "DeclIdent" | "AstList";
+
+/**
+ * The result of typechecking a function body.
+ *
+ * Contains summary statistics plus the per-expression typing map that
+ * Phase 8 MIR lowering consumes.
+ */
 export interface TypedBody {
   /** The DefId of the function whose body was typechecked. */
   readonly defId: DefId;
@@ -202,6 +241,28 @@ export interface TypedBody {
   readonly deferCount: number;
   /** Whether the function body diverges on all paths (returns/breaks). */
   readonly diverges: boolean;
+  /**
+   * Per-expression typing keyed by AST object identity (same `Expr`
+   * nodes the MIR lowerer walks).
+   */
+  readonly exprTyping: ReadonlyMap<Expr, TypedExprInfo>;
+}
+
+/**
+ * Build an empty {@link TypedBody} (builtins / missing decls / cycles).
+ *
+ * @param defId - The function DefId.
+ * @returns An empty typed-body summary.
+ */
+function emptyTypedBody(defId: DefId): TypedBody {
+  return {
+    defId,
+    exprCount: 0,
+    stmtCount: 0,
+    deferCount: 0,
+    diverges: false,
+    exprTyping: new Map(),
+  };
 }
 
 /**
@@ -240,6 +301,18 @@ export class BodyChecker {
   private readonly moduleScopes: Map<number, Scope> = new Map();
   /** The lookup from DefId -> enclosing module's ConformanceEnv Σ. */
   private readonly moduleConformanceEnvs: Map<number, ConformanceEnv> = new Map();
+  /**
+   * Global union of every registered module's ConformanceEnv witnesses.
+   *
+   * Expanded quote bodies (e.g. `std.println` → `Formatter.new(mut out)`)
+   * typecheck in the *caller's* module, which may only have imported the
+   * meta fun and not the concrete `conform Stdout to Writer` witness.
+   * Existential packaging (`mut Stdout` → `mut any Writer`) still needs
+   * that witness (Spec §6.9.1). Mirroring the global extend-method maps,
+   * this union makes defining-package conformances visible at expansion
+   * sites without requiring the caller to re-import every witness type.
+   */
+  private readonly globalConformanceEnv: ConformanceEnv = new ConformanceEnv();
   /**
    * The lookup from DefId -> enclosing module's `extendStaticMethods`
    * map. Used by Phase 7 path resolution to resolve qualified
@@ -295,6 +368,34 @@ export class BodyChecker {
    * (audit §10.7).
    */
   private unsafeDetachDefId: DefId | null = null;
+  /**
+   * Active expansion diagnostic attribution (Phase 6 item 10). When set,
+   * body-type diagnostics for generated syntax are rewritten to the
+   * macro invocation span with related expansion-chain traces.
+   */
+  private diagnosticExpansion: {
+    readonly invocationSpan: SourceSpan;
+    readonly related: ReadonlyArray<{ readonly message: string; readonly span: SourceSpan }>;
+  } | null = null;
+  /**
+   * Origin-module free-name resolver for expanded quote AST (Phase 6 item 8).
+   * Wired by the query orchestrator from package scope tables.
+   */
+  private originModuleNameResolver: (
+    originModuleId: number,
+    name: string,
+    namespace: "value" | "type",
+  ) => DefId | null = (
+    _originModuleId: number,
+    _name: string,
+    _namespace: "value" | "type",
+  ): DefId | null => {
+    void _originModuleId;
+    void _name;
+    void _namespace;
+    const absent: DefId | null = null;
+    return absent;
+  };
 
   /**
    * Construct a `BodyChecker`.
@@ -320,6 +421,75 @@ export class BodyChecker {
     this.signatureChecker = signatureChecker;
     this.crossModuleStaticMethodResolver = crossModuleStaticMethodResolver;
     this.crossModuleTypeResolver = crossModuleTypeResolver;
+  }
+
+  /**
+   * Install the origin-module free-name resolver used when expanded quote
+   * paths carry `originModuleId` (Phase 6 item 8 / Spec §12.3.1).
+   *
+   * @param resolver - Maps `(originModuleId, name, namespace)` → DefId.
+   */
+  public setOriginModuleNameResolver(
+    resolver: (originModuleId: number, name: string, namespace: "value" | "type") => DefId | null,
+  ): void {
+    this.originModuleNameResolver = resolver;
+  }
+
+  /**
+   * Install Phase 6 item 10 diagnostic attribution from the active
+   * expansion context (or clear when `ctx` is null).
+   *
+   * @param ctx     - Active expansion context, or null.
+   * @param hygiene - Optional HygieneContext for nested related traces.
+   */
+  public setExpansionDiagnosticContext(
+    ctx: ExpansionContext | null,
+    hygiene: HygieneContext | null = null,
+  ): void {
+    if (ctx === null) {
+      this.diagnosticExpansion = null;
+      return;
+    }
+    const related =
+      hygiene !== null
+        ? hygiene.expansionDiagnosticTraces()
+        : [
+            {
+              message: `macro invocation (origin module ${String(ctx.originModuleId)})`,
+              span: ctx.invocationSpan,
+            },
+          ];
+    this.diagnosticExpansion = {
+      invocationSpan: ctx.invocationSpan,
+      related,
+    };
+  }
+
+  /**
+   * Attribute a body diagnostic to the active macro invocation when
+   * expansion context is installed (Phase 6 item 10).
+   *
+   * @param d - Original body-type diagnostic.
+   * @returns Possibly rewritten diagnostic with related traces.
+   */
+  private attributeDiagnostic(d: BodyTypeError): BodyTypeError {
+    if (this.diagnosticExpansion === null) {
+      return d;
+    }
+    // Already attributed (e.g. from ExprChecker.emitBodyDiag).
+    if (d.related !== undefined && d.related.length > 0) {
+      return d;
+    }
+    const related: { readonly message: string; readonly span: SourceSpan }[] = [
+      { message: "generated syntax that produced this diagnostic", span: d.span },
+      ...this.diagnosticExpansion.related,
+    ];
+    return {
+      code: d.code,
+      message: d.message,
+      span: this.diagnosticExpansion.invocationSpan,
+      related,
+    };
   }
 
   /**
@@ -369,6 +539,14 @@ export class BodyChecker {
     this.moduleConformanceEnvs.set(defId, conformanceEnv);
     this.moduleExtendStaticMethods.set(defId, extendStaticMethods);
     this.moduleExtendInstanceMethods.set(defId, extendInstanceMethods);
+    // Macro expansion may rewrite the body before typecheck_body; drop any
+    // stale TypedBody so the expanded AST is rechecked.
+    this.cache.delete(defId);
+    // Merge defining-package witnesses so existential coercion at expansion
+    // sites can see `conform Stdout to Writer` and similar (Spec §6.9.1).
+    for (const witness of conformanceEnv.all) {
+      this.globalConformanceEnv.register(witness);
+    }
     // Merge the per-module `extendStaticMethods` map into the global union
     // so that static methods can be resolved cross-module (e.g. TypeName.method()).
     for (const [key, methodDefId] of extendStaticMethods) {
@@ -381,6 +559,22 @@ export class BodyChecker {
     // cross-module inherent-method resolution (Spec §8.4 Tier 1).
     for (const [key, methodDefId] of extendInstanceMethods) {
       this.globalExtendInstanceMethods.set(key, methodDefId);
+    }
+  }
+
+  /**
+   * Merge a module's ConformanceEnv witnesses into the global union without
+   * registering a function decl.
+   *
+   * Used for packages that declare `conform` blocks but may not contribute
+   * every witness through a FunDecl registration path (e.g. library modules
+   * whose methods are only reached via expand-site typechecking).
+   *
+   * @param conformanceEnv - Module Σ to merge.
+   */
+  public mergeConformanceEnv(conformanceEnv: ConformanceEnv): void {
+    for (const witness of conformanceEnv.all) {
+      this.globalConformanceEnv.register(witness);
     }
   }
 
@@ -404,13 +598,21 @@ export class BodyChecker {
   }
 
   /**
-   * Look up the `ConformanceEnv` Σ for the module enclosing a given
-   * function DefId.
+   * Look up the `ConformanceEnv` Σ for body typechecking of a function.
    *
-   * @param defId - The function's DefId.
-   * @returns The ConformanceEnv, or `undefined` if not registered.
+   * Returns the global union of every registered module's witnesses so
+   * expanded quote free names that introduce concrete types from the
+   * defining package (e.g. `Stdout`) can still coerce into existentials
+   * declared there (`any Writer`) at the expansion-site module.
+   *
+   * @param defId - The function's DefId (reserved for future per-module filters).
+   * @returns The global ConformanceEnv, or the per-module env if no global
+   *          witnesses have been merged yet.
    */
   public conformanceEnvOf(defId: DefId): ConformanceEnv | undefined {
+    if (this.globalConformanceEnv.size > 0) {
+      return this.globalConformanceEnv;
+    }
     return this.moduleConformanceEnvs.get(defId);
   }
 
@@ -484,13 +686,7 @@ export class BodyChecker {
     }
     // Builtin DefIds have no body to typecheck.
     if (isBuiltinDefId(defId)) {
-      const empty: TypedBody = {
-        defId,
-        exprCount: 0,
-        stmtCount: 0,
-        deferCount: 0,
-        diverges: false,
-      };
+      const empty: TypedBody = emptyTypedBody(defId);
       this.cache.set(key, empty);
       return empty;
     }
@@ -498,25 +694,13 @@ export class BodyChecker {
     const decl: FunDecl | undefined = this.funDecls.get(defId);
     if (decl === undefined) {
       // Not a function (or no body registered); nothing to typecheck.
-      const empty: TypedBody = {
-        defId,
-        exprCount: 0,
-        stmtCount: 0,
-        deferCount: 0,
-        diverges: false,
-      };
+      const empty: TypedBody = emptyTypedBody(defId);
       this.cache.set(key, empty);
       return empty;
     }
     // No body (abstract / interface method declaration).
     if (decl.body === null) {
-      const empty: TypedBody = {
-        defId,
-        exprCount: 0,
-        stmtCount: 0,
-        deferCount: 0,
-        diverges: false,
-      };
+      const empty: TypedBody = emptyTypedBody(defId);
       this.cache.set(key, empty);
       return empty;
     }
@@ -526,14 +710,7 @@ export class BodyChecker {
     // for the SAME DefId, we return a placeholder to avoid infinite
     // recursion.
     if (this.inProgress.has(key)) {
-      const placeholder: TypedBody = {
-        defId,
-        exprCount: 0,
-        stmtCount: 0,
-        deferCount: 0,
-        diverges: false,
-      };
-      return placeholder;
+      return emptyTypedBody(defId);
     }
     this.inProgress.add(key);
     try {
@@ -560,7 +737,7 @@ export class BodyChecker {
   private checkFunctionBody(defId: DefId, decl: FunDecl): TypedBody {
     const moduleScope: Scope | undefined = this.moduleScopes.get(defId);
     if (moduleScope === undefined) {
-      return { defId, exprCount: 0, stmtCount: 0, deferCount: 0, diverges: false };
+      return emptyTypedBody(defId);
     }
     // Resolve the function's signature.
     const sig: Signature = this.signatureChecker.signatureOf(defId);
@@ -624,6 +801,9 @@ export class BodyChecker {
     );
     bodyContext.isConstFun = isConstFun;
     bodyContext.isMetaFun = isMetaFun;
+    // Phase 6 item 8: free names in expanded quote AST resolve against the
+    // synthesizing macro's origin module (e.g. `stdout` from `std.println`).
+    bodyContext.resolveOriginModuleName = this.originModuleNameResolver;
     bodyContext.funKindOf = (calleeId: DefId): "meta" | "const" | "runtime" | "extern" => {
       if (isBuiltinDefId(calleeId)) {
         // Compiler intrinsics are available in const contexts.
@@ -657,7 +837,7 @@ export class BodyChecker {
       );
       whereSolver.solve(sig.whereClauses, whereSubsts, decl.span);
       for (const d of whereSolver.diagnosticsRef) {
-        this.diagnostics.push(d);
+        this.diagnostics.push(this.attributeDiagnostic(d));
       }
     }
     // Construct the effect checker with the function's effect context.
@@ -670,6 +850,14 @@ export class BodyChecker {
       effectChecker,
       bodyContext,
     );
+    // Phase 6 item 10: attribute generated-syntax diagnostics to the
+    // active macro invocation span when expansion context is installed.
+    if (this.diagnosticExpansion !== null) {
+      exprChecker.setDiagnosticExpansion(
+        this.diagnosticExpansion.invocationSpan,
+        this.diagnosticExpansion.related,
+      );
+    }
     // Spec §6.4.1 / audit §2.3: a `const fun` must not return a
     // heap-owning library type across the CTFE→runtime boundary.
     if (isConstFun && returnType !== null) {
@@ -854,9 +1042,9 @@ export class BodyChecker {
     }
     // Pop the body scope.
     bodyContext.popScope();
-    // Collect diagnostics from the ExprChecker.
+    // Collect diagnostics from the ExprChecker (Phase 6 item 10 attribution).
     for (const d of exprChecker.diagnosticsRef) {
-      this.diagnostics.push(d);
+      this.diagnostics.push(this.attributeDiagnostic(d));
     }
     for (const d of effectChecker.errorsRef) {
       this.effectDiagnostics.push(d);
@@ -875,7 +1063,7 @@ export class BodyChecker {
     });
     linearChecker.checkFunction(decl, isAsync);
     for (const d of linearChecker.diagnosticsRef) {
-      this.diagnostics.push(d);
+      this.diagnostics.push(this.attributeDiagnostic(d));
     }
     // Determine diverges: if the body's last statement was a Return,
     // or if the body's type is Never.
@@ -891,6 +1079,7 @@ export class BodyChecker {
       stmtCount,
       deferCount: bodyContext.deferStack.length,
       diverges,
+      exprTyping: exprChecker.takeExprTyping(),
     };
   }
 
@@ -1069,6 +1258,22 @@ export interface BodyContext {
    */
   readonly isMetaFun: boolean;
   /**
+   * Resolve a name in the value or type namespace of a macro-defining
+   * origin module (Phase 6 item 8 / Spec §12.3.1). Used when expanded
+   * quote paths carry `originModuleId` so free names like `stdout` bind
+   * in the macro's package rather than the expansion-site module.
+   *
+   * @param originModuleId - Defining module of the synthesizing macro.
+   * @param name           - Unqualified identifier to look up.
+   * @param namespace       - `"value"` or `"type"`.
+   * @returns DefId, or `null` when unresolved.
+   */
+  resolveOriginModuleName(
+    originModuleId: number,
+    name: string,
+    namespace: "value" | "type",
+  ): DefId | null;
+  /**
    * Classify a function DefId for const-fun purity checks.
    *
    * @param defId - The callee DefId.
@@ -1238,6 +1443,15 @@ class BodyContextImpl implements BodyContext {
    */
   isMetaFun: boolean;
   /**
+   * Origin-module name resolver for expanded quote free names
+   * (Phase 6 item 8). Defaults to always-null until wired by BodyChecker.
+   */
+  resolveOriginModuleName: (
+    originModuleId: number,
+    name: string,
+    namespace: "value" | "type",
+  ) => DefId | null;
+  /**
    * Classify a callee DefId as `meta` / `const` / `runtime` / `extern`
    * for const-fun purity checks (audit §2.4).
    */
@@ -1303,6 +1517,17 @@ class BodyContextImpl implements BodyContext {
     this.returnType = returnType;
     this.raisesSet = raisesSet;
     this.conformanceEnv = conformanceEnv;
+    this.resolveOriginModuleName = (
+      _originModuleId: number,
+      _name: string,
+      _namespace: "value" | "type",
+    ): DefId | null => {
+      void _originModuleId;
+      void _name;
+      void _namespace;
+      const absent: DefId | null = null;
+      return absent;
+    };
     this.extendStaticMethods = extendStaticMethods;
     this.crossModuleStaticMethodResolver = crossModuleStaticMethodResolver;
     this.extendInstanceMethods = extendInstanceMethods;

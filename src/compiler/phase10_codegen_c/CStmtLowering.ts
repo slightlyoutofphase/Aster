@@ -2475,25 +2475,19 @@ export class CStmtLowering {
   /**
    * Extract the callee's DefId from a Call instruction's `func` operand.
    *
-   * For Const(Int) operands, the integer value is the callee's DefId
-   * (encoded by Phase 8's CfgBuilder). For Use(place) operands, we
-   * return `undefined` (the expression lowering will emit a direct
-   * function-pointer call).
+   * Phase 7 item 1: statically resolved direct callees are
+   * `Const(GlobalRef)`. For `Use(place)` operands the expression lowering
+   * emits a function-pointer call.
    *
    * @param func - The Call instruction's `func` operand.
    * @returns The callee's DefId, or `undefined` if not directly resolvable.
    */
   private extractCalleeDefId(func: Operand): DefId | undefined {
-    if (func.kind !== "Const" || func.value.kind !== "Int") {
-      const notResolvable: DefId | undefined = undefined;
-      return notResolvable;
+    if (func.kind === "Const" && func.value.kind === "GlobalRef") {
+      return func.value.defId;
     }
-    const value: number = Number(func.value.value);
-    if (!Number.isSafeInteger(value) || value < 0) {
-      const outOfRange: DefId | undefined = undefined;
-      return outOfRange;
-    }
-    return value as DefId;
+    const notResolvable: DefId | undefined = undefined;
+    return notResolvable;
   }
 
   /**

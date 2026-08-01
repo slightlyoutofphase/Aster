@@ -219,19 +219,21 @@ export class Monomorphizer {
    */
   private packageHashForDef: ((defId: DefId) => bigint | null) | null;
   /**
-   * Optional remapper: portable AMU MIR + type/DefId tables → session MIR.
+   * Optional remapper: portable AMU MIR + type table + Canonical IDs → session MIR.
+   * Phase 7 item 5: no DefId-name tables; `reader` resolves Local/Foreign
+   * Canonical IDs via Sec3 / Sec2b only.
    */
   private typeRemapper:
     | ((
         mir: MirFunction,
         types: readonly AmuTypeNode[],
-        defs: readonly string[],
         liveDefId: DefId,
+        reader?: AmuReader | null,
       ) => MirFunction)
     | null;
   /**
    * Optional Sec3 export locator (qualified-name lookup; avoids unstable
-   * session DefId / Canonical ID matching across cold boots).
+   * live DefId → dependency Local Canonical ID via the AMU reader).
    */
   private exportFinder: ((reader: AmuReader, defId: DefId) => AmuExportEntry | null) | null;
 
@@ -287,18 +289,17 @@ export class Monomorphizer {
   }
 
   /**
-   * Install a remapper that converts portable AMU MIR (TypeIds / DefIds =
-   * table indices) into session-interned MIR before priming the borrow
-   * checker.
+   * Install a remapper that converts portable AMU MIR (TypeIds = table
+   * indices; DefIds = partitioned Canonical IDs) into session-interned MIR.
    *
-   * @param remapper - `(mir, types, defs, liveDefId) => session MirFunction`.
+   * @param remapper - `(mir, types, liveDefId, reader?) => session MirFunction`.
    */
   public setTypeRemapper(
     remapper: (
       mir: MirFunction,
       types: readonly AmuTypeNode[],
-      defs: readonly string[],
       liveDefId: DefId,
+      reader?: AmuReader | null,
     ) => MirFunction,
   ): void {
     this.typeRemapper = remapper;
@@ -549,15 +550,21 @@ export class Monomorphizer {
     if (exportEntry === null || exportEntry.irBlockOffset === AMU_IR_BLOCK_SENTINEL) {
       return false;
     }
-    const decoded: { mir: MirFunction; types: AmuTypeNode[]; defs: string[] } | null =
+    const decoded: { mir: MirFunction; types: AmuTypeNode[] } | null =
       readerResult.value.readIrBlockAt(exportEntry.irBlockOffset);
     if (decoded === null) {
       return false;
     }
     const mir: MirFunction =
       this.typeRemapper !== null
-        ? this.typeRemapper(decoded.mir, decoded.types, decoded.defs, defId)
+        ? this.typeRemapper(decoded.mir, decoded.types, defId, readerResult.value)
         : decoded.mir;
+    // Phase 7 item 9: refuse to prime MIR that still carries unresolved
+    // Foreign Canonical IDs (poison payload 0x3fff_ffff). Fall through to
+    // source MIR so codegen never sees unlinkable GlobalRefs.
+    if (this.mirContainsUnresolvedCanonicalCallee(mir)) {
+      return false;
+    }
     let blockCount: number = 0;
     let instrCount: number = 0;
     if (mir.body !== null) {
@@ -584,6 +591,34 @@ export class Monomorphizer {
     this.amuCache.recordIntercept("mono");
     this.amuInterceptCount += 1;
     return true;
+  }
+
+  /**
+   * Whether AMU-loaded MIR still contains poison Foreign Canonical IDs
+   * (`0xBFFFFFFF` = Foreign space + payload `0x3fff_ffff`).
+   *
+   * @param mir - Candidate MIR after type remapping.
+   * @returns `true` when any Call/GlobalRef is an unresolved foreign ID.
+   */
+  private mirContainsUnresolvedCanonicalCallee(mir: MirFunction): boolean {
+    const poison: number = 0xbfff_ffff >>> 0;
+    if (mir.body === null) {
+      return false;
+    }
+    for (const block of mir.body.blocks) {
+      for (const instr of block.instructions) {
+        if (instr.kind !== "Call") {
+          continue;
+        }
+        const func = instr.func;
+        if (func.kind === "Const" && func.value.kind === "GlobalRef") {
+          if ((func.value.defId as number) >>> 0 === poison) {
+            return true;
+          }
+        }
+      }
+    }
+    return false;
   }
 
   /**

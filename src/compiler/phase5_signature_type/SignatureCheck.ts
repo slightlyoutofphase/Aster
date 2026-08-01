@@ -193,6 +193,17 @@ export interface ParamInfo {
   readonly hasDefault: boolean;
   /** The parameter's source span. */
   readonly span: SourceSpan;
+  /**
+   * Whether this is a `type T` parameter (meta / compile-time type
+   * argument). Type parameters are positional MetaValue TypeHandles at
+   * meta call sites (remediation Phase 3 / Spec §11).
+   */
+  readonly isTypeParam: boolean;
+  /**
+   * Whether this is a `const` value parameter (`const name: T`).
+   * Const parameters receive compile-time MetaValues at meta/const calls.
+   */
+  readonly isConst: boolean;
 }
 
 /**
@@ -852,15 +863,20 @@ export class SignatureChecker {
   }
 
   /**
-   * Prime the signature cache from an AMU-decoded contract (§18.5 query
-   * interception). Subsequent {@link signatureOf} calls return this value
-   * without re-analyzing AST.
+   * Prime the signature cache from an AMU-decoded contract (§18.5).
+   * Subsequent {@link signatureOf} calls return this value without
+   * re-analyzing AST.
    *
    * @param sig - The precomputed signature.
-   * @param isVariadic - When `true`, mark `sig.defId` as a C-variadic FFI
-   *   function so call-site arity checks accept extra trailing arguments.
+   * @param isVariadic - When `true`, mark as C-variadic FFI.
+   * @param funKind - Optional Phase 8 execution-kind metadata so AMU-loaded
+   *   meta/const/extern functions classify correctly without source.
    */
-  public primeSignature(sig: Signature, isVariadic: boolean = false): void {
+  public primeSignature(
+    sig: Signature,
+    isVariadic: boolean = false,
+    funKind: "ordinary" | "const" | "meta" | "extern" | null = null,
+  ): void {
     // Do not overwrite a signature already resolved from AST in this
     // session. Mid-build AMU round-trips allocate fresh generic-param
     // DefIds in `amuContractToSignature`; replacing the live signature
@@ -872,6 +888,12 @@ export class SignatureChecker {
     }
     if (isVariadic) {
       this.variadicFunctionDefIds.add(sig.defId);
+      this.externFunctionDefIds.add(sig.defId);
+    }
+    // Phase 8 item 3: restore execution kind from typed contract metadata.
+    if (funKind === "meta") {
+      this.metaFunctionDefIds.add(sig.defId);
+    } else if (funKind === "extern") {
       this.externFunctionDefIds.add(sig.defId);
     }
   }
@@ -2447,11 +2469,24 @@ export class SignatureChecker {
         ty: tr,
         hasDefault: p.default !== null,
         span: p.name.span,
+        isTypeParam: false,
+        isConst: p.const,
       });
       return;
     }
     if (p.kind === "TypeParam") {
-      // `type T` shorthand: a type parameter, not a value parameter.
+      // `type T` shorthand: compile-time type parameter. Retained in
+      // ParamInfo so meta-call argument prep can pass TypeHandles in
+      // declaration order (Phase 3 / Spec §11).
+      const name: string = p.name.kind === "Name" ? p.name.name : "_";
+      params.push({
+        name,
+        ty: voidType(),
+        hasDefault: false,
+        span: p.name.span,
+        isTypeParam: true,
+        isConst: false,
+      });
       return;
     }
     // Variadic: no type to resolve.
@@ -3507,6 +3542,8 @@ export class SignatureChecker {
             ty: newTy,
             hasDefault: pi.hasDefault,
             span: pi.span,
+            isTypeParam: pi.isTypeParam,
+            isConst: pi.isConst,
           };
         }
         return pi;

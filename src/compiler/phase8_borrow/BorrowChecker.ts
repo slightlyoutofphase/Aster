@@ -44,21 +44,19 @@ import type { FunDecl } from "../phase3_parser/AstNodes";
 import type { SourceSpan } from "../common/Span";
 import { SYNTHETIC_SPAN } from "../common/Span";
 import type { DefId } from "../common/Symbol";
-import type { TypeId } from "../common/Types";
+import type { TypeId, TypeRepr } from "../common/Types";
 import { TypeInterner, voidType } from "../common/Types";
 import type { SignatureChecker, Signature } from "../phase5_signature_type/SignatureCheck";
 import type { Scope } from "../phase4_resolve/DefTable";
 import type { ConformanceEnv, WitnessEntry } from "../phase4_resolve/ConformanceEnv";
 import type { BodyChecker } from "../phase7_body_type/BodyChecker";
 import { isBuiltinDefId } from "../common/Builtins";
-import type { MirFunction, MirBody } from "../mir/MirNodes";
+import type { MirFunction, MirBody, Place } from "../mir/MirNodes";
 import { makeBlockId } from "../mir/MirNodes";
 import {
   CfgBuilder,
   type BorrowSite,
   type CrossModuleStaticMethodResolver,
-  type ImplicitUnquoteExpander,
-  type QuoteBodyRegistrar,
   nullCrossModuleStaticMethodResolver,
 } from "./CfgBuilder";
 import { LoanTracker, type LoanDiagnostic, makeOriginId } from "./LoanTracker";
@@ -193,17 +191,6 @@ export class BorrowChecker {
   private readonly globalConformanceWitnesses: WitnessEntry[] = [];
   /** Deduplicate {@link globalConformanceWitnesses} by witness id. */
   private readonly seenWitnessIds: Set<string> = new Set();
-  /**
-   * Expands `@implicit_unquote` runtime calls during MIR construction.
-   * Wired by the query orchestrator after the CtfeInterpreter is ready.
-   */
-  private implicitUnquoteExpander: ImplicitUnquoteExpander | null = null;
-  /**
-   * Registers quote templates for MetaVm `QUOTE_SYNTH` during Phase 8
-   * lowering (Master Plan §12.3). Wired from the CtfeInterpreter's
-   * {@link QuoteExpander}.
-   */
-  private quoteBodyRegistrar: QuoteBodyRegistrar | null = null;
   /** The lookup from DefId -> signature type (for the MirFunction record). */
   private readonly signatureTypes: Map<number, TypeId> = new Map();
 
@@ -230,27 +217,6 @@ export class BorrowChecker {
     this.signatureChecker = signatureChecker;
     this.bodyChecker = bodyChecker;
     this.crossModuleStaticMethodResolver = crossModuleStaticMethodResolver;
-  }
-
-  /**
-   * Wire the `@implicit_unquote` expander used during MIR construction
-   * (Spec §14.3 / Master Plan §10.2). Called by the query orchestrator
-   * after the CtfeInterpreter is constructed.
-   *
-   * @param expander - The expansion callback, or `null` to clear.
-   */
-  public setImplicitUnquoteExpander(expander: ImplicitUnquoteExpander | null): void {
-    this.implicitUnquoteExpander = expander;
-  }
-
-  /**
-   * Wire the quote-template registrar used when lowering `quote do … end`
-   * inside `meta fun` bodies (Master Plan §12.3 / §12.1 `mir_of`).
-   *
-   * @param registrar - {@link QuoteExpander.registerQuoteBody}, or `null`.
-   */
-  public setQuoteBodyRegistrar(registrar: QuoteBodyRegistrar | null): void {
-    this.quoteBodyRegistrar = registrar;
   }
 
   /**
@@ -533,24 +499,10 @@ export class BorrowChecker {
         typeInfoAccessorCallees: emptyDefIdSet,
       };
     }
-    // Demand typecheckBody first (Phase 7).
-    this.bodyChecker.typecheckBody(defId);
-    // Construct the CfgBuilder and lower the body. The
-    // `crossModuleStaticMethodResolver` enables the CfgBuilder to
-    // resolve 3-segment `pkg.Type.method` calls (e.g.
-    // `core.MutBypass.new(false)`) by combining the
-    // CrossModuleResolver (for `pkg.Type` -> type DefId) with the
-    // per-module extendStaticMethods maps (for `Type.method` lookup).
-    // The `extendInstanceMethods` map enables the CfgBuilder to
-    // resolve `recv.method()` calls where the method is declared in
-    // an `extend Type do view fun method(self, ...) end` block (the
-    // only kind of instance method the C codegen currently emits).
-    // We pass the GLOBAL union of every registered module's
-    // `extendInstanceMethods` map (Spec §8.4 Tier 1 is global) so
-    // cross-module calls like `msg.as_slice()` (where `msg: Text`
-    // and `as_slice` is declared in `core`'s `extend Text` block)
-    // resolve correctly from within `test.comprehensive_good_code`'s
-    // functions.
+    // Demand typecheckBody first (Phase 7) and pass TypedBody into
+    // CfgBuilder so MIR lowering consumes expression TypeIds / expected
+    // types / resolved callees instead of re-guessing (Phase 2 item 1).
+    const typedBody = this.bodyChecker.typecheckBody(defId);
     const builder: CfgBuilder = new CfgBuilder(
       decl,
       this.interner,
@@ -560,17 +512,21 @@ export class BorrowChecker {
       this.crossModuleStaticMethodResolver,
       this.globalExtendInstanceMethods,
       defId,
-      this.implicitUnquoteExpander,
-      (d: DefId): Scope | undefined => this.moduleScopes.get(d),
       this.globalConformanceWitnesses,
-      this.quoteBodyRegistrar,
+      typedBody,
     );
     const body: MirBody = builder.build();
     // Construct the loan tracker.
     const loanTracker: LoanTracker = new LoanTracker();
     // Issue loans for each borrow site recorded by the CfgBuilder.
+    // Spec §11.6: opaque AST-handle values are by-value arena objects and
+    // must not participate in the Region Graph as ordinary loans
+    // (remediation Phase 2 item 5).
     const borrowSites: readonly BorrowSite[] = builder.borrowSitesRef;
     for (const site of borrowSites) {
+      if (this.isAstHandlePlace(body, site.place)) {
+        continue;
+      }
       const origin: ReturnType<typeof makeOriginId> = loanTracker.allocOriginId();
       loanTracker.issueLoan(
         site.place,
@@ -643,6 +599,51 @@ export class BorrowChecker {
       diagnosticCount,
       typeInfoAccessorCallees: builder.typeInfoAccessorCallees,
     };
+  }
+
+  /**
+   * Whether a MIR place holds a Spec §11.6 opaque AST-handle value
+   * (`Decl` / `Expr` / `TypeNode` / `Pattern` / `Ident` / `AstList` /
+   * `TypeInfo` / `Field`). Such values are by-value arena objects and
+   * must not enter the Region Graph as ordinary loans.
+   *
+   * @param body  - The MIR body whose locals are consulted.
+   * @param place - The place under consideration.
+   * @returns `true` when the place's type is an AST-handle opaque type.
+   */
+  private isAstHandlePlace(body: MirBody, place: Place): boolean {
+    const localIdx: number = Number(place.local);
+    if (localIdx < 0 || localIdx >= body.locals.length) {
+      return false;
+    }
+    const typeId: TypeId = body.locals[localIdx]!.type;
+    const repr: TypeRepr = this.interner.resolve(typeId);
+    let defId: DefId | null = null;
+    if (
+      repr.kind === "Opaque" ||
+      repr.kind === "Struct" ||
+      repr.kind === "Enum" ||
+      repr.kind === "Union"
+    ) {
+      defId = repr.defId;
+    }
+    if (defId === null) {
+      return false;
+    }
+    const name: string | undefined = this.signatureChecker.defTableRef.lookup(defId)?.name;
+    if (name === undefined) {
+      return false;
+    }
+    return (
+      name === "Decl" ||
+      name === "Expr" ||
+      name === "TypeNode" ||
+      name === "Pattern" ||
+      name === "Ident" ||
+      name === "AstList" ||
+      name === "TypeInfo" ||
+      name === "Field"
+    );
   }
 
   /**

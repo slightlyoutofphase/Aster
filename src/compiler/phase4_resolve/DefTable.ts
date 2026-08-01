@@ -56,6 +56,15 @@ export interface ScopeBinding {
   readonly defId: DefId;
   /** Where the binding was introduced. */
   readonly span: SourceSpan;
+  /**
+   * Hygiene id of the binding introduction site (Phase 6 item 8).
+   * `0` / absent means untagged (ordinary source or `Ident.new`).
+   */
+  readonly hygieneId?: number;
+  /**
+   * Origin module of a macro-synthesized binding (Phase 6 item 8/9).
+   */
+  readonly originModuleId?: number;
 }
 
 /**
@@ -114,13 +123,29 @@ export class Scope {
    * @param span   - The binding-site span.
    * @returns The previous binding if a collision occurred, otherwise `null`.
    */
-  public insert(ns: Namespace, name: string, defId: DefId, span: SourceSpan): ScopeBinding | null {
+  public insert(
+    ns: Namespace,
+    name: string,
+    defId: DefId,
+    span: SourceSpan,
+    hygieneId?: number,
+    originModuleId?: number,
+  ): ScopeBinding | null {
     const table: Map<string, ScopeBinding> = this.tableFor(ns);
-    const existing: ScopeBinding | undefined = table.get(name);
+    // Hygienic bindings coexist with same-name untagged/other-hygiene bindings
+    // (Phase 6 gate: same-name caller locals and synthesized locals cannot collide).
+    const key: string = Scope.bindingKey(name, hygieneId);
+    const existing: ScopeBinding | undefined = table.get(key);
     if (existing !== undefined) {
       return existing;
     }
-    table.set(name, { name, defId, span });
+    table.set(key, {
+      name,
+      defId,
+      span,
+      ...(hygieneId !== undefined && hygieneId !== 0 ? { hygieneId } : {}),
+      ...(originModuleId !== undefined ? { originModuleId } : {}),
+    });
     return absentBinding();
   }
 
@@ -136,10 +161,45 @@ export class Scope {
    * @param name   - The source name.
    * @param defId  - The DefId the name resolves to.
    * @param span   - The binding-site span.
+   * @param hygieneId - Optional hygiene id (Phase 6).
+   * @param originModuleId - Optional origin module id (Phase 6).
    */
-  public overwrite(ns: Namespace, name: string, defId: DefId, span: SourceSpan): void {
+  public overwrite(
+    ns: Namespace,
+    name: string,
+    defId: DefId,
+    span: SourceSpan,
+    hygieneId?: number,
+    originModuleId?: number,
+  ): void {
     const table: Map<string, ScopeBinding> = this.tableFor(ns);
-    table.set(name, { name, defId, span });
+    const key: string = Scope.bindingKey(name, hygieneId);
+    table.set(key, {
+      name,
+      defId,
+      span,
+      ...(hygieneId !== undefined && hygieneId !== 0 ? { hygieneId } : {}),
+      ...(originModuleId !== undefined ? { originModuleId } : {}),
+    });
+  }
+
+  /**
+   * Map key for a name+hygiene pair (Phase 6 item 8).
+   *
+   * Untagged bindings (`hygieneId` absent or `0`) use the bare source name so
+   * they participate in ordinary lexical lookup. Hygienic bindings use
+   * `name#hN` so same-name caller locals and synthesized locals cannot collide,
+   * and separate macro invocations cannot bind each other's identifiers.
+   *
+   * @param name - Source name.
+   * @param hygieneId - Hygiene id or undefined/0 for untagged.
+   * @returns Table key string.
+   */
+  public static bindingKey(name: string, hygieneId?: number): string {
+    if (hygieneId === undefined || hygieneId === 0) {
+      return name;
+    }
+    return `${name}#h${hygieneId}`;
   }
 
   /**
@@ -154,6 +214,66 @@ export class Scope {
     const b: ScopeBinding | undefined = table.get(name);
     return b === undefined ? absentBinding() : b;
   }
+
+  /**
+   * Look up a name with hygiene compatibility (Phase 6 item 8).
+   *
+   * Prefers an exact hygiene match; falls back to untagged bindings when the
+   * use site is hygienic. Untagged uses only see untagged bindings so
+   * distinct hygienic locals never collide with caller names.
+   *
+   * @param ns - Namespace.
+   * @param name - Source name.
+   * @param useHygieneId - Use-site hygiene (0/undefined = untagged).
+   * @returns Compatible binding or null.
+   */
+  public lookupLocalHygienic(
+    ns: Namespace,
+    name: string,
+    useHygieneId?: number,
+  ): ScopeBinding | null {
+    const table: Map<string, ScopeBinding> = this.tableFor(ns);
+    const useH: number = useHygieneId ?? 0;
+    if (useH !== 0) {
+      const exact: ScopeBinding | undefined = table.get(Scope.bindingKey(name, useH));
+      if (exact !== undefined) {
+        return exact;
+      }
+      const untagged: ScopeBinding | undefined = table.get(name);
+      if (untagged !== undefined) {
+        return untagged;
+      }
+      return absentBinding();
+    }
+    const bare: ScopeBinding | undefined = table.get(name);
+    return bare === undefined ? absentBinding() : bare;
+  }
+}
+
+/**
+ * Walk the scope chain with hygiene-aware lookup (Phase 6 item 8).
+ *
+ * @param scope - Starting scope.
+ * @param ns - Namespace.
+ * @param name - Source name.
+ * @param useHygieneId - Use-site hygiene id.
+ * @returns First compatible binding, or null.
+ */
+export function lookupInScopeChainHygienic(
+  scope: Scope,
+  ns: Namespace,
+  name: string,
+  useHygieneId?: number,
+): ScopeBinding | null {
+  let curr: Scope | null = scope;
+  while (curr !== null) {
+    const local: ScopeBinding | null = curr.lookupLocalHygienic(ns, name, useHygieneId);
+    if (local !== null) {
+      return local;
+    }
+    curr = curr.parent;
+  }
+  return absentBinding();
 }
 
 /**

@@ -27,11 +27,16 @@ import { FileId, makeFileId } from "../common/Span";
 import { ModuleId, makeModuleId } from "../common/Symbol";
 
 /**
- * The security capabilities a package is granted (Spec §14.6.1).
+ * The security capabilities a package is granted (Spec §14.6.1 / §14.6.3).
  *
  * These are the meta-function escape hatches a package's `meta fun`s may use.
  * They default to `false` and must be explicitly granted in the
  * `package.manifest`.
+ *
+ * Phase 9 item 1: the active capability set for a meta function is always
+ * taken from the **defining package** of that function, never from the
+ * build-root package. CLI `--allow-meta-*` overrides (Phase 9 item 3 /
+ * Spec §14.6.4) apply only to synthesized ephemeral single-file packages.
  */
 export interface MetaCapabilities {
   /** Whether `meta fun`s may read environment variables. */
@@ -41,6 +46,15 @@ export interface MetaCapabilities {
   /** Whether `meta fun`s may access the network. */
   readonly network: boolean;
 }
+
+/**
+ * All-denied capability set (Phase 9 default / fail-closed).
+ */
+export const DENIED_META_CAPABILITIES: MetaCapabilities = {
+  readEnv: false,
+  filesystem: false,
+  network: false,
+};
 
 /**
  * The structural record parsed from a `package.manifest` (Spec §14.6.1, §7.1).

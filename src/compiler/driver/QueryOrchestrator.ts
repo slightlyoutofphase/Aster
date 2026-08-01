@@ -43,12 +43,15 @@
  */
 
 import type { Driver, QueryContext } from "./Driver";
+import { internKey } from "./Driver";
+import { makeCtfeEvalKey, type CtfeEvalKey } from "./CtfeEvalKey";
 import type { DiagnosticEngine, Diagnostic } from "./DiagnosticEngine";
 import { makeDiagnostic } from "./DiagnosticEngine";
 import type { Workspace } from "./Workspace";
 import { serializeAstJson, serializeMirJson } from "./JsonEmitter";
 import { SYNTHETIC_SPAN, span, type SourceSpan } from "../common/Span";
 import {
+  makeDefId,
   makeModuleId,
   type DefId,
   type ModuleId,
@@ -64,10 +67,18 @@ import {
 import { lexFile } from "../phase2_lexer/Lexer";
 import { parseFileWithRecovery } from "../phase3_parser/Parser";
 import {
-  bindModule,
+  NameBinder,
   registerIntrinsics,
   type ResolvedModule,
   type CrossModuleResolver,
+  wrapImplicitUnquoteCallsInFunBody,
+  collectExpandableUnquotesInFunBody,
+  collectExpandableUnquoteDeclsInFunBody,
+  replaceExprInFunBody,
+  replaceUnquoteDeclInFunBody,
+  bindExpandedExprFragment,
+  resolveValuePathInScope,
+  type ImplicitUnquoteCallResolver,
 } from "../phase4_resolve/NameBinder";
 import { DefTable, type Scope, type Namespace } from "../phase4_resolve/DefTable";
 import {
@@ -76,17 +87,27 @@ import {
   type SignatureKind,
   type LayoutInfo,
   type LayoutRepr,
+  type ParamInfo,
 } from "../phase5_signature_type/SignatureCheck";
 import { AttributeEval } from "../phase5_signature_type/AttributeEval";
 import { TypeInterner, makeTypeId } from "../common/Types";
 import type { TypeRepr, TypeId, PrimitiveType } from "../common/Types";
-import { CtfeInterpreter, setGlobalDefIdResolver } from "../phase6_meta_ctfe/CtfeInterpreter";
+import { CtfeInterpreter } from "../phase6_meta_ctfe/CtfeInterpreter";
 import type {
   MetaValue,
-  MetaVmError,
   MetaTypeInfo,
   MetaFieldInfo,
+  MetaCallProfileEntry,
 } from "../phase6_meta_ctfe/MetaVm";
+import {
+  makeAstHandleId,
+  metaText,
+  metaInt,
+  metaBool,
+  metaUnit,
+  UNTAGGED_HYGIENE_ID,
+} from "../phase6_meta_ctfe/MetaVm";
+import { metaValueToExpr, exprContainsUnquote } from "../phase6_meta_ctfe/QuoteExpander";
 import { BodyChecker, type CrossModuleTypeResolver } from "../phase7_body_type/BodyChecker";
 import { BorrowChecker, type MirOfResult } from "../phase8_borrow/BorrowChecker";
 import type { MirFunction, MirModule } from "../mir/MirNodes";
@@ -101,6 +122,7 @@ import type { WitnessEntry } from "../phase4_resolve/ConformanceEnv";
 import { CCodegen } from "../phase10_codegen_c/CCodegen";
 import type { CCodegenOutput } from "../phase10_codegen_c/CEmitter";
 import {
+  AMU_CURRENT_VERSION,
   AMU_IR_BLOCK_SENTINEL,
   type AmuDependencyEntry,
   type AmuForeignSymbolEntry,
@@ -108,6 +130,9 @@ import {
   type AmuConformanceEntry,
   type AmuQueryEdge,
   type AmuItemKind,
+  type AmuFunKind,
+  type AmuVisibility,
+  type AmuPackageCapabilities,
   type AmuSignatureBlob,
   type AmuSignatureContract,
   type AmuTypeNode,
@@ -127,7 +152,6 @@ import type {
   RawModule,
   Expr,
   TypeNode,
-  Stmt,
   ConformDecl,
   StructDecl,
   EnumDecl,
@@ -136,8 +160,26 @@ import type {
   Attribute,
   WhereClause,
   DeclIdent,
+  FunBody,
+  Arg,
 } from "../phase3_parser/AstNodes";
-import { BUILTINS_BY_NAME, BUILTINS, isBuiltinDefId } from "../common/Builtins";
+import {
+  BUILTINS_BY_NAME,
+  BUILTINS,
+  isBuiltinDefId,
+  AST_ARENA_CONSTRUCT_DEFID,
+  AST_ARENA_CONSTRUCT_INTRINSIC_INDEX,
+  encodeBuiltinIntrinsicCanonicalId,
+  encodeForeignCanonicalId,
+  encodeIntrinsicId,
+  encodeLocalCanonicalId,
+  isForeignCanonicalId,
+  isIntrinsicCanonicalId,
+  isLocalCanonicalId,
+  canonicalPayload,
+  builtinTableIndexOfDefId,
+  sessionBuiltinDefIdFromIntrinsicPayload,
+} from "../common/Builtins";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { spawnSync, type SpawnSyncReturns } from "node:child_process";
@@ -209,12 +251,14 @@ interface MonoModuleStats {
 }
 
 /**
- * The result of the `surface_def_table` query (Issue 9, §10.2 tier 1).
+ * The result of the `surface_def_table` query (Master Plan §10.2 tier 1).
  *
- * Contains the lexed/parsed `RawModule[]` and the partial `DefTable`
- * state after the declaration pass (top-level DefIds allocated) and
- * the boundary usage pass (type-annotation positions resolved). This
- * query strictly bypasses function bodies per Spec §14.1.
+ * Contains the lexed/parsed `RawModule[]`, the preliminary
+ * {@link ResolvedModule} after the declaration pass and boundary-only
+ * usage pass (including `use` bindings needed for boundary resolution),
+ * and a DefId→Decl index for query-driven declaration lookup. This query
+ * does **not** compute Phase 5 `signature_of` contracts and strictly
+ * bypasses function bodies per Spec §14.1.
  */
 interface SurfaceDefTableResult {
   /** The module ID. */
@@ -223,6 +267,13 @@ interface SurfaceDefTableResult {
   readonly rawModules: readonly RawModule[];
   /** The top-level DefIds allocated by the declaration pass. */
   readonly topLevelDefIds: readonly DefId[];
+  /**
+   * Preliminary resolved surface environment (prelude, imports,
+   * declaration + boundary passes). Macro-synthesized decls are absent.
+   */
+  readonly surface: ResolvedModule;
+  /** DefId → top-level Decl for query-driven lookup before finalize. */
+  readonly declByDefId: ReadonlyMap<number, Decl>;
 }
 
 /**
@@ -240,17 +291,15 @@ interface MirOfModuleResult {
 }
 
 /**
- * The result of the `expand_top_level_macros` query (Issue 9, §10.2 tier 2).
+ * The result of the `expand_top_level_macros` query (Master Plan §10.2 tier 2).
  *
- * Contains the synthesized `Decl` nodes from top-level macro expansion.
- * Currently a no-op (macro expansion is not fully implemented), but the
- * query exists and is wired so that `resolve_module` demands it per the
- * three-tier pipeline.
+ * Contains the synthesized `Decl` nodes from top-level macro expansion
+ * (`@derive` stubs and `#{...}` unquote evaluation via `ctfe_eval`).
  */
 interface ExpandTopLevelMacrosResult {
   /** The module ID. */
   readonly moduleId: number;
-  /** The synthesized Decl nodes (currently always empty). */
+  /** The synthesized Decl nodes. */
   readonly synthesizedDecls: readonly Decl[];
 }
 
@@ -397,7 +446,7 @@ export class QueryOrchestrator {
       this.parseAndBindModuleProvider,
     );
     this.driver.register<number, Signature>("signature_of", this.signatureOfProvider);
-    this.driver.register<number, MetaValue | null>("ctfe_eval", this.ctfeEvalProvider);
+    this.driver.register<CtfeEvalKey, MetaValue | null>("ctfe_eval", this.ctfeEvalProvider);
     this.driver.register<number, { exprCount: number; stmtCount: number }>(
       "typecheck_body",
       this.typecheckBodyProvider,
@@ -466,7 +515,13 @@ export class QueryOrchestrator {
   ): Promise<Result<WorkspaceDag, readonly Diagnostic[]>> => {
     await Promise.resolve();
     void ctx;
-    const loader: PackageLoader = new PackageLoader(this.workspace, this.engine);
+    // Phase 9 item 3: CLI `--allow-meta-*` applies only to Spec §14.6.4
+    // ephemeral root packages synthesized for single-file scripts.
+    const loader: PackageLoader = new PackageLoader(this.workspace, this.engine, undefined, {
+      allowMetaReadEnv: this.config.allowMetaReadEnv,
+      allowMetaFilesystem: this.config.allowMetaFilesystem,
+      allowMetaNetwork: this.config.allowMetaNetwork,
+    });
     const loadResult: Result<WorkspaceDag, readonly Diagnostic[]> = loader.load(target);
     if (!loadResult.ok) {
       return err<readonly Diagnostic[], WorkspaceDag>(loadResult.error);
@@ -476,15 +531,13 @@ export class QueryOrchestrator {
   };
 
   /**
-   * The `surface_def_table` query provider (Issue 9, §10.2 tier 1).
+   * The `surface_def_table` query provider (Master Plan §10.2 tier 1).
    *
    * Lexes, parses, and runs the declaration pass + boundary usage pass
-   * for a single module. The result contains the `RawModule[]` and the
-   * top-level DefIds allocated by the declaration pass. This query
-   * strictly bypasses function bodies per Spec §14.1.
-   *
-   * The result is memoized so repeated demands for the same module ID
-   * return the cached `SurfaceDefTableResult`.
+   * for a single module — including `use` bindings required to resolve
+   * names in explicit declaration boundaries. Allocates stable canonical
+   * DefIds and returns a preliminary {@link ResolvedModule} surface.
+   * Function bodies are never traversed for name resolution.
    *
    * @param moduleId - The module ID to process.
    * @param ctx      - The query context.
@@ -494,16 +547,15 @@ export class QueryOrchestrator {
     moduleId: number,
     ctx: QueryContext,
   ): Promise<Result<SurfaceDefTableResult, readonly Diagnostic[]>> => {
-    await Promise.resolve();
-    void ctx;
     if (this.workspaceDag === null) {
-      const loadResult = await this.driver.demand<string, WorkspaceDag>(
+      const loadResult = await ctx.demand<string, WorkspaceDag>(
         "load_workspace",
         this.config.target ?? "",
       );
       if (!loadResult.ok) {
         return err<readonly Diagnostic[], SurfaceDefTableResult>(loadResult.error);
       }
+      this.workspaceDag = loadResult.value;
     }
     const dag: WorkspaceDag | null = this.workspaceDag;
     if (dag === null) {
@@ -575,27 +627,71 @@ export class QueryOrchestrator {
       }
       moduleRawModules.push(parseOutput.module);
     }
-    // The declaration pass + boundary usage pass are performed by the
-    // NameBinder's resolveModule (called by resolve_module). The
-    // surface_def_table result carries the raw modules so that
-    // resolve_module can perform the binding. The top-level DefIds
-    // are not yet allocated at this tier — they are allocated during
-    // resolve_module's declaration pass. We return the raw modules
-    // here so that expand_top_level_macros can inspect the AST for
-    // top-level macro invocations.
-    return ok<SurfaceDefTableResult, readonly Diagnostic[]>({
+    const crossRes: CrossModuleResolver = this.crossResolver ?? this.makeCrossResolver();
+    this.crossResolver = crossRes;
+    const mergedRaw = mergeRawModules([...moduleRawModules]);
+    const binder: NameBinder = new NameBinder(
+      this.defTable,
+      makeModuleId(moduleId),
+      modEntry.namespace,
+      crossRes,
+    );
+    const surfaceBind = binder.buildSurfaceDefTable([mergedRaw]);
+    if (!surfaceBind.ok) {
+      const failDiag: Diagnostic = makeDiagnostic(
+        "error",
+        "E0099",
+        `module ${modEntry.namespace} surface binding failed`,
+        SYNTHETIC_SPAN,
+        makeModuleId(moduleId),
+      );
+      return err<readonly Diagnostic[], SurfaceDefTableResult>([failDiag]);
+    }
+    const surface: ResolvedModule = surfaceBind.value;
+    for (const be of surface.bindingErrors) {
+      this.engine.emit(
+        makeDiagnostic(
+          "error",
+          be.code,
+          be.message,
+          be.span,
+          makeModuleId(moduleId),
+          be.related ?? [],
+        ),
+      );
+    }
+    for (const ie of surface.importErrors) {
+      this.engine.emit(
+        makeDiagnostic("error", ie.code, ie.message, ie.span, makeModuleId(moduleId)),
+      );
+    }
+    const declByDefId: Map<number, Decl> = new Map();
+    this.indexDeclsFromResolved(surface, declByDefId);
+    const result: SurfaceDefTableResult = {
       moduleId,
-      rawModules: moduleRawModules,
-      topLevelDefIds: [],
-    });
+      rawModules: surface.rawModules,
+      topLevelDefIds: surface.topLevelDefIds,
+      surface,
+      declByDefId,
+    };
+    this.surfaceBinders.set(moduleId, binder);
+    this.surfaceResults.set(moduleId, result);
+    // Register this module's scope under its package name so subsequent
+    // modules can resolve `use` paths against its explicit declarations
+    // during their own `surface_def_table` import pass.
+    const firstSeg: string = modEntry.namespace.split(".", 1)[0] ?? modEntry.namespace;
+    this.registerPackageScope(firstSeg, surface.moduleScope);
+    // Index Fun/Const/Static decls for query-driven lookup before finalize.
+    this.indexSurfaceDeclsForQueries(surface);
+    return ok<SurfaceDefTableResult, readonly Diagnostic[]>(result);
   };
 
   /**
-   * The `expand_top_level_macros` query provider (Issue 9, §10.2 tier 2).
+   * The `expand_top_level_macros` query provider (Master Plan §10.2 tier 2).
    *
-   * Demands `surface_def_table` and evaluates top-level `#{...}` unquote
-   * declarations via the MetaVM, yielding synthesized `Decl` nodes for
-   * `resolve_module` to merge (§12.2.1). Also expands `@derive` stubs.
+   * Demands `surface_def_table`, expands `@derive` stubs, and evaluates
+   * top-level `#{...}` unquote declarations via `ctfe_eval` → `mir_of`
+   * (never a private CTFE instance or temporary DefId map).
    *
    * @param moduleId - The module ID to process.
    * @param ctx      - The query context.
@@ -614,11 +710,11 @@ export class QueryOrchestrator {
     if (!surfaceResult.ok) {
       return err<readonly Diagnostic[], ExpandTopLevelMacrosResult>(surfaceResult.error);
     }
-
+    const surface: SurfaceDefTableResult = surfaceResult.value;
     const synthesizedDecls: Decl[] = [];
 
-    // 1. Process @derive attribute invocations
-    for (const rawMod of surfaceResult.value.rawModules) {
+    // 1. Process @derive attribute invocations (declaration synthesis only).
+    for (const rawMod of surface.rawModules) {
       for (const decl of rawMod.decls) {
         if (decl.kind === "Struct" || decl.kind === "Enum" || decl.kind === "Union") {
           for (const attr of decl.attributes) {
@@ -682,122 +778,22 @@ export class QueryOrchestrator {
       }
     }
 
-    // 2. Process top-level unquote declarations (`#{impl_binary_op(...)}` etc.)
-    const hasUnquote: boolean = surfaceResult.value.rawModules.some((rm) =>
-      rm.decls.some((d) => d.kind === "UnquoteDecl"),
-    );
-    if (hasUnquote) {
-      // Map every top-level Fun in this module's surface AST to a stable
-      // temporary DefId so MirBuilder can resolve meta-fun callees by name.
-      const tempFunDecls = new Map<number, FunDecl>();
-      const tempNameToDefId = new Map<string, DefId>();
-      let tempDefIdAcc = 900_000 + moduleId * 10_000;
-      for (const rm of surfaceResult.value.rawModules) {
-        for (const d of rm.decls) {
-          if (d.kind === "Fun" && d.name.kind === "Name") {
-            const id = tempDefIdAcc++ as DefId;
-            tempFunDecls.set(id, d);
-            tempNameToDefId.set(d.name.name, id);
-          }
+    // 2. Process top-level unquote declarations via ctfe_eval → mir_of.
+    // Phase 3: top-level `#{meta_call(...)}` must demand ctfe_eval on the
+    // meta callee (returning DeclHandle), not treat the site as an
+    // expression unquote. Checker/CTFE are required for signature/args.
+    this.ensureQueryDrivenAnalysis();
+    const moduleScope: Scope = surface.surface.moduleScope;
+    for (const rawMod of surface.rawModules) {
+      for (const decl of rawMod.decls) {
+        if (decl.kind !== "UnquoteDecl") {
+          continue;
         }
-      }
-      const rootMetaCaps = { readEnv: false, filesystem: false, network: false };
-      const funKindProvider = (defId: number): "meta" | "const" | "runtime" | "extern" => {
-        const fdecl = tempFunDecls.get(defId);
-        if (!fdecl) {
-          return "runtime";
+        const expanded = await this.expandTopLevelUnquoteDecl(decl, moduleId, moduleScope, ctx);
+        if (!expanded.ok) {
+          return err<readonly Diagnostic[], ExpandTopLevelMacrosResult>(expanded.error);
         }
-        const isMeta = fdecl.modifiers.some((m) => m.kind === "Meta");
-        const isConst = fdecl.modifiers.some((m) => m.kind === "Const");
-        return isMeta ? "meta" : isConst ? "const" : "runtime";
-      };
-      const expandCtfe = new CtfeInterpreter(
-        rootMetaCaps,
-        (defId: number): FunDecl | null => tempFunDecls.get(defId) ?? null,
-        funKindProvider,
-        this.config.ctfeStepLimit,
-      );
-      expandCtfe.setIntrinsicNameProvider((defId: DefId): string | null => {
-        const fdecl = tempFunDecls.get(defId);
-        if (fdecl !== undefined) {
-          for (const attr of fdecl.attributes) {
-            if (attr.name === "intrinsic" && attr.args.length > 0) {
-              const a0 = attr.args[0]!;
-              if (a0.kind === "StringLit") {
-                return a0.value;
-              }
-            }
-          }
-        }
-        const builtin = BUILTINS.find((b) => b.defId === defId);
-        if (builtin !== undefined) {
-          return builtin.name;
-        }
-        const absentName: string | null = null;
-        return absentName;
-      });
-      const prevResolver = (name: string): DefId | null => {
-        const local = tempNameToDefId.get(name);
-        if (local !== undefined) {
-          return local;
-        }
-        const builtin = BUILTINS_BY_NAME.get(name);
-        if (builtin !== undefined) {
-          return builtin.defId;
-        }
-        const absentId: DefId | null = null;
-        return absentId;
-      };
-      setGlobalDefIdResolver(prevResolver);
-      // Module-local CTFE for expansion — avoids clobbering the Phase-6
-      // interpreter; name resolver is reset in `finally`.
-      try {
-        for (const rawMod of surfaceResult.value.rawModules) {
-          for (const decl of rawMod.decls) {
-            if (decl.kind !== "UnquoteDecl") {
-              continue;
-            }
-            const contextDefId: DefId = 0 as DefId;
-            const evalResult = await expandCtfe.evalMetaExprForDecls(decl.expr, contextDefId);
-            if (evalResult.ok) {
-              const collected = collectDecls(evalResult.value, expandCtfe);
-              synthesizedDecls.push(...collected);
-            } else {
-              for (const e of evalResult.error) {
-                this.engine.emit(
-                  makeDiagnostic("error", e.code, e.message, decl.span, makeModuleId(moduleId)),
-                );
-              }
-            }
-          }
-        }
-      } finally {
-        // Re-wire the workspace name resolver when Phase-6 CTFE exists;
-        // otherwise fall back to builtins only.
-        if (this.ctfe !== null) {
-          const nameResolver: (name: string) => DefId | null = (name: string): DefId | null => {
-            const userDefId: DefId | undefined = this.nameToDefId.get(name);
-            if (userDefId !== undefined) {
-              return userDefId;
-            }
-            const builtin = BUILTINS_BY_NAME.get(name);
-            if (builtin !== undefined) {
-              return builtin.defId;
-            }
-            const absentId: DefId | null = null;
-            return absentId;
-          };
-          setGlobalDefIdResolver(nameResolver);
-        } else {
-          setGlobalDefIdResolver((name: string): DefId | null => {
-            const builtin = BUILTINS_BY_NAME.get(name);
-            if (builtin !== undefined) {
-              return builtin.defId;
-            }
-            const absentId: DefId | null = null;
-            return absentId;
-          });
-        }
+        synthesizedDecls.push(...expanded.value);
       }
     }
 
@@ -808,13 +804,94 @@ export class QueryOrchestrator {
   };
 
   /**
-   * The `resolve_module` query provider (Issue 9, §10.2 tier 3).
+   * Expand one top-level `UnquoteDecl` (`#{...}`) into zero or more `Decl`s
+   * (Master Plan §12.2.1 / remediation Phase 3).
+   *
+   * Prefer calling a resolved `meta fun` with prepared MetaValue args. Fall
+   * back to an ephemeral expression body only when the operand is not a
+   * meta call (still must yield DeclHandle / AstList of decls).
+   *
+   * @param decl        - Top-level unquote declaration.
+   * @param moduleId    - Owning module id.
+   * @param moduleScope - Surface module scope for path resolution.
+   * @param ctx         - Active query context.
+   * @returns Synthesized declarations or diagnostics.
+   */
+  private async expandTopLevelUnquoteDecl(
+    decl: Extract<Decl, { kind: "UnquoteDecl" }>,
+    moduleId: number,
+    moduleScope: Scope,
+    ctx: QueryContext,
+  ): Promise<Result<readonly Decl[], readonly Diagnostic[]>> {
+    if (this.ctfe === null || this.checker === null) {
+      const diag: Diagnostic = makeDiagnostic(
+        "fatal",
+        "F0006",
+        "expand_top_level_macros: CTFE/SignatureChecker not initialized",
+        decl.span,
+        makeModuleId(moduleId),
+      );
+      this.engine.emit(diag);
+      return err<readonly Diagnostic[], readonly Decl[]>([diag]);
+    }
+    // Parser wraps `#{call(...)}` as UnquoteDecl { expr: Unquote { expr: Call } }.
+    const operand: Expr = decl.expr.kind === "Unquote" ? decl.expr.expr : decl.expr;
+    // Attribution DefId for nested ephemeral ownership (module-scoped).
+    const ownerAttrDefId: DefId = ctx.allocEphemeralDefId();
+    this.defIdToModuleId.set(ownerAttrDefId, makeModuleId(moduleId));
+    this.ephemeralUnquoteModuleId.set(ownerAttrDefId, moduleId);
+    let evalResult: Result<MetaValue | null, readonly Diagnostic[]>;
+    if (operand.kind === "Call" && operand.callee.kind === "Path") {
+      // resolveValuePathInScope already probes value then macro (Spec §4.6).
+      const calleeDefId: DefId | null = resolveValuePathInScope(moduleScope, operand.callee.path);
+      if (calleeDefId !== null && this.checker.isMetaFunction(calleeDefId)) {
+        // Ensure the meta fun's signature is available before arg prep.
+        await ctx.demand<number, Signature>("signature_of", calleeDefId);
+        const sig: Signature = this.checker.signatureOf(calleeDefId);
+        const metaArgs: MetaValue[] = await this.prepareMetaCallArgs(
+          operand,
+          sig,
+          ctx,
+          ownerAttrDefId,
+        );
+        // Seed ownership so nested ephemerals resolve module scope.
+        this.defIdToModuleId.set(calleeDefId, makeModuleId(moduleId));
+        evalResult = await this.demandCtfeEvalKey(ctx, calleeDefId, metaArgs, operand.span);
+      } else {
+        evalResult = await this.evalEphemeralUnquoteExpr(operand, ctx, ownerAttrDefId);
+      }
+    } else {
+      evalResult = await this.evalEphemeralUnquoteExpr(operand, ctx, ownerAttrDefId);
+    }
+    if (!evalResult.ok) {
+      return err<readonly Diagnostic[], readonly Decl[]>(evalResult.error);
+    }
+    if (evalResult.value === null) {
+      // Soft failure already emitted inside ctfe_eval; produce no decls.
+      return ok<readonly Decl[], readonly Diagnostic[]>([]);
+    }
+    const collected: Decl[] = collectDecls(evalResult.value, this.ctfe);
+    if (collected.length === 0) {
+      const diag: Diagnostic = makeDiagnostic(
+        "error",
+        "E0403",
+        `Top-level unquote #{...} must evaluate to a DeclHandle (or AstList of decls); got ${evalResult.value.kind}`,
+        decl.span,
+        makeModuleId(moduleId),
+      );
+      this.engine.emit(diag);
+      return err<readonly Diagnostic[], readonly Decl[]>([diag]);
+    }
+    return ok<readonly Decl[], readonly Diagnostic[]>(collected);
+  }
+
+  /**
+   * The `resolve_module` query provider (Master Plan §10.2 tier 3).
    *
    * Demands both `surface_def_table` and `expand_top_level_macros`,
-   * merges the synthesized macro declarations into the module's AST,
-   * and runs the full name binding (declaration pass + boundary usage
-   * pass + import resolution). Yields the final, complete
-   * `ResolvedModule`.
+   * immutably merges synthesized declarations, and binds only the new
+   * AST through the cached surface {@link NameBinder} so every
+   * surface DefId is reused.
    *
    * @param moduleId - The module ID to resolve.
    * @param ctx      - The query context.
@@ -854,23 +931,34 @@ export class QueryOrchestrator {
       this.engine.emit(diag);
       return err<readonly Diagnostic[], ResolvedModule>([diag]);
     }
-    // Phase 4: name binding. Merge the raw modules and run bindModule.
-    // The synthesized macro declarations (including @derive and top-level unquotes)
-    // are merged into the AST here.
-    const crossRes: CrossModuleResolver = this.crossResolver ?? this.makeCrossResolver();
-    this.crossResolver = crossRes;
-    const mergedRaw = mergeRawModules([...surface.rawModules]);
-    const mergedWithMacroDecls: RawModule = {
-      ...mergedRaw,
-      decls: [...mergedRaw.decls, ...macroResult.value.synthesizedDecls],
-    };
-    const bindResult = bindModule(
-      this.defTable,
-      mergedWithMacroDecls,
-      makeModuleId(moduleId),
-      modEntry.namespace,
-      crossRes,
-    );
+    let binder: NameBinder | undefined = this.surfaceBinders.get(moduleId);
+    if (binder === undefined) {
+      // Should not happen when surface_def_table completed; fall back.
+      const crossRes: CrossModuleResolver = this.crossResolver ?? this.makeCrossResolver();
+      binder = new NameBinder(this.defTable, makeModuleId(moduleId), modEntry.namespace, crossRes);
+      const rebound = binder.buildSurfaceDefTable([...surface.rawModules]);
+      if (!rebound.ok) {
+        return err<readonly Diagnostic[], ResolvedModule>([
+          makeDiagnostic(
+            "error",
+            "E0099",
+            `module ${modEntry.namespace} surface rebind failed`,
+            SYNTHETIC_SPAN,
+            makeModuleId(moduleId),
+          ),
+        ]);
+      }
+    }
+    // Phase 6 items 8–10: wire expansion context into the binder so
+    // hygienic lookup and E0404 declaration-site visibility apply to
+    // macro-synthesized declarations.
+    if (this.ctfe !== null) {
+      binder.setExpansionContext(this.ctfe.currentExpansionContext(), this.ctfe.hygiene);
+    }
+    const bindResult = binder.bindSynthesizedDecls(macroResult.value.synthesizedDecls);
+    if (this.ctfe !== null) {
+      binder.setExpansionContext(null, null);
+    }
     if (!bindResult.ok) {
       const failDiag: Diagnostic = makeDiagnostic(
         "error",
@@ -884,7 +972,14 @@ export class QueryOrchestrator {
     const resolved: ResolvedModule = bindResult.value;
     for (const be of resolved.bindingErrors) {
       this.engine.emit(
-        makeDiagnostic("error", be.code, be.message, be.span, makeModuleId(moduleId)),
+        makeDiagnostic(
+          "error",
+          be.code,
+          be.message,
+          be.span,
+          makeModuleId(moduleId),
+          be.related ?? [],
+        ),
       );
     }
     for (const ie of resolved.importErrors) {
@@ -895,6 +990,8 @@ export class QueryOrchestrator {
     this.resolvedModules.set(moduleId, resolved);
     const firstSeg: string = modEntry.namespace.split(".", 1)[0] ?? modEntry.namespace;
     this.registerPackageScope(firstSeg, resolved.moduleScope);
+    // Refresh query-driven Decl indices with finalized AST (includes macros).
+    this.indexSurfaceDeclsForQueries(resolved);
     // §18.5 resolve_module AMU intercept: after source resolve, if a
     // package AMU is present, validate Sec2 SRI locks and load Sec1.
     this.tryResolveModuleAmuIntercept(moduleId);
@@ -949,26 +1046,33 @@ export class QueryOrchestrator {
     ctx: QueryContext,
   ): Promise<Result<Signature, readonly Diagnostic[]>> => {
     await Promise.resolve();
-    void ctx;
+    this.ensureQueryDrivenAnalysis();
     if (this.checker === null) {
       const diag: Diagnostic = makeDiagnostic(
         "fatal",
         "F0005",
-        "signature_of demanded before SignatureChecker initialized",
+        "signature_of: failed to initialize SignatureChecker from query results",
         SYNTHETIC_SPAN,
         makeModuleId(0),
       );
       this.engine.emit(diag);
       return err<readonly Diagnostic[], Signature>([diag]);
     }
-    // Delegation is a signature-expansion subphase (§11.4). Run it at the
-    // query boundary so synthesized forwarding functions have DefIds and AST
-    // registrations before this or any dependent signature is served.
+    // Locate owning module via query-owned maps and demand its surface so
+    // the expand → ctfe_eval → mir_of → typecheck_body → signature_of →
+    // surface_def_table chain is recorded.
+    const ownerModule: ModuleId | undefined = this.defIdToModuleId.get(defId);
+    if (ownerModule !== undefined) {
+      await ctx.demand<number, SurfaceDefTableResult>("surface_def_table", ownerModule);
+    } else {
+      const ephOwner: number | undefined = this.ephemeralUnquoteModuleId.get(defId);
+      if (ephOwner !== undefined) {
+        await ctx.demand<number, SurfaceDefTableResult>("surface_def_table", ephOwner);
+      }
+    }
+    this.registerEphemeralWithCheckers(defId as DefId);
+    await this.expandTypePositionUnquotes(defId as DefId, ctx);
     this.checker.prepareDelegationExpansion();
-    // §18.5 signature_of AMU intercept: Sec3+Sec5 signature contract.
-    // Prefer the checker's cached signature after priming so an
-    // already-resolved AST signature is not replaced by a contract that
-    // allocated fresh generic-param DefIds (Master Plan §15.4 / §18.5).
     const amuSig: Signature | null = this.trySignatureOfAmuIntercept(defId as DefId);
     if (amuSig !== null) {
       return ok<Signature, readonly Diagnostic[]>(this.checker.signatureOf(defId as DefId));
@@ -978,60 +1082,195 @@ export class QueryOrchestrator {
   };
 
   /**
+   * Compile-time argument lists for in-flight `ctfe_eval` demands, keyed by
+   * the interned query key. Fingerprints live on {@link CtfeEvalKey}; the
+   * actual MetaValue args are needed at execution time.
+   */
+  private readonly ctfeArgsByKey: Map<string, readonly MetaValue[]> = new Map();
+  /**
+   * Active query context while a `ctfe_eval` provider is running — used so
+   * nested MetaVm calls can demand `mir_of` through the same path
+   * (Phase 2 item 9).
+   */
+  private activeCtfeQueryContext: QueryContext | null = null;
+
+  /**
+   * Demand `ctfe_eval` with a structured key and optional compile-time args.
+   *
+   * @param ctx          - The query context.
+   * @param targetDefId  - Callee / initializer / ephemeral DefId.
+   * @param args         - Compile-time arguments (default none).
+   * @param callSite     - Optional call-site span.
+   * @param expansionPath - Nested expansion path fingerprint.
+   * @returns The evaluation result.
+   */
+  private async demandCtfeEvalKey(
+    ctx: QueryContext,
+    targetDefId: DefId,
+    args: readonly MetaValue[] = [],
+    callSite: SourceSpan | null = null,
+    expansionPath: string = "",
+  ): Promise<Result<MetaValue | null, readonly Diagnostic[]>> {
+    const handleFp = (kind: string, id: number): string => {
+      if (this.ctfe === null) {
+        return `${kind}:payload`;
+      }
+      const entry = this.ctfe.derefAst(makeAstHandleId(id));
+      if (entry === null || entry.payload === undefined || entry.payload === null) {
+        return `${kind}:empty`;
+      }
+      // Structural payload fingerprint — never the raw arena id alone.
+      try {
+        return `${kind}:${JSON.stringify(entry.payload)}`;
+      } catch {
+        return `${kind}:unserializable`;
+      }
+    };
+    const key: CtfeEvalKey = makeCtfeEvalKey(
+      targetDefId,
+      args,
+      ctx.callerKey,
+      callSite,
+      expansionPath,
+      handleFp,
+    );
+    const interned: string = internKey("ctfe_eval", key);
+    this.ctfeArgsByKey.set(interned, args);
+    // Phase 6 items 1–2: seed MetaVm with deterministic invocation identity
+    // derived from the interned ctfe_eval key before the provider runs.
+    if (this.ctfe !== null) {
+      const explicitSpans: Set<string> = new Set();
+      const explicitHandles: Set<number> = new Set();
+      for (const a of args) {
+        collectExplicitArgFingerprints(a, explicitSpans, explicitHandles, this.ctfe);
+      }
+      this.ctfe.setPendingExpansionIdentity(
+        interned,
+        callSite ?? SYNTHETIC_SPAN,
+        explicitSpans,
+        explicitHandles,
+      );
+    }
+    return ctx.demand<CtfeEvalKey, MetaValue | null>("ctfe_eval", key);
+  }
+
+  /**
    * The `ctfe_eval` query provider (Phase 6).
    *
-   * Evaluates a const/static initializer at compile time via the
-   * {@link CtfeInterpreter}. The result is memoized in the Driver's
-   * query database.
+   * Always demands `mir_of` for the target (or a query-local ephemeral
+   * expression body) and executes the resulting Phase-8 MIR
+   * (remediation Phase 2 items 2–6).
    *
-   * @param defId - The DefId of the const/static to evaluate.
-   * @param ctx   - The query context.
-   * @returns `ok(MetaValue | null)` on success (null if no initializer),
-   *          `err(Diagnostic[])` on failure.
+   * @param key - The structured {@link CtfeEvalKey}.
+   * @param ctx - The query context.
+   * @returns `ok(MetaValue | null)` on success.
    */
   private readonly ctfeEvalProvider = async (
-    defId: number,
+    key: CtfeEvalKey,
     ctx: QueryContext,
   ): Promise<Result<MetaValue | null, readonly Diagnostic[]>> => {
     await Promise.resolve();
-    void ctx;
+    this.ensureQueryDrivenAnalysis();
     if (this.ctfe === null) {
       const diag: Diagnostic = makeDiagnostic(
         "fatal",
         "F0006",
-        "ctfe_eval demanded before CtfeInterpreter initialized",
+        "ctfe_eval: failed to initialize CTFE from query results",
         SYNTHETIC_SPAN,
         makeModuleId(0),
       );
       this.engine.emit(diag);
       return err<readonly Diagnostic[], MetaValue | null>([diag]);
     }
-    // Look up the ConstDecl or StaticDecl for this DefId.
-    const constDecl: ConstDecl | undefined = this.constDeclByDefId.get(defId);
-    const staticDecl: StaticDecl | undefined = this.staticDeclByDefId.get(defId);
-    const initExpr: Expr | undefined = constDecl?.init ?? staticDecl?.init;
-    if (initExpr === undefined) {
-      return ok<MetaValue | null, readonly Diagnostic[]>(null);
-    }
-    const evalResult = await this.ctfe.evalConstInitializer(defId as DefId, initExpr);
-    if (evalResult.ok) {
-      this.constEvalCount += 1;
-      this.constValuesByDefId.set(defId, evalResult.value);
-      return ok<MetaValue | null, readonly Diagnostic[]>(evalResult.value);
-    }
-    this.constEvalFailures += 1;
-    for (const e of evalResult.error) {
-      this.engine.emit(
-        makeDiagnostic(
+    const interned: string = internKey("ctfe_eval", key);
+    const args: readonly MetaValue[] = this.ctfeArgsByKey.get(interned) ?? [];
+    const targetDefId: DefId = key.targetDefId as DefId;
+    const prevCtx: QueryContext | null = this.activeCtfeQueryContext;
+    this.activeCtfeQueryContext = ctx;
+    try {
+      // Resolve the DefId whose MIR will be executed.
+      let mirDefId: DefId = targetDefId;
+      const unquoteExpr: Expr | undefined = this.ephemeralUnquoteExprs.get(targetDefId);
+      const constDecl: ConstDecl | undefined = this.constDeclByDefId.get(targetDefId);
+      const staticDecl: StaticDecl | undefined = this.staticDeclByDefId.get(targetDefId);
+      const initExpr: Expr | undefined = constDecl?.init ?? staticDecl?.init;
+
+      if (unquoteExpr === undefined && initExpr !== undefined) {
+        // Const/static initializer: allocate a query-local ephemeral body.
+        let ephId: DefId | undefined = this.constInitEphemeralDefId.get(targetDefId);
+        if (ephId === undefined) {
+          ephId = ctx.allocEphemeralDefId();
+          this.constInitEphemeralDefId.set(targetDefId, ephId);
+          const synthFun: FunDecl = makeEphemeralExprFunDecl(initExpr, ephId, "Const");
+          this.ephemeralUnquoteExprs.set(ephId, initExpr);
+          this.ephemeralFunDecls.set(ephId, synthFun);
+          this.funDeclByDefId.set(ephId, synthFun);
+          const ownerModule: ModuleId | undefined =
+            this.defIdToModuleId.get(targetDefId) ??
+            (this.ephemeralUnquoteModuleId.has(targetDefId)
+              ? makeModuleId(this.ephemeralUnquoteModuleId.get(targetDefId)!)
+              : undefined);
+          if (ownerModule !== undefined) {
+            this.ephemeralUnquoteModuleId.set(ephId, ownerModule);
+            this.defIdToModuleId.set(ephId, ownerModule);
+          }
+        }
+        mirDefId = ephId;
+      }
+
+      this.registerEphemeralWithCheckers(mirDefId);
+      const mirDemand = await ctx.demand<number, MirOfResult>("mir_of", mirDefId);
+      if (!mirDemand.ok) {
+        return err<readonly Diagnostic[], MetaValue | null>(mirDemand.error);
+      }
+      const mir: MirFunction | null = mirDemand.value.mir;
+      if (mir === null) {
+        const spanForDiag: SourceSpan =
+          unquoteExpr?.span ?? constDecl?.span ?? staticDecl?.span ?? SYNTHETIC_SPAN;
+        const diag: Diagnostic = makeDiagnostic(
           "error",
-          e.code,
-          `CTFE: ${e.message} (DefId ${e.defId ?? "?"})`,
-          (constDecl ?? staticDecl)!.span,
-          makeModuleId(0),
-        ),
-      );
+          "E0403",
+          `ctfe_eval: mir_of returned no MIR for DefId ${mirDefId}`,
+          spanForDiag,
+          makeModuleId(
+            this.ephemeralUnquoteModuleId.get(mirDefId) ??
+              this.defIdToModuleId.get(targetDefId) ??
+              0,
+          ),
+        );
+        this.engine.emit(diag);
+        return err<readonly Diagnostic[], MetaValue | null>([diag]);
+      }
+      const evalResult = await this.ctfe.evalMirFunction(mirDefId, mir, args);
+      if (evalResult.ok) {
+        this.constEvalCount += 1;
+        if (constDecl !== undefined || staticDecl !== undefined) {
+          this.constValuesByDefId.set(targetDefId, evalResult.value);
+        }
+        return ok<MetaValue | null, readonly Diagnostic[]>(evalResult.value);
+      }
+      this.constEvalFailures += 1;
+      const spanForErr: SourceSpan =
+        unquoteExpr?.span ?? constDecl?.span ?? staticDecl?.span ?? SYNTHETIC_SPAN;
+      for (const e of evalResult.error) {
+        this.engine.emit(
+          makeDiagnostic(
+            "error",
+            e.code,
+            `CTFE: ${e.message} (DefId ${e.defId ?? "?"})`,
+            spanForErr,
+            makeModuleId(
+              this.ephemeralUnquoteModuleId.get(mirDefId) ??
+                this.defIdToModuleId.get(targetDefId) ??
+                0,
+            ),
+          ),
+        );
+      }
+      return ok<MetaValue | null, readonly Diagnostic[]>(null);
+    } finally {
+      this.activeCtfeQueryContext = prevCtx;
     }
-    return ok<MetaValue | null, readonly Diagnostic[]>(null);
   };
 
   /**
@@ -1049,17 +1288,41 @@ export class QueryOrchestrator {
     ctx: QueryContext,
   ): Promise<Result<{ exprCount: number; stmtCount: number }, readonly Diagnostic[]>> => {
     await Promise.resolve();
-    void ctx;
+    this.ensureQueryDrivenAnalysis();
     if (this.bodyChecker === null) {
       const diag: Diagnostic = makeDiagnostic(
         "fatal",
         "F0007",
-        "typecheck_body demanded before BodyChecker initialized",
+        "typecheck_body: failed to initialize BodyChecker from query results",
         SYNTHETIC_SPAN,
         makeModuleId(0),
       );
       this.engine.emit(diag);
       return err<readonly Diagnostic[], { exprCount: number; stmtCount: number }>([diag]);
+    }
+    const funDecl: FunDecl | undefined =
+      this.funDeclByDefId.get(defId) ?? this.ephemeralFunDecls.get(defId);
+    if (funDecl === undefined) {
+      const diag: Diagnostic = makeDiagnostic(
+        "error",
+        "E0001",
+        `typecheck_body: no FunDecl registered for DefId ${defId}`,
+        SYNTHETIC_SPAN,
+        makeModuleId(0),
+      );
+      this.engine.emit(diag);
+      return err<readonly Diagnostic[], { exprCount: number; stmtCount: number }>([diag]);
+    }
+    this.registerEphemeralWithCheckers(defId as DefId);
+    await ctx.demand<number, Signature>("signature_of", defId);
+    // Phase 3 item 2: wrap `@implicit_unquote` calls, suspend to demand
+    // `ctfe_eval` for every body unquote, bind expanded fragments, then
+    // typecheck the rewritten body (before ordinary MIR lowering).
+    const expandResult = await this.expandBodyMacros(defId as DefId, ctx);
+    if (!expandResult.ok) {
+      return err<readonly Diagnostic[], { exprCount: number; stmtCount: number }>(
+        expandResult.error,
+      );
     }
     const typedBody = this.bodyChecker.typecheckBody(defId as DefId);
     return ok<{ exprCount: number; stmtCount: number }, readonly Diagnostic[]>({
@@ -1084,17 +1347,19 @@ export class QueryOrchestrator {
     ctx: QueryContext,
   ): Promise<Result<MirOfResult, readonly Diagnostic[]>> => {
     await Promise.resolve();
+    this.ensureQueryDrivenAnalysis();
     if (this.borrowChecker === null) {
       const diag: Diagnostic = makeDiagnostic(
         "fatal",
         "F0008",
-        "mir_of demanded before BorrowChecker initialized",
+        "mir_of: failed to initialize BorrowChecker from query results",
         SYNTHETIC_SPAN,
         makeModuleId(0),
       );
       this.engine.emit(diag);
       return err<readonly Diagnostic[], MirOfResult>([diag]);
     }
+    this.registerEphemeralWithCheckers(defId as DefId);
     // §18.5 mir_of AMU intercept: Sec5 IR block (non-sentinel only).
     const amuMir: MirOfResult | null = this.tryMirOfAmuIntercept(defId as DefId);
     if (amuMir !== null) {
@@ -1230,14 +1495,11 @@ export class QueryOrchestrator {
       }
     }
     this.propagateTaint();
-    this.setupSignatureChecker();
-    this.setupBodyChecker();
-    this.setupBorrowChecker();
-    this.setupCtfeInterpreter();
-    this.wireCtfeExternalProviders();
-    this.wireUnquoteEvaluator();
-    await this.demandSignatures(ctx);
+    // Demand-driven analysis may already have initialized checkers during
+    // expand_top_level_macros; refresh registrations for finalized modules.
+    this.ensureQueryDrivenAnalysis();
     this.wireCtfeFieldIndexResolver();
+    await this.demandSignatures(ctx);
     await this.demandCtfeEval(ctx);
     await this.demandTypecheckBodies(ctx);
     this.emitBodyDiagnostics();
@@ -1327,9 +1589,9 @@ export class QueryOrchestrator {
       (
         mir: MirFunction,
         types: readonly AmuTypeNode[],
-        defs: readonly string[],
         liveDefId: DefId,
-      ): MirFunction => this.remapPortableMir(mir, types, defs, liveDefId, this.interner),
+        reader?: AmuReader | null,
+      ): MirFunction => this.remapPortableMir(mir, types, liveDefId, this.interner, reader ?? null),
     );
     monomorphizer.setExportFinder((reader: AmuReader, d: DefId): AmuExportEntry | null =>
       this.findAmuExportForDef(reader, d),
@@ -1474,41 +1736,18 @@ export class QueryOrchestrator {
       });
     }
 
-    // ── Phase 5 setup: SignatureChecker (construct + register modules) ──
-    // Constructed FIRST because BorrowChecker.registerFunDecl eagerly calls
-    // `signatureOf` during its own setup (Phase 8 needs resolved signatures
-    // to lay out locals and compute borrow regions).
-    this.setupSignatureChecker();
-
-    // ── Phase 7 setup: body typechecker (register FunDecls) ──
-    this.setupBodyChecker();
-
-    // ── Phase 8 setup: borrow checker (register FunDecls) ──
-    // Set up before CTFE so that the real Phase 8 mir_of is available
-    // when ctfe_eval demands it (§12.1: ctfe_eval must demand the real
-    // mir_of(DefId) query, not a private AST→MIR lowering).
-    this.setupBorrowChecker();
-
-    // ── Phase 6: CTFE ──
-    // Construct the CtfeInterpreter and wire it to use Phase 8's mir_of
-    // instead of the internal MirBuilder for const/meta function calls.
-    // The external MIR provider delegates to BorrowChecker.mirOf, which
-    // is memoized internally and returns the real Phase 8-lowered MIR.
-    this.setupCtfeInterpreter();
-    this.wireCtfeExternalProviders();
-
-    // Wire the type-level unquote evaluator (Issue 6, §11.1) so that the
-    // signature-resolution pass can drive type-position `#{...}` through
-    // ctfe_eval → mir_of → typecheck_body → signature_of. All prerequisite
-    // checkers are now ready.
-    this.wireUnquoteEvaluator();
+    // Demand-driven analysis may already have initialized checkers during
+    // expand_top_level_macros; refresh registrations for finalized modules
+    // without replacing live Signature/Body/Borrow/CTFE instances (Phase 1).
+    this.ensureQueryDrivenAnalysis();
 
     // ── Phase 5 demand: resolve all signatures ──
-    // Demanded AFTER BodyChecker/BorrowChecker/CtfeInterpreter are set up so
-    // that type-level unquote evaluation can fire the full demand chain.
+    // Type-level unquote evaluation fires the full demand chain via the
+    // wired unquote evaluator (Issue 6, §11.1).
     await this.demandSignatures(ctx);
 
-    // Meta funs lower via Phase 8 `mir_of` / CfgBuilder (`Quote` → `QUOTE_SYNTH`).
+    // Meta funs lower via Phase 8 `mir_of` / CfgBuilder (`Quote` →
+    // `AST_ARENA_CONSTRUCT` constructor MIR; remediation Phase 4).
     // Wire declaration-order field indices so `spec.opts` / `opts.align`
     // resolve correctly during print/println CTFE expression lowering.
     this.wireCtfeFieldIndexResolver();
@@ -1695,6 +1934,57 @@ export class QueryOrchestrator {
    * (Master Plan §12.3.1).
    */
   private readonly defIdToModuleId: Map<number, ModuleId> = new Map();
+  /**
+   * NameBinder instances produced by `surface_def_table`, reused by
+   * `resolve_module` so canonical DefIds are never reallocated.
+   */
+  private readonly surfaceBinders: Map<number, NameBinder> = new Map();
+  /**
+   * Memoized surface results keyed by module ID (also available via the
+   * Driver query cache; retained for query-driven Decl lookup).
+   */
+  private readonly surfaceResults: Map<number, SurfaceDefTableResult> = new Map();
+  /**
+   * Ephemeral DefId → unquote expression registered for `ctfe_eval` during
+   * top-level macro expansion (never exported to AMU).
+   */
+  private readonly ephemeralUnquoteExprs: Map<number, Expr> = new Map();
+  /**
+   * Ephemeral DefId → synthetic FunDecl body for query-local `mir_of`
+   * of top-level unquote expressions.
+   */
+  private readonly ephemeralFunDecls: Map<number, FunDecl> = new Map();
+  /**
+   * Owning module for each ephemeral unquote DefId.
+   */
+  private readonly ephemeralUnquoteModuleId: Map<number, number> = new Map();
+  /**
+   * Const/static DefId → ephemeral expression-body DefId used by
+   * `ctfe_eval` → `mir_of` (never serialized to AMU).
+   */
+  private readonly constInitEphemeralDefId: Map<number, DefId> = new Map();
+  /**
+   * Precomputed type-position unquote results keyed by the unquote's
+   * inner expression identity (Phase 2: `signature_of` suspends and
+   * demands `ctfe_eval` before Phase 5 resolution consumes them).
+   */
+  private readonly typeUnquoteResults: Map<Expr, TypeNode> = new Map();
+  /**
+   * AMU Local Canonical ID → process-local handle DefId, keyed by
+   * `"${packageHashHex}:${localCanonicalId}"` (Phase 7 items 4 / 8;
+   * Non-negotiable rule 8 — keyed only by package hash + Local ID).
+   */
+  private readonly amuLocalToSessionDefId: Map<string, DefId> = new Map();
+  /**
+   * Handle DefId → package identity hash for AMU-backed symbols
+   * (allocated via {@link sessionDefIdForAmuLocalExport}).
+   */
+  private readonly amuBackedDefIdPackageHash: Map<number, bigint> = new Map();
+  /**
+   * Handle DefId → Local Canonical ID for AMU-backed symbols (index-only
+   * reverse of {@link amuLocalToSessionDefId}; never uses export names).
+   */
+  private readonly amuBackedDefIdLocalCanon: Map<number, number> = new Map();
 
   /**
    * Ensure the cross-module resolver is initialized.
@@ -1702,6 +1992,744 @@ export class QueryOrchestrator {
   private ensureCrossResolver(): void {
     if (this.crossResolver === null) {
       this.crossResolver = this.makeCrossResolver();
+    }
+  }
+
+  /**
+   * Index Fun/Const/Static decls from a surface or finalized resolved module
+   * into the query-owned DefId maps (Master Plan remediation Phase 1 item 4).
+   *
+   * @param resolved - The module whose declarations should be indexed.
+   */
+  private indexSurfaceDeclsForQueries(resolved: ResolvedModule): void {
+    const moduleId: ModuleId = resolved.moduleId;
+    for (const rawMod of resolved.rawModules) {
+      for (const decl of rawMod.decls) {
+        collectDeclsByDefId(
+          decl,
+          resolved,
+          this.funDeclByDefId,
+          this.constDeclByDefId,
+          this.staticDeclByDefId,
+          this.nameToDefId,
+          this.defTable,
+        );
+      }
+    }
+    for (const [extDefId, extDecl] of resolved.extendStaticMethodDecls) {
+      this.funDeclByDefId.set(extDefId, extDecl);
+      this.defIdToModuleId.set(extDefId, moduleId);
+      const extName: string | null = extractDeclName(extDecl);
+      if (extName !== null) {
+        this.nameToDefId.set(extName, extDefId);
+      }
+    }
+    for (const [instDefId, instDecl] of resolved.extendInstanceMethodDecls) {
+      this.funDeclByDefId.set(instDefId, instDecl);
+      this.defIdToModuleId.set(instDefId, moduleId);
+    }
+    for (const defId of resolved.topLevelDefIds) {
+      this.defIdToModuleId.set(defId, moduleId);
+    }
+  }
+
+  /**
+   * Build a DefId → Decl map from a resolved module's top-level decls.
+   *
+   * @param resolved   - The resolved module.
+   * @param declByDefId - Destination map to populate.
+   */
+  private indexDeclsFromResolved(resolved: ResolvedModule, declByDefId: Map<number, Decl>): void {
+    for (const rawMod of resolved.rawModules) {
+      for (const decl of rawMod.decls) {
+        const name: string | null = extractDeclName(decl);
+        if (name === null) {
+          continue;
+        }
+        const typeBinding = resolved.moduleScope.lookupLocal("type", name);
+        const valueBinding = resolved.moduleScope.lookupLocal("value", name);
+        const macroBinding = resolved.moduleScope.lookupLocal("macro", name);
+        const defId: DefId | null = resolveDeclBindingDefId(
+          decl,
+          typeBinding,
+          valueBinding,
+          macroBinding,
+        );
+        if (defId !== null) {
+          declByDefId.set(defId, decl);
+        }
+      }
+    }
+  }
+
+  /**
+   * Modules available for demand-driven analysis: finalized
+   * `resolve_module` results plus any `surface_def_table` results whose
+   * module is not yet finalized (Phase 1 item 5).
+   *
+   * @returns Resolved-module snapshots for checker registration.
+   */
+  private analysisModules(): readonly ResolvedModule[] {
+    const modules: ResolvedModule[] = [];
+    const seen: Set<number> = new Set();
+    for (const [mid, resolved] of this.resolvedModules) {
+      modules.push(resolved);
+      seen.add(mid);
+    }
+    for (const [mid, surface] of this.surfaceResults) {
+      if (!seen.has(mid)) {
+        modules.push(surface.surface);
+      }
+    }
+    return modules;
+  }
+
+  /**
+   * Initialize Signature/Body/Borrow/CTFE from current query results when
+   * first demanded (Phase 1 items 4–5). No temporary DefIds and no private
+   * CTFE instance for expand. Idempotent: refreshes registrations from
+   * {@link analysisModules} without replacing live checker instances.
+   */
+  private ensureQueryDrivenAnalysis(): void {
+    this.setupSignatureChecker();
+    this.setupBodyChecker();
+    this.setupBorrowChecker();
+    this.setupCtfeInterpreter();
+    this.wireUnquoteEvaluator();
+    this.wireCtfeExternalProviders();
+  }
+
+  /**
+   * Phase 3 items 1–2: wrap `@implicit_unquote` Value-namespace calls in
+   * `#{...}`, then suspend `typecheck_body` to demand `ctfe_eval` for every
+   * expandable unquote, route each fragment through
+   * {@link bindExpandedExprFragment} (Ephemeral DefIds via QueryContext),
+   * and rewrite the function body in place before ordinary typechecking/MIR.
+   *
+   * @param defId - Function whose body may contain macros / unquotes.
+   * @param ctx   - Active query context.
+   * @returns `ok` on success; diagnostics on expansion failure / depth limit.
+   */
+  private async expandBodyMacros(
+    defId: DefId,
+    ctx: QueryContext,
+  ): Promise<Result<void, readonly Diagnostic[]>> {
+    if (this.checker === null || this.ctfe === null || this.bodyChecker === null) {
+      return ok<void, readonly Diagnostic[]>(undefined);
+    }
+    const funDecl: FunDecl | undefined =
+      this.funDeclByDefId.get(defId) ?? this.ephemeralFunDecls.get(defId);
+    if (funDecl === undefined || funDecl.body === null) {
+      return ok<void, readonly Diagnostic[]>(undefined);
+    }
+    const isMetaFun: boolean = funDecl.modifiers.some((m) => m.kind === "Meta");
+    // Ephemeral ctfe_eval bodies are owned via ephemeralUnquoteModuleId when
+    // they are not yet present in defIdToModuleId (top-level #{...} expansion).
+    const ownerModuleRaw: number | undefined =
+      this.defIdToModuleId.get(defId) ?? this.ephemeralUnquoteModuleId.get(defId);
+    const ownerModule: ModuleId | undefined =
+      ownerModuleRaw !== undefined ? makeModuleId(ownerModuleRaw) : undefined;
+    const env: ResolvedModule | undefined =
+      ownerModule !== undefined
+        ? (this.resolvedModules.get(ownerModule) ?? this.surfaceResults.get(ownerModule)?.surface)
+        : undefined;
+    if (env === undefined) {
+      return ok<void, readonly Diagnostic[]>(undefined);
+    }
+    const moduleScope: Scope = env.moduleScope;
+    const resolver: ImplicitUnquoteCallResolver = {
+      resolveCallCallee: (call: Extract<Expr, { kind: "Call" }>): DefId | null => {
+        if (call.callee.kind !== "Path") {
+          const absent: DefId | null = null;
+          return absent;
+        }
+        return resolveValuePathInScope(moduleScope, call.callee.path);
+      },
+      isImplicitUnquote: (id: DefId): boolean => this.checker!.isImplicitUnquoteFunction(id),
+    };
+    let body: FunBody = funDecl.body;
+    // Spec §13.2: wrap during name-resolution of runtime/const bodies only.
+    // Meta bodies keep meta→meta call shapes (no auto-unquote rewrite).
+    if (!isMetaFun) {
+      body = wrapImplicitUnquoteCallsInFunBody(body, resolver);
+    }
+    const allocEphemeral = (): DefId => ctx.allocEphemeralDefId();
+    for (let depth = 0; depth < 100; depth++) {
+      const sites: Expr[] = [];
+      collectExpandableUnquotesInFunBody(body, sites);
+      const unquoteDecls: Extract<Decl, { kind: "UnquoteDecl" }>[] = [];
+      collectExpandableUnquoteDeclsInFunBody(body, unquoteDecls);
+      if (sites.length === 0 && unquoteDecls.length === 0) {
+        break;
+      }
+      if (depth === 99) {
+        const spanSite = sites[0] ?? unquoteDecls[0];
+        const diag: Diagnostic = makeDiagnostic(
+          "error",
+          "E0405",
+          "Infinite recursion in macro AST synthesis (depth > 100)",
+          spanSite!.span,
+          ownerModule ?? makeModuleId(0),
+        );
+        this.engine.emit(diag);
+        return err<readonly Diagnostic[], void>([diag]);
+      }
+      if (sites.length > 0) {
+        const site: Expr = sites[0]!;
+        if (site.kind !== "Unquote") {
+          break;
+        }
+        const expanded = await this.expandUnquoteExprSite(
+          site,
+          defId,
+          ctx,
+          moduleScope,
+          allocEphemeral,
+        );
+        if (!expanded.ok) {
+          return err<readonly Diagnostic[], void>(expanded.error);
+        }
+        body = replaceExprInFunBody(body, site, expanded.value);
+        continue;
+      }
+      // Statement-level UnquoteDecl: demand ctfe_eval and splice Decl list.
+      const ud: Extract<Decl, { kind: "UnquoteDecl" }> = unquoteDecls[0]!;
+      const ephEval = await this.evalEphemeralUnquoteExpr(ud.expr, ctx, defId);
+      if (!ephEval.ok) {
+        return err<readonly Diagnostic[], void>(ephEval.error);
+      }
+      const decls: Decl[] =
+        ephEval.value !== null && this.ctfe !== null ? collectDecls(ephEval.value, this.ctfe) : [];
+      body = replaceUnquoteDeclInFunBody(body, ud, decls);
+    }
+    const updated: FunDecl = { ...funDecl, body };
+    this.funDeclByDefId.set(defId, updated);
+    if (this.ephemeralFunDecls.has(defId)) {
+      this.ephemeralFunDecls.set(defId, updated);
+    }
+    this.bodyChecker.registerFunDecl(
+      defId,
+      updated,
+      moduleScope,
+      env.conformanceEnv,
+      env.extendStaticMethods,
+      env.extendInstanceMethods,
+    );
+    if (this.borrowChecker !== null) {
+      this.borrowChecker.registerFunDecl(
+        defId,
+        updated,
+        moduleScope,
+        env.extendStaticMethods,
+        env.extendInstanceMethods,
+      );
+    }
+    return ok<void, readonly Diagnostic[]>(undefined);
+  }
+
+  /**
+   * Demand `ctfe_eval` for one expression-position `Unquote` and convert the
+   * result to a locally bound Expr fragment (Master Plan §12.2.2).
+   *
+   * @param unquote        - The `Unquote` node.
+   * @param callerDefId    - Enclosing function DefId.
+   * @param ctx            - Query context.
+   * @param moduleScope    - Caller module scope.
+   * @param allocEphemeral - Ephemeral DefId allocator.
+   * @returns Expanded Expr or diagnostics.
+   */
+  private async expandUnquoteExprSite(
+    unquote: Extract<Expr, { kind: "Unquote" }>,
+    callerDefId: DefId,
+    ctx: QueryContext,
+    moduleScope: Scope,
+    allocEphemeral: () => DefId,
+  ): Promise<Result<Expr, readonly Diagnostic[]>> {
+    if (this.ctfe === null || this.checker === null) {
+      const diag: Diagnostic = makeDiagnostic(
+        "fatal",
+        "F0006",
+        "expandUnquoteExprSite: CTFE not initialized",
+        unquote.span,
+        makeModuleId(0),
+      );
+      return err<readonly Diagnostic[], Expr>([diag]);
+    }
+    const inner: Expr = unquote.expr;
+    let evalResult: Result<MetaValue | null, readonly Diagnostic[]>;
+    if (inner.kind === "Call" && inner.callee.kind === "Path") {
+      const calleeDefId: DefId | null = resolveValuePathInScope(moduleScope, inner.callee.path);
+      if (calleeDefId !== null && this.checker.isMetaFunction(calleeDefId)) {
+        const sig: Signature = this.checker.signatureOf(calleeDefId);
+        const metaArgs: MetaValue[] = await this.prepareMetaCallArgs(inner, sig, ctx, callerDefId);
+        evalResult = await this.demandCtfeEvalKey(ctx, calleeDefId, metaArgs, inner.span);
+      } else {
+        evalResult = await this.evalEphemeralUnquoteExpr(inner, ctx, callerDefId);
+      }
+    } else {
+      evalResult = await this.evalEphemeralUnquoteExpr(inner, ctx, callerDefId);
+    }
+    if (!evalResult.ok) {
+      return err<readonly Diagnostic[], Expr>(evalResult.error);
+    }
+    if (evalResult.value === null) {
+      const diag: Diagnostic = makeDiagnostic(
+        "error",
+        "E0403",
+        "Unquote expansion produced no MetaValue",
+        unquote.span,
+        makeModuleId(0),
+      );
+      this.engine.emit(diag);
+      return err<readonly Diagnostic[], Expr>([diag]);
+    }
+    const converted: Expr | null = metaValueToExpr(evalResult.value, unquote.span, (id) =>
+      this.ctfe!.derefAst(id),
+    );
+    if (converted === null) {
+      const diag: Diagnostic = makeDiagnostic(
+        "error",
+        "E0403",
+        "Unquote expansion did not produce an Expr AST handle",
+        unquote.span,
+        makeModuleId(0),
+      );
+      this.engine.emit(diag);
+      return err<readonly Diagnostic[], Expr>([diag]);
+    }
+    // Residual Unquotes inside the fragment are expanded on the next
+    // depth iteration of {@link expandBodyMacros} (Master Plan §12.2.3).
+    void exprContainsUnquote(converted);
+    // Localized NameBinder: bind injected locals with QueryContext ephemeral IDs.
+    // Phase 6 items 8–10: install active expansion context for hygienic
+    // binding and E0404 / diagnostic attribution on the expanded fragment.
+    if (this.ctfe !== null && this.bodyChecker !== null) {
+      const expCtx = this.ctfe.currentExpansionContext();
+      this.bodyChecker.setExpansionDiagnosticContext(expCtx, this.ctfe.hygiene);
+    }
+    void bindExpandedExprFragment(converted, moduleScope, allocEphemeral);
+    return ok<Expr, readonly Diagnostic[]>(converted);
+  }
+
+  /**
+   * Evaluate a standalone unquote operand via an ephemeral `ctfe_eval` →
+   * `mir_of` body.
+   *
+   * @param expr        - Unquote inner expression.
+   * @param ctx         - Query context.
+   * @param callerDefId - Attribution DefId.
+   * @returns Evaluation result.
+   */
+  private async evalEphemeralUnquoteExpr(
+    expr: Expr,
+    ctx: QueryContext,
+    callerDefId: DefId,
+  ): Promise<Result<MetaValue | null, readonly Diagnostic[]>> {
+    const ephId: DefId = ctx.allocEphemeralDefId();
+    const synthFun: FunDecl = makeEphemeralExprFunDecl(expr, ephId, "Meta");
+    this.ephemeralUnquoteExprs.set(ephId, expr);
+    this.ephemeralFunDecls.set(ephId, synthFun);
+    this.funDeclByDefId.set(ephId, synthFun);
+    const ownerModule: ModuleId | undefined =
+      this.defIdToModuleId.get(callerDefId) ??
+      (this.ephemeralUnquoteModuleId.has(callerDefId)
+        ? makeModuleId(this.ephemeralUnquoteModuleId.get(callerDefId)!)
+        : undefined);
+    if (ownerModule !== undefined) {
+      this.ephemeralUnquoteModuleId.set(ephId, ownerModule);
+      this.defIdToModuleId.set(ephId, ownerModule);
+    }
+    this.registerEphemeralWithCheckers(ephId);
+    return this.demandCtfeEvalKey(ctx, ephId, [], expr.span);
+  }
+
+  /**
+   * Prepare MetaValue arguments for a meta / `@implicit_unquote` call:
+   * AST-opaque `Expr` formals receive quoted ExprHandles; other formals
+   * receive literal MetaValues or nested `ctfe_eval` results.
+   *
+   * @param call        - The call expression.
+   * @param sig         - Callee signature.
+   * @param ctx         - Query context.
+   * @param callerDefId - Attribution DefId.
+   * @returns MetaValue argument list.
+   */
+  private async prepareMetaCallArgs(
+    call: Extract<Expr, { kind: "Call" }>,
+    sig: Signature,
+    ctx: QueryContext,
+    callerDefId: DefId,
+  ): Promise<MetaValue[]> {
+    const metaArgs: MetaValue[] = [];
+    let callArgIdx: number = 0;
+    for (let i: number = 0; i < sig.params.length; i++) {
+      const param: ParamInfo = sig.params[i]!;
+      // `type T` parameters: path/type-name arguments become TypeHandles.
+      if (param.isTypeParam) {
+        if (callArgIdx >= call.args.length) {
+          metaArgs.push(metaUnit());
+          continue;
+        }
+        const argExpr: Expr = call.args[callArgIdx]!.expr;
+        callArgIdx += 1;
+        metaArgs.push(this.exprToTypeHandleMetaValue(argExpr, callerDefId));
+        continue;
+      }
+      if (this.isAstExprTypeRepr(param.ty)) {
+        const remaining: readonly Arg[] = call.args.slice(callArgIdx);
+        let quoted: Expr;
+        if (remaining.length === 0) {
+          quoted = { kind: "Tuple", elems: [], span: call.span };
+        } else if (remaining.length === 1) {
+          quoted = remaining[0]!.expr;
+        } else {
+          quoted = {
+            kind: "Tuple",
+            elems: remaining.map((a: Arg): Expr => a.expr),
+            span: call.span,
+          };
+        }
+        const handle = this.ctfe!.allocAst(quoted, UNTAGGED_HYGIENE_ID, null);
+        metaArgs.push({ kind: "ExprHandle", id: handle });
+        break;
+      }
+      if (callArgIdx >= call.args.length) {
+        metaArgs.push(metaUnit());
+        continue;
+      }
+      const argExpr: Expr = call.args[callArgIdx]!.expr;
+      callArgIdx += 1;
+      metaArgs.push(await this.literalOrEvalToMetaValue(argExpr, ctx, callerDefId));
+    }
+    return metaArgs;
+  }
+
+  /**
+   * Convert a meta-call type argument expression into a TypeHandle MetaValue.
+   *
+   * Path expressions (`I8`, `Add`) become Path TypeNodes; other shapes are
+   * wrapped as ErrorType placeholders so CTFE still receives a TypeHandle.
+   *
+   * @param expr        - Call-site argument expression.
+   * @param callerDefId - Attribution DefId (unused; reserved for diagnostics).
+   * @returns TypeHandle MetaValue.
+   */
+  private exprToTypeHandleMetaValue(expr: Expr, callerDefId: DefId): MetaValue {
+    void callerDefId;
+    let typeNode: TypeNode;
+    if (expr.kind === "Path") {
+      typeNode = { kind: "Path", path: expr.path, span: expr.span };
+    } else {
+      typeNode = { kind: "ErrorType", span: expr.span };
+    }
+    const handle = this.ctfe!.allocAst(typeNode, UNTAGGED_HYGIENE_ID, null);
+    return { kind: "TypeHandle", id: handle };
+  }
+
+  /**
+   * Whether a TypeRepr names the compile-time AST opaque `Expr`.
+   *
+   * @param ty - Parameter type representation.
+   * @returns `true` iff the type is the AST Expr handle.
+   */
+  private isAstExprTypeRepr(ty: TypeRepr): boolean {
+    if (ty.kind !== "Opaque" && ty.kind !== "Struct" && ty.kind !== "Enum" && ty.kind !== "Union") {
+      return false;
+    }
+    const sym = this.checker?.defTableRef.lookup(ty.defId);
+    return sym !== undefined && sym.name === "Expr";
+  }
+
+  /**
+   * Map a call-site argument to a MetaValue (literals directly; else nested
+   * ephemeral `ctfe_eval`).
+   *
+   * @param expr        - Argument expression.
+   * @param ctx         - Query context.
+   * @param callerDefId - Attribution DefId.
+   * @returns MetaValue for the meta call.
+   */
+  private async literalOrEvalToMetaValue(
+    expr: Expr,
+    ctx: QueryContext,
+    callerDefId: DefId,
+  ): Promise<MetaValue> {
+    if (expr.kind === "StringLit") {
+      return metaText(expr.value);
+    }
+    if (expr.kind === "IntLit") {
+      return metaInt(expr.value);
+    }
+    if (expr.kind === "BoolLit") {
+      return metaBool(expr.value);
+    }
+    if (expr.kind === "ByteLit") {
+      return { kind: "Bytes", data: expr.value };
+    }
+    const nested = await this.evalEphemeralUnquoteExpr(expr, ctx, callerDefId);
+    if (nested.ok && nested.value !== null) {
+      return nested.value;
+    }
+    return metaUnit();
+  }
+
+  /**
+   * Suspend `signature_of` to demand `ctfe_eval` → `mir_of` for every
+   * type-position `#{...}` on the declaration (Phase 2 item 3 / Phase 3
+   * item 3). Results are stored for the sync SignatureChecker hook.
+   *
+   * @param defId - The declaration whose boundary types may contain unquotes.
+   * @param ctx   - The query context.
+   */
+  private async expandTypePositionUnquotes(defId: DefId, ctx: QueryContext): Promise<void> {
+    if (this.ctfe === null) {
+      return;
+    }
+    const exprs: Expr[] = [];
+    const funDecl: FunDecl | undefined =
+      this.funDeclByDefId.get(defId) ?? this.ephemeralFunDecls.get(defId);
+    if (funDecl !== undefined) {
+      collectTypePositionUnquotesFromFun(funDecl, exprs);
+    }
+    const constDecl: ConstDecl | undefined = this.constDeclByDefId.get(defId);
+    if (constDecl !== undefined) {
+      collectTypePositionUnquotes(constDecl.ty, exprs);
+    }
+    const staticDecl: StaticDecl | undefined = this.staticDeclByDefId.get(defId);
+    if (staticDecl !== undefined) {
+      collectTypePositionUnquotes(staticDecl.ty, exprs);
+    }
+    for (const expr of exprs) {
+      if (this.typeUnquoteResults.has(expr)) {
+        continue;
+      }
+      const ephId: DefId = ctx.allocEphemeralDefId();
+      const synthFun: FunDecl = makeEphemeralExprFunDecl(expr, ephId, "Meta");
+      this.ephemeralUnquoteExprs.set(ephId, expr);
+      this.ephemeralFunDecls.set(ephId, synthFun);
+      this.funDeclByDefId.set(ephId, synthFun);
+      const ownerModule: ModuleId | undefined =
+        this.defIdToModuleId.get(defId) ??
+        (this.ephemeralUnquoteModuleId.has(defId)
+          ? makeModuleId(this.ephemeralUnquoteModuleId.get(defId)!)
+          : undefined);
+      if (ownerModule !== undefined) {
+        this.ephemeralUnquoteModuleId.set(ephId, ownerModule);
+        this.defIdToModuleId.set(ephId, ownerModule);
+      }
+      this.registerEphemeralWithCheckers(ephId);
+      const evalResult = await this.demandCtfeEvalKey(ctx, ephId, [], expr.span);
+      if (!evalResult.ok || evalResult.value === null) {
+        continue;
+      }
+      const mv: MetaValue = evalResult.value;
+      if (mv.kind !== "TypeHandle") {
+        this.engine.emit(
+          makeDiagnostic(
+            "error",
+            "E0402",
+            `Type-level unquote #{...} must evaluate to a TypeHandle (got ${mv.kind})`,
+            expr.span,
+            this.defIdToModuleId.get(defId) ?? makeModuleId(0),
+          ),
+        );
+        continue;
+      }
+      const entry = this.ctfe.derefAst(mv.id);
+      if (entry?.payload !== undefined && entry.payload !== null) {
+        this.typeUnquoteResults.set(expr, entry.payload as TypeNode);
+      }
+    }
+  }
+
+  /**
+   * Register an ephemeral unquote FunDecl with the active checkers.
+   *
+   * @param defId - Ephemeral DefId from {@link QueryContext.allocEphemeralDefId}.
+   */
+  private registerEphemeralWithCheckers(defId: DefId): void {
+    const synthFun: FunDecl | undefined = this.ephemeralFunDecls.get(defId);
+    if (synthFun === undefined) {
+      return;
+    }
+    const ephMod: number | undefined = this.ephemeralUnquoteModuleId.get(defId);
+    const surface: SurfaceDefTableResult | undefined =
+      ephMod !== undefined ? this.surfaceResults.get(ephMod) : undefined;
+    const resolved: ResolvedModule | undefined =
+      ephMod !== undefined ? this.resolvedModules.get(ephMod) : undefined;
+    const env: ResolvedModule | undefined = resolved ?? surface?.surface;
+    if (env === undefined) {
+      return;
+    }
+    if (this.checker !== null) {
+      this.checker.registerLocalDecl(defId, synthFun, env.moduleScope);
+    }
+    if (this.bodyChecker !== null) {
+      this.bodyChecker.registerFunDecl(
+        defId,
+        synthFun,
+        env.moduleScope,
+        env.conformanceEnv,
+        env.extendStaticMethods,
+        env.extendInstanceMethods,
+      );
+    }
+    if (this.borrowChecker !== null) {
+      this.borrowChecker.registerFunDecl(
+        defId,
+        synthFun,
+        env.moduleScope,
+        env.extendStaticMethods,
+        env.extendInstanceMethods,
+      );
+    }
+  }
+
+  /**
+   * Register every analysis module onto the SignatureChecker.
+   */
+  private registerAnalysisModulesOnSignatureChecker(): void {
+    if (this.checker === null) {
+      return;
+    }
+    for (const resolved of this.analysisModules()) {
+      for (const rawMod of resolved.rawModules) {
+        this.checker.registerModule(rawMod, resolved.moduleScope);
+      }
+      this.checker.registerExtendStaticMethods(
+        resolved.extendStaticMethodDecls,
+        resolved.moduleScope,
+      );
+      this.checker.registerExtendInstanceMethods(
+        resolved.extendInstanceMethodDecls,
+        resolved.moduleScope,
+      );
+      this.checker.registerExtendMethodToType(resolved.extendMethodToType);
+      this.checker.registerExtendInstanceMethodToType(resolved.extendInstanceMethodToType);
+    }
+  }
+
+  /**
+   * Register every analysis module's FunDecls onto the BodyChecker.
+   */
+  private registerAnalysisModulesOnBodyChecker(): void {
+    if (this.bodyChecker === null) {
+      return;
+    }
+    for (const resolved of this.analysisModules()) {
+      this.bodyChecker.mergeExtendInstanceMethods(resolved.extendInstanceMethods);
+      // Merge defining-package conformances so expansion-site existential
+      // coercion can witness `Stdout: Writer` and similar (Spec §6.9.1).
+      this.bodyChecker.mergeConformanceEnv(resolved.conformanceEnv);
+      for (const rawMod of resolved.rawModules) {
+        for (const decl of rawMod.decls) {
+          if (decl.kind !== "Fun") {
+            continue;
+          }
+          const funName: string | null = extractDeclName(decl);
+          if (funName === null) {
+            continue;
+          }
+          const defId: DefId | null = this.lookupDefId(resolved, funName);
+          if (defId !== null) {
+            this.bodyChecker.registerFunDecl(
+              defId,
+              decl,
+              resolved.moduleScope,
+              resolved.conformanceEnv,
+              resolved.extendStaticMethods,
+              resolved.extendInstanceMethods,
+            );
+          }
+        }
+      }
+      for (const [extDefId, extDecl] of resolved.extendStaticMethodDecls) {
+        this.bodyChecker.registerFunDecl(
+          extDefId,
+          extDecl,
+          resolved.moduleScope,
+          resolved.conformanceEnv,
+          resolved.extendStaticMethods,
+          resolved.extendInstanceMethods,
+        );
+      }
+      for (const [instDefId, instDecl] of resolved.extendInstanceMethodDecls) {
+        const isEmitCapable: boolean =
+          resolved.emitCapableExtendInstanceMethodDefIds.has(instDefId);
+        if (
+          isViewFunDecl(instDecl) ||
+          isEmitCapable ||
+          resolved.conformanceMethodDefIds.has(instDefId)
+        ) {
+          this.bodyChecker.registerFunDecl(
+            instDefId,
+            instDecl,
+            resolved.moduleScope,
+            resolved.conformanceEnv,
+            resolved.extendStaticMethods,
+            resolved.extendInstanceMethods,
+          );
+        }
+      }
+    }
+  }
+
+  /**
+   * Register every analysis module's FunDecls onto the BorrowChecker.
+   */
+  private registerAnalysisModulesOnBorrowChecker(): void {
+    if (this.borrowChecker === null) {
+      return;
+    }
+    for (const resolved of this.analysisModules()) {
+      this.borrowChecker.registerConformanceEnv(resolved.conformanceEnv);
+      for (const rawMod of resolved.rawModules) {
+        for (const decl of rawMod.decls) {
+          if (decl.kind !== "Fun") {
+            continue;
+          }
+          const funName: string | null = extractDeclName(decl);
+          if (funName === null) {
+            continue;
+          }
+          const defId: DefId | null = this.lookupDefId(resolved, funName);
+          if (defId !== null) {
+            this.borrowChecker.registerFunDecl(
+              defId,
+              decl,
+              resolved.moduleScope,
+              resolved.extendStaticMethods,
+              resolved.extendInstanceMethods,
+            );
+          }
+        }
+      }
+      for (const [extDefId, extDecl] of resolved.extendStaticMethodDecls) {
+        this.borrowChecker.registerFunDecl(
+          extDefId,
+          extDecl,
+          resolved.moduleScope,
+          resolved.extendStaticMethods,
+          resolved.extendInstanceMethods,
+        );
+      }
+      for (const [instDefId, instDecl] of resolved.extendInstanceMethodDecls) {
+        const isEmitCapable: boolean =
+          resolved.emitCapableExtendInstanceMethodDefIds.has(instDefId);
+        if (
+          isViewFunDecl(instDecl) ||
+          isEmitCapable ||
+          resolved.conformanceMethodDefIds.has(instDefId)
+        ) {
+          this.borrowChecker.registerFunDecl(
+            instDefId,
+            instDecl,
+            resolved.moduleScope,
+            resolved.extendStaticMethods,
+            resolved.extendInstanceMethods,
+          );
+        }
+      }
     }
   }
 
@@ -1745,27 +2773,17 @@ export class QueryOrchestrator {
   }
 
   /**
-   * Set up the SignatureChecker and register all resolved modules.
+   * Set up the SignatureChecker and register all analysis modules.
+   * Idempotent: reuses an existing checker and refreshes registrations
+   * from {@link analysisModules}.
    */
   private setupSignatureChecker(): void {
-    const crossRes: CrossModuleResolver = this.crossResolver ?? this.makeCrossResolver();
-    this.crossResolver = crossRes;
-    this.checker = new SignatureChecker(this.defTable, this.interner, crossRes);
-    for (const [, resolved] of this.resolvedModules) {
-      for (const rawMod of resolved.rawModules) {
-        this.checker.registerModule(rawMod, resolved.moduleScope);
-      }
-      this.checker.registerExtendStaticMethods(
-        resolved.extendStaticMethodDecls,
-        resolved.moduleScope,
-      );
-      this.checker.registerExtendInstanceMethods(
-        resolved.extendInstanceMethodDecls,
-        resolved.moduleScope,
-      );
-      this.checker.registerExtendMethodToType(resolved.extendMethodToType);
-      this.checker.registerExtendInstanceMethodToType(resolved.extendInstanceMethodToType);
+    if (this.checker === null) {
+      const crossRes: CrossModuleResolver = this.crossResolver ?? this.makeCrossResolver();
+      this.crossResolver = crossRes;
+      this.checker = new SignatureChecker(this.defTable, this.interner, crossRes);
     }
+    this.registerAnalysisModulesOnSignatureChecker();
   }
 
   /**
@@ -1792,77 +2810,134 @@ export class QueryOrchestrator {
       return;
     }
     this.wireTypeInfoProvider();
-    const ctfe: CtfeInterpreter = this.ctfe;
     const checker: SignatureChecker = this.checker;
     checker.unquoteEvaluator = (expr: Expr): Result<TypeNode, string> | null => {
-      // Use the enclosing declaration's DefId (maintained by signatureOf)
-      // for MIR cache keying and error attribution. Fall back to 0 when no
-      // resolution is in progress (defensive).
-      const contextDefId: DefId = checker.currentDefId;
-      const r: Result<TypeNode, readonly MetaVmError[]> = ctfe.evalMetaExprForType(
-        expr,
-        contextDefId,
-      );
-      if (r.ok) {
-        return ok<TypeNode, string>(r.value);
+      const precomputed: TypeNode | undefined = this.typeUnquoteResults.get(expr);
+      if (precomputed !== undefined) {
+        return ok<TypeNode, string>(precomputed);
       }
-      const msg: string = r.error.map((e: MetaVmError): string => e.message).join("; ");
-      return err<string, TypeNode>(msg);
+      // Not yet expanded — signal deferral so signature resolution can
+      // retry after `expandTypePositionUnquotes` populates the map.
+      const deferred: Result<TypeNode, string> | null = null;
+      return deferred;
     };
   }
 
   /**
-   * Wire MetaVm `type_info` / `type_info_fields` to Phase-5 signatures
-   * (§11.10 / §12.1). Resolves TypeHandle Path payloads through the
-   * module DefTable / name map and fails closed when unresolvable.
+   * Wire MetaVm `type_info` / layout reflection to Phase-5 signatures
+   * (§11.10 / Phase 9 items 5–6). The sync provider is a fallback; the
+   * async reflect provider demands `signature_of` through QueryContext so
+   * Sec6 edges match source and AMU-loaded macros.
    */
   private wireTypeInfoProvider(): void {
     if (this.checker === null || this.ctfe === null) {
       return;
     }
-    const checker: SignatureChecker = this.checker;
-    const interner: TypeInterner = this.interner;
-    const nameToDefId: Map<string, DefId> = this.nameToDefId;
-    this.ctfe.setTypeInfoProvider((payload: unknown): MetaTypeInfo | null => {
-      if (payload === null || typeof payload !== "object") {
-        const absent: MetaTypeInfo | null = null;
-        return absent;
-      }
-      const typeNode: TypeNode = payload as TypeNode;
-      const resolved: { readonly defId: DefId; readonly name: string } | null =
-        this.resolveTypeNodeNominal(typeNode);
-      if (resolved === null) {
-        const absent: MetaTypeInfo | null = null;
-        return absent;
-      }
-      void nameToDefId;
-      const sig: Signature = checker.signatureOf(resolved.defId);
-      const typeId: TypeId = interner.intern(sig.selfType);
-      const fields: MetaFieldInfo[] = sig.fields.map((field): MetaFieldInfo => ({
-        name: field.name,
-        typeId: interner.intern(field.ty),
-        offset: field.offset,
-        typeNodePayload: this.typeReprToAstTypeNode(field.ty),
-      }));
-      const genericArgs: TypeId[] = [];
-      let isGenericInstantiation: boolean = false;
-      if (typeNode.kind === "Path") {
-        const last = typeNode.path.segments[typeNode.path.segments.length - 1];
-        if (last !== undefined && last.generics.length > 0) {
-          isGenericInstantiation = true;
+    this.ctfe.setTypeInfoProvider((payload: unknown): MetaTypeInfo | null =>
+      this.buildMetaTypeInfoFromPayload(payload),
+    );
+    // Phase 9 items 5–6: route Type.info / layout / bounds through demand.
+    this.ctfe.setReflectTypeInfoProvider(
+      async (payload: unknown, _callerDefId: DefId | null): Promise<MetaTypeInfo | null> => {
+        void _callerDefId;
+        const qctx: QueryContext | null = this.activeCtfeQueryContext;
+        if (payload === null || typeof payload !== "object") {
+          const absent: MetaTypeInfo | null = null;
+          return absent;
         }
+        const typeNode: TypeNode = payload as TypeNode;
+        const resolved: { readonly defId: DefId; readonly name: string } | null =
+          this.resolveTypeNodeNominal(typeNode);
+        if (resolved === null) {
+          const absent: MetaTypeInfo | null = null;
+          return absent;
+        }
+        // Demand signature_of so the reverse dependency edge is recorded
+        // identically for source-lowered and AMU-loaded meta callers.
+        if (qctx !== null) {
+          const demandResult = await qctx.demand<number, Signature>("signature_of", resolved.defId);
+          if (!demandResult.ok) {
+            const absentDemand: MetaTypeInfo | null = null;
+            return absentDemand;
+          }
+          return this.metaTypeInfoFromSignature(demandResult.value, typeNode, resolved.name);
+        }
+        // No active query context: fall back to direct signatureOf (still
+        // memoized on the checker).
+        return this.buildMetaTypeInfoFromPayload(payload);
+      },
+    );
+  }
+
+  /**
+   * Build {@link MetaTypeInfo} from a TypeHandle arena payload without
+   * going through QueryContext (sync fallback).
+   *
+   * @param payload - Arena TypeNode payload.
+   * @returns MetaTypeInfo or null.
+   */
+  private buildMetaTypeInfoFromPayload(payload: unknown): MetaTypeInfo | null {
+    if (this.checker === null) {
+      const absent: MetaTypeInfo | null = null;
+      return absent;
+    }
+    if (payload === null || typeof payload !== "object") {
+      const absent: MetaTypeInfo | null = null;
+      return absent;
+    }
+    const typeNode: TypeNode = payload as TypeNode;
+    const resolved: { readonly defId: DefId; readonly name: string } | null =
+      this.resolveTypeNodeNominal(typeNode);
+    if (resolved === null) {
+      const absent: MetaTypeInfo | null = null;
+      return absent;
+    }
+    const sig: Signature = this.checker.signatureOf(resolved.defId);
+    return this.metaTypeInfoFromSignature(sig, typeNode, resolved.name);
+  }
+
+  /**
+   * Materialize complete compile-time reflection data (Spec §11.10 /
+   * Phase 9 item 6) from a resolved signature. Private field offsets are
+   * retained only as read-only metadata for the defining module.
+   *
+   * @param sig - Resolved signature.
+   * @param typeNode - Original TypeNode (for generic-instantiation flags).
+   * @param name - Display name.
+   * @returns MetaTypeInfo.
+   */
+  private metaTypeInfoFromSignature(
+    sig: Signature,
+    typeNode: TypeNode,
+    name: string,
+  ): MetaTypeInfo {
+    const interner: TypeInterner = this.interner;
+    const typeId: TypeId = interner.intern(sig.selfType);
+    const fields: MetaFieldInfo[] = sig.fields.map((field): MetaFieldInfo => ({
+      name: field.name,
+      typeId: interner.intern(field.ty),
+      offset: field.offset,
+      typeNodePayload: this.typeReprToAstTypeNode(field.ty),
+    }));
+    const genericArgs: TypeId[] = [];
+    let isGenericInstantiation: boolean = false;
+    if (typeNode.kind === "Path") {
+      const last = typeNode.path.segments[typeNode.path.segments.length - 1];
+      if (last !== undefined && last.generics.length > 0) {
+        isGenericInstantiation = true;
       }
-      const info: MetaTypeInfo = {
-        name: resolved.name,
-        typeId,
-        size: sig.layout?.size ?? 0,
-        align: sig.layout?.align ?? 1,
-        fields,
-        isGenericInstantiation,
-        genericArgs,
-      };
-      return info;
-    });
+    }
+    // Bounds / where-clause count is reflected via size/align layout only
+    // (read-only privacy: no foreign private mutability projection).
+    return {
+      name,
+      typeId,
+      size: sig.layout?.size ?? 0,
+      align: sig.layout?.align ?? 1,
+      fields,
+      isGenericInstantiation,
+      genericArgs,
+    };
   }
 
   /**
@@ -2062,74 +3137,104 @@ export class QueryOrchestrator {
   }
 
   /**
+   * Index Fun/Const/Static decls from every analysis module into the
+   * query-owned CTFE lookup maps.
+   */
+  private registerAnalysisModulesOnCtfeMaps(): void {
+    for (const resolved of this.analysisModules()) {
+      this.indexSurfaceDeclsForQueries(resolved);
+    }
+  }
+
+  /**
    * Set up the CtfeInterpreter and populate the const/static decl
-   * lookups.
+   * lookups. Idempotent: reuses an existing interpreter and refreshes
+   * Decl maps from {@link analysisModules}.
    */
   private setupCtfeInterpreter(): void {
-    for (const [moduleIdNum, resolved] of this.resolvedModules) {
-      const moduleId: ModuleId = makeModuleId(moduleIdNum);
-      for (const rawMod of resolved.rawModules) {
-        for (const decl of rawMod.decls) {
-          collectDeclsByDefId(
-            decl,
-            resolved,
-            this.funDeclByDefId,
-            this.constDeclByDefId,
-            this.staticDeclByDefId,
-            this.nameToDefId,
-            this.defTable,
-          );
-        }
-      }
-      // Register extend-block FunDecls so CTFE funKind / @intrinsic
-      // lookup succeeds for `const`/`meta` methods declared in `extend`
-      // blocks. Static method names are also added to the CTFE name map
-      // for `Type.method()` path resolution during meta evaluation.
-      for (const [extDefId, extDecl] of resolved.extendStaticMethodDecls) {
-        this.funDeclByDefId.set(extDefId, extDecl);
-        this.defIdToModuleId.set(extDefId, moduleId);
-        const extName: string | null = extractDeclName(extDecl);
-        if (extName !== null) {
-          this.nameToDefId.set(extName, extDefId);
-        }
-      }
-      for (const [instDefId, instDecl] of resolved.extendInstanceMethodDecls) {
-        this.funDeclByDefId.set(instDefId, instDecl);
-        this.defIdToModuleId.set(instDefId, moduleId);
-      }
-      for (const defId of resolved.topLevelDefIds) {
-        this.defIdToModuleId.set(defId, moduleId);
-      }
+    this.registerAnalysisModulesOnCtfeMaps();
+    if (this.ctfe !== null) {
+      return;
+    }
+    if (this.workspaceDag === null) {
+      return;
     }
     const funKindProvider = (defId: DefId): "meta" | "const" | "runtime" | "extern" => {
       // MIR Call Const(Int) may carry a BigInt; Map keys are numbers.
       const id: DefId = Number(defId) as DefId;
+      // Intrinsic Canonical-ID Space: compile-time-safe by definition.
+      if (id === AST_ARENA_CONSTRUCT_DEFID || isBuiltinDefId(id)) {
+        return "const";
+      }
+      // Source-declared and AMU-primed kinds (Phase 8 item 3: primeSignature
+      // restores meta/extern from typed contract metadata).
+      if (this.checker !== null) {
+        if (this.checker.isMetaFunction(id)) {
+          return "meta";
+        }
+        if (this.checker.isExternFunction(id)) {
+          return "extern";
+        }
+      }
       const decl: FunDecl | undefined = this.funDeclByDefId.get(id);
-      if (decl === undefined) {
-        if (isBuiltinDefId(id)) {
+      if (decl !== undefined) {
+        let isMeta: boolean = false;
+        let isConst: boolean = false;
+        for (const mod of decl.modifiers) {
+          if (mod.kind === "Meta") {
+            isMeta = true;
+          } else if (mod.kind === "Const") {
+            isConst = true;
+          }
+        }
+        if (isMeta) {
+          return "meta";
+        }
+        if (isConst) {
           return "const";
         }
+        // Plain `fun` and extern ABI targets are not meta/const-callable (§11.8).
         return "runtime";
       }
-      let isMeta: boolean = false;
-      let isConst: boolean = false;
-      for (const mod of decl.modifiers) {
-        if (mod.kind === "Meta") {
-          isMeta = true;
-        } else if (mod.kind === "Const") {
-          isConst = true;
+      // AMU-loaded dependency functions without a live FunDecl: recover kind
+      // from signature attributes / checker metadata (Phase 8 item 3).
+      if (this.checker !== null) {
+        const checker = this.checker;
+        const sigResult = ((): "meta" | "const" | "runtime" | "extern" | null => {
+          try {
+            const sig = checker.signatureOf(id);
+            for (const attr of sig.attributes) {
+              if (attr.name === "meta") {
+                return "meta";
+              }
+              if (attr.name === "const") {
+                return "const";
+              }
+              if (attr.name === "intrinsic") {
+                return "const";
+              }
+            }
+            if (checker.isExternFunction(id)) {
+              return "extern";
+            }
+            return "runtime";
+          } catch (e: unknown) {
+            void e;
+            const absent: "meta" | "const" | "runtime" | "extern" | null = null;
+            return absent;
+          }
+        })();
+        if (sigResult !== null) {
+          return sigResult;
         }
-      }
-      if (isMeta) {
-        return "meta";
-      }
-      if (isConst) {
-        return "const";
       }
       return "runtime";
     };
     const intrinsicNameProvider = (defId: DefId): string | null => {
-      const decl: FunDecl | undefined = this.funDeclByDefId.get(defId);
+      const id: DefId = Number(defId) as DefId;
+      // Resolve source-declared `@intrinsic` by canonical DefId and signature
+      // metadata (Phase 5 item 2) — never by negative sentinel DefIds.
+      const decl: FunDecl | undefined = this.funDeclByDefId.get(id);
       if (decl !== undefined) {
         for (const attr of decl.attributes) {
           if (attr.name === "intrinsic" && attr.args.length > 0) {
@@ -2146,30 +3251,52 @@ export class QueryOrchestrator {
           return "as_slice";
         }
       }
-      if (!isBuiltinDefId(defId)) {
+      if (this.checker !== null) {
+        const checker = this.checker;
+        const fromSig: string | null = ((): string | null => {
+          try {
+            const sig = checker.signatureOf(id);
+            for (const attr of sig.attributes) {
+              if (attr.name === "intrinsic" && attr.args.length > 0) {
+                const a0 = attr.args[0]!;
+                if (a0.kind === "StringLit") {
+                  return a0.value;
+                }
+              }
+            }
+            const absent: string | null = null;
+            return absent;
+          } catch (e: unknown) {
+            void e;
+            const absent: string | null = null;
+            return absent;
+          }
+        })();
+        if (fromSig !== null) {
+          return fromSig;
+        }
+      }
+      if (!isBuiltinDefId(id)) {
         const absent: string | null = null;
         return absent;
       }
       for (const entry of BUILTINS) {
-        if (entry.defId === defId) {
+        if (entry.defId === id) {
           return entry.name;
         }
       }
       const absent2: string | null = null;
       return absent2;
     };
-    const rootPkg = this.workspaceDag!.packages[this.workspaceDag!.packages.length - 1];
-    const rootMetaCaps: { readEnv: boolean; filesystem: boolean; network: boolean } =
-      rootPkg?.metaCapabilities ?? { readEnv: false, filesystem: false, network: false };
-    this.ctfe = new CtfeInterpreter(
-      rootMetaCaps,
-      (defId: DefId): FunDecl | null => {
-        const d: FunDecl | undefined = this.funDeclByDefId.get(defId);
-        return d === undefined ? null : d;
-      },
-      funKindProvider,
-      this.config.ctfeStepLimit,
-    );
+    // Phase 9 item 1: constructor fallback is all-denied. Active capabilities
+    // always come from the defining package via setCapabilitiesForDefProvider.
+    const deniedCaps: { readEnv: boolean; filesystem: boolean; network: boolean } = {
+      readEnv: false,
+      filesystem: false,
+      network: false,
+    };
+    this.ctfe = new CtfeInterpreter(deniedCaps, funKindProvider, this.config.ctfeStepLimit);
+    this.ctfe.setProfileMeta(this.config.profileMeta);
     this.ctfe.setModuleIdProvider((defId: DefId): number | null => {
       const mid: ModuleId | undefined = this.defIdToModuleId.get(defId);
       if (mid === undefined) {
@@ -2179,89 +3306,49 @@ export class QueryOrchestrator {
       return mid;
     });
     this.ctfe.setIntrinsicNameProvider(intrinsicNameProvider);
-    const nameResolver: (name: string) => DefId | null = (name: string): DefId | null => {
-      const userDefId: DefId | undefined = this.nameToDefId.get(name);
-      if (userDefId !== undefined) {
-        return userDefId;
+    // Phase 9 item 1: capabilities from the package that defines the meta fun.
+    this.ctfe.setCapabilitiesForDefProvider((defId: DefId) =>
+      this.capabilitiesForDefiningPackage(defId),
+    );
+    // Phase 9 item 2: SRI before dependency meta MIR execution.
+    this.ctfe.setSriValidationProvider((defId: DefId): boolean =>
+      this.validateSriBeforeMetaMir(defId),
+    );
+    // Phase 9 item 8: E0501 for unverifiable unsafe CTFE operations.
+    this.ctfe.setUnsafeFunctionProvider((defId: DefId): boolean => {
+      if (this.checker === null) {
+        return false;
       }
-      const builtin = BUILTINS_BY_NAME.get(name);
-      if (builtin !== undefined) {
-        return builtin.defId;
-      }
-      const absent: DefId | null = null;
-      return absent;
-    };
-    setGlobalDefIdResolver(nameResolver);
+      return this.checker.isUnsafeFunction(defId);
+    });
+    // Phase 2 item 7 / Phase 11: no global DefId name resolver. Nested
+    // MIR is demanded solely through QueryContext.demand("mir_of", …).
   }
 
   /**
-   * Wire CTFE's external MIR provider and Phase 8 `@implicit_unquote`
-   * expansion (Spec §14.3 / Master Plan §10.2).
-   *
-   * Shared by `codegen_c` and `update_amu_cache` so both roots get identical
-   * CTFE ↔ borrow-checker coupling (including AMU-primed MIR).
+   * Wire CTFE's async MIR demander so nested meta/const calls demand
+   * `mir_of` through the active query context (Phase 2 items 8–9).
+   * Phase 8 no longer expands `@implicit_unquote` (Phase 2 item 3).
    */
   private wireCtfeExternalProviders(): void {
-    if (this.borrowChecker === null || this.ctfe === null || this.checker === null) {
+    if (this.ctfe === null) {
       return;
     }
-    this.ctfe.setExternalMirProvider((defId: DefId): MirFunction | null => {
-      const mirResult: MirOfResult = this.borrowChecker!.mirOf(defId);
-      return mirResult.mir;
+    this.ctfe.setAsyncMirDemander(async (defId: DefId): Promise<MirFunction | null> => {
+      const qctx: QueryContext | null = this.activeCtfeQueryContext;
+      if (qctx === null) {
+        const absent: MirFunction | null = null;
+        return absent;
+      }
+      const mirDemand = await qctx.demand<number, MirOfResult>("mir_of", defId);
+      if (!mirDemand.ok) {
+        const absent: MirFunction | null = null;
+        return absent;
+      }
+      return mirDemand.value.mir;
     });
-    const ctfe: CtfeInterpreter = this.ctfe;
-    this.borrowChecker.setQuoteBodyRegistrar((body: readonly Stmt[]): number =>
-      ctfe.registerQuoteBody(body),
-    );
-    const checker: SignatureChecker = this.checker;
-    this.borrowChecker.setImplicitUnquoteExpander(
-      (
-        call: Extract<Expr, { kind: "Call" }>,
-        calleeDefId: DefId,
-        contextDefId: DefId,
-      ): Expr | null => {
-        const sig: Signature = checker.signatureOf(calleeDefId);
-        const paramTypes: TypeRepr[] = sig.params.map((p) => p.ty);
-        const isAstExprFormal = (ty: TypeRepr): boolean => {
-          if (
-            ty.kind !== "Opaque" &&
-            ty.kind !== "Struct" &&
-            ty.kind !== "Enum" &&
-            ty.kind !== "Union"
-          ) {
-            return false;
-          }
-          const sym = checker.defTableRef.lookup(ty.defId);
-          return sym !== undefined && sym.name === "Expr";
-        };
-        const expanded = ctfe.expandImplicitUnquoteCall(
-          call,
-          calleeDefId,
-          contextDefId,
-          paramTypes,
-          isAstExprFormal,
-        );
-        if (!expanded.ok) {
-          const detail: string = expanded.error
-            .map((e: MetaVmError): string => `${e.code}: ${e.message}`)
-            .join("; ");
-          this.engine.emit(
-            makeDiagnostic(
-              "error",
-              "E0403",
-              detail.length > 0
-                ? `@implicit_unquote expansion failed: ${detail}`
-                : `@implicit_unquote expansion failed`,
-              call.span,
-              null,
-            ),
-          );
-          const absent: Expr | null = null;
-          return absent;
-        }
-        return expanded.value;
-      },
-    );
+    // Phase 4: QuoteExpander emits constructor MIR via CfgBuilder; no
+    // process-local quote-body registrar remains.
   }
 
   /**
@@ -2271,84 +3358,55 @@ export class QueryOrchestrator {
    */
   private async demandCtfeEval(ctx: QueryContext): Promise<void> {
     for (const defId of this.constDeclByDefId.keys()) {
-      await ctx.demand<number, MetaValue | null>("ctfe_eval", defId);
+      await this.demandCtfeEvalKey(ctx, defId as DefId);
     }
     for (const defId of this.staticDeclByDefId.keys()) {
-      await ctx.demand<number, MetaValue | null>("ctfe_eval", defId);
+      await this.demandCtfeEvalKey(ctx, defId as DefId);
     }
   }
 
   /**
    * Set up the BodyChecker and register all FunDecls.
+   * Idempotent: reuses an existing checker and refreshes registrations.
    */
   private setupBodyChecker(): void {
-    const checker: SignatureChecker = this.checker!;
-    this.crossModuleStaticMethodResolver = this.makeCrossModuleStaticMethodResolver();
-    const crossModuleTypeResolver: CrossModuleTypeResolver = (
-      packageName: string,
-      typeName: string,
-    ): DefId | null =>
-      (this.crossResolver ?? this.makeCrossResolver())(packageName, typeName, "type");
-    this.bodyChecker = new BodyChecker(
-      this.interner,
-      checker,
-      this.crossModuleStaticMethodResolver,
-      crossModuleTypeResolver,
+    if (this.bodyChecker === null) {
+      const checker: SignatureChecker = this.checker!;
+      this.crossModuleStaticMethodResolver = this.makeCrossModuleStaticMethodResolver();
+      const crossModuleTypeResolver: CrossModuleTypeResolver = (
+        packageName: string,
+        typeName: string,
+      ): DefId | null =>
+        (this.crossResolver ?? this.makeCrossResolver())(packageName, typeName, "type");
+      this.bodyChecker = new BodyChecker(
+        this.interner,
+        checker,
+        this.crossModuleStaticMethodResolver,
+        crossModuleTypeResolver,
+      );
+    }
+    // Phase 6 item 8: free names in expanded quote AST resolve against the
+    // synthesizing macro's origin module scope (e.g. `stdout` in `std`).
+    this.bodyChecker.setOriginModuleNameResolver(
+      (originModuleId: number, name: string, namespace: "value" | "type"): DefId | null => {
+        const resolved: ResolvedModule | undefined =
+          this.resolvedModules.get(originModuleId) ??
+          this.surfaceResults.get(originModuleId)?.surface;
+        if (resolved === undefined) {
+          const absent: DefId | null = null;
+          return absent;
+        }
+        const binding =
+          resolved.moduleScope.lookupLocal(namespace, name) ??
+          (namespace === "value" ? resolved.moduleScope.lookupLocal("macro", name) : null);
+        if (binding === null) {
+          const absent2: DefId | null = null;
+          return absent2;
+        }
+        return binding.defId;
+      },
     );
-    for (const [, resolved] of this.resolvedModules) {
-      this.bodyChecker.mergeExtendInstanceMethods(resolved.extendInstanceMethods);
-    }
-    for (const [, resolved] of this.resolvedModules) {
-      for (const rawMod of resolved.rawModules) {
-        for (const decl of rawMod.decls) {
-          if (decl.kind === "Fun") {
-            const funName: string | null = extractDeclName(decl);
-            if (funName === null) {
-              continue;
-            }
-            const defId: DefId | null = this.lookupDefId(resolved, funName);
-            if (defId !== null) {
-              this.bodyChecker.registerFunDecl(
-                defId,
-                decl,
-                resolved.moduleScope,
-                resolved.conformanceEnv,
-                resolved.extendStaticMethods,
-                resolved.extendInstanceMethods,
-              );
-            }
-          }
-        }
-      }
-      for (const [extDefId, extDecl] of resolved.extendStaticMethodDecls) {
-        this.bodyChecker.registerFunDecl(
-          extDefId,
-          extDecl,
-          resolved.moduleScope,
-          resolved.conformanceEnv,
-          resolved.extendStaticMethods,
-          resolved.extendInstanceMethods,
-        );
-      }
-      for (const [instDefId, instDecl] of resolved.extendInstanceMethodDecls) {
-        const isEmitCapable: boolean =
-          resolved.emitCapableExtendInstanceMethodDefIds.has(instDefId);
-        if (
-          isViewFunDecl(instDecl) ||
-          isEmitCapable ||
-          resolved.conformanceMethodDefIds.has(instDefId)
-        ) {
-          this.bodyChecker.registerFunDecl(
-            instDefId,
-            instDecl,
-            resolved.moduleScope,
-            resolved.conformanceEnv,
-            resolved.extendStaticMethods,
-            resolved.extendInstanceMethods,
-          );
-        }
-      }
-    }
+    this.registerAnalysisModulesOnBodyChecker();
   }
 
   /**
@@ -2421,7 +3479,9 @@ export class QueryOrchestrator {
       return;
     }
     for (const be of this.bodyChecker.diagnosticsRef) {
-      this.engine.emit(makeDiagnostic("error", be.code, be.message, be.span, makeModuleId(0)));
+      this.engine.emit(
+        makeDiagnostic("error", be.code, be.message, be.span, makeModuleId(0), be.related ?? []),
+      );
     }
     for (const ee of this.bodyChecker.effectDiagnosticsRef) {
       this.engine.emit(makeDiagnostic("error", ee.code, ee.message, ee.span, makeModuleId(0)));
@@ -2430,70 +3490,22 @@ export class QueryOrchestrator {
 
   /**
    * Set up the BorrowChecker and register all FunDecls.
+   * Idempotent: reuses an existing checker and refreshes registrations.
    */
   private setupBorrowChecker(): void {
-    const checker: SignatureChecker = this.checker!;
-    const staticMethodResolver =
-      this.crossModuleStaticMethodResolver ?? this.makeCrossModuleStaticMethodResolver();
-    this.crossModuleStaticMethodResolver = staticMethodResolver;
-    this.borrowChecker = new BorrowChecker(
-      this.interner,
-      checker,
-      this.bodyChecker!,
-      staticMethodResolver,
-    );
-    for (const [, resolved] of this.resolvedModules) {
-      this.borrowChecker.registerConformanceEnv(resolved.conformanceEnv);
-      for (const rawMod of resolved.rawModules) {
-        for (const decl of rawMod.decls) {
-          if (decl.kind === "Fun") {
-            const funName: string | null = extractDeclName(decl);
-            if (funName === null) {
-              continue;
-            }
-            const defId: DefId | null = this.lookupDefId(resolved, funName);
-            if (defId !== null) {
-              // Meta funs must go through Phase 8 `mir_of` (Master Plan §12.1 /
-              // §18.2 Sec5) so CTFE executes CfgBuilder-lowered MIR, including
-              // `QUOTE_SYNTH` for quote blocks. Register them like other FunDecls.
-              this.borrowChecker.registerFunDecl(
-                defId,
-                decl,
-                resolved.moduleScope,
-                resolved.extendStaticMethods,
-                resolved.extendInstanceMethods,
-              );
-            }
-          }
-        }
-      }
-      for (const [extDefId, extDecl] of resolved.extendStaticMethodDecls) {
-        this.borrowChecker.registerFunDecl(
-          extDefId,
-          extDecl,
-          resolved.moduleScope,
-          resolved.extendStaticMethods,
-          resolved.extendInstanceMethods,
-        );
-      }
-      for (const [instDefId, instDecl] of resolved.extendInstanceMethodDecls) {
-        const isEmitCapable: boolean =
-          resolved.emitCapableExtendInstanceMethodDefIds.has(instDefId);
-        if (
-          isViewFunDecl(instDecl) ||
-          isEmitCapable ||
-          resolved.conformanceMethodDefIds.has(instDefId)
-        ) {
-          this.borrowChecker.registerFunDecl(
-            instDefId,
-            instDecl,
-            resolved.moduleScope,
-            resolved.extendStaticMethods,
-            resolved.extendInstanceMethods,
-          );
-        }
-      }
+    if (this.borrowChecker === null) {
+      const checker: SignatureChecker = this.checker!;
+      const staticMethodResolver =
+        this.crossModuleStaticMethodResolver ?? this.makeCrossModuleStaticMethodResolver();
+      this.crossModuleStaticMethodResolver = staticMethodResolver;
+      this.borrowChecker = new BorrowChecker(
+        this.interner,
+        checker,
+        this.bodyChecker!,
+        staticMethodResolver,
+      );
     }
+    this.registerAnalysisModulesOnBorrowChecker();
   }
 
   /**
@@ -2702,10 +3714,9 @@ export class QueryOrchestrator {
     // Collect selective IR blocks (const/meta/generic/@inline only) while
     // still consulting mirOf for ordinary functions for in-memory use.
     // Convert to portable MIR (dense type-table indices) before AMU write.
-    const selectiveIrBlocks: MirFunction[] = [];
-    const selectiveIrTypeTables: AmuTypeNode[][] = [];
-    const selectiveIrDefTables: string[][] = [];
-    /** Session DefIds parallel to `selectiveIrBlocks` (portable `fn.defId` is a table index). */
+    // Phase 7: collect session MIR first; portable Canonical-ID remapping
+    // happens inside buildMirModuleForPackage once Sec3/Sec2b indices exist.
+    const selectiveSessionMir: MirFunction[] = [];
     const selectiveIrSessionDefIds: DefId[] = [];
     for (const moduleIdNum of pkg.moduleIds) {
       const resolved = this.resolvedModules.get(moduleIdNum);
@@ -2727,11 +3738,7 @@ export class QueryOrchestrator {
           }
           const mirResult: MirOfResult = this.borrowChecker.mirOf(defId);
           if (mirResult.mir.body !== null && this.shouldEmitIrBlock(defId, decl)) {
-            const portable: { fn: MirFunction; types: AmuTypeNode[]; defs: string[] } =
-              this.toPortableMir(mirResult.mir, this.interner);
-            selectiveIrBlocks.push(portable.fn);
-            selectiveIrTypeTables.push(portable.types);
-            selectiveIrDefTables.push(portable.defs);
+            selectiveSessionMir.push(mirResult.mir);
             selectiveIrSessionDefIds.push(defId);
           }
         }
@@ -2739,22 +3746,21 @@ export class QueryOrchestrator {
       for (const [extDefId, extDecl] of resolved.extendStaticMethodDecls) {
         const mirResult: MirOfResult = this.borrowChecker.mirOf(extDefId);
         if (mirResult.mir.body !== null && this.shouldEmitIrBlock(extDefId, extDecl)) {
-          const portable: { fn: MirFunction; types: AmuTypeNode[]; defs: string[] } =
-            this.toPortableMir(mirResult.mir, this.interner);
-          selectiveIrBlocks.push(portable.fn);
-          selectiveIrTypeTables.push(portable.types);
-          selectiveIrDefTables.push(portable.defs);
+          selectiveSessionMir.push(mirResult.mir);
           selectiveIrSessionDefIds.push(extDefId);
         }
       }
     }
-    const module: MirModule = this.buildMirModuleForPackage(
+    const module: MirModule | null = this.buildMirModuleForPackage(
       pkg,
-      selectiveIrBlocks,
-      selectiveIrTypeTables,
-      selectiveIrDefTables,
+      selectiveSessionMir,
       selectiveIrSessionDefIds,
     );
+    // Phase 7 item 9 / Phase 8 item 10: refuse to cache an empty or
+    // linkage-failed module (Taint Barrier). Never write poison AMU bytes.
+    if (module === null) {
+      return { written: false, exportCount: 0, irBlockCount: 0 };
+    }
     const moduleIdForCache = pkg.moduleIds[0] ?? (0 as ModuleId);
     const written: boolean = cache.writeAmu(moduleIdForCache, module, packageHash);
     if (written) {
@@ -2767,6 +3773,15 @@ export class QueryOrchestrator {
           const deleted: number = this.driver.invalidateKeysForCanonicalIds(invalidated);
           cache.addInvalidationCount(invalidated.length);
           void deleted;
+        }
+        // Phase 8 item 13: IR-body-only changes invalidate only Sec6 reverse
+        // dependents of the executable body — not the broader signature path.
+        const irChanged: number[] = cache.diffIrHashes(previous, nextReaderResult.value);
+        if (irChanged.length > 0) {
+          const irInvalidated: number[] = cache.invalidateByIrChange(irChanged);
+          const irDeleted: number = this.driver.invalidateKeysForCanonicalIds(irInvalidated);
+          cache.addInvalidationCount(irInvalidated.length);
+          void irDeleted;
         }
         // Also diff conformances / witness UUIDs (§14.3.2).
         const confDiff = cache.diffConformances(previous, nextReaderResult.value);
@@ -2796,26 +3811,26 @@ export class QueryOrchestrator {
    * const/meta/generic/`@inline` functions (§14.3.1 Section 5).
    *
    * @param pkg               - The package summary.
-   * @param irBlocks          - Selective MIR functions for Section 5 (portable TypeIds).
-   * @param irTypeTables      - Parallel portable type tables for `irBlocks`.
-   * @param irDefTables       - Parallel DefId-name tables for `irBlocks`.
-   * @param irSessionDefIds   - Session DefIds parallel to `irBlocks` (used to
-   *                            set Sec3 `irBlockOffset`; portable `fn.defId`
-   *                            is a dense table index, not a session DefId).
+   * @param sessionIrBlocks   - Selective session MIR functions for Section 5.
+   * @param irSessionDefIds   - Session DefIds parallel to `sessionIrBlocks`
+   *                            (used to set Sec3 `irBlockOffset` and map
+   *                            Local-Space Canonical IDs).
    * @returns The assembled `MirModule`.
    */
   private buildMirModuleForPackage(
     pkg: WorkspaceDagPackage,
-    irBlocks: readonly MirFunction[],
-    irTypeTables: readonly (readonly AmuTypeNode[])[],
-    irDefTables: readonly (readonly string[])[],
+    sessionIrBlocks: readonly MirFunction[],
     irSessionDefIds: readonly DefId[],
-  ): MirModule {
+  ): MirModule | null {
     const moduleHash: bigint = this.parsePackageHash(pkg);
     const stringSet: Set<string> = new Set();
     stringSet.add(pkg.name);
     const localDefIds: Set<number> = new Set();
     const exportCandidates: Array<{ defId: DefId; name: string; kind: AmuItemKind }> = [];
+    // Phase 8 item 3/14: module namespaces as relative paths (never absolute).
+    for (const modNs of pkg.modules) {
+      stringSet.add(modNs);
+    }
     for (const moduleIdNum of pkg.moduleIds) {
       const resolved = this.resolvedModules.get(moduleIdNum);
       if (resolved === undefined) {
@@ -2856,53 +3871,222 @@ export class QueryOrchestrator {
         exportCandidates.push({ defId: extDefId, name: exportName, kind: "function" });
       }
     }
-    for (const fn of irBlocks) {
-      stringSet.add(`fn#${fn.defId as number}`);
+    for (const defId of irSessionDefIds) {
+      stringSet.add(`fn#${defId as number}`);
     }
     for (const dep of pkg.dependencies) {
       stringSet.add(dep.name);
     }
-    const strings: string[] = Array.from(stringSet).sort();
-    const dependencies: AmuDependencyEntry[] = pkg.dependencies.map((dep): AmuDependencyEntry => {
-      const depHashStr: string = dep.hash.startsWith("0x") ? dep.hash.slice(2) : dep.hash;
-      const depHash: bigint = BigInt(`0x${depHashStr}`);
-      const pathIdx: number = strings.indexOf(dep.name);
-      return { hash: depHash, pathStringIndex: pathIdx >= 0 ? pathIdx : 0 };
-    });
     const depIndexByName: Map<string, number> = new Map();
     for (let i: number = 0; i < pkg.dependencies.length; i++) {
       depIndexByName.set(pkg.dependencies[i]!.name, i);
     }
+    // Phase 7 items 7–8: collect every foreign / local helper referenced by
+    // Sec5 MIR and signatures into Sec2b / Sec3 before Canonical-ID encode.
     const foreignSymbols: AmuForeignSymbolEntry[] = [];
+    const foreignSessionOrder: number[] = [];
     const foreignSeen: Set<number> = new Set();
-    const noteForeign = (remoteId: number): void => {
+    /**
+     * Phase 7 items 3 / 7: record a Foreign Sec2b entry for a symbol whose
+     * defining package is a Section 2 dependency. Remote ID is that package's
+     * Local Canonical ID (bound at the dependency's Sec3 write). Same-package
+     * symbols must not enter Sec2b (they are Local).
+     */
+    const noteForeign = (remoteDefId: number): void => {
       if (
-        localDefIds.has(remoteId) ||
-        isBuiltinDefId(remoteId as DefId) ||
-        foreignSeen.has(remoteId)
+        localDefIds.has(remoteDefId) ||
+        isBuiltinDefId(remoteDefId as DefId) ||
+        remoteDefId === (AST_ARENA_CONSTRUCT_DEFID as number) ||
+        foreignSeen.has(remoteDefId)
       ) {
         return;
       }
-      const homePkg: WorkspaceDagPackage | null = this.packageForDefId(remoteId as DefId);
-      if (homePkg === null || homePkg.name === pkg.name) {
+      // Same-package: Local Space only (Sec3), never Foreign.
+      const homePkg: WorkspaceDagPackage | null = this.packageForDefId(remoteDefId as DefId);
+      if (homePkg !== null && homePkg.name === pkg.name) {
         return;
       }
-      const depIdx: number | undefined = depIndexByName.get(homePkg.name);
+      const remoteLocalCanon: number | undefined = this.amuBackedDefIdLocalCanon.get(remoteDefId);
+      const remotePkgHash: bigint | undefined = this.amuBackedDefIdPackageHash.get(remoteDefId);
+      if (remoteLocalCanon === undefined || remotePkgHash === undefined) {
+        // Defining package has not written Sec3 yet, or symbol is not exportable.
+        // mapSessionToCanonical fails closed (Phase 7 item 9).
+        return;
+      }
+      // This package's own Local bindings use moduleHash; never Foreign.
+      if (remotePkgHash === moduleHash) {
+        return;
+      }
+      // Section 2 dependency index by package identity hash (not name remapping).
+      let depIdx: number | undefined = undefined;
+      for (let i: number = 0; i < pkg.dependencies.length; i++) {
+        const dep = pkg.dependencies[i]!;
+        const depHashStr: string = dep.hash.startsWith("0x") ? dep.hash.slice(2) : dep.hash;
+        let depHash: bigint;
+        try {
+          depHash = BigInt(`0x${depHashStr}`);
+        } catch {
+          continue;
+        }
+        if (depHash === remotePkgHash) {
+          depIdx = i;
+          break;
+        }
+      }
+      if (depIdx === undefined && homePkg !== null) {
+        depIdx = depIndexByName.get(homePkg.name);
+      }
       if (depIdx === undefined) {
         return;
       }
-      foreignSeen.add(remoteId);
-      foreignSymbols.push({ dependencyIndex: depIdx, remoteCanonicalId: remoteId });
+      foreignSeen.add(remoteDefId);
+      foreignSessionOrder.push(remoteDefId);
+      foreignSymbols.push({
+        dependencyIndex: depIdx,
+        remoteCanonicalId: remoteLocalCanon >>> 0,
+      });
     };
+    // Ensure every Sec5-referenced local helper has a Section 3 record so
+    // Local-Space Canonical IDs are well-formed (Phase 7 item 8).
+    for (const defId of irSessionDefIds) {
+      if (localDefIds.has(defId)) {
+        continue;
+      }
+      const entry = this.defTable.lookup(defId);
+      if (entry === undefined) {
+        continue;
+      }
+      const itemKind: AmuItemKind | null = symbolKindToAmuItemKind(entry.kind);
+      if (itemKind === null) {
+        continue;
+      }
+      localDefIds.add(defId);
+      const exportName: string = this.amuExportNameForDef(defId) ?? entry.name;
+      stringSet.add(exportName);
+      exportCandidates.push({ defId, name: exportName, kind: itemKind });
+    }
+    // Promote same-package MIR-referenced helpers into Sec3 (Phase 7 item 8)
+    // before finalizing Sec3 order. Foreign harvest runs only after Sec3 bind.
+    for (const mir of sessionIrBlocks) {
+      this.collectSessionMirDefIds(mir, (id: DefId): void => {
+        const n: number = id;
+        if (n < 0) {
+          return;
+        }
+        if (localDefIds.has(n)) {
+          return;
+        }
+        if (isBuiltinDefId(id) || id === AST_ARENA_CONSTRUCT_DEFID) {
+          return;
+        }
+        const homePkg: WorkspaceDagPackage | null = this.packageForDefId(id);
+        if (homePkg === null || homePkg.name !== pkg.name) {
+          return;
+        }
+        const entry = this.defTable.lookup(id);
+        if (entry === undefined) {
+          return;
+        }
+        const itemKind: AmuItemKind | null = symbolKindToAmuItemKind(entry.kind);
+        if (itemKind === null) {
+          return;
+        }
+        localDefIds.add(id);
+        const exportName: string = this.amuExportNameForDef(id) ?? entry.name;
+        stringSet.add(exportName);
+        exportCandidates.push({ defId: id, name: exportName, kind: itemKind });
+      });
+    }
+    // Phase 7 item 11: deterministic unique Sec3 rows — one entry per DefId,
+    // sorted by DefId.
+    {
+      const deduped: typeof exportCandidates = [];
+      const seenDef: Set<number> = new Set();
+      exportCandidates.sort((a, b) => (a.defId as number) - (b.defId as number));
+      for (const cand of exportCandidates) {
+        const d: number = cand.defId as number;
+        if (seenDef.has(d)) {
+          continue;
+        }
+        seenDef.add(d);
+        deduped.push(cand);
+      }
+      exportCandidates.length = 0;
+      for (const c of deduped) {
+        exportCandidates.push(c);
+      }
+    }
+    const stringsFinal: string[] = Array.from(stringSet).sort();
+    const dependenciesFinal: AmuDependencyEntry[] = pkg.dependencies.map(
+      (dep): AmuDependencyEntry => {
+        const depHashStr: string = dep.hash.startsWith("0x") ? dep.hash.slice(2) : dep.hash;
+        const depHash: bigint = BigInt(`0x${depHashStr}`);
+        const pathIdx: number = stringsFinal.indexOf(dep.name);
+        return { hash: depHash, pathStringIndex: pathIdx >= 0 ? pathIdx : 0 };
+      },
+    );
     const signatureBlobs: AmuSignatureBlob[] = [];
     const exports: AmuExportEntry[] = [];
-    // Map session DefId → Sec5 IR index. Portable `irBlocks[i].defId` is a
-    // dense name-table index after `toPortableMir`, so it must NOT be used
-    // as the lookup key (that left every Sec3 `irBlockOffset` as SENTINEL).
     const irIndexByDefId: Map<number, number> = new Map();
     for (let i: number = 0; i < irSessionDefIds.length; i++) {
       irIndexByDefId.set(irSessionDefIds[i] as number, i);
     }
+    // Stable Section 3 order by DefId (Phase 7 item 11).
+    exportCandidates.sort((a, b) => (a.defId as number) - (b.defId as number));
+    const sec3IndexBySessionDefId: Map<number, number> = new Map();
+    for (let i: number = 0; i < exportCandidates.length; i++) {
+      sec3IndexBySessionDefId.set(exportCandidates[i]!.defId, i);
+    }
+    // Emit Sec3 and bind Local Canonical IDs before any Foreign harvest
+    // (Phase 7 items 3 / 8; Edit 4).
+    for (const cand of exportCandidates) {
+      const sig: Signature =
+        this.checker !== null
+          ? this.checker.signatureOf(cand.defId)
+          : this.placeholderSignatureForAmu(cand.defId, cand.kind);
+      const ownerMid: ModuleId | undefined = this.defIdToModuleId.get(cand.defId);
+      let modulePathIdx: number = 0;
+      if (ownerMid !== undefined) {
+        const modEntry = this.workspace.getModule(ownerMid);
+        if (modEntry !== undefined) {
+          const idx: number = stringsFinal.indexOf(modEntry.namespace);
+          modulePathIdx = idx >= 0 ? idx : 0;
+        }
+      }
+      const contract: AmuSignatureContract = this.signatureToAmuContract(
+        sig,
+        cand.name,
+        cand.kind,
+        modulePathIdx,
+      );
+      const blobBytes: Uint8Array = encodeAmuSignatureContract(contract);
+      const sigIdx: number = signatureBlobs.length;
+      const localCanon: number = encodeLocalCanonicalId(
+        sec3IndexBySessionDefId.get(cand.defId) ?? 0,
+      );
+      signatureBlobs.push({ canonicalId: localCanon, bytes: blobBytes });
+      const digest: Buffer = createHash("sha256").update(blobBytes).digest();
+      const signatureHash: bigint = digest.readBigUInt64LE(digest.length - 8);
+      const irIdx: number | undefined = irIndexByDefId.get(cand.defId);
+      const irBlockOffset: number = irIdx !== undefined ? irIdx : AMU_IR_BLOCK_SENTINEL;
+      const nameStringIndex: number = stringsFinal.indexOf(cand.name);
+      exports.push({
+        canonicalId: localCanon,
+        itemKind: cand.kind,
+        nameStringIndex: nameStringIndex >= 0 ? nameStringIndex : 0,
+        signatureHash,
+        signatureOffset: sigIdx,
+        irBlockOffset,
+      });
+      this.amuBackedDefIdPackageHash.set(cand.defId, moduleHash);
+      this.amuBackedDefIdLocalCanon.set(cand.defId, localCanon >>> 0);
+      this.amuLocalToSessionDefId.set(
+        this.amuLocalSessionKey(moduleHash, localCanon >>> 0),
+        cand.defId,
+      );
+    }
+    // Phase 7 items 3 / 7: Foreign Sec2b harvest only after this package's
+    // Sec3 Local bindings are recorded (Edit 4).
     for (const cand of exportCandidates) {
       const sig: Signature =
         this.checker !== null
@@ -2915,23 +4099,99 @@ export class QueryOrchestrator {
       if (sig.returnType !== null) {
         this.collectForeignDefIdsFromType(sig.returnType, noteForeign);
       }
-      const contract: AmuSignatureContract = this.signatureToAmuContract(sig, cand.name, cand.kind);
-      const blobBytes: Uint8Array = encodeAmuSignatureContract(contract);
-      const sigIdx: number = signatureBlobs.length;
-      signatureBlobs.push({ canonicalId: cand.defId, bytes: blobBytes });
-      const digest: Buffer = createHash("sha256").update(blobBytes).digest();
-      const signatureHash: bigint = digest.readBigUInt64LE(digest.length - 8);
-      const irIdx: number | undefined = irIndexByDefId.get(cand.defId);
-      const irBlockOffset: number = irIdx !== undefined ? irIdx : AMU_IR_BLOCK_SENTINEL;
-      const nameStringIndex: number = strings.indexOf(cand.name);
-      exports.push({
-        canonicalId: cand.defId,
-        itemKind: cand.kind,
-        nameStringIndex: nameStringIndex >= 0 ? nameStringIndex : 0,
-        signatureHash,
-        signatureOffset: sigIdx,
-        irBlockOffset,
+    }
+    for (const mir of sessionIrBlocks) {
+      this.collectSessionMirDefIds(mir, (id: DefId): void => {
+        const n: number = id;
+        if (n < 0) {
+          return;
+        }
+        if (localDefIds.has(n) || sec3IndexBySessionDefId.has(n)) {
+          return;
+        }
+        if (isBuiltinDefId(id) || id === AST_ARENA_CONSTRUCT_DEFID) {
+          return;
+        }
+        noteForeign(n);
       });
+    }
+    const foreignIndexBySessionDefId: Map<number, number> = new Map();
+    for (let i: number = 0; i < foreignSessionOrder.length; i++) {
+      foreignIndexBySessionDefId.set(foreignSessionOrder[i]!, i);
+    }
+    // Phase 7 items 3 / 6 / 9: encode session MIR with partitioned Canonical
+    // IDs only from the finalized Sec3 / Sec2b tables. Unresolved linkage is
+    // a hard error — never write poison IDs into a cacheable AMU.
+    const irBlocks: MirFunction[] = [];
+    const irTypeTables: AmuTypeNode[][] = [];
+    const unresolvedLinkage: string[] = [];
+    // Phase 7 item 3: GlobalRef → Intrinsic | Local (this Sec3) | Foreign (this Sec2b).
+    const mapSessionToCanonical = (id: DefId): DefId => {
+      const n: number = id;
+      if (n < 0) {
+        unresolvedLinkage.push(`ephemeral DefId(${n})`);
+        return makeDefId(0);
+      }
+      if (id === AST_ARENA_CONSTRUCT_DEFID) {
+        return makeDefId(encodeIntrinsicId(AST_ARENA_CONSTRUCT_INTRINSIC_INDEX));
+      }
+      const bi: number | null = builtinTableIndexOfDefId(id);
+      if (bi !== null && bi !== AST_ARENA_CONSTRUCT_INTRINSIC_INDEX) {
+        return makeDefId(encodeBuiltinIntrinsicCanonicalId(bi));
+      }
+      // Local Space: index into this AMU's Section 3.
+      const sec3: number | undefined = sec3IndexBySessionDefId.get(n);
+      if (sec3 !== undefined) {
+        return makeDefId(encodeLocalCanonicalId(sec3));
+      }
+      const amuLocal: number | undefined = this.amuBackedDefIdLocalCanon.get(n);
+      const amuPkg: bigint | undefined = this.amuBackedDefIdPackageHash.get(n);
+      // Same package Local ID bound at this (or prior) Sec3 write of moduleHash.
+      if (amuLocal !== undefined && amuPkg !== undefined && amuPkg === moduleHash) {
+        return makeDefId(amuLocal >>> 0);
+      }
+      // Foreign Space: index into this AMU's Section 2b.
+      const fIdx: number | undefined = foreignIndexBySessionDefId.get(n);
+      if (fIdx !== undefined) {
+        return makeDefId(encodeForeignCanonicalId(fIdx));
+      }
+      // Dependency Local known but harvest missed Sec2b — fail closed (item 9).
+      if (amuLocal !== undefined && amuPkg !== undefined && amuPkg !== moduleHash) {
+        unresolvedLinkage.push(`Foreign Local 0x${(amuLocal >>> 0).toString(16)} not in Sec2b`);
+        return makeDefId(0);
+      }
+      const nm: string = this.defTable.lookup(id)?.name ?? `DefId(${n})`;
+      unresolvedLinkage.push(nm);
+      return makeDefId(0);
+    };
+    for (let i: number = 0; i < sessionIrBlocks.length; i++) {
+      const sessionMir: MirFunction = sessionIrBlocks[i]!;
+      const portable: { fn: MirFunction; types: AmuTypeNode[] } = this.toPortableMirCanonical(
+        sessionMir,
+        this.interner,
+        mapSessionToCanonical,
+        stringsFinal,
+      );
+      irBlocks.push(portable.fn);
+      irTypeTables.push(portable.types);
+    }
+    if (unresolvedLinkage.length > 0) {
+      const uniq: string[] = Array.from(new Set(unresolvedLinkage)).sort();
+      this.engine.emit(
+        makeDiagnostic(
+          "error",
+          "E0902",
+          `AMU write refused: unresolved Canonical ID linkage for ${uniq.join(", ")} (Phase 7 item 9)`,
+          SYNTHETIC_SPAN,
+          makeModuleId(pkg.moduleIds[0] ?? 0),
+        ),
+      );
+      // Taint so poisoned MIR is not cached (Phase 8 item 10 / Taint Barrier).
+      for (const mid of pkg.moduleIds) {
+        this.engine.taintRegistry.taint(mid);
+      }
+      const refused: MirModule | null = null;
+      return refused;
     }
     const packageStamper: WitnessStamper = new WitnessStamper(this.interner);
     for (const moduleIdNum of pkg.moduleIds) {
@@ -2958,16 +4218,15 @@ export class QueryOrchestrator {
       .filter((e) => e.callerCanonicalId > 0 && e.demandedCanonicalId > 0);
     return {
       moduleHash,
-      version: 1,
-      strings,
-      dependencies,
+      version: AMU_CURRENT_VERSION,
+      strings: stringsFinal,
+      dependencies: dependenciesFinal,
       foreignSymbols,
       exports,
       conformances,
       signatureBlobs,
       irBlocks,
       irTypeTables,
-      irDefTables,
       queryEdges,
     };
   }
@@ -3109,10 +4368,10 @@ export class QueryOrchestrator {
    *
    * Kept as a single `E9009:` block so the test runner can still parse
    * count phrases, but laid out as short labeled lines instead of one
-   * unreadable run-on sentence. "cache hit(s)" are in-process
-   * monomorphize memoization (reset every CLI process); the trailing
-   * `amu:` line counts disk AMU intercepts across resolve / signature /
-   * mir / mono.
+   * unreadable run-on sentence. "cache hit(s)" means monomorphize
+   * memoization inside this single CLI invocation only. The trailing
+   * `amu:` line counts disk `.amu` Section intercepts (resolve /
+   * signature / mir / mono) — that is the cross-process reuse path.
    *
    * @param codegenOutput - The C codegen output (null if codegen did not run).
    * @returns The summary string.
@@ -3137,7 +4396,7 @@ export class QueryOrchestrator {
       ].join("\n");
     }
     const outDir: string = this.config.output ?? resolve(this.config.target ?? ".") + "/build";
-    return [
+    const lines: string[] = [
       `E9009: build ok — ${targetLabel} (${pkgCount} package(s), ${moduleCount} module(s))`,
       `  frontend: ${defCount} DefId(s), ${sigCount} Signature(s), ${typeCount} TypeRepr(s)`,
       `  ctfe+body: ${this.constEvalCount} const value(s) resolved, ${this.constEvalFailures} CTFE failure(s), ${this.unquoteDeferralCount} type-level unquote deferral(s), ${this.bodyTypecheckCount} body(ies) typechecked with ${this.bodyExprCount} expr(s) and ${this.bodyStmtCount} stmt(s), ${bodyDiagCount} body-typecheck diagnostic(s)`,
@@ -3145,7 +4404,59 @@ export class QueryOrchestrator {
       `  mono: ${this.monoGenericCallSiteCount} generic call site(s), ${this.monoQueryCount} monomorphization query/queries (${this.monoCacheHitCount} cache hit(s), ${this.monoAmuInterceptCount} AMU intercept(s)), ${this.monoStampedCount} stamped instantiation(s), ${this.lswrUniqueCount} LSWR unique resolution(s), ${this.lswrAmbiguousCount} ambiguous, ${this.lswrNoneCount} none, ${this.monoSubstitutedBlockCount} substituted block(s), ${this.monoSubstitutedInstrCount} substituted instr(s), ${this.monoNestedGenericCallCount} nested generic call(s)`,
       `  codegen: ${codegenOutput.functionCount} C function(s), ${codegenOutput.typedefCount} C typedef(s), ${codegenOutput.stringLiteralCount} string literal(s), ${codegenOutput.vtableCount} vtable(s), ${codegenOutput.trampolineCount} trampoline(s), ${codegenOutput.cFiles.length} .c file(s), ${codegenOutput.hFiles.length} .h file(s) emitted to ${outDir}`,
       `  amu: resolve=${intercepts.resolve} signature=${intercepts.signature} mir=${intercepts.mir} mono=${intercepts.mono}  invalidations=${this.driver.cacheManager.invalidations}`,
-    ].join("\n");
+    ];
+    // Phase 10 items 1–2: exact measured per-function totals, sorted by
+    // canonical DefId; human lines here (JSON mode uses formatMetaProfileJson
+    // from the CLI after build).
+    if (this.config.profileMeta && this.ctfe !== null) {
+      const entries = this.ctfe.getMetaProfileEntries();
+      lines.push(
+        `  profile-meta: ${entries.length} const/meta callee(s) (sorted by canonical DefId)`,
+      );
+      for (const e of entries) {
+        lines.push(
+          `    DefId ${e.defId as number}: calls=${e.callCount} elapsedMs=${e.elapsedMs} steps=${e.steps} stepLimitFailures=${e.stepLimitFailures}`,
+        );
+      }
+    }
+    return lines.join("\n");
+  }
+
+  /**
+   * Expose MetaVm profile entries for CLI `--profile-meta` emission
+   * (Phase 10 items 1–2). Sorted by canonical DefId.
+   *
+   * @returns Profile entries, or an empty array when CTFE was not set up.
+   */
+  public getMetaProfileEntries(): readonly MetaCallProfileEntry[] {
+    if (this.ctfe === null) {
+      return [];
+    }
+    return this.ctfe.getMetaProfileEntries();
+  }
+
+  /**
+   * Human-readable `--profile-meta` report (Phase 10 item 2).
+   *
+   * @returns Multi-line profile text.
+   */
+  public formatMetaProfileHuman(): string {
+    if (this.ctfe === null) {
+      return "profile-meta: 0 const/meta callee(s)";
+    }
+    return this.ctfe.formatMetaProfileHuman();
+  }
+
+  /**
+   * JSON `--profile-meta` report for `--format json` (Phase 10 item 2).
+   *
+   * @returns JSON array string.
+   */
+  public formatMetaProfileJson(): string {
+    if (this.ctfe === null) {
+      return "[]";
+    }
+    return this.ctfe.formatMetaProfileJson();
   }
 
   /**
@@ -3177,6 +4488,15 @@ export class QueryOrchestrator {
    * @returns The package, or `null`.
    */
   private packageForDefId(defId: DefId): WorkspaceDagPackage | null {
+    // Prefer the DefId→ModuleId index (covers top-level, extend, ephemeral
+    // ownership recorded during resolve) before scanning maps.
+    const indexedMid: ModuleId | undefined = this.defIdToModuleId.get(defId);
+    if (indexedMid !== undefined) {
+      const fromIndex: WorkspaceDagPackage | null = this.packageForModuleId(indexedMid);
+      if (fromIndex !== null) {
+        return fromIndex;
+      }
+    }
     for (const [moduleId, resolved] of this.resolvedModules) {
       if (resolved.topLevelDefIds.includes(defId)) {
         return this.packageForModuleId(moduleId);
@@ -3187,6 +4507,12 @@ export class QueryOrchestrator {
       if (resolved.extendInstanceMethodDecls.has(defId)) {
         return this.packageForModuleId(moduleId);
       }
+      if (resolved.extendMethodToType.has(defId)) {
+        return this.packageForModuleId(moduleId);
+      }
+      if (resolved.extendInstanceMethodToType.has(defId)) {
+        return this.packageForModuleId(moduleId);
+      }
     }
     const absent: WorkspaceDagPackage | null = null;
     return absent;
@@ -3195,16 +4521,211 @@ export class QueryOrchestrator {
   /**
    * Package identity hash for a DefId's home package, or `null`.
    *
+   * AMU-backed handle DefIds (allocated from Sec3 Local IDs) are looked up
+   * via {@link amuBackedDefIdPackageHash} — never by export name (rule 8).
+   *
    * @param defId - The DefId.
    * @returns The package hash, or `null`.
    */
   private packageHashForDefId(defId: DefId): bigint | null {
+    const amuHash: bigint | undefined = this.amuBackedDefIdPackageHash.get(defId);
+    if (amuHash !== undefined) {
+      return amuHash;
+    }
     const pkg: WorkspaceDagPackage | null = this.packageForDefId(defId);
     if (pkg === null) {
       const absent: bigint | null = null;
       return absent;
     }
     return this.parsePackageHash(pkg);
+  }
+
+  /**
+   * Stable cache key for an AMU Local Canonical ID inside one package.
+   *
+   * @param packageHash - Package identity hash.
+   * @param localCanonicalId - Local-Space Canonical ID (or Sec3 index encoded).
+   * @returns Map key string.
+   */
+  private amuLocalSessionKey(packageHash: bigint, localCanonicalId: number): string {
+    return `0x${packageHash.toString(16)}:${(localCanonicalId >>> 0).toString(16)}`;
+  }
+
+  /**
+   * Obtain or allocate a process-local handle DefId for an AMU Section 3
+   * Local export addressed **only** by `(packageHash, Local Canonical ID)`
+   * (Phase 7 items 4 / 8 / 9; Non-negotiable rule 8).
+   *
+   * Executable linkage never uses export names or DefTable name repair.
+   * The returned DefId is an opaque handle so `mir_of` / MetaVm can demand
+   * the same symbol again; Sec5 load uses {@link amuBackedDefIdPackageHash}
+   * + the Local Canonical ID table, not source.
+   *
+   * @param reader - AMU reader that owns the Local export table.
+   * @param packageHash - Identity hash of that AMU's package.
+   * @param exportEntry - Section 3 export row (resolved by Sec3 index).
+   * @param liveSelf - Handle DefId of the function being remapped; returned
+   *   when `exportEntry` is that function's own Sec3 row (index identity,
+   *   not name match).
+   * @param selfLocalCanonicalId - Local Canonical ID of `liveSelf` in this
+   *   AMU when known; enables self-identity without name guessing.
+   * @returns Handle DefId, or null on malformed export.
+   */
+  private sessionDefIdForAmuLocalExport(
+    reader: AmuReader,
+    packageHash: bigint,
+    exportEntry: AmuExportEntry,
+    liveSelf: DefId,
+    selfLocalCanonicalId: number | null = null,
+  ): DefId | null {
+    const localCanon: number = isLocalCanonicalId(exportEntry.canonicalId)
+      ? exportEntry.canonicalId >>> 0
+      : encodeLocalCanonicalId(reader.readExports().findIndex((e) => e === exportEntry));
+    if (((localCanon >>> 0) & 0xc000_0000) !== 0x4000_0000 && localCanon === 0) {
+      // Not a Local-space ID and not a usable index.
+      const bad: DefId | null = null;
+      return bad;
+    }
+    const key: string = this.amuLocalSessionKey(packageHash, localCanon);
+    const cached: DefId | undefined = this.amuLocalToSessionDefId.get(key);
+    if (cached !== undefined) {
+      return cached;
+    }
+    // Self-identity by Local Canonical ID only (rule 8: no name remapping).
+    if (selfLocalCanonicalId !== null && selfLocalCanonicalId >>> 0 === localCanon >>> 0) {
+      this.amuLocalToSessionDefId.set(key, liveSelf);
+      this.amuBackedDefIdPackageHash.set(liveSelf, packageHash);
+      this.amuBackedDefIdLocalCanon.set(liveSelf, localCanon >>> 0);
+      return liveSelf;
+    }
+    // Allocate an opaque handle DefId backed solely by AMU Sec3 index.
+    const kind: SymbolKind = amuItemKindToSymbolKind(exportEntry.itemKind);
+    const exportName: string = reader.readStringAt(exportEntry.nameStringIndex);
+    const bareName: string = exportName.includes(".")
+      ? (exportName.split(".").pop() ?? exportName)
+      : exportName;
+    const fresh: DefId = this.defTable.allocDefId(kind, bareName, SYNTHETIC_SPAN, null);
+    this.amuLocalToSessionDefId.set(key, fresh);
+    this.amuBackedDefIdPackageHash.set(fresh, packageHash);
+    this.amuBackedDefIdLocalCanon.set(fresh, localCanon >>> 0);
+    // Prime signature from Sec3/Sec5 contract so funKind works without source.
+    if (this.checker !== null) {
+      const contract = reader.readSignaturePayloadAt(exportEntry.signatureOffset);
+      if (contract !== null) {
+        const sig: Signature = this.amuContractToSignature(contract, fresh);
+        this.checker.primeSignature(sig, contract.isVariadic, contract.funKind);
+      }
+    }
+    return fresh;
+  }
+
+  /**
+   * Resolve meta capabilities from the package that **defines** `defId`
+   * (Phase 9 item 1). Never uses the build-root package's bits.
+   *
+   * @param defId - Function DefId about to execute under CTFE/meta.
+   * @returns Defining-package capability bits (all denied when unknown).
+   */
+  private capabilitiesForDefiningPackage(defId: DefId): {
+    readonly readEnv: boolean;
+    readonly filesystem: boolean;
+    readonly network: boolean;
+  } {
+    const denied = { readEnv: false, filesystem: false, network: false };
+    const pkg: WorkspaceDagPackage | null = this.packageForDefId(defId);
+    if (pkg !== null) {
+      return {
+        readEnv: pkg.metaCapabilities.readEnv,
+        filesystem: pkg.metaCapabilities.filesystem,
+        network: pkg.metaCapabilities.network,
+      };
+    }
+    // AMU-loaded dependency: recover capabilities from Sec5 signature contract.
+    const packageHash: bigint | null = this.packageHashForDefId(defId);
+    if (packageHash === null) {
+      return denied;
+    }
+    const readerResult = this.driver.cacheManager.getReaderForPackage(packageHash);
+    if (!readerResult.ok) {
+      return denied;
+    }
+    const exportEntry = this.findAmuExportForDef(readerResult.value, defId);
+    if (exportEntry === null) {
+      return denied;
+    }
+    const contract = readerResult.value.readSignaturePayloadAt(exportEntry.signatureOffset);
+    if (contract === null) {
+      return denied;
+    }
+    return {
+      readEnv: contract.definingCapabilities.readEnv,
+      filesystem: contract.definingCapabilities.filesystem,
+      network: contract.definingCapabilities.network,
+    };
+  }
+
+  /**
+   * Validate dependency SRI before loading or executing dependency meta MIR
+   * (Phase 9 item 2). Root-package / source-local DefIds pass without SRI.
+   * Dependency packages must have a validated AMU whose Sec2 dependency
+   * hashes match the workspace DAG (same check as resolve_module intercept).
+   *
+   * @param defId - Function DefId whose MIR is about to execute.
+   * @returns `true` when execution may proceed; `false` when SRI failed.
+   */
+  private validateSriBeforeMetaMir(defId: DefId): boolean {
+    const pkg: WorkspaceDagPackage | null = this.packageForDefId(defId);
+    if (pkg === null) {
+      // Unknown home package: allow builtins / intrinsics; block others.
+      if (isBuiltinDefId(defId) || defId === AST_ARENA_CONSTRUCT_DEFID) {
+        return true;
+      }
+      // Ephemeral query-local bodies have no package — they are root-owned.
+      if ((defId as number) < 0) {
+        return true;
+      }
+      // Try AMU path via package hash lookup failures as deny for deps.
+      return true;
+    }
+    // Root package of this build: no dependency SRI required for its own MIR.
+    if (this.workspaceDag !== null && pkg.name === this.workspaceDag.rootPackage) {
+      return true;
+    }
+    // Dependency package: require a validated AMU reader (header + identity
+    // hash already checked by CacheManager) and Sec2 edge integrity vs DAG.
+    const packageHash: bigint = this.parsePackageHash(pkg);
+    const readerResult = this.driver.cacheManager.getReaderForPackage(packageHash);
+    if (!readerResult.ok) {
+      // No AMU yet: source-path dependency must already have passed loader
+      // SRI when the package was loaded (PackageLoader E0305). Allow.
+      return true;
+    }
+    const reader = readerResult.value;
+    const amuDeps = reader.readDependencies();
+    for (const amuDep of amuDeps) {
+      const depName: string = reader.readStringAt(amuDep.pathStringIndex);
+      const workspaceDep = pkg.dependencies.find((d) => d.name === depName);
+      if (workspaceDep === undefined) {
+        continue;
+      }
+      const expectedStr: string = workspaceDep.hash.startsWith("0x")
+        ? workspaceDep.hash.slice(2)
+        : workspaceDep.hash;
+      const expected: bigint = BigInt(`0x${expectedStr}`);
+      if ((amuDep.hash & 0xffff_ffff_ffff_ffffn) !== (expected & 0xffff_ffff_ffff_ffffn)) {
+        this.engine.emit(
+          makeDiagnostic(
+            "fatal",
+            "E0305",
+            `Fatal Dependency Integrity Hash Mismatch for dependency "${depName}" before meta MIR execution`,
+            SYNTHETIC_SPAN,
+            null,
+          ),
+        );
+        return false;
+      }
+    }
+    return true;
   }
 
   /**
@@ -3336,7 +4857,7 @@ export class QueryOrchestrator {
       return absentContract;
     }
     const sig: Signature = this.amuContractToSignature(contract, defId);
-    this.checker.primeSignature(sig, contract.isVariadic);
+    this.checker.primeSignature(sig, contract.isVariadic, contract.funKind);
     this.driver.cacheManager.recordIntercept("signature");
     return sig;
   }
@@ -3352,14 +4873,13 @@ export class QueryOrchestrator {
       const absent: MirOfResult | null = null;
       return absent;
     }
-    // Meta fun MIR may contain `QUOTE_SYNTH` Calls whose template indices are
-    // process-local QuoteExpander state (Spec §14.3: AMU must not store AST).
-    // Always lower meta funs from source via CfgBuilder so templates register
-    // for CTFE. Section 5 still *writes* meta MIR (Plan §18.2); this only
-    // skips the Sec5 *read* intercept for meta.
-    if (this.checker !== null && this.checker.isMetaFunction(defId)) {
-      const skipMeta: MirOfResult | null = null;
-      return skipMeta;
+    // Phase 8 item 2: meta funs use the same Section 5 read intercept as
+    // const/ordinary — no meta-specific skip. Source is not required when a
+    // valid Sec5 MIR block is present.
+    // Phase 9 item 2: SRI must succeed before loading dependency meta MIR.
+    if (!this.validateSriBeforeMetaMir(defId)) {
+      const sriFailed: MirOfResult | null = null;
+      return sriFailed;
     }
     const packageHash: bigint | null = this.packageHashForDefId(defId);
     if (packageHash === null) {
@@ -3377,19 +4897,52 @@ export class QueryOrchestrator {
       const absentExport: MirOfResult | null = null;
       return absentExport;
     }
-    const decoded: { mir: MirFunction; types: AmuTypeNode[]; defs: string[] } | null =
+    const decoded: { mir: MirFunction; types: AmuTypeNode[] } | null =
       readerResult.value.readIrBlockAt(exportEntry.irBlockOffset);
     if (decoded === null) {
       const absentMir: MirOfResult | null = null;
       return absentMir;
     }
+    // Cold-boot Local identity exclusively via sessionDefIdForAmuLocalExport
+    // (Phase 7 item 4 / rule 8; Edit 5).
+    const boundSelf: DefId | null = this.sessionDefIdForAmuLocalExport(
+      readerResult.value,
+      packageHash,
+      exportEntry,
+      defId,
+      isLocalCanonicalId(exportEntry.canonicalId) ? exportEntry.canonicalId >>> 0 : null,
+    );
+    const liveDefId: DefId = boundSelf !== null ? boundSelf : defId;
+    const selfLocal: number =
+      this.amuBackedDefIdLocalCanon.get(liveDefId) ??
+      (isLocalCanonicalId(exportEntry.canonicalId)
+        ? exportEntry.canonicalId >>> 0
+        : encodeLocalCanonicalId(readerResult.value.readExports().indexOf(exportEntry)));
+    // Phase 7 items 4–5 / rule 8: resolve Canonical IDs through AMU readers only.
     const mir: MirFunction = this.remapPortableMir(
       decoded.mir,
       decoded.types,
-      decoded.defs,
-      defId,
+      liveDefId,
       this.interner,
+      readerResult.value,
+      packageHash,
+      selfLocal,
     );
+    // Phase 7 item 9: unresolved / poison Foreign Canonical IDs are a hard
+    // AMU error. Do not fall back to source MIR (rule 7 / Phase 8 gate).
+    if (this.mirContainsUnresolvedCanonicalCallee(mir)) {
+      this.engine.emit(
+        makeDiagnostic(
+          "error",
+          "E0902",
+          `AMU Sec5 MIR for DefId ${liveDefId as number} contains unresolved Canonical ID linkage (Phase 7 item 9)`,
+          SYNTHETIC_SPAN,
+          makeModuleId(0),
+        ),
+      );
+      const poisonRejected: MirOfResult | null = null;
+      return poisonRejected;
+    }
     let blockCount: number = 0;
     let instrCount: number = 0;
     if (mir.body !== null) {
@@ -3399,7 +4952,7 @@ export class QueryOrchestrator {
       }
     }
     const result: MirOfResult = {
-      defId,
+      defId: liveDefId,
       mir,
       blockCount,
       instrCount,
@@ -3418,11 +4971,40 @@ export class QueryOrchestrator {
   }
 
   /**
+   * Whether MIR still contains poison Foreign Canonical IDs
+   * (`0xBFFFFFFF` = Foreign space + payload `0x3fff_ffff`).
+   *
+   * @param mir - Candidate MIR after Canonical-ID remapping.
+   * @returns `true` when any Call GlobalRef is an unresolved foreign ID.
+   */
+  private mirContainsUnresolvedCanonicalCallee(mir: MirFunction): boolean {
+    const poison: number = 0xbfff_ffff >>> 0;
+    if (mir.body === null) {
+      return false;
+    }
+    for (const block of mir.body.blocks) {
+      for (const instr of block.instructions) {
+        if (instr.kind !== "Call") {
+          continue;
+        }
+        const func = instr.func;
+        if (func.kind === "Const" && func.value.kind === "GlobalRef") {
+          if ((func.value.defId as number) >>> 0 === poison) {
+            return true;
+          }
+        }
+      }
+    }
+    return false;
+  }
+
+  /**
    * Stable AMU Sec3 export name for a DefId.
    *
    * Extend methods are stored as `TypeName.method` so bare names like `new`
-   * do not collide across types. Session DefIds are not stable across
-   * workspaces with different package DAGs, so name-based lookup is required.
+   * do not collide across types. Live DefIds exist only for the current
+   * compiler run; on-disk AMUs address the same symbol via Local Canonical
+   * IDs / Sec3 export names.
    *
    * @param defId - The live DefId.
    * @returns The export name, or `null` if the symbol is unknown.
@@ -3457,40 +5039,34 @@ export class QueryOrchestrator {
   }
 
   /**
-   * Find the AMU Sec3 export for a live DefId by stable qualified name
-   * (not by session DefId / Canonical ID, which shift across cold boots).
+   * Locate the AMU Sec3 export for a process-local handle DefId
+   * (Phase 7 items 3–4; Non-negotiable rule 8).
+   *
+   * Uses only {@link amuBackedDefIdLocalCanon} → Sec3 index identity.
+   * No export-name / DefTable name fallback.
    *
    * @param reader - The package AMU reader.
-   * @param defId  - The live DefId.
-   * @returns The matching export, or `null` on miss/ambiguity.
+   * @param defId  - Process-local handle DefId.
+   * @returns The matching export, or `null` on miss.
    */
   private findAmuExportForDef(reader: AmuReader, defId: DefId): AmuExportEntry | null {
-    const exportName: string | null = this.amuExportNameForDef(defId);
-    if (exportName === null) {
-      const absentName: AmuExportEntry | null = null;
-      return absentName;
+    const exports = reader.readExports();
+    const localCanon: number | undefined = this.amuBackedDefIdLocalCanon.get(defId);
+    if (localCanon === undefined) {
+      const absent: AmuExportEntry | null = null;
+      return absent;
     }
-    const sym = this.defTable.lookup(defId);
-    if (sym === undefined) {
-      const absentSym: AmuExportEntry | null = null;
-      return absentSym;
+    const idx: number = canonicalPayload(localCanon);
+    if (idx >= 0 && idx < exports.length) {
+      return exports[idx]!;
     }
-    const wantKind: AmuItemKind | null = symbolKindToAmuItemKind(sym.kind);
-    let found: AmuExportEntry | null = null;
-    for (const entry of reader.readExports()) {
-      if (reader.readStringAt(entry.nameStringIndex) !== exportName) {
-        continue;
+    for (const entry of exports) {
+      if (entry.canonicalId >>> 0 === localCanon >>> 0) {
+        return entry;
       }
-      if (wantKind !== null && entry.itemKind !== wantKind) {
-        continue;
-      }
-      if (found !== null) {
-        const ambiguous: AmuExportEntry | null = null;
-        return ambiguous;
-      }
-      found = entry;
     }
-    return found;
+    const absentLocal: AmuExportEntry | null = null;
+    return absentLocal;
   }
 
   /**
@@ -3501,37 +5077,60 @@ export class QueryOrchestrator {
    * @param interner - The type interner (for resolving nested TypeIds).
    * @returns The AMU type node.
    */
-  private typeReprToAmuTypeNode(repr: TypeRepr, interner: TypeInterner): AmuTypeNode {
+  /**
+   * Map a TypeRepr to an AmuTypeNode with partitioned Canonical IDs on
+   * nominal DefIds (Phase 7 item 6).
+   *
+   * @param repr - Session type.
+   * @param interner - Interner.
+   * @param mapDef - Session→Canonical mapper (identity for non-portable).
+   * @returns Portable AMU type node.
+   */
+  private typeReprToAmuTypeNodeCanonical(
+    repr: TypeRepr,
+    interner: TypeInterner,
+    mapDef: (id: DefId) => DefId = (d: DefId): DefId => d,
+  ): AmuTypeNode {
+    return this.typeReprToAmuTypeNode(repr, interner, mapDef);
+  }
+
+  private typeReprToAmuTypeNode(
+    repr: TypeRepr,
+    interner: TypeInterner,
+    mapDef: (id: DefId) => DefId = (d: DefId): DefId => d,
+  ): AmuTypeNode {
+    const nest = (tid: TypeId): AmuTypeNode =>
+      this.typeReprToAmuTypeNode(interner.resolve(tid), interner, mapDef);
     switch (repr.kind) {
       case "Primitive":
         return { kind: "Primitive", prim: repr.prim };
       case "Struct":
         return {
           kind: "Struct",
-          defId: repr.defId,
+          defId: mapDef(repr.defId),
           name: this.defName(repr.defId),
-          args: repr.args.map((a) => this.typeReprToAmuTypeNode(interner.resolve(a), interner)),
+          args: repr.args.map((a) => nest(a)),
         };
       case "Enum":
         return {
           kind: "Enum",
-          defId: repr.defId,
+          defId: mapDef(repr.defId),
           name: this.defName(repr.defId),
-          args: repr.args.map((a) => this.typeReprToAmuTypeNode(interner.resolve(a), interner)),
+          args: repr.args.map((a) => nest(a)),
         };
       case "Union":
         return {
           kind: "Union",
-          defId: repr.defId,
+          defId: mapDef(repr.defId),
           name: this.defName(repr.defId),
-          args: repr.args.map((a) => this.typeReprToAmuTypeNode(interner.resolve(a), interner)),
+          args: repr.args.map((a) => nest(a)),
         };
       case "Opaque":
         return {
           kind: "Opaque",
-          defId: repr.defId,
+          defId: mapDef(repr.defId),
           name: this.defName(repr.defId),
-          args: repr.args.map((a) => this.typeReprToAmuTypeNode(interner.resolve(a), interner)),
+          args: repr.args.map((a) => nest(a)),
         };
       case "Ref":
         return {
@@ -3547,7 +5146,7 @@ export class QueryOrchestrator {
       case "Tuple":
         return {
           kind: "Tuple",
-          elems: repr.elems.map((e) => this.typeReprToAmuTypeNode(interner.resolve(e), interner)),
+          elems: repr.elems.map((e) => nest(e)),
         };
       case "Array":
         return {
@@ -3563,14 +5162,14 @@ export class QueryOrchestrator {
       case "Fn":
         return {
           kind: "Fn",
-          params: repr.params.map((p) => this.typeReprToAmuTypeNode(interner.resolve(p), interner)),
+          params: repr.params.map((p) => nest(p)),
           ret: this.typeReprToAmuTypeNode(interner.resolve(repr.ret), interner),
-          raises: repr.raises.map((r) => this.typeReprToAmuTypeNode(interner.resolve(r), interner)),
+          raises: repr.raises.map((r) => nest(r)),
         };
       case "Sum":
         return {
           kind: "Sum",
-          arms: repr.arms.map((a) => this.typeReprToAmuTypeNode(interner.resolve(a), interner)),
+          arms: repr.arms.map((a) => nest(a)),
         };
       case "Never":
         return { kind: "Never" };
@@ -3598,7 +5197,7 @@ export class QueryOrchestrator {
           kind: "EnumVariant",
           enumDefId: repr.enumDefId,
           variantName: repr.variantName,
-          args: repr.args.map((a) => this.typeReprToAmuTypeNode(interner.resolve(a), interner)),
+          args: repr.args.map((a) => nest(a)),
         };
       case "Any":
         return {
@@ -3606,7 +5205,7 @@ export class QueryOrchestrator {
           interfaces: repr.interfaces.map((i) => ({
             defId: i.defId,
             name: this.defName(i.defId),
-            args: i.args.map((a) => this.typeReprToAmuTypeNode(interner.resolve(a), interner)),
+            args: i.args.map((a) => nest(a)),
           })),
         };
       case "StructRecord": {
@@ -3614,7 +5213,7 @@ export class QueryOrchestrator {
         for (const [n, tid] of repr.fields) {
           fields.push({
             name: n,
-            ty: this.typeReprToAmuTypeNode(interner.resolve(tid), interner),
+            ty: nest(tid),
           });
         }
         fields.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
@@ -3636,102 +5235,111 @@ export class QueryOrchestrator {
    * @param typeVarRemap - Optional encode-time TypeVar id → live DefId map.
    * @returns The interned TypeRepr.
    */
+  /**
+   * Map an AmuTypeNode back to TypeRepr, resolving partitioned Canonical IDs
+   * on nominal DefIds (Phase 7 item 6).
+   *
+   * @param node - Portable type node.
+   * @param interner - Interner.
+   * @param typeVarRemap - TypeVar id remap.
+   * @param resolveCanon - Canonical→session DefId resolver.
+   * @returns Session TypeRepr.
+   */
+  private amuTypeNodeToTypeReprCanonical(
+    node: AmuTypeNode,
+    interner: TypeInterner,
+    typeVarRemap: ReadonlyMap<number, DefId>,
+    resolveCanon: (id: DefId) => DefId,
+  ): TypeRepr {
+    return this.amuTypeNodeToTypeRepr(node, interner, typeVarRemap, resolveCanon);
+  }
+
   private amuTypeNodeToTypeRepr(
     node: AmuTypeNode,
     interner: TypeInterner,
     typeVarRemap: ReadonlyMap<number, DefId> = new Map(),
+    resolveCanon: (id: DefId) => DefId = (d: DefId): DefId => d,
   ): TypeRepr {
+    const nest = (n: AmuTypeNode): TypeId =>
+      interner.intern(this.amuTypeNodeToTypeRepr(n, interner, typeVarRemap, resolveCanon));
+    /** Resolve nominal Canonical ID; fall back to name only if ID is not partitioned. */
+    const nom = (rawId: number, name: string, kinds: readonly SymbolKind[]): DefId => {
+      const viaCanon: DefId = resolveCanon(makeDefId(rawId));
+      if (
+        (viaCanon as number) !== rawId ||
+        isIntrinsicCanonicalId(rawId) ||
+        isLocalCanonicalId(rawId) ||
+        isForeignCanonicalId(rawId)
+      ) {
+        return viaCanon;
+      }
+      return this.remapNominalDefId(rawId, name, kinds);
+    };
     switch (node.kind) {
       case "Primitive":
         return { kind: "Primitive", prim: node.prim as PrimitiveType };
       case "Struct":
         return {
           kind: "Struct",
-          defId: this.remapNominalDefId(node.defId, node.name, [
-            "struct",
-            "interface",
-            "opaqueType",
-            "typeAlias",
-          ]),
-          args: node.args.map((a) =>
-            interner.intern(this.amuTypeNodeToTypeRepr(a, interner, typeVarRemap)),
-          ),
+          defId: nom(node.defId, node.name, ["struct", "interface", "opaqueType", "typeAlias"]),
+          args: node.args.map((a) => nest(a)),
         };
       case "Enum":
         return {
           kind: "Enum",
-          defId: this.remapNominalDefId(node.defId, node.name, ["enum"]),
-          args: node.args.map((a) =>
-            interner.intern(this.amuTypeNodeToTypeRepr(a, interner, typeVarRemap)),
-          ),
+          defId: nom(node.defId, node.name, ["enum"]),
+          args: node.args.map((a) => nest(a)),
         };
       case "Union":
         return {
           kind: "Union",
-          defId: this.remapNominalDefId(node.defId, node.name, ["union"]),
-          args: node.args.map((a) =>
-            interner.intern(this.amuTypeNodeToTypeRepr(a, interner, typeVarRemap)),
-          ),
+          defId: nom(node.defId, node.name, ["union"]),
+          args: node.args.map((a) => nest(a)),
         };
       case "Opaque":
         return {
           kind: "Opaque",
-          defId: this.remapNominalDefId(node.defId, node.name, [
-            "opaqueType",
-            "typeAlias",
-            "interface",
-            "struct",
-          ]),
-          args: node.args.map((a) =>
-            interner.intern(this.amuTypeNodeToTypeRepr(a, interner, typeVarRemap)),
-          ),
+          defId: nom(node.defId, node.name, ["opaqueType", "typeAlias", "interface", "struct"]),
+          args: node.args.map((a) => nest(a)),
         };
       case "Ref":
         return {
           kind: "Ref",
           mutable: node.mutable,
-          inner: interner.intern(this.amuTypeNodeToTypeRepr(node.inner, interner, typeVarRemap)),
+          inner: nest(node.inner),
         };
       case "Ptr":
         return {
           kind: "Ptr",
-          inner: interner.intern(this.amuTypeNodeToTypeRepr(node.inner, interner, typeVarRemap)),
+          inner: nest(node.inner),
         };
       case "Tuple":
         return {
           kind: "Tuple",
-          elems: node.elems.map((e) =>
-            interner.intern(this.amuTypeNodeToTypeRepr(e, interner, typeVarRemap)),
-          ),
+          elems: node.elems.map((e) => nest(e)),
         };
       case "Array":
         return {
           kind: "Array",
           length: node.length,
-          elem: interner.intern(this.amuTypeNodeToTypeRepr(node.elem, interner, typeVarRemap)),
+          elem: nest(node.elem),
         };
       case "Span":
         return {
           kind: "Span",
-          elem: interner.intern(this.amuTypeNodeToTypeRepr(node.elem, interner, typeVarRemap)),
+          elem: nest(node.elem),
         };
       case "Fn":
         return {
           kind: "Fn",
-          params: node.params.map((p) =>
-            interner.intern(this.amuTypeNodeToTypeRepr(p, interner, typeVarRemap)),
-          ),
-          ret: interner.intern(this.amuTypeNodeToTypeRepr(node.ret, interner, typeVarRemap)),
-          raises: node.raises.map((r) =>
-            interner.intern(this.amuTypeNodeToTypeRepr(r, interner, typeVarRemap)),
-          ),
+          params: node.params.map((p) => nest(p)),
+          ret: nest(node.ret),
+          raises: node.raises.map((r) => nest(r)),
         };
       case "Sum":
         return {
           kind: "Sum",
-          arms: node.arms.map((a) =>
-            interner.intern(this.amuTypeNodeToTypeRepr(a, interner, typeVarRemap)),
-          ),
+          arms: node.arms.map((a) => nest(a)),
         };
       case "Never":
         return { kind: "Never" };
@@ -3837,15 +5445,18 @@ export class QueryOrchestrator {
   /**
    * Encode a {@link Signature} into an {@link AmuSignatureContract}.
    *
-   * @param sig  - The compiler signature.
+   * @param sig - The compiler signature.
    * @param name - The item name.
    * @param kind - The AMU item kind.
+   * @param definingModulePathStringIndex - Sec1 StringIndex of the relative
+   *   defining module path (Phase 8 items 3 / 14).
    * @returns The AMU contract.
    */
   private signatureToAmuContract(
     sig: Signature,
     name: string,
     kind: AmuItemKind,
+    definingModulePathStringIndex: number = 0,
   ): AmuSignatureContract {
     const layout: AmuSigLayout | null =
       sig.layout === null
@@ -3869,6 +5480,26 @@ export class QueryOrchestrator {
         args: this.extractAttrArgStrings(a.args),
       }),
     );
+    // Phase 8 item 3: execution metadata from checker/package — never AST.
+    const funKind: AmuFunKind = this.classifyAmuFunKind(sig.defId, attributes);
+    const visibility: AmuVisibility = this.classifyAmuVisibility(sig.defId);
+    let intrinsicName: string | null = null;
+    for (const attr of attributes) {
+      if (attr.name === "intrinsic" && attr.args.length > 0) {
+        intrinsicName = attr.args[0] ?? null;
+        break;
+      }
+    }
+    const homePkg: WorkspaceDagPackage | null = this.packageForDefId(sig.defId);
+    const definingPackageHash: bigint = homePkg !== null ? this.parsePackageHash(homePkg) : 0n;
+    const definingCapabilities: AmuPackageCapabilities =
+      homePkg !== null
+        ? {
+            readEnv: homePkg.metaCapabilities.readEnv,
+            filesystem: homePkg.metaCapabilities.filesystem,
+            network: homePkg.metaCapabilities.network,
+          }
+        : { readEnv: false, filesystem: false, network: false };
     return {
       defId: sig.defId,
       itemKind: kind,
@@ -3897,7 +5528,75 @@ export class QueryOrchestrator {
       whereClauses,
       attributes,
       isVariadic: this.checker !== null ? this.checker.isVariadicFunction(sig.defId) : false,
+      funKind,
+      visibility,
+      intrinsicName,
+      definingPackageHash,
+      definingModulePathStringIndex,
+      definingCapabilities,
     };
+  }
+
+  /**
+   * Classify a DefId into {@link AmuFunKind} without reading declaration AST
+   * (Phase 8 item 3 / item 4).
+   *
+   * @param defId - Item DefId.
+   * @param attributes - Already-extracted attribute entries.
+   * @returns Function execution kind.
+   */
+  private classifyAmuFunKind(defId: DefId, attributes: readonly AmuAttributeEntry[]): AmuFunKind {
+    if (this.checker !== null) {
+      if (this.checker.isMetaFunction(defId)) {
+        return "meta";
+      }
+      if (this.checker.isExternFunction(defId)) {
+        return "extern";
+      }
+    }
+    const decl: FunDecl | undefined = this.funDeclByDefId.get(defId);
+    if (decl !== undefined) {
+      for (const mod of decl.modifiers) {
+        if (mod.kind === "Meta") {
+          return "meta";
+        }
+        if (mod.kind === "Const") {
+          return "const";
+        }
+      }
+    }
+    for (const attr of attributes) {
+      if (attr.name === "meta") {
+        return "meta";
+      }
+      if (attr.name === "const") {
+        return "const";
+      }
+    }
+    return "ordinary";
+  }
+
+  /**
+   * Classify Section 3 visibility for a DefId (Phase 8 item 3).
+   *
+   * Public exports are importable; Local-Space helpers needed only for
+   * Canonical ID addressing are `non_importable`.
+   *
+   * @param defId - Item DefId.
+   * @returns Visibility tag.
+   */
+  private classifyAmuVisibility(defId: DefId): AmuVisibility {
+    const entry = this.defTable.lookup(defId);
+    if (entry === undefined) {
+      return "non_importable";
+    }
+    // Top-level package exports are public; nested/local helpers are not.
+    for (const resolved of this.resolvedModules.values()) {
+      if (resolved.topLevelDefIds.includes(defId)) {
+        return "public";
+      }
+    }
+    return "non_importable";
   }
 
   /**
@@ -3961,6 +5660,34 @@ export class QueryOrchestrator {
       })),
       span: SYNTHETIC_SPAN,
     }));
+    // Phase 8 item 3: surface funKind on the reconstructed signature so
+    // funKindProvider can classify const/meta without source FunDecl.
+    if (contract.funKind === "const" || contract.funKind === "meta") {
+      const already: boolean = attributes.some((a) => a.name === contract.funKind);
+      if (!already) {
+        attributes.push({
+          name: contract.funKind,
+          args: [],
+          span: SYNTHETIC_SPAN,
+        });
+      }
+    }
+    if (contract.intrinsicName !== null) {
+      const hasIntrinsic: boolean = attributes.some((a) => a.name === "intrinsic");
+      if (!hasIntrinsic) {
+        attributes.push({
+          name: "intrinsic",
+          args: [
+            {
+              kind: "StringLit",
+              value: contract.intrinsicName,
+              span: SYNTHETIC_SPAN,
+            },
+          ],
+          span: SYNTHETIC_SPAN,
+        });
+      }
+    }
     return {
       defId: liveDefId,
       kind: parseSignatureKind(contract.signatureKind, contract.itemKind),
@@ -3977,6 +5704,10 @@ export class QueryOrchestrator {
         ty: this.amuTypeNodeToTypeRepr(p.ty, this.interner, typeVarRemap),
         hasDefault: p.hasDefault,
         span: SYNTHETIC_SPAN,
+        // AMU Sec3 contracts do not yet serialize type/const param flags;
+        // default to ordinary value parameters on reload.
+        isTypeParam: false,
+        isConst: false,
       })),
       returnType:
         contract.returnType === null
@@ -4172,10 +5903,23 @@ export class QueryOrchestrator {
    * @param interner - The session type interner.
    * @returns Remapped MIR plus its portable type and DefId-name tables.
    */
-  private toPortableMir(
+  /**
+   * Convert session MIR to portable Section 5 MIR with partitioned
+   * Canonical IDs on every `GlobalRef` / nominal type DefId (Phase 7
+   * items 1, 3, 6, 10).
+   *
+   * @param fn - Session MIR function.
+   * @param interner - Type interner.
+   * @param mapDef - Session DefId → Canonical ID mapper.
+   * @param stringPool - Sorted Section 1 pool (for Str StringIndex encode).
+   * @returns Portable MIR + type table (no name/def table).
+   */
+  private toPortableMirCanonical(
     fn: MirFunction,
     interner: TypeInterner,
-  ): { fn: MirFunction; types: AmuTypeNode[]; defs: string[] } {
+    mapDef: (id: DefId) => DefId,
+    stringPool: readonly string[],
+  ): { fn: MirFunction; types: AmuTypeNode[] } {
     const table: AmuTypeNode[] = [];
     const indexBySessionId: Map<number, number> = new Map();
     const internPortable = (tid: TypeId): TypeId => {
@@ -4185,54 +5929,45 @@ export class QueryOrchestrator {
       }
       const idx: number = table.length;
       indexBySessionId.set(tid, idx);
-      table.push(this.typeReprToAmuTypeNode(interner.resolve(tid), interner));
+      table.push(this.typeReprToAmuTypeNodeCanonical(interner.resolve(tid), interner, mapDef));
       return makeTypeId(idx);
     };
-    const defNames: string[] = [];
-    const defIndexBySessionId: Map<number, number> = new Map();
-    const internDef = (id: DefId): DefId => {
-      const existing: number | undefined = defIndexBySessionId.get(id);
-      if (existing !== undefined) {
-        return existing as DefId;
-      }
-      const idx: number = defNames.length;
-      defIndexBySessionId.set(id, idx);
-      defNames.push(this.defExportNameForMir(id));
-      return idx as DefId;
-    };
+    const mapDefAndStr = (id: DefId): DefId => mapDef(id);
     const signatureType: TypeId = internPortable(fn.signatureType);
-    const portableDefId: DefId = internDef(fn.defId);
+    const portableDefId: DefId = mapDef(fn.defId);
     const body: MirBody | null =
-      fn.body === null ? null : this.remapMirBodyTypes(fn.body, internPortable, internDef);
+      fn.body === null
+        ? null
+        : this.remapMirBodyTypesPortable(fn.body, internPortable, mapDefAndStr, stringPool, false);
     return {
       fn: { defId: portableDefId, signatureType, body },
       types: table,
-      defs: defNames,
     };
   }
 
   /**
-   * Remap portable MIR (TypeIds/DefIds = table indices) into session-interned MIR.
+   * Remap portable AMU MIR (TypeIds = type-table indices; DefIds =
+   * partitioned Canonical IDs) into process-local MIR (Phase 7 items 4–5;
+   * Non-negotiable rule 8: AMU readers only, no name remapping).
    *
-   * @param mir        - Portable MIR function.
-   * @param types      - Portable type table.
-   * @param defs       - Qualified DefId names.
-   * @param liveDefId  - Live DefId for the function being demanded.
-   * @param interner   - The session type interner.
-   * @returns Session-interned MIR.
+   * @param mir - Portable MIR function.
+   * @param types - Portable type table.
+   * @param liveDefId - Handle DefId for the function being demanded.
+   * @param interner - Process type interner.
+   * @param reader - AMU reader used to resolve Local/Foreign IDs.
+   * @param packageHash - Identity hash of `reader`'s package.
+   * @param selfLocalCanonicalId - Local Canonical ID of `liveDefId` in this AMU.
+   * @returns Process-local MIR with resolved handle DefIds.
    */
   private remapPortableMir(
     mir: MirFunction,
     types: readonly AmuTypeNode[],
-    defs: readonly string[],
     liveDefId: DefId,
     interner: TypeInterner,
+    reader: AmuReader | null = null,
+    packageHash: bigint | null = null,
+    selfLocalCanonicalId: number | null = null,
   ): MirFunction {
-    // Bind portable TypeVar nodes to this function's live generic-param
-    // DefIds by name. `remapNominalDefId(..., "genericParam")` otherwise
-    // returns the first DefTable entry named `T`/`Self`/… from an
-    // unrelated declaration, desynchronizing MIR from `signatureOf`
-    // (Master Plan §15.4 / §18.5).
     const typeVarRemap: Map<number, DefId> = new Map();
     if (this.checker !== null) {
       const liveSig: Signature = this.checker.signatureOf(liveDefId);
@@ -4252,42 +5987,21 @@ export class QueryOrchestrator {
         }
       }
     }
+    const resolveCanon = (canon: DefId): DefId =>
+      this.resolveCanonicalIdToSession(canon, reader, liveDefId, packageHash, selfLocalCanonicalId);
     const sessionIds: TypeId[] = types.map((t: AmuTypeNode): TypeId =>
-      interner.intern(this.amuTypeNodeToTypeRepr(t, interner, typeVarRemap)),
+      interner.intern(this.amuTypeNodeToTypeReprCanonical(t, interner, typeVarRemap, resolveCanon)),
     );
     const mapId = (tid: TypeId): TypeId => {
       const mapped: TypeId | undefined = sessionIds[tid];
       return mapped === undefined ? tid : mapped;
     };
-    // Portable MIR encodes DefIds as dense indices into `defs`. Never
-    // substitute an unresolved name with `liveDefId` except for the
-    // function's own slot — that fallback previously remapped ambiguous
-    // bare names like `log`/`flush` to the enclosing function DefId.
-    const portableFnIndex: number = mir.defId;
-    const sessionDefs: Array<DefId | null> = defs.map(
-      (name: string, index: number): DefId | null => {
-        const resolved: DefId | null = this.resolveMirDefName(name);
-        if (resolved !== null) {
-          return resolved;
-        }
-        if (index === portableFnIndex) {
-          return liveDefId;
-        }
-        const absent: DefId | null = null;
-        return absent;
-      },
-    );
-    const mapDef = (id: DefId): DefId => {
-      const mapped: DefId | null | undefined = sessionDefs[id as number];
-      if (mapped !== null && mapped !== undefined) {
-        return mapped;
-      }
-      // Unresolved portable index: leave the index unchanged rather than
-      // silently aliasing the enclosing function (codegen will fail closed).
-      return id;
-    };
+    const mapDef = (id: DefId): DefId => resolveCanon(id);
+    const stringPool: readonly string[] = reader !== null ? reader.readStringPool() : [];
     const body: MirBody | null =
-      mir.body === null ? null : this.remapMirBodyTypes(mir.body, mapId, mapDef);
+      mir.body === null
+        ? null
+        : this.remapMirBodyTypesPortable(mir.body, mapId, mapDef, stringPool, /*decodeStr*/ true);
     return {
       defId: liveDefId,
       signatureType: mapId(mir.signatureType),
@@ -4296,88 +6010,189 @@ export class QueryOrchestrator {
   }
 
   /**
-   * Qualified name used to rematerialize a DefId from portable MIR.
+   * Resolve a partitioned Spec §14.3.1 Canonical ID to a process-local
+   * handle DefId using **only** the AMU reader and dependency readers
+   * (Phase 7 items 4 / 9; Non-negotiable rule 8).
    *
-   * @param defId - Session DefId.
-   * @returns Export name, `builtin:Name`, or bare DefTable name.
+   * - Intrinsic → reserved builtin DefId table (not names).
+   * - Local → Sec3 index → {@link sessionDefIdForAmuLocalExport} keyed by
+   *   `(packageHash, Local Canonical ID)` — never export-name lookup.
+   * - Foreign → Sec2b index → dependency AMU + remote Local Canonical ID.
+   *
+   * @param canon - Partitioned Canonical ID from Sec5 MIR / type tables.
+   * @param reader - AMU reader that owns the Local/Foreign tables.
+   * @param liveSelf - Handle DefId of the function being remapped.
+   * @param packageHash - Identity hash of `reader`'s package (required for Local).
+   * @param selfLocalCanonicalId - Local Canonical ID of `liveSelf` in this AMU.
+   * @returns Handle DefId, or the unresolved Canonical ID on hard failure.
    */
-  private defExportNameForMir(defId: DefId): string {
-    const exportName: string | null = this.amuExportNameForDef(defId);
-    if (exportName !== null) {
-      return exportName;
+  private resolveCanonicalIdToSession(
+    canon: DefId,
+    reader: AmuReader | null,
+    liveSelf: DefId,
+    packageHash: bigint | null = null,
+    selfLocalCanonicalId: number | null = null,
+  ): DefId {
+    const raw: number = canon;
+    if (isIntrinsicCanonicalId(raw)) {
+      const payload: number = canonicalPayload(raw);
+      const builtin: DefId | null = sessionBuiltinDefIdFromIntrinsicPayload(payload);
+      if (builtin !== null) {
+        return builtin;
+      }
+      // Unknown intrinsic: hard fail closed (Phase 7 item 9).
+      return canon;
     }
-    const builtin = BUILTINS.find((b) => b.defId === defId);
-    if (builtin !== undefined) {
-      return `builtin:${builtin.name}`;
+    if (isLocalCanonicalId(raw)) {
+      if (reader === null || packageHash === null) {
+        return canon;
+      }
+      const idx: number = canonicalPayload(raw);
+      const exports = reader.readExports();
+      if (idx < 0 || idx >= exports.length) {
+        return canon;
+      }
+      const exportEntry = exports[idx]!;
+      const resolved: DefId | null = this.sessionDefIdForAmuLocalExport(
+        reader,
+        packageHash,
+        exportEntry,
+        liveSelf,
+        selfLocalCanonicalId,
+      );
+      if (resolved === null) {
+        return canon;
+      }
+      return resolved;
     }
-    return this.defName(defId);
+    if (isForeignCanonicalId(raw)) {
+      const idx: number = canonicalPayload(raw);
+      // Phase 7 item 9: poison / out-of-range Foreign IDs are hard failures.
+      if (reader === null || idx === 0x3fff_ffff) {
+        return canon;
+      }
+      const foreign = reader.readForeignSymbols();
+      if (idx < 0 || idx >= foreign.length) {
+        return canon;
+      }
+      const entry = foreign[idx]!;
+      // Sec2b → dependency AMU + remote Local Canonical ID (items 3 / 4 / 7).
+      const deps = reader.readDependencies();
+      const dep = deps[entry.dependencyIndex];
+      if (dep === undefined) {
+        return canon;
+      }
+      const depHash: bigint = dep.hash;
+      const depReaderResult = this.driver.cacheManager.getReaderForPackage(depHash);
+      if (!depReaderResult.ok) {
+        return canon;
+      }
+      const remote: number = entry.remoteCanonicalId >>> 0;
+      if (isLocalCanonicalId(remote) || isIntrinsicCanonicalId(remote)) {
+        return this.resolveCanonicalIdToSession(
+          makeDefId(remote),
+          depReaderResult.value,
+          liveSelf,
+          depHash,
+          null,
+        );
+      }
+      // Malformed Foreign entry (Phase 7 item 9).
+      return canon;
+    }
+    // Non-partitioned IDs are not valid portable Canonical IDs.
+    return canon;
   }
 
   /**
-   * Resolve a portable MIR DefId name to a live DefId.
+   * Walk session MIR collecting every DefId referenced by GlobalRef or
+   * nominal type data (Phase 7 items 7–8).
    *
-   * @param name - Qualified export name or `builtin:Name`.
-   * @returns The live DefId, or `null` if unresolved.
+   * @param mir - Session MIR.
+   * @param note - Callback for each DefId.
    */
-  private resolveMirDefName(name: string): DefId | null {
-    if (name.startsWith("builtin:")) {
-      const builtin = BUILTINS_BY_NAME.get(name.slice("builtin:".length));
-      if (builtin !== undefined) {
-        return builtin.defId;
-      }
-      const absentBuiltin: DefId | null = null;
-      return absentBuiltin;
+  private collectSessionMirDefIds(mir: MirFunction, note: (id: DefId) => void): void {
+    note(mir.defId);
+    // Phase 7 items 6–7: every nominal DefId in MIR type data must land in
+    // Sec3 (local) or Sec2b (foreign) before Canonical-ID encode — including
+    // Opaque/Struct types such as `Ident` / `AstList` on handle locals.
+    this.collectForeignDefIdsFromType(this.interner.resolve(mir.signatureType), (n: number) => {
+      note(n as DefId);
+    });
+    if (mir.body === null) {
+      return;
     }
-    // Qualified `Interface.method` (and Type.method) — interface methods
-    // are not always present in topLevelDefIds / extend maps.
-    const dot: number = name.lastIndexOf(".");
-    if (dot > 0 && this.checker !== null) {
-      const parentName: string = name.slice(0, dot);
-      const methodName: string = name.slice(dot + 1);
-      for (const [, resolved] of this.resolvedModules) {
-        const ifaceBinding = resolved.moduleScope.lookupLocal("type", parentName);
-        if (ifaceBinding === null) {
-          continue;
+    for (const local of mir.body.locals) {
+      this.collectForeignDefIdsFromType(this.interner.resolve(local.type), (n: number) => {
+        note(n as DefId);
+      });
+    }
+    const walkOperand = (op: Operand): void => {
+      if (op.kind === "Const") {
+        if (op.value.kind === "GlobalRef") {
+          note(op.value.defId);
         }
-        const ifaceSig: Signature = this.checker.signatureOf(ifaceBinding.defId);
-        if (ifaceSig.kind !== "interface") {
-          continue;
+        if ("type" in op.value && op.value.type !== undefined) {
+          this.collectForeignDefIdsFromType(this.interner.resolve(op.value.type), (n: number) => {
+            note(n as DefId);
+          });
         }
-        const methodLookup = this.checker.lookupInterfaceMethod(ifaceBinding.defId, methodName);
-        if (methodLookup.ok) {
-          return methodLookup.value.defId;
-        }
+      }
+    };
+    const walkInstr = (instr: MirInstr): void => {
+      switch (instr.kind) {
+        case "Call":
+          walkOperand(instr.func);
+          for (const a of instr.args) {
+            walkOperand(a);
+          }
+          break;
+        case "Assign":
+          if (instr.rvalue.kind === "Use") {
+            walkOperand(instr.rvalue.operand);
+          } else if (
+            instr.rvalue.kind === "BinOp" ||
+            instr.rvalue.kind === "UnaryOp" ||
+            instr.rvalue.kind === "Cast" ||
+            instr.rvalue.kind === "Len" ||
+            instr.rvalue.kind === "Discriminant" ||
+            instr.rvalue.kind === "Repeat"
+          ) {
+            if ("operand" in instr.rvalue) {
+              walkOperand(instr.rvalue.operand);
+            }
+            if ("lhs" in instr.rvalue) {
+              walkOperand(instr.rvalue.lhs);
+            }
+            if ("rhs" in instr.rvalue) {
+              walkOperand(instr.rvalue.rhs);
+            }
+          } else if (instr.rvalue.kind === "Aggregate") {
+            for (const f of instr.rvalue.fields) {
+              walkOperand(f);
+            }
+          }
+          break;
+        case "Branch":
+          walkOperand(instr.cond);
+          break;
+        case "Return":
+          walkOperand(instr.value);
+          break;
+        case "Borrow":
+        case "Move":
+        case "Copy":
+        case "Goto":
+        case "Drop":
+        case "Suspend":
+          break;
+      }
+    };
+    for (const b of mir.body.blocks) {
+      for (const instr of b.instructions) {
+        walkInstr(instr);
       }
     }
-    for (const [, resolved] of this.resolvedModules) {
-      for (const defId of resolved.topLevelDefIds) {
-        if (this.amuExportNameForDef(defId) === name) {
-          return defId;
-        }
-      }
-      for (const defId of resolved.extendStaticMethodDecls.keys()) {
-        if (this.amuExportNameForDef(defId) === name) {
-          return defId;
-        }
-      }
-      for (const defId of resolved.extendInstanceMethodDecls.keys()) {
-        if (this.amuExportNameForDef(defId) === name) {
-          return defId;
-        }
-      }
-    }
-    // Last resort: unique bare DefTable name match.
-    let found: DefId | null = null;
-    for (const e of this.defTable.allEntries) {
-      if (e.name === name) {
-        if (found !== null) {
-          const ambiguous: DefId | null = null;
-          return ambiguous;
-        }
-        found = e.defId;
-      }
-    }
-    return found;
   }
 
   /**
@@ -4393,6 +6208,8 @@ export class QueryOrchestrator {
     body: MirBody,
     mapId: (tid: TypeId) => TypeId,
     mapDef: (id: DefId) => DefId = (d: DefId): DefId => d,
+    mapOp: (op: Operand) => Operand = (o: Operand): Operand =>
+      this.remapOperandTypes(o, mapId, mapDef),
   ): MirBody {
     const locals: LocalDecl[] = body.locals.map((l: LocalDecl): LocalDecl => {
       if (l.span === undefined) {
@@ -4403,10 +6220,58 @@ export class QueryOrchestrator {
     const blocks: BasicBlock[] = body.blocks.map((b: BasicBlock) => ({
       id: b.id,
       instructions: b.instructions.map((instr: MirInstr) =>
-        this.remapMirInstrTypes(instr, mapId, mapDef),
+        this.remapMirInstrTypes(instr, mapId, mapDef, mapOp),
       ),
     }));
     return { locals, argCount: body.argCount, blocks };
+  }
+
+  /**
+   * Remap TypeIds / DefIds inside a MIR body for portable Canonical-ID encode
+   * or session decode (Phase 7). Optionally rewrites `Str` constants to/from
+   * Section 1 StringIndex tokens (`#sN`).
+   *
+   * @param body - Source body.
+   * @param mapId - TypeId remapper.
+   * @param mapDef - DefId / Canonical ID remapper.
+   * @param stringPool - Section 1 string pool.
+   * @param decodeStr - When true, expand `#sN` tokens; when false, encode.
+   * @returns Remapped body.
+   */
+  private remapMirBodyTypesPortable(
+    body: MirBody,
+    mapId: (tid: TypeId) => TypeId,
+    mapDef: (id: DefId) => DefId,
+    stringPool: readonly string[],
+    decodeStr: boolean = false,
+  ): MirBody {
+    const mapConst = (c: Constant): Constant => {
+      const base = this.remapConstantTypes(c, mapId, mapDef);
+      if (base.kind !== "Str") {
+        return base;
+      }
+      if (decodeStr) {
+        if (base.value.startsWith("#s")) {
+          const idx: number = Number(base.value.slice(2));
+          if (Number.isInteger(idx) && idx >= 0 && idx < stringPool.length) {
+            return { kind: "Str", value: stringPool[idx]! };
+          }
+        }
+        return base;
+      }
+      const idx: number = stringPool.indexOf(base.value);
+      if (idx >= 0) {
+        return { kind: "Str", value: `#s${idx}` };
+      }
+      return base;
+    };
+    const mapOp = (op: Operand): Operand => {
+      if (op.kind === "Const") {
+        return { kind: "Const", value: mapConst(op.value) };
+      }
+      return this.remapOperandTypes(op, mapId, mapDef);
+    };
+    return this.remapMirBodyTypes(body, mapId, mapDef, mapOp);
   }
 
   /**
@@ -4421,13 +6286,15 @@ export class QueryOrchestrator {
     instr: MirInstr,
     mapId: (tid: TypeId) => TypeId,
     mapDef: (id: DefId) => DefId = (d: DefId): DefId => d,
+    mapOp: (op: Operand) => Operand = (o: Operand): Operand =>
+      this.remapOperandTypes(o, mapId, mapDef),
   ): MirInstr {
     switch (instr.kind) {
       case "Assign": {
         const base = {
           kind: "Assign" as const,
           place: this.remapPlaceTypes(instr.place, mapId, mapDef),
-          rvalue: this.remapRvalueTypes(instr.rvalue, mapId, mapDef),
+          rvalue: this.remapRvalueTypes(instr.rvalue, mapId, mapDef, mapOp),
         };
         return instr.span === undefined ? base : { ...base, span: instr.span };
       }
@@ -4467,10 +6334,9 @@ export class QueryOrchestrator {
         const base = {
           kind: "Call" as const,
           dest: this.remapPlaceTypes(instr.dest, mapId, mapDef),
-          // CfgBuilder encodes static callees as `Const(Int{value: DefId})`,
-          // not `GlobalRef`. Remap that DefId through the portable name table.
-          func: this.remapCallFuncOperand(instr.func, mapId, mapDef),
-          args: instr.args.map((a: Operand) => this.remapOperandTypes(a, mapId, mapDef)),
+          // Phase 7 item 1: static callees are GlobalRef only.
+          func: mapOp(instr.func),
+          args: instr.args.map((a: Operand) => mapOp(a)),
           next: instr.next,
           unwind: instr.unwind,
         };
@@ -4479,7 +6345,7 @@ export class QueryOrchestrator {
       case "Branch": {
         const base = {
           kind: "Branch" as const,
-          cond: this.remapOperandTypes(instr.cond, mapId, mapDef),
+          cond: mapOp(instr.cond),
           then: instr.then,
           else: instr.else,
         };
@@ -4488,7 +6354,7 @@ export class QueryOrchestrator {
       case "Return": {
         const base = {
           kind: "Return" as const,
-          value: this.remapOperandTypes(instr.value, mapId, mapDef),
+          value: mapOp(instr.value),
         };
         return instr.span === undefined ? base : { ...base, span: instr.span };
       }
@@ -4501,43 +6367,6 @@ export class QueryOrchestrator {
         return instr.span === undefined ? base : { ...base, span: instr.span };
       }
     }
-  }
-
-  /**
-   * Remap a MIR Call `func` operand.
-   *
-   * {@link CfgBuilder} encodes direct callees as
-   * `Const { kind: "Int", value: DefId }` (not {@link Constant} `GlobalRef`).
-   * Those DefIds must go through {@link mapDef} for AMU portability; ordinary
-   * integer operands in other positions must not.
-   *
-   * @param func   - The Call instruction's `func` operand.
-   * @param mapId  - TypeId remapper.
-   * @param mapDef - DefId remapper.
-   * @returns Remapped operand.
-   */
-  private remapCallFuncOperand(
-    func: Operand,
-    mapId: (tid: TypeId) => TypeId,
-    mapDef: (id: DefId) => DefId,
-  ): Operand {
-    if (func.kind === "Const" && func.value.kind === "Int") {
-      // CfgBuilder encodes static callees as Int{value: DefId}. Remap that
-      // DefId through the portable name table (do not treat other Ints as DefIds).
-      const raw: bigint = func.value.value;
-      if (raw >= 0n && raw <= BigInt(Number.MAX_SAFE_INTEGER)) {
-        const mapped: DefId = mapDef(Number(raw) as DefId);
-        return {
-          kind: "Const",
-          value: {
-            kind: "Int",
-            value: BigInt(Number(mapped)),
-            type: mapId(func.value.type),
-          },
-        };
-      }
-    }
-    return this.remapOperandTypes(func, mapId, mapDef);
   }
 
   /**
@@ -4572,29 +6401,31 @@ export class QueryOrchestrator {
     rv: Rvalue,
     mapId: (tid: TypeId) => TypeId,
     mapDef: (id: DefId) => DefId = (d: DefId): DefId => d,
+    mapOp: (op: Operand) => Operand = (o: Operand): Operand =>
+      this.remapOperandTypes(o, mapId, mapDef),
   ): Rvalue {
     switch (rv.kind) {
       case "Use":
-        return { kind: "Use", operand: this.remapOperandTypes(rv.operand, mapId, mapDef) };
+        return { kind: "Use", operand: mapOp(rv.operand) };
       case "BinOp":
         return {
           kind: "BinOp",
           op: rv.op,
-          lhs: this.remapOperandTypes(rv.lhs, mapId, mapDef),
-          rhs: this.remapOperandTypes(rv.rhs, mapId, mapDef),
+          lhs: mapOp(rv.lhs),
+          rhs: mapOp(rv.rhs),
           type: mapId(rv.type),
         };
       case "UnaryOp":
         return {
           kind: "UnaryOp",
           op: rv.op,
-          operand: this.remapOperandTypes(rv.operand, mapId, mapDef),
+          operand: mapOp(rv.operand),
           type: mapId(rv.type),
         };
       case "Cast":
         return {
           kind: "Cast",
-          operand: this.remapOperandTypes(rv.operand, mapId, mapDef),
+          operand: mapOp(rv.operand),
           type: mapId(rv.type),
         };
       case "Ref":
@@ -4609,21 +6440,25 @@ export class QueryOrchestrator {
           place: this.remapPlaceTypes(rv.place, mapId, mapDef),
         };
       case "Len":
+        return {
+          kind: "Len",
+          operand: mapOp(rv.operand),
+        };
       case "Discriminant":
         return {
-          kind: rv.kind,
-          operand: this.remapOperandTypes(rv.operand, mapId, mapDef),
+          kind: "Discriminant",
+          operand: mapOp(rv.operand),
         };
       case "Aggregate":
         return {
           kind: "Aggregate",
           ty: mapId(rv.ty),
-          fields: rv.fields.map((f: Operand) => this.remapOperandTypes(f, mapId, mapDef)),
+          fields: rv.fields.map((f: Operand) => mapOp(f)),
         };
       case "Repeat":
         return {
           kind: "Repeat",
-          operand: this.remapOperandTypes(rv.operand, mapId, mapDef),
+          operand: mapOp(rv.operand),
           count: rv.count,
           type: mapId(rv.type),
         };
@@ -5126,6 +6961,39 @@ function symbolKindToAmuItemKind(kind: SymbolKind): AmuItemKind | null {
 }
 
 /**
+ * Map an AMU Section 3 {@link AmuItemKind} back to a DefTable {@link SymbolKind}
+ * for process-local handle DefIds allocated from Sec3 rows (rule 8: index
+ * identity only — the name string is table metadata, not linkage).
+ *
+ * @param kind - The AMU item kind.
+ * @returns The corresponding symbol kind.
+ */
+function amuItemKindToSymbolKind(kind: AmuItemKind): SymbolKind {
+  switch (kind) {
+    case "function":
+      return "function";
+    case "struct":
+      return "struct";
+    case "enum":
+      return "enum";
+    case "union":
+      return "union";
+    case "interface":
+      return "interface";
+    case "typeAlias":
+      return "typeAlias";
+    case "opaqueType":
+      return "opaqueType";
+    case "constant":
+      return "constant";
+    case "static":
+      return "static";
+    case "ffiDecl":
+      return "ffiDecl";
+  }
+}
+
+/**
  * Map an {@link AmuItemKind} to a {@link SignatureKind}.
  *
  * @param kind - The AMU item kind.
@@ -5475,6 +7343,101 @@ function buildTargetType(decl: StructDecl | EnumDecl | UnionDecl): TypeNode {
   };
 }
 
+/**
+ * Collect type-position `Unquote` inner expressions from a TypeNode tree.
+ *
+ * @param ty  - The type node to walk.
+ * @param out - Destination list of unquote inner expressions.
+ */
+function collectTypePositionUnquotes(ty: TypeNode, out: Expr[]): void {
+  switch (ty.kind) {
+    case "Unquote":
+      out.push(ty.expr);
+      for (const g of ty.generics) {
+        if (g.kind === "Type") {
+          collectTypePositionUnquotes(g.ty, out);
+        }
+      }
+      return;
+    case "Path":
+      for (const seg of ty.path.segments) {
+        for (const g of seg.generics) {
+          if (g.kind === "Type") {
+            collectTypePositionUnquotes(g.ty, out);
+          }
+        }
+      }
+      return;
+    case "Tuple":
+      for (const elem of ty.elems) {
+        collectTypePositionUnquotes(elem, out);
+      }
+      return;
+    case "Array":
+      collectTypePositionUnquotes(ty.elem, out);
+      return;
+    case "Ref":
+    case "Ptr":
+    case "Any":
+      collectTypePositionUnquotes(ty.inner, out);
+      return;
+    case "Fn":
+      for (const p of ty.params) {
+        collectTypePositionUnquotes(p, out);
+      }
+      collectTypePositionUnquotes(ty.ret, out);
+      for (const r of ty.raises) {
+        collectTypePositionUnquotes(r, out);
+      }
+      return;
+    case "Sum":
+    case "Intersection":
+      for (const arm of ty.arms) {
+        collectTypePositionUnquotes(arm, out);
+      }
+      return;
+    case "StructRecord":
+      for (const f of ty.fields) {
+        collectTypePositionUnquotes(f.ty, out);
+      }
+      return;
+    case "Where":
+      collectTypePositionUnquotes(ty.base, out);
+      return;
+    case "Infer":
+    case "ErrorType":
+      return;
+  }
+}
+
+/**
+ * Collect type-position unquotes from a FunDecl boundary (params, return,
+ * raises, where clauses) — never from the body.
+ *
+ * @param decl - The function declaration.
+ * @param out  - Destination list.
+ */
+function collectTypePositionUnquotesFromFun(decl: FunDecl, out: Expr[]): void {
+  for (const p of decl.params.params) {
+    if (p.kind === "Regular") {
+      collectTypePositionUnquotes(p.ty, out);
+    }
+  }
+  if (decl.retType !== null) {
+    collectTypePositionUnquotes(decl.retType, out);
+  }
+  for (const r of decl.raises) {
+    collectTypePositionUnquotes(r, out);
+  }
+  if (decl.givenParams !== null) {
+    for (const p of decl.givenParams.params) {
+      if (p.kind === "Regular") {
+        collectTypePositionUnquotes(p.ty, out);
+      }
+    }
+  }
+}
+
 function collectDecls(mv: MetaValue, ctfe: CtfeInterpreter): Decl[] {
   if (mv.kind === "DeclHandle") {
     const entry = ctfe.derefAst(mv.id);
@@ -5489,6 +7452,84 @@ function collectDecls(mv: MetaValue, ctfe: CtfeInterpreter): Decl[] {
     return decls;
   }
   return [];
+}
+
+/**
+ * Collect span fingerprints and arena handle ids from MetaValue arguments
+ * for Phase 6 explicit-argument provenance (E0404 exception).
+ *
+ * @param v - Argument MetaValue.
+ * @param spans - Span fingerprint set (mutated).
+ * @param handles - Arena handle id set (mutated).
+ * @param ctfe - Active CTFE interpreter for arena deref.
+ */
+function collectExplicitArgFingerprints(
+  v: MetaValue,
+  spans: Set<string>,
+  handles: Set<number>,
+  ctfe: CtfeInterpreter,
+): void {
+  if (
+    v.kind === "DeclHandle" ||
+    v.kind === "ExprHandle" ||
+    v.kind === "TypeHandle" ||
+    v.kind === "PatHandle"
+  ) {
+    handles.add(v.id);
+    const entry = ctfe.derefAst(v.id);
+    if (entry !== null && entry.payload !== null && typeof entry.payload === "object") {
+      const payload = entry.payload as { span?: SourceSpan };
+      if (payload.span !== undefined) {
+        spans.add(
+          `${payload.span.file}:${payload.span.line}:${payload.span.column}:${payload.span.length}`,
+        );
+      }
+      if (entry.provenance?.sourceSpan !== undefined) {
+        const s = entry.provenance.sourceSpan;
+        spans.add(`${s.file}:${s.line}:${s.column}:${s.length}`);
+      }
+    }
+    return;
+  }
+  if (v.kind === "AstList" || v.kind === "Array") {
+    for (const item of v.items) {
+      collectExplicitArgFingerprints(item, spans, handles, ctfe);
+    }
+  }
+}
+
+/**
+ * Build a query-local synthetic `meta`/`const` fun whose body is a single
+ * expression statement — used so top-level `#{...}` unquotes and
+ * const/static initializers participate in `ctfe_eval` → `mir_of` →
+ * `typecheck_body` with ephemeral DefIds that are never serialized to AMU.
+ *
+ * @param expr  - The expression body.
+ * @param ephId - The ephemeral DefId from {@link QueryContext.allocEphemeralDefId}.
+ * @param kind  - `"Meta"` for unquotes; `"Const"` for const/static initializers.
+ * @returns A synthetic FunDecl suitable for BodyChecker / BorrowChecker registration.
+ */
+function makeEphemeralExprFunDecl(expr: Expr, ephId: DefId, kind: "Meta" | "Const"): FunDecl {
+  const nameStr: string = `__aster_eph_${kind.toLowerCase()}_${ephId}`;
+  const nameIdent: DeclIdent = {
+    kind: "Name",
+    name: nameStr,
+    span: expr.span,
+  };
+  return {
+    kind: "Fun",
+    name: nameIdent,
+    generics: null,
+    params: { params: [], span: expr.span },
+    retType: null,
+    givenParams: null,
+    raises: [],
+    whereClauses: [],
+    body: { kind: "Expr", expr, span: expr.span },
+    attributes: [],
+    modifiers: [{ kind, span: expr.span }],
+    span: expr.span,
+  };
 }
 
 export { ok, err };

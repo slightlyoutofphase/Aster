@@ -186,8 +186,19 @@ export const AMU_HEADER_SIZE: number = 44;
 
 /**
  * The current compiler compatibility version written into AMU Section 0.
+ *
+ * Phase 8 item 5: bumped for the fixed-node MIR codec and extended
+ * signature execution-metadata contract. Older cache files are rejected
+ * and rebuilt atomically — no cross-version compatibility shims.
  */
-export const AMU_CURRENT_VERSION: number = 1;
+export const AMU_CURRENT_VERSION: number = 2;
+
+/**
+ * Size in bytes of one fixed-width MIR node in Section 5 (Phase 8 item 7 /
+ * Master Plan §18.2). Variadic instructions encode an overflow-node count
+ * and consume exactly that many contiguous following nodes.
+ */
+export const AMU_MIR_NODE_SIZE: number = 16;
 
 /**
  * The parsed AMU file header (Section 0).
@@ -261,16 +272,70 @@ export const AMU_SEC5_KIND_MIR: number = 0x02;
  *  - `00` Intrinsic Space (compiler primitives)
  *  - `01` Local Space (index into Section 3)
  *  - `10` Foreign Space (index into Section 2b)
+ *
+ * Values match {@link CANONICAL_*} in `common/Builtins.ts` (single source of
+ * truth for the partition). Duplicated here so the AMU layer stays free of
+ * compiler-phase imports beyond plain schemas (§18.1).
  */
 export const AMU_CANONICAL_SPACE_MASK: number = 0xc000_0000;
-/** Intrinsic Canonical ID space tag. */
+/** Intrinsic Canonical ID space tag (`00`). */
 export const AMU_CANONICAL_INTRINSIC: number = 0x0000_0000;
-/** Local (Section 3) Canonical ID space tag. */
+/** Local (Section 3) Canonical ID space tag (`01`). */
 export const AMU_CANONICAL_LOCAL: number = 0x4000_0000;
-/** Foreign (Section 2b) Canonical ID space tag. */
+/** Foreign (Section 2b) Canonical ID space tag (`10`). */
 export const AMU_CANONICAL_FOREIGN: number = 0x8000_0000;
 /** Mask for the payload bits of a partitioned Canonical ID. */
 export const AMU_CANONICAL_PAYLOAD_MASK: number = 0x3fff_ffff;
+
+/**
+ * Encode a Local-Space Canonical ID (Section 3 index).
+ *
+ * @param section3Index - Zero-based export-interface index.
+ * @returns Partitioned Local Canonical ID.
+ */
+export function amuEncodeLocalCanonicalId(section3Index: number): number {
+  return (AMU_CANONICAL_LOCAL | (section3Index & AMU_CANONICAL_PAYLOAD_MASK)) >>> 0;
+}
+
+/**
+ * Encode a Foreign-Space Canonical ID (Section 2b index).
+ *
+ * @param foreignTableIndex - Zero-based foreign-symbol table index.
+ * @returns Partitioned Foreign Canonical ID.
+ */
+export function amuEncodeForeignCanonicalId(foreignTableIndex: number): number {
+  return (AMU_CANONICAL_FOREIGN | (foreignTableIndex & AMU_CANONICAL_PAYLOAD_MASK)) >>> 0;
+}
+
+/**
+ * Encode an Intrinsic-Space Canonical ID (compiler primitive payload).
+ *
+ * @param intrinsicPayload - Non-zero intrinsic payload index.
+ * @returns Partitioned Intrinsic Canonical ID.
+ */
+export function amuEncodeIntrinsicCanonicalId(intrinsicPayload: number): number {
+  return (AMU_CANONICAL_INTRINSIC | (intrinsicPayload & AMU_CANONICAL_PAYLOAD_MASK)) >>> 0;
+}
+
+/**
+ * Space tag of a Canonical ID (high 2 bits).
+ *
+ * @param canonicalId - Raw 32-bit ID.
+ * @returns One of {@link AMU_CANONICAL_INTRINSIC} / LOCAL / FOREIGN.
+ */
+export function amuCanonicalSpace(canonicalId: number): number {
+  return (canonicalId >>> 0) & AMU_CANONICAL_SPACE_MASK;
+}
+
+/**
+ * Payload bits of a Canonical ID.
+ *
+ * @param canonicalId - Raw 32-bit ID.
+ * @returns Index into the space-specific table.
+ */
+export function amuCanonicalPayload(canonicalId: number): number {
+  return (canonicalId >>> 0) & AMU_CANONICAL_PAYLOAD_MASK;
+}
 
 /**
  * Standalone structural type node for AMU signature contracts.
@@ -427,6 +492,33 @@ export interface AmuAttributeEntry {
  * Encoded/decoded by {@link encodeAmuSignatureContract} /
  * {@link decodeAmuSignatureContract} in the writer/reader modules.
  */
+/**
+ * Function execution classification for AMU-loaded MIR without source
+ * (Phase 8 item 3). Never derived from AST — stored in the signature contract.
+ */
+export type AmuFunKind = "ordinary" | "const" | "meta" | "extern";
+
+/**
+ * Import visibility for Section 3 items (Phase 8 item 3 / item 8).
+ *
+ * Public exports are externally importable. Non-importable helpers receive
+ * Section 3 records solely for Local-Space Canonical ID addressing.
+ */
+export type AmuVisibility = "public" | "non_importable";
+
+/**
+ * Defining-package meta capabilities bits (Phase 8 item 3). Exact
+ * `read_env` / `filesystem` / `network` from the defining package manifest.
+ */
+export interface AmuPackageCapabilities {
+  /** Whether meta funs may read environment variables. */
+  readonly readEnv: boolean;
+  /** Whether meta funs may access the filesystem. */
+  readonly filesystem: boolean;
+  /** Whether meta funs may access the network. */
+  readonly network: boolean;
+}
+
 export interface AmuSignatureContract {
   /** Canonical ID of the item. */
   readonly defId: number;
@@ -466,6 +558,35 @@ export interface AmuSignatureContract {
    * rules for `extern "C"` variadics such as `snprintf`.
    */
   readonly isVariadic: boolean;
+  /**
+   * Ordinary / const / meta / extern classification (Phase 8 item 3).
+   * Required so AMU-loaded meta enforces E0403 without source.
+   */
+  readonly funKind: AmuFunKind;
+  /**
+   * Public vs non-importable Local-Space helper (Phase 8 item 3 / item 8).
+   */
+  readonly visibility: AmuVisibility;
+  /**
+   * Intrinsic attribute identity (e.g. `"addr"`), or `null` for the explicit
+   * no-intrinsic tag (Phase 8 item 3).
+   */
+  readonly intrinsicName: string | null;
+  /**
+   * Defining package identity hash (low 64 bits). Not a fourth Canonical-ID
+   * partition — package identity only (Phase 8 item 3).
+   */
+  readonly definingPackageHash: bigint;
+  /**
+   * Defining module path as a Section 1 StringIndex into the AMU string pool
+   * (Phase 8 item 3). Relative to package root — never an absolute path
+   * (Phase 8 item 14).
+   */
+  readonly definingModulePathStringIndex: number;
+  /**
+   * Exact meta capability bits of the defining package (Phase 8 item 3).
+   */
+  readonly definingCapabilities: AmuPackageCapabilities;
 }
 
 /**

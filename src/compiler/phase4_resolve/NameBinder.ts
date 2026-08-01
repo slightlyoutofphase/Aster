@@ -78,14 +78,14 @@
  * `align_of`, `addr`, `offset_of`, `volatile_read`, `volatile_write`,
  * `mut_bypass_new`) to reserved global `DefId`s in the `BUILTINS` table.
  *
- * ## Attribute-based early evaluations
+ * ## Attribute-based early evaluations (Spec §13.2 / Master Plan §10.2)
  *
- * The binder detects `@implicit_unquote` on declarations and records the
- * attribute so that when a function call resolves to such a macro, the
- * `BodyChecker` (Phase 7) wraps the call in an `Unquote` AST node to route
- * to Meta Expansion. Detection happens here; the actual wrapping is a
- * Phase 7 concern because it requires inspecting call expressions inside
- * bodies.
+ * The binder detects `@implicit_unquote` on declarations and exposes those
+ * `meta fun`s in the Value namespace as well as the Macro namespace. When a
+ * Value-namespace call targets such a function, {@link wrapImplicitUnquoteCallsInExpr}
+ * structurally wraps that call in `#{...}` (`Unquote`) **during name
+ * resolution of the body** — prior to any `ctfe_eval` meta-expansion query.
+ * Phase 8 MIR construction must not expand those wrappers.
  *
  * ## Open Structural Record Desugaring (§4.5)
  *
@@ -129,10 +129,23 @@ import { type SourceSpan, SYNTHETIC_SPAN } from "../common/Span";
 import type { DefId, ModuleId, SymbolKind, SymbolEntry } from "../common/Symbol";
 import { makeDefId, makeModuleId, makeIntrinsicSymbolEntry } from "../common/Symbol";
 import { BUILTINS, BUILTINS_BY_NAME, isBuiltinDefId, builtinDefIdByName } from "../common/Builtins";
-import { E0404_DECL_SITE_VISIBILITY_VIOLATION } from "../phase6_meta_ctfe/HygieneContext";
-import { ok, type Result } from "../common/Result";
+import {
+  E0404_DECL_SITE_VISIBILITY_VIOLATION,
+  HygieneContext,
+  type ExpansionContext,
+  type SyntaxProvenance,
+  fingerprintProvenanceSpan,
+} from "../phase6_meta_ctfe/HygieneContext";
+import { ok, err, type Result } from "../common/Result";
 import { ConfusableRegistry } from "../phase2_lexer/Unicode";
-import { DefTable, Scope, lookupInScopeChain, type Namespace, type ScopeBinding } from "./DefTable";
+import {
+  DefTable,
+  Scope,
+  lookupInScopeChain,
+  lookupInScopeChainHygienic,
+  type Namespace,
+  type ScopeBinding,
+} from "./DefTable";
 import {
   resolveFileImports,
   type FileLocalScope,
@@ -341,6 +354,10 @@ export interface BindingError {
   readonly message: string;
   /** Source span of the offending construct. */
   readonly span: SourceSpan;
+  /**
+   * Related-location traces for macro expansion chains (Phase 6 item 10).
+   */
+  readonly related?: ReadonlyArray<{ readonly message: string; readonly span: SourceSpan }>;
 }
 
 /**
@@ -712,7 +729,8 @@ function isOpenStructRecord(ty: TypeNode): ty is StructRecordType {
  * The binder is intentionally stateful: it carries the `DefTable`, the
  * module scope, the conformance environment, and accumulators for errors
  * and desugaring markers. A fresh `NameBinder` instance is constructed per
- * `resolve_module` query.
+ * `surface_def_table` query and reused by `resolve_module` when binding
+ * macro-synthesized declarations so canonical DefIds are never reallocated.
  */
 export class NameBinder {
   /** The global definition table (shared across the compilation). */
@@ -729,7 +747,16 @@ export class NameBinder {
   private readonly bindingErrors: BindingError[] = [];
   /**
    * DefIds of private (non-`pub`) declarations bound in this module.
-   * Used for declaration-site visibility checks on macro-expanded AST
+   *
+   * Optional active expansion context for E0404 / diagnostic attribution
+   * (Phase 6 items 8–10). Wired when binding macro-expanded fragments.
+   */
+  private activeExpansion: ExpansionContext | null = null;
+  /**
+   * Optional HygieneContext shared with MetaVm for provenance checks.
+   */
+  private hygieneContext: HygieneContext | null = null;
+  /**Used for declaration-site visibility checks on macro-expanded AST
    * (Master Plan §12.3.1 / {@link E0404_DECL_SITE_VISIBILITY_VIOLATION}).
    */
   private readonly privateDefIds: Set<number> = new Set();
@@ -845,6 +872,24 @@ export class NameBinder {
    * parameters of an extended type).
    */
   private mergedModules: readonly RawModule[];
+  /**
+   * Top-level DefIds allocated during {@link buildSurfaceDefTable}.
+   * Extended by {@link bindSynthesizedDecls} when macro decls are merged.
+   */
+  private surfaceTopLevelIds: DefId[] = [];
+  /**
+   * Import-resolution result from the surface pass. Retained so
+   * `resolve_module` can reuse file scopes without re-resolving `use`
+   * declarations.
+   */
+  private surfaceImportResult: {
+    fileScopes: readonly FileLocalScope[];
+    errors: readonly ImportResolveError[];
+  } | null = null;
+  /**
+   * Whether {@link buildSurfaceDefTable} has completed for this binder.
+   */
+  private surfaceCompleted: boolean = false;
 
   /**
    * Construct a `NameBinder`.
@@ -871,6 +916,21 @@ export class NameBinder {
     this.moduleDefId = defTable.allocDefId("module", namespace, SYNTHETIC_SPAN, null);
     this.currentScope = this.moduleScope;
     this.mergedModules = [];
+  }
+
+  /**
+   * Install the active macro expansion context for E0404 / diagnostic
+   * attribution (Phase 6 items 8–10).
+   *
+   * @param ctx - Expansion context from HygieneContext, or null to clear.
+   * @param hygiene - Optional shared HygieneContext for provenance checks.
+   */
+  public setExpansionContext(
+    ctx: ExpansionContext | null,
+    hygiene: HygieneContext | null = null,
+  ): void {
+    this.activeExpansion = ctx;
+    this.hygieneContext = hygiene;
   }
 
   /**
@@ -989,7 +1049,20 @@ export class NameBinder {
     }
     if (!isNested) {
       topLevelIds.push(id);
-      const prev: ScopeBinding | null = this.moduleScope.insert(ns, name, id, nameIdent.span);
+      // Phase 6 item 8: bind with DeclIdent hygiene so synthesized names do
+      // not collide with same-name caller/ordinary declarations.
+      const nameHygiene: number | undefined =
+        nameIdent.kind === "Name" ? nameIdent.hygieneId : undefined;
+      const nameOrigin: number | undefined =
+        nameIdent.kind === "Name" ? nameIdent.originModuleId : undefined;
+      const prev: ScopeBinding | null = this.moduleScope.insert(
+        ns,
+        name,
+        id,
+        nameIdent.span,
+        nameHygiene,
+        nameOrigin,
+      );
       if (prev !== null) {
         // The previous binding may be a builtin intrinsic (e.g.
         // `MutBypass`, `Task`) that the source code is now giving a
@@ -2419,6 +2492,19 @@ export class NameBinder {
       return;
     }
     const first: PathSegment = path.segments[0]!;
+    // Phase 6 item 8: hygiene-compatible local type lookup.
+    if (path.segments.length === 1) {
+      const hygienic: ScopeBinding | null = lookupInScopeChainHygienic(
+        this.currentScope,
+        "type",
+        first.name,
+        first.hygieneId,
+      );
+      if (hygienic !== null) {
+        this.checkDeclSiteVisibility(first, hygienic.defId, first.name, span);
+        return;
+      }
+    }
     // 1) Local resolution: look up `first.name` in the current scope chain.
     const localBinding = lookupInScopeChain(this.currentScope, "type", first.name);
     if (localBinding !== null) {
@@ -2463,11 +2549,12 @@ export class NameBinder {
 
   /**
    * Declaration-site visibility gate for macro-synthesized path segments
-   * (Master Plan §12.3.1).
+   * (Master Plan §12.3.1 / Phase 6 item 9 — exact E0404 rule).
    *
-   * When a path segment carries an `originModuleId` that differs from this
-   * module, resolving a private DefId is rejected unless the name was an
-   * explicit macro argument (those segments are left untagged).
+   * A macro from module A cannot resolve a private declaration of module B
+   * unless the resolved syntax is proven to originate from an explicit
+   * argument at that invocation. `Ident.new` is untagged and therefore
+   * cannot bypass privacy via this exception (Phase 6 item 5 gate).
    *
    * @param seg     - Path segment (may carry origin tags).
    * @param defId   - Resolved DefId.
@@ -2482,6 +2569,8 @@ export class NameBinder {
   ): void {
     const origin: number | undefined = seg.originModuleId;
     if (origin === undefined) {
+      // Untagged (`Ident.new` / ordinary source): ordinary visibility applies
+      // elsewhere; Ident.new does not grant E0404 exception rights.
       return;
     }
     if (origin === (this.moduleId as number)) {
@@ -2490,13 +2579,40 @@ export class NameBinder {
     if (!this.privateDefIds.has(defId)) {
       return;
     }
+    // Explicit-argument exception for the active invocation only.
+    const prov: SyntaxProvenance | undefined = undefined;
+    let allowed: boolean = false;
+    if (this.hygieneContext !== null) {
+      allowed = this.hygieneContext.allowsPrivateAccess(origin, span, prov, this.moduleId);
+    } else if (this.activeExpansion !== null) {
+      const key: string = fingerprintProvenanceSpan(span);
+      allowed = this.activeExpansion.explicitArgSpanKeys.has(key);
+    }
+    if (allowed) {
+      return;
+    }
+    const related =
+      this.hygieneContext !== null
+        ? this.hygieneContext.expansionDiagnosticTraces()
+        : this.activeExpansion !== null
+          ? [
+              {
+                message: `macro invocation (origin module ${String(this.activeExpansion.originModuleId)})`,
+                span: this.activeExpansion.invocationSpan,
+              },
+            ]
+          : [];
+    // Phase 6 item 10: attribute to invocation span when available.
+    const primarySpan: SourceSpan =
+      this.activeExpansion !== null ? this.activeExpansion.invocationSpan : span;
     this.bindingErrors.push({
       code: E0404_DECL_SITE_VISIBILITY_VIOLATION,
       message:
         `Declaration-site visibility violation. Macro from module [${origin}] ` +
         `cannot access private member [${name}] of module [${this.moduleId as number}] ` +
         `unless explicitly passed as an argument.`,
-      span,
+      span: primarySpan,
+      related,
     });
   }
 
@@ -2814,38 +2930,123 @@ export class NameBinder {
   }
 
   /**
-   * Run the full Phase 4 binding pipeline on the merged `RawModule`s and
-   * produce a `ResolvedModule`.
+   * Run the `surface_def_table` pipeline: prelude, imports, declaration
+   * pass, namespace registration, and boundary-only usage pass (Master
+   * Plan §10.2). Does not allocate DefIds for macro-synthesized decls.
    *
-   * This is the implementation of the `resolve_module` query.
-   *
-   * @param modules - The merged `RawModule`s.
-   * @returns A `Result` of `ResolvedModule` or `BindingError[]`.
+   * @param modules - The merged `RawModule`s (explicit source only).
+   * @returns The preliminary {@link ResolvedModule} surface environment.
    */
-  public resolveModule(
+  public buildSurfaceDefTable(
     modules: readonly RawModule[],
   ): Result<ResolvedModule, readonly BindingError[]> {
-    // Store the merged modules so `bindGenericsFromDefId` can walk them
-    // to find the AST node matching a `DefId` during the boundary pass.
     this.mergedModules = modules;
-    // Step 1: bind the prelude (builtins) into the module scope.
     this.bindPrelude();
-    // Step 2: resolve all `use` declarations into per-file scopes and
-    // bind imported names into the module scope.
     const importResult = this.resolveImports(modules);
-    // Step 3: declaration pass — allocate DefIds for top-level decls.
+    this.surfaceImportResult = importResult;
     const topLevelIds: DefId[] = this.declarationPass(modules);
-    // Step 4: register this module's namespace → scope mapping in the
-    // global `DefTable`, so that downstream modules that import from this
-    // module (via `use Module.path.{Item}`) can resolve the imported
-    // item against this module's top-level scope. This MUST happen before
-    // the boundary usage pass so that cross-module references in this
-    // module's own boundary types can also be resolved.
+    this.surfaceTopLevelIds = topLevelIds;
     this.defTable.registerModuleNamespace(this.namespace, this.moduleScope);
-    // Step 5: boundary usage pass — resolve type-annotation positions.
     this.boundaryUsagePass(modules);
-    // Step 6: construct the ResolvedModule.
-    const resolved: ResolvedModule = {
+    this.surfaceCompleted = true;
+    return ok(this.makeResolvedModule(modules, topLevelIds, importResult));
+  }
+
+  /**
+   * Immutably merge synthesized macro declarations into the surface AST,
+   * allocate canonical DefIds only for the new nodes, and rerun
+   * declaration/boundary binding for those nodes alone (Master Plan
+   * §10.2 / §12.2.1). Reuses every DefId minted by
+   * {@link buildSurfaceDefTable}.
+   *
+   * @param synthesizedDecls - Declarations produced by
+   *                           `expand_top_level_macros`.
+   * @returns The finalized {@link ResolvedModule}.
+   */
+  public bindSynthesizedDecls(
+    synthesizedDecls: readonly Decl[],
+  ): Result<ResolvedModule, readonly BindingError[]> {
+    if (!this.surfaceCompleted || this.surfaceImportResult === null) {
+      const errMsg: BindingError = {
+        code: "E0000",
+        message: "bindSynthesizedDecls demanded before buildSurfaceDefTable completed",
+        span: SYNTHETIC_SPAN,
+      };
+      return err([errMsg]);
+    }
+    const importResult = this.surfaceImportResult;
+    if (synthesizedDecls.length === 0) {
+      // Even with no synthesized decls, strip residual top-level UnquoteDecl
+      // nodes once expand_top_level_macros has run (Phase 3: unquotes must
+      // not remain in the finalized module AST).
+      const stripped: RawModule[] = this.mergedModules.map((mod: RawModule): RawModule => ({
+        ...mod,
+        decls: mod.decls.filter((d: Decl): boolean => d.kind !== "UnquoteDecl"),
+      }));
+      this.mergedModules = stripped;
+      return ok(this.makeResolvedModule(stripped, this.surfaceTopLevelIds, importResult));
+    }
+    // Immutable merge: never mutate the cached parse/surface AST arrays.
+    // Phase 3: replace expanded top-level `#{...}` UnquoteDecl sites with the
+    // synthesized Decl list rather than leaving the unquotes in place.
+    const baseModules: readonly RawModule[] = this.mergedModules;
+    const strippedBase: RawModule[] = baseModules.map((mod: RawModule): RawModule => ({
+      ...mod,
+      decls: mod.decls.filter((d: Decl): boolean => d.kind !== "UnquoteDecl"),
+    }));
+    const primary: RawModule =
+      strippedBase[0] ??
+      ({
+        fileId: 0,
+        moduleDecl: null,
+        decls: [],
+        span: SYNTHETIC_SPAN,
+      } satisfies RawModule);
+    const mergedPrimary: RawModule = {
+      ...primary,
+      decls: [...primary.decls, ...synthesizedDecls],
+    };
+    const mergedModules: RawModule[] =
+      strippedBase.length === 0 ? [mergedPrimary] : [mergedPrimary, ...strippedBase.slice(1)];
+    this.mergedModules = mergedModules;
+    const topLevelIds: DefId[] = [...this.surfaceTopLevelIds];
+    // Declaration pass over newly injected nodes only.
+    for (const decl of synthesizedDecls) {
+      this.collectDeclBindings(decl, topLevelIds);
+    }
+    for (const decl of synthesizedDecls) {
+      if (decl.kind === "Extend") {
+        this.collectExtendStaticMethods(decl, topLevelIds);
+        this.collectExtendInstanceMethods(decl, topLevelIds);
+      } else if (decl.kind === "Conform") {
+        this.collectConformMethods(decl, topLevelIds);
+      }
+    }
+    // Boundary usage pass over newly injected nodes only.
+    for (const decl of synthesizedDecls) {
+      this.resolveDeclBoundaryTypes(decl);
+    }
+    this.surfaceTopLevelIds = topLevelIds;
+    return ok(this.makeResolvedModule(mergedModules, topLevelIds, importResult));
+  }
+
+  /**
+   * Build a {@link ResolvedModule} snapshot from the binder's current state.
+   *
+   * @param modules      - The (possibly macro-merged) raw modules.
+   * @param topLevelIds  - Top-level DefIds for this module.
+   * @param importResult - File scopes and import errors from the surface pass.
+   * @returns The resolved module value.
+   */
+  private makeResolvedModule(
+    modules: readonly RawModule[],
+    topLevelIds: readonly DefId[],
+    importResult: {
+      fileScopes: readonly FileLocalScope[];
+      errors: readonly ImportResolveError[];
+    },
+  ): ResolvedModule {
+    return {
       moduleId: this.moduleId,
       namespace: this.namespace,
       rawModules: modules,
@@ -2866,15 +3067,28 @@ export class NameBinder {
       importErrors: importResult.errors,
       bindingErrors: this.bindingErrors,
     };
-    // Return the (possibly partial) ResolvedModule even when there are
-    // binding errors (Issue 4: multi-phase error collection). Downstream
-    // phases (signature, body, borrow, effect, linear) run on the partial
-    // module and emit their own diagnostics, so errors are reported
-    // from every phase rather than stopping at the first. The
-    // binding errors are accessible via `resolved.bindingErrors` (and
-    // `resolved.importErrors`); the caller emits them as diagnostics and
-    // proceeds with the partial module.
-    return ok(resolved);
+  }
+
+  /**
+   * Run the full Phase 4 binding pipeline on the merged `RawModule`s and
+   * produce a `ResolvedModule`.
+   *
+   * This is the implementation of the `resolve_module` query when no
+   * prior surface binder is available (e.g. `bindModule` for tests). When
+   * the three-tier orchestrator path is used, prefer
+   * {@link buildSurfaceDefTable} then {@link bindSynthesizedDecls}.
+   *
+   * @param modules - The merged `RawModule`s.
+   * @returns A `Result` of `ResolvedModule` or `BindingError[]`.
+   */
+  public resolveModule(
+    modules: readonly RawModule[],
+  ): Result<ResolvedModule, readonly BindingError[]> {
+    const surface = this.buildSurfaceDefTable(modules);
+    if (!surface.ok) {
+      return surface;
+    }
+    return this.bindSynthesizedDecls([]);
   }
 
   /**
@@ -2891,6 +3105,1220 @@ export class NameBinder {
   public get moduleRef(): ModuleId {
     return this.moduleId;
   }
+}
+
+/**
+ * Resolver used by {@link wrapImplicitUnquoteCallsInExpr} to decide whether
+ * a Value-namespace `Call` targets an `@implicit_unquote` meta function
+ * (Spec §13.2).
+ */
+/**
+ * Resolver used by {@link wrapImplicitUnquoteCallsInExpr} to decide whether
+ * a Value-namespace `Call` targets an `@implicit_unquote` meta function
+ * (Spec §13.2).
+ */
+export interface ImplicitUnquoteCallResolver {
+  /**
+   * Resolve the callee of a call to a DefId in the value (or macro)
+   * namespace, or `null` when unresolved.
+   *
+   * @param call - The call expression.
+   * @returns The callee DefId, or `null`.
+   */
+  resolveCallCallee(call: Extract<Expr, { kind: "Call" }>): DefId | null;
+  /**
+   * Whether `defId` is a `meta fun` carrying `@implicit_unquote`.
+   *
+   * @param defId - A resolved callee DefId.
+   * @returns `true` iff the declaration has `@implicit_unquote`.
+   */
+  isImplicitUnquote(defId: DefId): boolean;
+}
+
+/**
+ * Structurally wrap a Value-namespace call to an `@implicit_unquote` meta
+ * function in `#{...}` (`Unquote`) per Spec §13.2 / Master Plan §10.2.
+ *
+ * Does not wrap calls inside `quote` templates. Does not double-wrap an
+ * expression that is already an `Unquote`. Recurses through ordinary
+ * expression/statement structure so nested calls are wrapped before any
+ * `ctfe_eval` meta-expansion query runs.
+ *
+ * @param expr     - Expression to rewrite.
+ * @param resolver - Callee resolution + `@implicit_unquote` predicate.
+ * @param inQuote  - `true` when inside a `quote` template (no wrapping).
+ * @returns The rewritten expression (may be the same reference when unchanged).
+ */
+export function wrapImplicitUnquoteCallsInExpr(
+  expr: Expr,
+  resolver: ImplicitUnquoteCallResolver,
+  inQuote: boolean = false,
+): Expr {
+  switch (expr.kind) {
+    case "IntLit":
+    case "FloatLit":
+    case "StringLit":
+    case "ByteLit":
+    case "CharLit":
+    case "BoolLit":
+    case "Path":
+    case "Continue":
+    case "ErrorExpr":
+      return expr;
+    case "Quote":
+      return expr;
+    case "Unquote": {
+      const inner: Expr = wrapImplicitUnquoteCallsInExpr(expr.expr, resolver, false);
+      return inner === expr.expr ? expr : { kind: "Unquote", expr: inner, span: expr.span };
+    }
+    case "Call": {
+      const callee: Expr = wrapImplicitUnquoteCallsInExpr(expr.callee, resolver, inQuote);
+      const args = mapArgs(expr.args, resolver, inQuote);
+      const rewritten: Extract<Expr, { kind: "Call" }> =
+        callee === expr.callee && args === expr.args
+          ? expr
+          : { kind: "Call", callee, args, span: expr.span };
+      if (!inQuote) {
+        const calleeDefId: DefId | null = resolver.resolveCallCallee(rewritten);
+        if (calleeDefId !== null && resolver.isImplicitUnquote(calleeDefId)) {
+          return { kind: "Unquote", expr: rewritten, span: rewritten.span };
+        }
+      }
+      return rewritten;
+    }
+    case "Tuple":
+    case "Array": {
+      const elems = mapExprList(expr.elems, resolver, inQuote);
+      return elems === expr.elems ? expr : { ...expr, elems };
+    }
+    case "ArrayComprehension": {
+      const body: Expr = wrapImplicitUnquoteCallsInExpr(expr.body, resolver, inQuote);
+      const iterable: Expr = wrapImplicitUnquoteCallsInExpr(expr.iterable, resolver, inQuote);
+      return body === expr.body && iterable === expr.iterable ? expr : { ...expr, body, iterable };
+    }
+    case "AnonStruct":
+    case "StructExpr": {
+      const fields = mapFieldInits(expr.fields, resolver, inQuote);
+      return fields === expr.fields ? expr : { ...expr, fields };
+    }
+    case "Assign": {
+      const target: Expr = wrapImplicitUnquoteCallsInExpr(expr.target, resolver, inQuote);
+      const value: Expr = wrapImplicitUnquoteCallsInExpr(expr.value, resolver, inQuote);
+      return target === expr.target && value === expr.value ? expr : { ...expr, target, value };
+    }
+    case "BinOp":
+    case "Pipeline": {
+      const lhs: Expr = wrapImplicitUnquoteCallsInExpr(expr.lhs, resolver, inQuote);
+      const rhs: Expr = wrapImplicitUnquoteCallsInExpr(expr.rhs, resolver, inQuote);
+      return lhs === expr.lhs && rhs === expr.rhs ? expr : { ...expr, lhs, rhs };
+    }
+    case "UnaryOp": {
+      const operand: Expr = wrapImplicitUnquoteCallsInExpr(expr.operand, resolver, inQuote);
+      return operand === expr.operand ? expr : { ...expr, operand };
+    }
+    case "MethodCall": {
+      const receiver: Expr = wrapImplicitUnquoteCallsInExpr(expr.receiver, resolver, inQuote);
+      const args = mapArgs(expr.args, resolver, inQuote);
+      return receiver === expr.receiver && args === expr.args ? expr : { ...expr, receiver, args };
+    }
+    case "FieldAccess": {
+      const base: Expr = wrapImplicitUnquoteCallsInExpr(expr.base, resolver, inQuote);
+      return base === expr.base ? expr : { ...expr, base };
+    }
+    case "Index": {
+      const base: Expr = wrapImplicitUnquoteCallsInExpr(expr.base, resolver, inQuote);
+      const index: Expr = wrapImplicitUnquoteCallsInExpr(expr.index, resolver, inQuote);
+      return base === expr.base && index === expr.index ? expr : { ...expr, base, index };
+    }
+    case "Cast":
+    case "TypeCheck":
+    case "Try":
+    case "Await":
+    case "Spawn":
+    case "Ref":
+    case "Deref":
+    case "Move": {
+      const inner: Expr = wrapImplicitUnquoteCallsInExpr(expr.expr, resolver, inQuote);
+      return inner === expr.expr ? expr : { ...expr, expr: inner };
+    }
+    case "Range": {
+      const start: Expr = wrapImplicitUnquoteCallsInExpr(expr.start, resolver, inQuote);
+      const finish: Expr = wrapImplicitUnquoteCallsInExpr(expr.finish, resolver, inQuote);
+      return start === expr.start && finish === expr.finish ? expr : { ...expr, start, finish };
+    }
+    case "If": {
+      const condition = wrapCondition(expr.condition, resolver, inQuote);
+      const thenBody = mapStmtList(expr.thenBody, resolver, inQuote);
+      const elseIfs = mapElseIfs(expr.elseIfs, resolver, inQuote);
+      const elseBody =
+        expr.elseBody === null ? null : mapStmtList(expr.elseBody, resolver, inQuote);
+      if (
+        condition === expr.condition &&
+        thenBody === expr.thenBody &&
+        elseIfs === expr.elseIfs &&
+        elseBody === expr.elseBody
+      ) {
+        return expr;
+      }
+      return { ...expr, condition, thenBody, elseIfs, elseBody };
+    }
+    case "Match": {
+      const scrutinee: Expr = wrapImplicitUnquoteCallsInExpr(expr.scrutinee, resolver, inQuote);
+      const cases = mapMatchCases(expr.cases, resolver, inQuote);
+      const elseBody =
+        expr.elseBody === null ? null : mapStmtList(expr.elseBody, resolver, inQuote);
+      if (scrutinee === expr.scrutinee && cases === expr.cases && elseBody === expr.elseBody) {
+        return expr;
+      }
+      return { ...expr, scrutinee, cases, elseBody };
+    }
+    case "While": {
+      const condition = wrapCondition(expr.condition, resolver, inQuote);
+      const body = mapStmtList(expr.body, resolver, inQuote);
+      const elseBody =
+        expr.elseBody === null ? null : mapStmtList(expr.elseBody, resolver, inQuote);
+      if (condition === expr.condition && body === expr.body && elseBody === expr.elseBody) {
+        return expr;
+      }
+      return { ...expr, condition, body, elseBody };
+    }
+    case "For": {
+      const iterable: Expr = wrapImplicitUnquoteCallsInExpr(expr.iterable, resolver, inQuote);
+      const body = mapStmtList(expr.body, resolver, inQuote);
+      const elseBody =
+        expr.elseBody === null ? null : mapStmtList(expr.elseBody, resolver, inQuote);
+      if (iterable === expr.iterable && body === expr.body && elseBody === expr.elseBody) {
+        return expr;
+      }
+      return { ...expr, iterable, body, elseBody };
+    }
+    case "Loop": {
+      const body = mapStmtList(expr.body, resolver, inQuote);
+      return body === expr.body ? expr : { ...expr, body };
+    }
+    case "Block": {
+      const stmts = mapStmtList(expr.stmts, resolver, inQuote);
+      return stmts === expr.stmts ? expr : { ...expr, stmts };
+    }
+    case "Return":
+    case "Break": {
+      if (expr.value === null) {
+        return expr;
+      }
+      const value: Expr = wrapImplicitUnquoteCallsInExpr(expr.value, resolver, inQuote);
+      return value === expr.value ? expr : { ...expr, value };
+    }
+    case "Panic": {
+      if (expr.value === null) {
+        return expr;
+      }
+      const value: Expr = wrapImplicitUnquoteCallsInExpr(expr.value, resolver, inQuote);
+      return value === expr.value ? expr : { ...expr, value };
+    }
+    case "Raise": {
+      const value: Expr = wrapImplicitUnquoteCallsInExpr(expr.value, resolver, inQuote);
+      return value === expr.value ? expr : { ...expr, value };
+    }
+    case "Handle": {
+      const inner: Expr = wrapImplicitUnquoteCallsInExpr(expr.expr, resolver, inQuote);
+      const cases = mapMatchCases(expr.cases, resolver, inQuote);
+      return inner === expr.expr && cases === expr.cases ? expr : { ...expr, expr: inner, cases };
+    }
+    case "Unsafe":
+    case "AsyncBlock": {
+      const body = mapStmtList(expr.body, resolver, inQuote);
+      return body === expr.body ? expr : { ...expr, body };
+    }
+    case "Closure": {
+      const body = wrapClosureBody(expr.body, resolver, inQuote);
+      return body === expr.body ? expr : { ...expr, body };
+    }
+    case "With": {
+      const exprs = mapExprList(expr.exprs, resolver, inQuote);
+      const body = mapStmtList(expr.body, resolver, inQuote);
+      return exprs === expr.exprs && body === expr.body ? expr : { ...expr, exprs, body };
+    }
+    default: {
+      const _exhaustive: never = expr;
+      void _exhaustive;
+      return expr;
+    }
+  }
+}
+
+/**
+ * Rewrite a statement for `@implicit_unquote` wrapping.
+ *
+ * @param stmt     - Statement to rewrite.
+ * @param resolver - Callee resolution + attribute predicate.
+ * @param inQuote  - Whether inside a quote template.
+ * @returns The rewritten statement.
+ */
+export function wrapImplicitUnquoteCallsInStmt(
+  stmt: Stmt,
+  resolver: ImplicitUnquoteCallResolver,
+  inQuote: boolean = false,
+): Stmt {
+  switch (stmt.kind) {
+    case "Let":
+    case "Var": {
+      const init: Expr = wrapImplicitUnquoteCallsInExpr(stmt.init, resolver, inQuote);
+      return init === stmt.init ? stmt : { ...stmt, init };
+    }
+    case "Defer":
+    case "Expr": {
+      const e: Expr = wrapImplicitUnquoteCallsInExpr(stmt.expr, resolver, inQuote);
+      return e === stmt.expr ? stmt : { ...stmt, expr: e };
+    }
+    case "Decl":
+    case "ErrorStmt":
+      return stmt;
+    default: {
+      const _exhaustive: never = stmt;
+      void _exhaustive;
+      return stmt;
+    }
+  }
+}
+
+/**
+ * Rewrite a function body for `@implicit_unquote` wrapping (Spec §13.2).
+ *
+ * @param body     - Function body.
+ * @param resolver - Callee resolution + attribute predicate.
+ * @returns The rewritten body.
+ */
+export function wrapImplicitUnquoteCallsInFunBody(
+  body: FunBody,
+  resolver: ImplicitUnquoteCallResolver,
+): FunBody {
+  if (body.kind === "Expr") {
+    const expr: Expr = wrapImplicitUnquoteCallsInExpr(body.expr, resolver, false);
+    return expr === body.expr ? body : { kind: "Expr", expr, span: body.span };
+  }
+  const stmts = mapStmtList(body.stmts, resolver, false);
+  return stmts === body.stmts ? body : { kind: "Block", stmts, span: body.span };
+}
+
+/**
+ * Bind locals introduced by a macro-expanded expression fragment into a
+ * child scope, allocating Ephemeral DefIds via the caller-supplied
+ * allocator (Master Plan §12.2.2 / remediation Phase 3 item 2).
+ *
+ * @param fragment       - Expanded expression AST.
+ * @param parentScope    - Caller's lexical scope.
+ * @param allocEphemeral - QueryContext ephemeral DefId allocator.
+ * @returns A child {@link Scope} with fragment locals bound.
+ */
+export function bindExpandedExprFragment(
+  fragment: Expr,
+  parentScope: Scope,
+  allocEphemeral: () => DefId,
+): Scope {
+  const child: Scope = new Scope(parentScope);
+  bindFragmentExprLocals(fragment, child, allocEphemeral);
+  return child;
+}
+
+/**
+ * Resolve a value-namespace path against a module scope for wrap/expand
+ * (single-segment and last-segment fallback).
+ *
+ * @param scope - Module or nested scope.
+ * @param path  - Call callee path.
+ * @returns DefId or `null`.
+ */
+export function resolveValuePathInScope(scope: Scope, path: Path): DefId | null {
+  if (path.segments.length === 0) {
+    const absent: DefId | null = null;
+    return absent;
+  }
+  if (path.segments.length === 1) {
+    const seg = path.segments[0]!;
+    const name: string = seg.name;
+    // Phase 6 item 8: hygiene-compatible value/macro lookup.
+    const binding =
+      lookupInScopeChainHygienic(scope, "value", name, seg.hygieneId) ??
+      lookupInScopeChainHygienic(scope, "macro", name, seg.hygieneId) ??
+      lookupInScopeChain(scope, "value", name) ??
+      lookupInScopeChain(scope, "macro", name);
+    if (binding === null) {
+      const absent: DefId | null = null;
+      return absent;
+    }
+    return binding.defId;
+  }
+  const lastSeg = path.segments[path.segments.length - 1]!;
+  const lastName: string = lastSeg.name;
+  const last =
+    lookupInScopeChainHygienic(scope, "value", lastName, lastSeg.hygieneId) ??
+    lookupInScopeChainHygienic(scope, "macro", lastName, lastSeg.hygieneId) ??
+    lookupInScopeChain(scope, "value", lastName) ??
+    lookupInScopeChain(scope, "macro", lastName);
+  if (last === null) {
+    const absent: DefId | null = null;
+    return absent;
+  }
+  return last.defId;
+}
+
+/**
+ * Collect `Unquote` expression nodes that are expansion sites (outside
+ * `quote` templates) for `typecheck_body` → `ctfe_eval`.
+ *
+ * @param expr - Expression to scan.
+ * @param out  - Accumulator (mutation).
+ */
+export function collectExpandableUnquotes(expr: Expr, out: Expr[]): void {
+  if (expr.kind === "Quote") {
+    return;
+  }
+  if (expr.kind === "Unquote") {
+    out.push(expr);
+    return;
+  }
+  walkExprForUnquotes(expr, out);
+}
+
+/**
+ * Collect expandable unquotes from a statement.
+ *
+ * @param stmt - Statement to scan.
+ * @param out  - Accumulator.
+ */
+export function collectExpandableUnquotesInStmt(stmt: Stmt, out: Expr[]): void {
+  switch (stmt.kind) {
+    case "Let":
+    case "Var":
+      collectExpandableUnquotes(stmt.init, out);
+      break;
+    case "Defer":
+    case "Expr":
+      collectExpandableUnquotes(stmt.expr, out);
+      break;
+    case "Decl":
+      if (stmt.decl.kind === "UnquoteDecl") {
+        collectExpandableUnquotes(stmt.decl.expr, out);
+      }
+      break;
+    case "ErrorStmt":
+      break;
+    default: {
+      const _exhaustive: never = stmt;
+      void _exhaustive;
+      break;
+    }
+  }
+}
+
+/**
+ * Collect expandable unquotes from a function body.
+ *
+ * @param body - Function body.
+ * @param out  - Accumulator.
+ */
+export function collectExpandableUnquotesInFunBody(body: FunBody, out: Expr[]): void {
+  if (body.kind === "Expr") {
+    collectExpandableUnquotes(body.expr, out);
+    return;
+  }
+  for (const s of body.stmts) {
+    collectExpandableUnquotesInStmt(s, out);
+  }
+}
+
+/**
+ * Replace every occurrence of `target` (by reference) with `replacement`
+ * inside an expression tree. Used after expanding a single unquote site.
+ *
+ * @param expr        - Root expression.
+ * @param target      - Node to replace.
+ * @param replacement - Replacement node.
+ * @returns Rewritten expression.
+ */
+export function replaceExprNode(expr: Expr, target: Expr, replacement: Expr): Expr {
+  if (expr === target) {
+    return replacement;
+  }
+  // Reuse the wrap walker structure by applying a replace-only rewrite.
+  return rewriteReplaceExpr(expr, target, replacement);
+}
+
+/**
+ * Replace an expression node inside a function body.
+ *
+ * @param body        - Function body.
+ * @param target      - Node to replace.
+ * @param replacement - Replacement node.
+ * @returns Rewritten body.
+ */
+export function replaceExprInFunBody(body: FunBody, target: Expr, replacement: Expr): FunBody {
+  if (body.kind === "Expr") {
+    const expr: Expr = replaceExprNode(body.expr, target, replacement);
+    return expr === body.expr ? body : { kind: "Expr", expr, span: body.span };
+  }
+  let changed = false;
+  const stmts = body.stmts.map((s) => {
+    const ns: Stmt = replaceExprInStmt(s, target, replacement);
+    if (ns !== s) {
+      changed = true;
+    }
+    return ns;
+  });
+  return changed ? { kind: "Block", stmts, span: body.span } : body;
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers for wrap / collect / replace
+// ---------------------------------------------------------------------------
+
+/** Map call/method argument lists. */
+function mapArgs(
+  args: readonly import("../phase3_parser/AstNodes").Arg[],
+  resolver: ImplicitUnquoteCallResolver,
+  inQuote: boolean,
+): readonly import("../phase3_parser/AstNodes").Arg[] {
+  let changed = false;
+  const out = args.map((a) => {
+    const ae: Expr = wrapImplicitUnquoteCallsInExpr(a.expr, resolver, inQuote);
+    if (ae !== a.expr) {
+      changed = true;
+      return { ...a, expr: ae };
+    }
+    return a;
+  });
+  return changed ? out : args;
+}
+
+/** Map expression lists. */
+function mapExprList(
+  elems: readonly Expr[],
+  resolver: ImplicitUnquoteCallResolver,
+  inQuote: boolean,
+): readonly Expr[] {
+  let changed = false;
+  const out = elems.map((e) => {
+    const ne: Expr = wrapImplicitUnquoteCallsInExpr(e, resolver, inQuote);
+    if (ne !== e) {
+      changed = true;
+    }
+    return ne;
+  });
+  return changed ? out : elems;
+}
+
+/** Map statement lists. */
+function mapStmtList(
+  stmts: readonly Stmt[],
+  resolver: ImplicitUnquoteCallResolver,
+  inQuote: boolean,
+): readonly Stmt[] {
+  let changed = false;
+  const out = stmts.map((s) => {
+    const ns: Stmt = wrapImplicitUnquoteCallsInStmt(s, resolver, inQuote);
+    if (ns !== s) {
+      changed = true;
+    }
+    return ns;
+  });
+  return changed ? out : stmts;
+}
+
+/** Map struct field initializers. */
+function mapFieldInits(
+  fields: readonly import("../phase3_parser/AstNodes").FieldInit[],
+  resolver: ImplicitUnquoteCallResolver,
+  inQuote: boolean,
+): readonly import("../phase3_parser/AstNodes").FieldInit[] {
+  let changed = false;
+  const out = fields.map((f) => {
+    if (f.value === null) {
+      return f;
+    }
+    const value: Expr = wrapImplicitUnquoteCallsInExpr(f.value, resolver, inQuote);
+    if (value !== f.value) {
+      changed = true;
+      return { ...f, value };
+    }
+    return f;
+  });
+  return changed ? out : fields;
+}
+
+/** Wrap a Condition node. */
+function wrapCondition(
+  condition: import("../phase3_parser/AstNodes").Condition,
+  resolver: ImplicitUnquoteCallResolver,
+  inQuote: boolean,
+): import("../phase3_parser/AstNodes").Condition {
+  if (condition.kind === "Expr") {
+    const e: Expr = wrapImplicitUnquoteCallsInExpr(condition.expr, resolver, inQuote);
+    return e === condition.expr ? condition : { ...condition, expr: e };
+  }
+  const init: Expr = wrapImplicitUnquoteCallsInExpr(condition.init, resolver, inQuote);
+  return init === condition.init ? condition : { ...condition, init };
+}
+
+/** Map else-if chains. */
+function mapElseIfs(
+  elseIfs: readonly import("../phase3_parser/AstNodes").ElseIf[],
+  resolver: ImplicitUnquoteCallResolver,
+  inQuote: boolean,
+): readonly import("../phase3_parser/AstNodes").ElseIf[] {
+  let changed = false;
+  const out = elseIfs.map((b) => {
+    const condition = wrapCondition(b.condition, resolver, inQuote);
+    const thenBody = mapStmtList(b.thenBody, resolver, inQuote);
+    if (condition !== b.condition || thenBody !== b.thenBody) {
+      changed = true;
+      return { ...b, condition, thenBody };
+    }
+    return b;
+  });
+  return changed ? out : elseIfs;
+}
+
+/** Map match/handle cases. */
+function mapMatchCases(
+  cases: readonly import("../phase3_parser/AstNodes").MatchCase[],
+  resolver: ImplicitUnquoteCallResolver,
+  inQuote: boolean,
+): readonly import("../phase3_parser/AstNodes").MatchCase[] {
+  let changed = false;
+  const out = cases.map((c) => {
+    const guard: Expr | null =
+      c.guard === null ? null : wrapImplicitUnquoteCallsInExpr(c.guard, resolver, inQuote);
+    const body = mapStmtList(c.body, resolver, inQuote);
+    if (guard !== c.guard || body !== c.body) {
+      changed = true;
+      return { ...c, guard, body };
+    }
+    return c;
+  });
+  return changed ? out : cases;
+}
+
+/** Wrap a closure body. */
+function wrapClosureBody(
+  body: import("../phase3_parser/AstNodes").ClosureBody,
+  resolver: ImplicitUnquoteCallResolver,
+  inQuote: boolean,
+): import("../phase3_parser/AstNodes").ClosureBody {
+  if (body.kind === "Expr") {
+    const expr: Expr = wrapImplicitUnquoteCallsInExpr(body.expr, resolver, inQuote);
+    return expr === body.expr ? body : { kind: "Expr", expr, span: body.span };
+  }
+  const stmts = mapStmtList(body.stmts, resolver, inQuote);
+  return stmts === body.stmts ? body : { kind: "Block", stmts, span: body.span };
+}
+
+/** Bind let/var names in an expanded fragment. */
+function bindFragmentExprLocals(expr: Expr, scope: Scope, allocEphemeral: () => DefId): void {
+  if (expr.kind === "Block") {
+    for (const s of expr.stmts) {
+      if (s.kind === "Let" || s.kind === "Var") {
+        bindFragmentPattern(s.pattern, scope, allocEphemeral, s.span);
+      } else if (s.kind === "Expr" || s.kind === "Defer") {
+        bindFragmentExprLocals(s.expr, scope, allocEphemeral);
+      }
+    }
+    return;
+  }
+  if (expr.kind === "Unquote") {
+    bindFragmentExprLocals(expr.expr, scope, allocEphemeral);
+  }
+}
+
+/** Bind pattern identifiers with ephemeral DefIds (Phase 6 hygiene-aware). */
+function bindFragmentPattern(
+  pattern: import("../phase3_parser/AstNodes").Pattern,
+  scope: Scope,
+  allocEphemeral: () => DefId,
+  span: SourceSpan,
+): void {
+  switch (pattern.kind) {
+    case "Ident":
+      if (pattern.name !== "_") {
+        // Hygienic pattern binders keep their synthesis hygiene so they
+        // cannot collide with same-name caller locals (Phase 6 gate).
+        scope.insert(
+          "value",
+          pattern.name,
+          allocEphemeral(),
+          span,
+          pattern.hygieneId,
+          pattern.originModuleId,
+        );
+      }
+      break;
+    case "Tuple":
+      for (const p of pattern.elems) {
+        bindFragmentPattern(p, scope, allocEphemeral, span);
+      }
+      break;
+    case "Struct":
+      for (const f of pattern.fields) {
+        if (f.pattern !== null) {
+          bindFragmentPattern(f.pattern, scope, allocEphemeral, span);
+        }
+      }
+      break;
+    case "Enum":
+      for (const p of pattern.payload) {
+        bindFragmentPattern(p, scope, allocEphemeral, span);
+      }
+      break;
+    case "Unquote":
+    case "Range":
+    case "Wildcard":
+    case "Literal":
+    case "ErrorPattern":
+      break;
+    default: {
+      const _exhaustive: never = pattern;
+      void _exhaustive;
+      break;
+    }
+  }
+}
+
+/** Walk expression children collecting expandable unquotes. */
+function walkExprForUnquotes(expr: Expr, out: Expr[]): void {
+  const visit = (e: Expr): void => {
+    collectExpandableUnquotes(e, out);
+  };
+  const visitStmts = (stmts: readonly Stmt[]): void => {
+    for (const s of stmts) {
+      collectExpandableUnquotesInStmt(s, out);
+    }
+  };
+  switch (expr.kind) {
+    case "IntLit":
+    case "FloatLit":
+    case "StringLit":
+    case "ByteLit":
+    case "CharLit":
+    case "BoolLit":
+    case "Path":
+    case "Continue":
+    case "ErrorExpr":
+    case "Quote":
+    case "Unquote":
+      break;
+    case "Call":
+      visit(expr.callee);
+      for (const a of expr.args) {
+        visit(a.expr);
+      }
+      break;
+    case "Tuple":
+    case "Array":
+      for (const e of expr.elems) {
+        visit(e);
+      }
+      break;
+    case "Block":
+      visitStmts(expr.stmts);
+      break;
+    case "ArrayComprehension":
+      visit(expr.body);
+      visit(expr.iterable);
+      break;
+    case "AnonStruct":
+    case "StructExpr":
+      for (const f of expr.fields) {
+        if (f.value !== null) {
+          visit(f.value);
+        }
+      }
+      break;
+    case "Assign":
+      visit(expr.target);
+      visit(expr.value);
+      break;
+    case "BinOp":
+    case "Pipeline":
+      visit(expr.lhs);
+      visit(expr.rhs);
+      break;
+    case "UnaryOp":
+      visit(expr.operand);
+      break;
+    case "MethodCall":
+      visit(expr.receiver);
+      for (const a of expr.args) {
+        visit(a.expr);
+      }
+      break;
+    case "FieldAccess":
+      visit(expr.base);
+      break;
+    case "Index":
+      visit(expr.base);
+      visit(expr.index);
+      break;
+    case "Cast":
+    case "TypeCheck":
+    case "Try":
+    case "Await":
+    case "Spawn":
+    case "Ref":
+    case "Deref":
+    case "Move":
+    case "Handle":
+      visit(expr.expr);
+      if (expr.kind === "Handle") {
+        for (const c of expr.cases) {
+          if (c.guard !== null) {
+            visit(c.guard);
+          }
+          visitStmts(c.body);
+        }
+      }
+      break;
+    case "Range":
+      visit(expr.start);
+      visit(expr.finish);
+      break;
+    case "If":
+      visitCondition(expr.condition, out);
+      visitStmts(expr.thenBody);
+      for (const b of expr.elseIfs) {
+        visitCondition(b.condition, out);
+        visitStmts(b.thenBody);
+      }
+      if (expr.elseBody !== null) {
+        visitStmts(expr.elseBody);
+      }
+      break;
+    case "Match":
+      visit(expr.scrutinee);
+      for (const c of expr.cases) {
+        if (c.guard !== null) {
+          visit(c.guard);
+        }
+        visitStmts(c.body);
+      }
+      if (expr.elseBody !== null) {
+        visitStmts(expr.elseBody);
+      }
+      break;
+    case "While":
+      visitCondition(expr.condition, out);
+      visitStmts(expr.body);
+      if (expr.elseBody !== null) {
+        visitStmts(expr.elseBody);
+      }
+      break;
+    case "For":
+      visit(expr.iterable);
+      visitStmts(expr.body);
+      if (expr.elseBody !== null) {
+        visitStmts(expr.elseBody);
+      }
+      break;
+    case "Loop":
+    case "Unsafe":
+    case "AsyncBlock":
+      visitStmts(expr.body);
+      break;
+    case "Return":
+    case "Break":
+    case "Panic":
+      if (expr.value !== null) {
+        visit(expr.value);
+      }
+      break;
+    case "Raise":
+      visit(expr.value);
+      break;
+    case "Closure":
+      if (expr.body.kind === "Expr") {
+        visit(expr.body.expr);
+      } else {
+        visitStmts(expr.body.stmts);
+      }
+      break;
+    case "With":
+      for (const e of expr.exprs) {
+        visit(e);
+      }
+      visitStmts(expr.body);
+      break;
+    default: {
+      const _exhaustive: never = expr;
+      void _exhaustive;
+      break;
+    }
+  }
+}
+
+/** Visit a Condition for unquote collection. */
+function visitCondition(
+  condition: import("../phase3_parser/AstNodes").Condition,
+  out: Expr[],
+): void {
+  if (condition.kind === "Expr") {
+    collectExpandableUnquotes(condition.expr, out);
+  } else {
+    collectExpandableUnquotes(condition.init, out);
+  }
+}
+
+/** Replace target inside a statement. */
+function replaceExprInStmt(stmt: Stmt, target: Expr, replacement: Expr): Stmt {
+  switch (stmt.kind) {
+    case "Let":
+    case "Var": {
+      const init: Expr = replaceExprNode(stmt.init, target, replacement);
+      return init === stmt.init ? stmt : { ...stmt, init };
+    }
+    case "Defer":
+    case "Expr": {
+      const e: Expr = replaceExprNode(stmt.expr, target, replacement);
+      return e === stmt.expr ? stmt : { ...stmt, expr: e };
+    }
+    case "Decl":
+    case "ErrorStmt":
+      return stmt;
+    default: {
+      const _exhaustive: never = stmt;
+      void _exhaustive;
+      return stmt;
+    }
+  }
+}
+
+/**
+ * Replace-only structural rewrite (mirrors wrap, without wrapping Calls).
+ *
+ * @param expr        - Root.
+ * @param target      - Target node.
+ * @param replacement - Replacement.
+ * @returns Rewritten expression.
+ */
+function rewriteReplaceExpr(expr: Expr, target: Expr, replacement: Expr): Expr {
+  const mapOne = (e: Expr): Expr => replaceExprNode(e, target, replacement);
+  const mapStmts = (stmts: readonly Stmt[]): readonly Stmt[] => {
+    let changed = false;
+    const out = stmts.map((s) => {
+      const ns: Stmt = replaceExprInStmt(s, target, replacement);
+      if (ns !== s) {
+        changed = true;
+      }
+      return ns;
+    });
+    return changed ? out : stmts;
+  };
+  // Delegate to wrapImplicitUnquoteCallsInExpr-shaped updates by building a
+  // temporary identity resolver is wrong for replace — hand-update key arms.
+  switch (expr.kind) {
+    case "IntLit":
+    case "FloatLit":
+    case "StringLit":
+    case "ByteLit":
+    case "CharLit":
+    case "BoolLit":
+    case "Path":
+    case "Continue":
+    case "ErrorExpr":
+    case "Quote":
+      return expr;
+    case "Unquote": {
+      const inner: Expr = mapOne(expr.expr);
+      return inner === expr.expr ? expr : { kind: "Unquote", expr: inner, span: expr.span };
+    }
+    case "Call": {
+      const callee: Expr = mapOne(expr.callee);
+      let changed = callee !== expr.callee;
+      const args = expr.args.map((a) => {
+        const ae: Expr = mapOne(a.expr);
+        if (ae !== a.expr) {
+          changed = true;
+          return { ...a, expr: ae };
+        }
+        return a;
+      });
+      return changed ? { kind: "Call", callee, args, span: expr.span } : expr;
+    }
+    case "Block": {
+      const stmts = mapStmts(expr.stmts);
+      return stmts === expr.stmts ? expr : { ...expr, stmts };
+    }
+    case "BinOp":
+    case "Pipeline": {
+      const lhs: Expr = mapOne(expr.lhs);
+      const rhs: Expr = mapOne(expr.rhs);
+      return lhs === expr.lhs && rhs === expr.rhs ? expr : { ...expr, lhs, rhs };
+    }
+    case "UnaryOp": {
+      const operand: Expr = mapOne(expr.operand);
+      return operand === expr.operand ? expr : { ...expr, operand };
+    }
+    case "Assign": {
+      const t: Expr = mapOne(expr.target);
+      const v: Expr = mapOne(expr.value);
+      return t === expr.target && v === expr.value ? expr : { ...expr, target: t, value: v };
+    }
+    case "Tuple":
+    case "Array": {
+      let changed = false;
+      const elems = expr.elems.map((e) => {
+        const ne: Expr = mapOne(e);
+        if (ne !== e) {
+          changed = true;
+        }
+        return ne;
+      });
+      return changed ? { ...expr, elems } : expr;
+    }
+    case "MethodCall": {
+      const receiver: Expr = mapOne(expr.receiver);
+      let changed = receiver !== expr.receiver;
+      const args = expr.args.map((a) => {
+        const ae: Expr = mapOne(a.expr);
+        if (ae !== a.expr) {
+          changed = true;
+          return { ...a, expr: ae };
+        }
+        return a;
+      });
+      return changed ? { ...expr, receiver, args } : expr;
+    }
+    case "FieldAccess": {
+      const base: Expr = mapOne(expr.base);
+      return base === expr.base ? expr : { ...expr, base };
+    }
+    case "Index": {
+      const base: Expr = mapOne(expr.base);
+      const index: Expr = mapOne(expr.index);
+      return base === expr.base && index === expr.index ? expr : { ...expr, base, index };
+    }
+    case "Cast":
+    case "TypeCheck":
+    case "Try":
+    case "Await":
+    case "Spawn":
+    case "Ref":
+    case "Deref":
+    case "Move": {
+      const inner: Expr = mapOne(expr.expr);
+      return inner === expr.expr ? expr : { ...expr, expr: inner };
+    }
+    case "Range": {
+      const start: Expr = mapOne(expr.start);
+      const finish: Expr = mapOne(expr.finish);
+      return start === expr.start && finish === expr.finish ? expr : { ...expr, start, finish };
+    }
+    case "ArrayComprehension": {
+      const body: Expr = mapOne(expr.body);
+      const iterable: Expr = mapOne(expr.iterable);
+      return body === expr.body && iterable === expr.iterable ? expr : { ...expr, body, iterable };
+    }
+    case "AnonStruct":
+    case "StructExpr": {
+      let changed = false;
+      const fields = expr.fields.map((f) => {
+        if (f.value === null) {
+          return f;
+        }
+        const value: Expr = mapOne(f.value);
+        if (value !== f.value) {
+          changed = true;
+          return { ...f, value };
+        }
+        return f;
+      });
+      return changed ? { ...expr, fields } : expr;
+    }
+    case "Return":
+    case "Break":
+    case "Panic": {
+      if (expr.value === null) {
+        return expr;
+      }
+      const value: Expr = mapOne(expr.value);
+      return value === expr.value ? expr : { ...expr, value };
+    }
+    case "Raise": {
+      const value: Expr = mapOne(expr.value);
+      return value === expr.value ? expr : { ...expr, value };
+    }
+    case "If": {
+      const condition = replaceInCondition(expr.condition, target, replacement);
+      const thenBody = mapStmts(expr.thenBody);
+      let elseIfChanged = false;
+      const elseIfs = expr.elseIfs.map((b) => {
+        const c = replaceInCondition(b.condition, target, replacement);
+        const tb = mapStmts(b.thenBody);
+        if (c !== b.condition || tb !== b.thenBody) {
+          elseIfChanged = true;
+          return { ...b, condition: c, thenBody: tb };
+        }
+        return b;
+      });
+      const elseBody = expr.elseBody === null ? null : mapStmts(expr.elseBody);
+      if (
+        condition === expr.condition &&
+        thenBody === expr.thenBody &&
+        !elseIfChanged &&
+        elseBody === expr.elseBody
+      ) {
+        return expr;
+      }
+      return { ...expr, condition, thenBody, elseIfs, elseBody };
+    }
+    case "While": {
+      const condition = replaceInCondition(expr.condition, target, replacement);
+      const body = mapStmts(expr.body);
+      const elseBody = expr.elseBody === null ? null : mapStmts(expr.elseBody);
+      if (condition === expr.condition && body === expr.body && elseBody === expr.elseBody) {
+        return expr;
+      }
+      return { ...expr, condition, body, elseBody };
+    }
+    case "For": {
+      const iterable: Expr = mapOne(expr.iterable);
+      const body = mapStmts(expr.body);
+      const elseBody = expr.elseBody === null ? null : mapStmts(expr.elseBody);
+      if (iterable === expr.iterable && body === expr.body && elseBody === expr.elseBody) {
+        return expr;
+      }
+      return { ...expr, iterable, body, elseBody };
+    }
+    case "Loop":
+    case "Unsafe":
+    case "AsyncBlock": {
+      const body = mapStmts(expr.body);
+      return body === expr.body ? expr : { ...expr, body };
+    }
+    case "Match": {
+      const scrutinee: Expr = mapOne(expr.scrutinee);
+      let changed = false;
+      const cases = expr.cases.map((c) => {
+        const guard: Expr | null = c.guard === null ? null : mapOne(c.guard);
+        const body = mapStmts(c.body);
+        if (guard !== c.guard || body !== c.body) {
+          changed = true;
+          return { ...c, guard, body };
+        }
+        return c;
+      });
+      const elseBody = expr.elseBody === null ? null : mapStmts(expr.elseBody);
+      if (scrutinee === expr.scrutinee && !changed && elseBody === expr.elseBody) {
+        return expr;
+      }
+      return { ...expr, scrutinee, cases, elseBody };
+    }
+    case "Handle": {
+      const inner: Expr = mapOne(expr.expr);
+      let changed = false;
+      const cases = expr.cases.map((c) => {
+        const guard: Expr | null = c.guard === null ? null : mapOne(c.guard);
+        const body = mapStmts(c.body);
+        if (guard !== c.guard || body !== c.body) {
+          changed = true;
+          return { ...c, guard, body };
+        }
+        return c;
+      });
+      return inner === expr.expr && !changed ? expr : { ...expr, expr: inner, cases };
+    }
+    case "Closure": {
+      if (expr.body.kind === "Expr") {
+        const e: Expr = mapOne(expr.body.expr);
+        return e === expr.body.expr
+          ? expr
+          : { ...expr, body: { kind: "Expr", expr: e, span: expr.body.span } };
+      }
+      const stmts = mapStmts(expr.body.stmts);
+      return stmts === expr.body.stmts
+        ? expr
+        : { ...expr, body: { kind: "Block", stmts, span: expr.body.span } };
+    }
+    case "With": {
+      let changed = false;
+      const exprs = expr.exprs.map((e) => {
+        const ne: Expr = mapOne(e);
+        if (ne !== e) {
+          changed = true;
+        }
+        return ne;
+      });
+      const body = mapStmts(expr.body);
+      return !changed && body === expr.body ? expr : { ...expr, exprs, body };
+    }
+    default: {
+      const _exhaustive: never = expr;
+      void _exhaustive;
+      return expr;
+    }
+  }
+}
+
+/** Replace inside a Condition. */
+function replaceInCondition(
+  condition: import("../phase3_parser/AstNodes").Condition,
+  target: Expr,
+  replacement: Expr,
+): import("../phase3_parser/AstNodes").Condition {
+  if (condition.kind === "Expr") {
+    const e: Expr = replaceExprNode(condition.expr, target, replacement);
+    return e === condition.expr ? condition : { ...condition, expr: e };
+  }
+  const init: Expr = replaceExprNode(condition.init, target, replacement);
+  return init === condition.init ? condition : { ...condition, init };
+}
+
+/**
+ * Collect statement-level `UnquoteDecl` nodes from a function body.
+ *
+ * @param body - Function body.
+ * @param out  - Accumulator.
+ */
+export function collectExpandableUnquoteDeclsInFunBody(
+  body: FunBody,
+  out: Extract<Decl, { kind: "UnquoteDecl" }>[],
+): void {
+  if (body.kind !== "Block") {
+    return;
+  }
+  for (const s of body.stmts) {
+    if (s.kind === "Decl" && s.decl.kind === "UnquoteDecl") {
+      out.push(s.decl);
+    }
+  }
+}
+
+/**
+ * Replace a statement-level `UnquoteDecl` with zero or more `Decl` stmts.
+ *
+ * @param body   - Function body.
+ * @param target - The UnquoteDecl to replace.
+ * @param decls  - Synthesized declarations to splice.
+ * @returns Rewritten body.
+ */
+export function replaceUnquoteDeclInFunBody(
+  body: FunBody,
+  target: Extract<Decl, { kind: "UnquoteDecl" }>,
+  decls: readonly Decl[],
+): FunBody {
+  if (body.kind !== "Block") {
+    return body;
+  }
+  let changed = false;
+  const stmts: Stmt[] = [];
+  for (const s of body.stmts) {
+    if (s.kind === "Decl" && s.decl === target) {
+      changed = true;
+      for (const d of decls) {
+        stmts.push({ kind: "Decl", decl: d, span: d.span });
+      }
+      continue;
+    }
+    stmts.push(s);
+  }
+  return changed ? { kind: "Block", stmts, span: body.span } : body;
 }
 
 /**
