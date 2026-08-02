@@ -36,6 +36,12 @@
  *  6. Populates the {@link Workspace} with the loaded packages, modules, and
  *     files, returning a {@link WorkspaceDag} summary to the caller.
  *
+ * Phase 8 source-free dependency load (remediation plan verification matrix):
+ * when `denyDependencySource` is set, or a dependency's `.aster` tree is
+ * unavailable while a validated AMU exists for the parent-recorded SRI lock,
+ * the dependency is registered without reading source. Identity is taken from
+ * the parent lock after AMU header validation (`moduleHash` low-64 match).
+ *
  * The loader is total: it never throws. All failures are surfaced as
  * diagnostics emitted into the {@link DiagnosticEngine} and summarized in the
  * returned `Result`.
@@ -54,6 +60,8 @@ import {
   type EphemeralMetaCapabilityOverrides,
 } from "./ManifestParser";
 import { SriValidator, type PackageFileInput } from "./SriValidator";
+import { AmuReader } from "../amu/AmuReader";
+import { AMU_CURRENT_VERSION, AMU_MAGIC } from "../amu/AmuFormat";
 
 /**
  * The diagnostic code emitted when a file's declared module path is not
@@ -127,6 +135,32 @@ export interface WorkspaceDagPackage {
   readonly dependencies: ReadonlyArray<{ name: string; version: string; hash: string }>;
   /** The {@link ModuleId}s assigned to the package's modules. */
   readonly moduleIds: readonly ModuleId[];
+  /**
+   * Whether `.aster` sources were loaded for this package.
+   * `false` for AMU-only / source-denied dependency loads (Phase 8 gate).
+   */
+  readonly sourceAvailable: boolean;
+}
+
+/**
+ * Options for {@link PackageLoader} construction.
+ *
+ * Extends ephemeral CLI capability overrides (Phase 9 item 3) with the
+ * source-free dependency load controls required by the Phase 8 gate.
+ */
+export interface PackageLoaderOptions extends EphemeralMetaCapabilityOverrides {
+  /**
+   * When `true`, every non-root package skips `.aster` collection. The
+   * package is accepted only when a validated AMU exists for the
+   * parent-recorded SRI lock (verification matrix: source unavailable,
+   * AMUs + manifests remain).
+   */
+  readonly denyDependencySource?: boolean;
+  /**
+   * On-disk AMU cache root (default `.aster-cache` under `process.cwd()`).
+   * Must match the {@link CacheManager} root used when the AMUs were written.
+   */
+  readonly amuCacheRoot?: string;
 }
 
 /**
@@ -149,6 +183,13 @@ export class PackageLoader {
    * root packages (Phase 9 item 3). Never applied to physical manifests.
    */
   private readonly ephemeralMetaOverrides: EphemeralMetaCapabilityOverrides;
+  /**
+   * When true, non-root packages never read `.aster` sources (Phase 8
+   * source-free dependency load).
+   */
+  private readonly denyDependencySource: boolean;
+  /** On-disk AMU cache root used to locate validated dependency AMUs. */
+  private readonly amuCacheRoot: string;
 
   /**
    * Construct a `PackageLoader`.
@@ -158,20 +199,28 @@ export class PackageLoader {
    * @param searchPaths - Optional override for the third-party package search
    *                      paths. Defaults to `[<workspace>/src/libaster]` plus
    *                      any paths in the `ASTER_PATH` environment variable.
-   * @param ephemeralMetaOverrides - CLI capability overrides for single-file
-   *                      ephemeral packages only (Phase 9 item 3 / §14.6.4).
+   * @param options     - Ephemeral meta overrides and source-free load options.
    */
   public constructor(
     workspace: Workspace,
     diagnostics: DiagnosticEngine,
     searchPaths?: readonly string[],
-    ephemeralMetaOverrides: EphemeralMetaCapabilityOverrides = {},
+    options: PackageLoaderOptions = {},
   ) {
     this.workspace = workspace;
     this.diagnostics = diagnostics;
     this.sri = new SriValidator();
     this.searchPaths = searchPaths ?? defaultSearchPaths();
-    this.ephemeralMetaOverrides = ephemeralMetaOverrides;
+    this.ephemeralMetaOverrides = {
+      allowMetaReadEnv: options.allowMetaReadEnv,
+      allowMetaFilesystem: options.allowMetaFilesystem,
+      allowMetaNetwork: options.allowMetaNetwork,
+    };
+    this.denyDependencySource = options.denyDependencySource === true;
+    this.amuCacheRoot =
+      options.amuCacheRoot !== undefined && options.amuCacheRoot.length > 0
+        ? options.amuCacheRoot
+        : join(resolve(process.cwd()), ".aster-cache");
   }
 
   /**
@@ -260,6 +309,7 @@ export class PackageLoader {
       metaCapabilities: stamped.metaCapabilities,
       dependencies: [],
       moduleIds: this.moduleIdsFor(stamped.name),
+      sourceAvailable: true,
     };
     return ok<WorkspaceDag, readonly Diagnostic[]>({
       rootPackage: stamped.name,
@@ -445,17 +495,66 @@ export class PackageLoader {
       const manifest: PackageManifest = disc.manifest;
       const manifestBytes: Uint8Array = disc.manifestBytes;
       const pkgDir: string = disc.dir;
+      const isRoot: boolean = disc.expectedHash === null;
 
-      // Walk the package directory to gather .aster files.
-      const filesResult: Result<readonly PackageFileInput[], Diagnostic> = this.collectAsterFiles(
-        pkgDir,
-        manifest,
-      );
-      if (!filesResult.ok) {
-        this.diagnostics.emit(filesResult.error);
-        return err<readonly Diagnostic[], WorkspaceDag>([filesResult.error]);
+      // Phase 8 source-free / AMU-only dependency path.
+      // Root always requires source. Dependencies may load from a validated
+      // AMU when source is denied or the `.aster` tree is unavailable.
+      const forceAmuOnly: boolean = !isRoot && this.denyDependencySource;
+      let useAmuOnly: boolean = forceAmuOnly;
+      let files: readonly PackageFileInput[] = [];
+
+      if (!forceAmuOnly) {
+        const filesResult: Result<readonly PackageFileInput[], Diagnostic> = this.collectAsterFiles(
+          pkgDir,
+          manifest,
+        );
+        if (!filesResult.ok) {
+          if (!isRoot && disc.expectedHash !== null) {
+            useAmuOnly = true;
+          } else {
+            this.diagnostics.emit(filesResult.error);
+            return err<readonly Diagnostic[], WorkspaceDag>([filesResult.error]);
+          }
+        } else {
+          files = filesResult.value;
+          if (!isRoot && files.length === 0 && disc.expectedHash !== null) {
+            useAmuOnly = true;
+          }
+        }
       }
-      const files: readonly PackageFileInput[] = filesResult.value;
+
+      if (useAmuOnly) {
+        const amuLoad: Result<{ identityHash: string }, readonly Diagnostic[]> =
+          this.loadDependencyFromAmu(manifest, pkgDir, disc.expectedHash);
+        if (!amuLoad.ok) {
+          return err<readonly Diagnostic[], WorkspaceDag>(amuLoad.error);
+        }
+        const identityHash: string = amuLoad.value.identityHash;
+        this.workspace.registerPackage(manifest, pkgDir, false);
+        const moduleIds: ModuleId[] = [];
+        for (const moduleNs of manifest.modules) {
+          const entry = this.workspace.registerModule(manifest.name, moduleNs, [], []);
+          moduleIds.push(entry.id);
+        }
+        const deps: Array<{ name: string; version: string; hash: string }> = [];
+        for (const depEntry of manifest.dependencies.entries()) {
+          const depName: string = depEntry[0];
+          const depMeta: { readonly version: string; readonly hash: string } = depEntry[1];
+          deps.push({ name: depName, version: depMeta.version, hash: depMeta.hash });
+        }
+        loaded.set(manifest.name, {
+          manifest,
+          manifestBytes,
+          rootDir: pkgDir,
+          identityHash,
+          moduleIds,
+          deps,
+          sourceAvailable: false,
+        });
+        continue;
+      }
+
       const fileMap: Map<string, Uint8Array> = new Map();
       for (const f of files) {
         fileMap.set(f.relativePath, f.contents);
@@ -486,8 +585,8 @@ export class PackageLoader {
         }
       }
 
-      // Register the package and its modules in the workspace.
-      this.workspace.registerPackage(manifest, pkgDir);
+      // Register the package and its modules in the workspace (source path).
+      this.workspace.registerPackage(manifest, pkgDir, true);
       const moduleIds: ModuleId[] = [];
       for (const moduleNs of manifest.modules) {
         // A file belongs to this module if its derived namespace matches
@@ -531,6 +630,7 @@ export class PackageLoader {
         identityHash,
         moduleIds,
         deps,
+        sourceAvailable: true,
       });
     }
 
@@ -547,6 +647,7 @@ export class PackageLoader {
         metaCapabilities: e.manifest.metaCapabilities,
         dependencies: e.deps,
         moduleIds: e.moduleIds,
+        sourceAvailable: e.sourceAvailable,
       };
     });
 
@@ -554,6 +655,91 @@ export class PackageLoader {
       rootPackage: rootManifest.name,
       loadOrder: topoOrder,
       packages: pkgs,
+    });
+  }
+
+  /**
+   * Load a dependency package from a validated on-disk AMU when source is
+   * unavailable or denied (Phase 8 gate / verification matrix).
+   *
+   * Accepts the package only when:
+   *  - the parent recorded a non-null SRI lock, and
+   *  - `.aster-cache/<hash>/module.amu` exists, and
+   *  - the AMU header magic/version match and `moduleHash` equals the
+   *    parent lock (low 64 bits), matching {@link CacheManager} validation.
+   *
+   * Identity hash for the workspace DAG is the parent-recorded lock string
+   * (not recomputed from source). Manifest is still required for module
+   * namespaces, capabilities, and nested dependency edges.
+   *
+   * @param manifest      - Parsed dependency manifest.
+   * @param pkgDir        - Package root directory (manifest location).
+   * @param expectedHash  - Parent-recorded SRI lock, or `null` (rejected).
+   * @returns Identity hash string on success; diagnostics on failure.
+   */
+  private loadDependencyFromAmu(
+    manifest: PackageManifest,
+    pkgDir: string,
+    expectedHash: string | null,
+  ): Result<{ identityHash: string }, readonly Diagnostic[]> {
+    if (expectedHash === null || expectedHash.length === 0) {
+      const d: Diagnostic = makeLoadDiagnostic(
+        E0305_HASH_MISMATCH,
+        `AMU-only load of dependency "${manifest.name}" requires a parent-recorded SRI lock`,
+      );
+      this.diagnostics.emit(d);
+      return err<readonly Diagnostic[], { identityHash: string }>([d]);
+    }
+    const hashStr: string = expectedHash.startsWith("0x") ? expectedHash.slice(2) : expectedHash;
+    let packageHash: bigint;
+    try {
+      packageHash = BigInt(`0x${hashStr}`);
+    } catch {
+      const d: Diagnostic = makeLoadDiagnostic(
+        E0305_HASH_MISMATCH,
+        `AMU-only load of dependency "${manifest.name}": invalid SRI lock "${expectedHash}"`,
+      );
+      this.diagnostics.emit(d);
+      return err<readonly Diagnostic[], { identityHash: string }>([d]);
+    }
+    // Match CacheManager.hashKey: `0x` + hex of packageHash (pad to ≥16).
+    const hashKey: string = `0x${packageHash.toString(16).padStart(16, "0")}`;
+    const amuPath: string = join(this.amuCacheRoot, hashKey, "module.amu");
+    if (!existsSync(amuPath)) {
+      const d: Diagnostic = makeLoadDiagnostic(
+        E0304_DEP_NOT_FOUND,
+        `source-free load of dependency "${manifest.name}" failed: no validated AMU at ${amuPath} ` +
+          `(denyDependencySource=${String(this.denyDependencySource)}; package root ${pkgDir})`,
+      );
+      this.diagnostics.emit(d);
+      return err<readonly Diagnostic[], { identityHash: string }>([d]);
+    }
+    let bytes: Uint8Array;
+    try {
+      bytes = new Uint8Array(readFileSync(amuPath));
+    } catch (e) {
+      const msg: string = e instanceof Error ? e.message : String(e);
+      const d: Diagnostic = makeLoadDiagnostic(
+        E0306_IO_FAILURE,
+        `failed to read AMU for dependency "${manifest.name}" at ${amuPath}: ${msg}`,
+      );
+      this.diagnostics.emit(d);
+      return err<readonly Diagnostic[], { identityHash: string }>([d]);
+    }
+    const reader: AmuReader = new AmuReader(bytes);
+    if (!validateAmuHeaderForPackageHash(reader, packageHash)) {
+      const d: Diagnostic = makeLoadDiagnostic(
+        E0305_HASH_MISMATCH,
+        `Fatal Dependency Integrity Hash Mismatch for dependency "${manifest.name}": ` +
+          `AMU at ${amuPath} failed header validation against parent lock ${expectedHash}`,
+      );
+      this.diagnostics.emit(d);
+      return err<readonly Diagnostic[], { identityHash: string }>([d]);
+    }
+    // Use the parent-recorded lock string as the workspace identity hash so
+    // downstream `parsePackageHash` / CacheManager lookups hit the same key.
+    return ok<{ identityHash: string }, readonly Diagnostic[]>({
+      identityHash: expectedHash.startsWith("0x") ? expectedHash : `0x${hashStr}`,
     });
   }
 
@@ -780,6 +966,8 @@ interface LoadedPackage {
   readonly moduleIds: readonly ModuleId[];
   /** The package's declared dependencies (name, version, hash). */
   readonly deps: ReadonlyArray<{ name: string; version: string; hash: string }>;
+  /** Whether `.aster` sources were loaded (`false` = AMU-only). */
+  readonly sourceAvailable: boolean;
 }
 
 /**
@@ -884,6 +1072,36 @@ function defaultSearchPaths(): readonly string[] {
 }
 
 /**
+ * Validate an AMU reader's Section 0 header against an expected package hash.
+ *
+ * Mirrors {@link CacheManager}'s private `validateHeader`: magic `AMU\0`,
+ * `version === AMU_CURRENT_VERSION`, and low-64-bit equality of `moduleHash`
+ * and `packageHash`.
+ *
+ * @param reader      - The reader whose header to validate.
+ * @param packageHash - The expected package identity hash (parent SRI lock).
+ * @returns `true` iff the header is valid for `packageHash`.
+ */
+function validateAmuHeaderForPackageHash(reader: AmuReader, packageHash: bigint): boolean {
+  const header = reader.header;
+  if (header.magic.length !== AMU_MAGIC.length) {
+    return false;
+  }
+  for (let i: number = 0; i < AMU_MAGIC.length; i++) {
+    if (header.magic[i] !== AMU_MAGIC[i]) {
+      return false;
+    }
+  }
+  if (header.version !== AMU_CURRENT_VERSION) {
+    return false;
+  }
+  const HASH_LOW64_MASK: bigint = 0xffff_ffff_ffff_ffffn;
+  const moduleLow: bigint = header.moduleHash & HASH_LOW64_MASK;
+  const packageLow: bigint = packageHash & HASH_LOW64_MASK;
+  return moduleLow === packageLow;
+}
+
+/**
  * Helper that returns a `LoadedPackage` from the memo or raises a fatal
  * diagnostic. Used to satisfy TypeScript's narrowing when the memo is
  * guaranteed (by control flow) to contain the entry.
@@ -907,6 +1125,7 @@ function raiseMissingLoaded(name: string): LoadedPackage {
     identityHash: "",
     moduleIds: [],
     deps: [],
+    sourceAvailable: true,
   };
 }
 

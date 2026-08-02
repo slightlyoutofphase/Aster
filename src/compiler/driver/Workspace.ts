@@ -118,6 +118,13 @@ export interface PackageEntry {
   readonly moduleIds: readonly ModuleId[];
   /** The on-disk directory the package was loaded from. */
   readonly rootDir: string;
+  /**
+   * Whether `.aster` source files were loaded for this package.
+   *
+   * `false` when the package was loaded AMU-only (Phase 8 source-free
+   * dependency path: source tree unavailable / denied; Sec5 intercepts only).
+   */
+  readonly sourceAvailable: boolean;
 }
 
 /**
@@ -153,12 +160,16 @@ export class Workspace {
    * @param rootDir  - The on-disk directory the package was loaded from.
    * @returns The registered {@link PackageEntry}.
    */
-  public registerPackage(manifest: PackageManifest, rootDir: string): PackageEntry {
+  public registerPackage(
+    manifest: PackageManifest,
+    rootDir: string,
+    sourceAvailable: boolean = true,
+  ): PackageEntry {
     const existing: PackageEntry | undefined = this.packages.get(manifest.name);
     if (existing !== undefined) {
       return existing;
     }
-    const entry: PackageEntry = { manifest, moduleIds: [], rootDir };
+    const entry: PackageEntry = { manifest, moduleIds: [], rootDir, sourceAvailable };
     this.packages.set(manifest.name, entry);
     if (this.rootPackageName === null) {
       this.rootPackageName = manifest.name;
@@ -208,6 +219,7 @@ export class Workspace {
       const updated: PackageEntry = {
         manifest: pkg.manifest,
         rootDir: pkg.rootDir,
+        sourceAvailable: pkg.sourceAvailable,
         moduleIds: [...pkg.moduleIds, id],
       };
       this.packages.set(packageName, updated);
@@ -277,6 +289,23 @@ export class Workspace {
    */
   public get rootPackage(): string | null {
     return this.rootPackageName;
+  }
+
+  /**
+   * Whether a registered package has loadable `.aster` sources.
+   *
+   * Unregistered names return `true` (fail-open for callers that have not
+   * yet consulted the package table); AMU-only packages return `false`.
+   *
+   * @param packageName - Package name as registered by {@link registerPackage}.
+   * @returns `true` when source is available or the package is unknown.
+   */
+  public isPackageSourceAvailable(packageName: string): boolean {
+    const entry: PackageEntry | undefined = this.packages.get(packageName);
+    if (entry === undefined) {
+      return true;
+    }
+    return entry.sourceAvailable;
   }
 
   /**

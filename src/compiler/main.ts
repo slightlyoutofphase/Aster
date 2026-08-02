@@ -105,6 +105,17 @@ export interface CompilerConfig {
   readonly format: OutputFormat;
   /** Whether to recursively lock dependencies bottom-up. */
   readonly recursive: boolean;
+  /**
+   * When `true`, Phase 1 loads non-root packages from validated AMUs only
+   * (no `.aster` collection). Used by the source-free dependency harness
+   * (Phase 8 gate / verification matrix). Default `false`.
+   */
+  readonly denyDependencySource: boolean;
+  /**
+   * On-disk AMU cache root for source-free dependency loads.
+   * Default `".aster-cache"` (resolved under `process.cwd()` by the loader).
+   */
+  readonly amuCacheRoot: string;
 }
 
 /**
@@ -138,6 +149,8 @@ export const DEFAULT_CONFIG: CompilerConfig = {
   wno: [],
   format: "human",
   recursive: false,
+  denyDependencySource: false,
+  amuCacheRoot: ".aster-cache",
 };
 
 /**

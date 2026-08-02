@@ -517,10 +517,14 @@ export class QueryOrchestrator {
     void ctx;
     // Phase 9 item 3: CLI `--allow-meta-*` applies only to Spec §14.6.4
     // ephemeral root packages synthesized for single-file scripts.
+    // Phase 8 source-free: `denyDependencySource` forces non-root packages
+    // to load from validated AMUs only (verification matrix stages 2–3).
     const loader: PackageLoader = new PackageLoader(this.workspace, this.engine, undefined, {
       allowMetaReadEnv: this.config.allowMetaReadEnv,
       allowMetaFilesystem: this.config.allowMetaFilesystem,
       allowMetaNetwork: this.config.allowMetaNetwork,
+      denyDependencySource: this.config.denyDependencySource,
+      amuCacheRoot: this.config.amuCacheRoot,
     });
     const loadResult: Result<WorkspaceDag, readonly Diagnostic[]> = loader.load(target);
     if (!loadResult.ok) {
