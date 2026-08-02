@@ -1495,12 +1495,35 @@ export class QueryOrchestrator {
     }
     {
       const ownerMir: ModuleId | undefined = this.defIdToModuleId.get(defId);
+      // Phase 8: only fail-closed when the owning package has no source.
+      // Do NOT treat "amuBacked" alone as deny — ordinary functions without
+      // Sec5 IR still lower from source when source is available.
       if (ownerMir !== undefined && !this.isModuleSourceAvailable(ownerMir)) {
         this.sourceFreeGuards.mirSourceLower += 1;
+        const diag: Diagnostic = makeDiagnostic(
+          "error",
+          "E0902",
+          `mir_of: no AMU Section 5 IR for DefId ${defId} (source unavailable for owning package)`,
+          SYNTHETIC_SPAN,
+          ownerMir,
+        );
+        this.engine.emit(diag);
+        return err<readonly Diagnostic[], MirOfResult>([diag]);
       }
     }
     // Demand typecheck_body first so Phase 7 results are available.
     await ctx.demand<number, { exprCount: number; stmtCount: number }>("typecheck_body", defId);
+    if (this.borrowChecker === null) {
+      const diag: Diagnostic = makeDiagnostic(
+        "fatal",
+        "F0007",
+        "mir_of: BorrowChecker not initialized for source lowering",
+        SYNTHETIC_SPAN,
+        makeModuleId(0),
+      );
+      this.engine.emit(diag);
+      return err<readonly Diagnostic[], MirOfResult>([diag]);
+    }
     const result: MirOfResult = this.borrowChecker.mirOf(defId as DefId);
     return ok<MirOfResult, readonly Diagnostic[]>(result);
   };
@@ -5353,10 +5376,8 @@ export class QueryOrchestrator {
    * @returns The primed MIR result, or `null` on miss/sentinel.
    */
   private tryMirOfAmuIntercept(defId: DefId): MirOfResult | null {
-    if (this.borrowChecker === null) {
-      const absent: MirOfResult | null = null;
-      return absent;
-    }
+    // ctfe_eval demands mir_of during typecheck, before setupBorrowChecker.
+    // Sec5 load must succeed without BorrowChecker; primeMir is optional.
     // Phase 8 item 2: meta funs use the same Section 5 read intercept as
     // const/ordinary — no meta-specific skip. Source is not required when a
     // valid Sec5 MIR block is present.
@@ -5449,7 +5470,9 @@ export class QueryOrchestrator {
       diagnosticCount: 0,
       typeInfoAccessorCallees: new Set<DefId>(),
     };
-    this.borrowChecker.primeMir(result);
+    if (this.borrowChecker !== null) {
+      this.borrowChecker.primeMir(result);
+    }
     this.driver.cacheManager.recordIntercept("mir");
     return result;
   }
@@ -6352,6 +6375,23 @@ export class QueryOrchestrator {
         const staticMethodDefId: DefId | undefined = resolved.extendStaticMethods.get(lookupKey);
         if (staticMethodDefId !== undefined) {
           return staticMethodDefId;
+        }
+        // Instance/conform methods on the type (e.g. U32::fmt via Display).
+        const instanceMethodDefId: DefId | undefined =
+          resolved.extendInstanceMethods.get(lookupKey);
+        if (instanceMethodDefId !== undefined) {
+          return instanceMethodDefId;
+        }
+      }
+      // Interface type: bind the interface method DefId so MIR Call sites
+      // such as `std::Display::fmt(...)` never lower to Const(Null).
+      if (this.checker !== null) {
+        const typeSig = this.checker.signatureOf(typeDefId);
+        if (typeSig.kind === "interface") {
+          const methodLookup = this.checker.lookupInterfaceMethod(typeDefId, methodName);
+          if (methodLookup.ok) {
+            return methodLookup.value.defId;
+          }
         }
       }
       const absent: DefId | null = null;

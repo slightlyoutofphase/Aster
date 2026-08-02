@@ -3500,6 +3500,11 @@ export class CfgBuilder {
             }
           }
         } else if (calleeDefId === null && segs.length === 3) {
+          // `pkg.Interface.method` (e.g. `std::Display::fmt`): Interface is
+          // often absent from the caller's local scope. Resolve via the
+          // package-qualified cross-module path (static, instance, or
+          // interface method — see makeCrossModuleStaticMethodResolver).
+          const pkgName: string = segs[0]!.name;
           const ifaceName: string = segs[1]!.name;
           const ifaceBinding = this.lookupModuleScope("type", ifaceName);
           if (ifaceBinding !== null) {
@@ -3509,6 +3514,16 @@ export class CfgBuilder {
             );
             if (methodLookup.ok) {
               calleeDefId = methodLookup.value.defId;
+            }
+          }
+          if (calleeDefId === null) {
+            const crossHit: DefId | null = this.crossModuleStaticMethodResolver(
+              pkgName,
+              ifaceName,
+              methodName,
+            );
+            if (crossHit !== null) {
+              calleeDefId = crossHit;
             }
           }
         }
