@@ -20,6 +20,10 @@
  *    `.amu`, the manager queries the {@link DiagnosticEngine}'s Taint Registry
  *    to guarantee that poisoned in-memory structures are never written to disk.
  *  - Query-interception counters for diagnostics (§18.5).
+ *
+ * Executable linkage uses only partitioned Spec §14.3.1 Canonical IDs.
+ * Cold-boot and same-process AMU readers are treated identically; there is
+ * no session-DefId or TypeInterner-portability exception path.
  */
 
 import { createHash } from "node:crypto";
@@ -142,13 +146,6 @@ export class CacheManager {
    * monomorphized using that witness.
    */
   private readonly witnessStampDependents: Map<string, number[]> = new Map();
-  /**
-   * Hash keys of AMU readers loaded from disk on cold boot (as opposed to
-   * written in this session). MIR TypeIds in cold AMUs are not portable across
-   * TypeInterner sessions until full Canonical-ID remapping is applied; mir_of
-   * intercepts must skip these readers (§14.3.1 linkage).
-   */
-  private readonly coldLoadedHashKeys: Set<string> = new Set();
   /** Count of Canonical IDs invalidated via Sec6 / structural diff this session. */
   private invalidationCount: number = 0;
 
@@ -292,7 +289,6 @@ export class CacheManager {
     const reader: AmuReader = new AmuReader(new Uint8Array(bytes));
     this.hotReaders.set(moduleId, reader);
     this.hotReadersByHash.set(key, reader);
-    this.coldLoadedHashKeys.delete(key);
     return true;
   }
 
@@ -551,7 +547,6 @@ export class CacheManager {
     }
     this.hotReaders.set(moduleId, reader);
     this.hotReadersByHash.set(key, reader);
-    this.coldLoadedHashKeys.add(key);
     return { reader, hit: true };
   }
 
@@ -586,7 +581,6 @@ export class CacheManager {
       return err<AmuReaderLookupError, AmuReader>("invalid_header");
     }
     this.hotReadersByHash.set(key, reader);
-    this.coldLoadedHashKeys.add(key);
     return ok<AmuReader, AmuReaderLookupError>(reader);
   }
 
@@ -639,7 +633,6 @@ export class CacheManager {
         continue;
       }
       this.hotReadersByHash.set(entry, reader);
-      this.coldLoadedHashKeys.add(entry);
       const queryEdges: AmuQueryEdge[] = reader.readQueryEdges();
       for (const edge of queryEdges) {
         this.addReverseEdge(edge.demandedCanonicalId, edge.callerCanonicalId);
@@ -734,20 +727,8 @@ export class CacheManager {
    */
   public primeFromDisk(): number {
     this.hotReadersByHash.clear();
-    this.coldLoadedHashKeys.clear();
     this.loadQueryDagFromCache();
     return this.hotReadersByHash.size;
-  }
-
-  /**
-   * Whether the AMU for `packageHash` was loaded from disk on cold boot
-   * (not written in this compilation session).
-   *
-   * @param packageHash - The package identity hash.
-   * @returns `true` iff the reader is cold-loaded.
-   */
-  public isColdLoaded(packageHash: bigint): boolean {
-    return this.coldLoadedHashKeys.has(this.hashKey(packageHash));
   }
 
   /**
