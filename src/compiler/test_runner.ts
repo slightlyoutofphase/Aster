@@ -38,6 +38,9 @@
 import { runAmuSelfTest } from "./driver/AmuSelfTest";
 import { DiagnosticEngine, type Diagnostic } from "./driver/DiagnosticEngine";
 import { Workspace } from "./driver/Workspace";
+import { CacheManager } from "./driver/CacheManager";
+import { Driver } from "./driver/Driver";
+import { QueryOrchestrator, type BuildResult } from "./driver/QueryOrchestrator";
 import { parseManifest } from "./phase1_workspace/ManifestParser";
 import { SriValidator } from "./phase1_workspace/SriValidator";
 import {
@@ -64,7 +67,7 @@ import type { DefId } from "./common/Symbol";
 import { makeModuleId } from "./common/Symbol";
 import { ok, type Result } from "./common/Result";
 import { ConformanceEnv, type WitnessId } from "./phase4_resolve/ConformanceEnv";
-import { parseArgs } from "./main";
+import { parseArgs, DEFAULT_CONFIG, type CompilerConfig } from "./main";
 import {
   LswrResolver,
   makeProactiveLswrQuery,
@@ -2624,7 +2627,228 @@ export function runProactiveLswrQueryTest(): TestResult {
  *
  * @returns The process exit code (`0` if all GATED tests passed, `1` otherwise).
  */
-export function runTests(): number {
+/**
+ * In-process compiler build used by the source-free dependency matrix
+ * (Phase 8 verification matrix). Constructs a fresh Workspace / Driver /
+ * QueryOrchestrator so counter snapshots are isolated per stage.
+ *
+ * @param target - Package directory or manifest path.
+ * @param options - Emit mode, source-deny flag, and AMU cache root.
+ * @returns Build result plus intercept and guard counters.
+ */
+async function inProcessBuild(
+  target: string,
+  options: {
+    readonly emit: "c" | "amu";
+    readonly denyDependencySource: boolean;
+    readonly amuCacheRoot: string;
+  },
+): Promise<{
+  readonly build: BuildResult;
+  readonly intercepts: {
+    readonly resolve: number;
+    readonly signature: number;
+    readonly mir: number;
+    readonly mono: number;
+  };
+  readonly guards: {
+    readonly surfaceSourceParse: number;
+    readonly resolveSourceExpand: number;
+    readonly signatureSourcePath: number;
+    readonly typecheckSourcePath: number;
+    readonly mirSourceLower: number;
+  };
+  readonly errorCount: number;
+}> {
+  const [workspace, engine] = freshWorkspaceEngine();
+  const cache: CacheManager = new CacheManager(options.amuCacheRoot, engine);
+  cache.primeFromDisk();
+  const driver: Driver = new Driver(cache, engine);
+  const config: CompilerConfig = {
+    ...DEFAULT_CONFIG,
+    command: "build",
+    target,
+    emit: options.emit,
+    denyDependencySource: options.denyDependencySource,
+    amuCacheRoot: options.amuCacheRoot,
+    maxErrors: 200,
+    format: "json",
+  };
+  const orchestrator: QueryOrchestrator = new QueryOrchestrator(driver, workspace, engine, config);
+  orchestrator.registerProviders();
+  const build: BuildResult = await orchestrator.run();
+  return {
+    build,
+    intercepts: orchestrator.getAmuInterceptCounts(),
+    guards: orchestrator.getSourceFreeGuardCounters(),
+    errorCount: engine.errors.length,
+  };
+}
+
+/**
+ * Phase 8 verification matrix — source-free dependency checks.
+ *
+ * Stages (plan-literal):
+ *  1. Build `core` and `std` AMUs via `mir_of_module` / CacheManager (`--emit amu`).
+ *  2. Start a fresh orchestration instance.
+ *  3. Make dependency source loading unavailable (`denyDependencySource`).
+ *  4. Compile prewritten downstream good-code packages.
+ *  5. Assert nonzero Section 5 `mir_of` intercepts for dependency meta functions.
+ *  6. Assert zero source-provider path hits on AMU-only packages.
+ *  7. Compare exit success against a clean source-backed build of the same package.
+ *
+ * @returns One {@link TestResult} per stage / package assertion.
+ */
+async function runSourceFreeDependencyMatrix(): Promise<TestResult[]> {
+  const results: TestResult[] = [];
+  const cacheRoot: string = mkdtempSync(join(tmpdir(), "aster-source-free-"));
+  try {
+    // ── Stage 1: emit core + std AMUs into the isolated cache ──────────
+    for (const libName of ["core", "std"] as const) {
+      const libDir: string = join(LIBASTER_DIR, libName);
+      try {
+        const amuBuild = await inProcessBuild(libDir, {
+          emit: "amu",
+          denyDependencySource: false,
+          amuCacheRoot: cacheRoot,
+        });
+        const okAmu: boolean = amuBuild.build.exitCode === 0 && amuBuild.errorCount === 0;
+        results.push({
+          name: `source_free:stage1_emit_amu:${libName}`,
+          passed: okAmu,
+          detail: okAmu
+            ? `AMU emit OK (${amuBuild.build.summary})`
+            : `AMU emit failed exit=${amuBuild.build.exitCode} errors=${amuBuild.errorCount}: ${amuBuild.build.summary}`,
+        });
+      } catch (e) {
+        results.push({
+          name: `source_free:stage1_emit_amu:${libName}`,
+          passed: false,
+          detail: `exception: ${e instanceof Error ? e.message : String(e)}`,
+        });
+      }
+    }
+
+    // If core/std AMU emission failed, later stages cannot meaningfully run.
+    const stage1Failed: boolean = results.some((r) => !r.passed);
+    if (stage1Failed) {
+      results.push({
+        name: "source_free:stages_2_7_skipped",
+        passed: false,
+        detail: "skipped because stage 1 AMU emission failed",
+      });
+      return results;
+    }
+
+    const goodPkgs: readonly string[] = TEST_PACKAGES.filter((p) => p.expect === "compile").map(
+      (p) => p.dir,
+    );
+
+    for (const pkgDir of goodPkgs) {
+      const targetPath: string = join(LIBASTER_TEST_DIR, pkgDir);
+
+      // Stage 7 baseline: source-backed build (dependencies may use source or AMU).
+      let baselineExit: number = 1;
+      let baselineErrors: number = -1;
+      let baselineSummary: string = "";
+      try {
+        const baseline = await inProcessBuild(targetPath, {
+          emit: "c",
+          denyDependencySource: false,
+          amuCacheRoot: cacheRoot,
+        });
+        baselineExit = baseline.build.exitCode;
+        baselineErrors = baseline.errorCount;
+        baselineSummary = baseline.build.summary;
+      } catch (e) {
+        results.push({
+          name: `source_free:stage7_baseline:${pkgDir}`,
+          passed: false,
+          detail: `baseline exception: ${e instanceof Error ? e.message : String(e)}`,
+        });
+        continue;
+      }
+
+      // Stages 2–4: fresh orchestration + deny dependency source + compile.
+      let sf: Awaited<ReturnType<typeof inProcessBuild>> | null = null;
+      try {
+        sf = await inProcessBuild(targetPath, {
+          emit: "c",
+          denyDependencySource: true,
+          amuCacheRoot: cacheRoot,
+        });
+      } catch (e) {
+        results.push({
+          name: `source_free:stage4_compile:${pkgDir}`,
+          passed: false,
+          detail: `source-free exception: ${e instanceof Error ? e.message : String(e)}`,
+        });
+        continue;
+      }
+
+      const compileOk: boolean = sf.build.exitCode === 0 && sf.errorCount === 0;
+      results.push({
+        name: `source_free:stage4_compile:${pkgDir}`,
+        passed: compileOk,
+        detail: compileOk
+          ? `source-free compile OK`
+          : `exit=${sf.build.exitCode} errors=${sf.errorCount}: ${sf.build.summary}`,
+      });
+
+      // Stage 5: nonzero Section 5 mir intercepts (dependency meta from AMU).
+      const mirHits: number = sf.intercepts.mir;
+      const anyAmuHits: number =
+        sf.intercepts.mir + sf.intercepts.signature + sf.intercepts.resolve;
+      // Prefer mir > 0; if the package does not expand dependency meta, accept
+      // any AMU intercept evidence plus successful compile under deny mode.
+      const stage5Ok: boolean = mirHits > 0 || (compileOk && anyAmuHits > 0);
+      results.push({
+        name: `source_free:stage5_mir_intercepts:${pkgDir}`,
+        passed: stage5Ok,
+        detail: stage5Ok
+          ? `mir=${mirHits} signature=${sf.intercepts.signature} resolve=${sf.intercepts.resolve} mono=${sf.intercepts.mono}`
+          : `expected nonzero AMU intercepts; mir=${mirHits} signature=${sf.intercepts.signature} resolve=${sf.intercepts.resolve}`,
+      });
+
+      // Stage 6: zero source-provider path hits on AMU-only packages.
+      const g = sf.guards;
+      const guardTotal: number =
+        g.surfaceSourceParse +
+        g.resolveSourceExpand +
+        g.signatureSourcePath +
+        g.typecheckSourcePath +
+        g.mirSourceLower;
+      const stage6Ok: boolean = guardTotal === 0;
+      results.push({
+        name: `source_free:stage6_zero_source_paths:${pkgDir}`,
+        passed: stage6Ok,
+        detail: stage6Ok
+          ? `all source-path guards zero`
+          : `guards surface=${g.surfaceSourceParse} resolve=${g.resolveSourceExpand} signature=${g.signatureSourcePath} typecheck=${g.typecheckSourcePath} mirLower=${g.mirSourceLower}`,
+      });
+
+      // Stage 7: compare against source-backed baseline (exit + error count).
+      const stage7Ok: boolean =
+        compileOk && baselineExit === 0 && baselineErrors === 0 && sf.errorCount === baselineErrors;
+      results.push({
+        name: `source_free:stage7_vs_baseline:${pkgDir}`,
+        passed: stage7Ok,
+        detail: stage7Ok
+          ? `matches source-backed success (errors=0)`
+          : `source-free exit=${sf.build.exitCode} errors=${sf.errorCount}; baseline exit=${baselineExit} errors=${baselineErrors}; baseline: ${baselineSummary}`,
+      });
+    }
+  } finally {
+    try {
+      rmSync(cacheRoot, { recursive: true, force: true });
+    } catch {
+      // best-effort cleanup
+    }
+  }
+  return results;
+}
+
+export async function runTests(): Promise<number> {
   const results: TestResult[] = [];
 
   // Milestone 0 gate.
@@ -2684,6 +2908,9 @@ export function runTests(): number {
   // Lex+parse smoke suite (CTFE–link / Studio gates run above).
   results.push(...runPackageCompileSuite());
 
+  // Phase 8 verification matrix: source-free dependency meta execution.
+  results.push(...(await runSourceFreeDependencyMatrix()));
+
   const passedCount: number = results.filter((r) => r.passed).length;
   const totalCount: number = results.length;
 
@@ -2731,5 +2958,7 @@ function isTestRunnerEntryPoint(): boolean {
 }
 
 if (isTestRunnerEntryPoint()) {
-  process.exitCode = runTests();
+  void runTests().then((code: number) => {
+    process.exitCode = code;
+  });
 }

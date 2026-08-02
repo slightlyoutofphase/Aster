@@ -322,6 +322,22 @@ export function parseArgs(
       case "--allow-meta-network":
         cfg.allowMetaNetwork = true;
         break;
+      case "--deny-dependency-source":
+        // Phase 8 verification matrix: non-root packages load from validated
+        // AMUs only (source tree treated as unavailable).
+        cfg.denyDependencySource = true;
+        break;
+      case "--amu-cache-root":
+        if (next === undefined || next.startsWith("-")) {
+          return {
+            ok: false,
+            error: `--amu-cache-root requires a path argument`,
+            code: "F0012",
+          };
+        }
+        cfg.amuCacheRoot = next;
+        i += 1;
+        break;
       case "--ctfe-step-limit":
         if (next === undefined || Number.isNaN(Number(next))) {
           return {
@@ -529,7 +545,7 @@ async function runBuild(
     flushDiagnostics(config, engine);
     return 1;
   }
-  const cache: CacheManager = new CacheManager(".aster-cache", engine);
+  const cache: CacheManager = new CacheManager(config.amuCacheRoot, engine);
   // §18.5 cold boot: prime hot AMU readers + Sec6 reverse DAG before any
   // query demand so resolve/signature/mir intercepts can fire on hit.
   cache.primeFromDisk();
@@ -1067,6 +1083,9 @@ function printHelp(): void {
     "                    elapsed ms, call counts, step-limit failures;",
     "                    sorted by canonical DefId; human or --format json)",
     "  --allow-meta-read-env | --allow-meta-filesystem | --allow-meta-network",
+    "  --deny-dependency-source  Load non-root packages from validated AMUs only",
+    "                            (Phase 8 source-free dependency gate)",
+    "  --amu-cache-root <dir>  AMU cache root (default: .aster-cache)",
     "  --ctfe-step-limit <n>   CTFE operation cap (default: 10000000)",
     "  --max-errors <n>        Abort after N errors (default: 50)",
     "  -Werror                 Treat warnings as errors",

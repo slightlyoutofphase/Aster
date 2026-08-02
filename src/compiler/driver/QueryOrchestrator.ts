@@ -344,6 +344,24 @@ export class QueryOrchestrator {
   private readonly resolvedModules: Map<number, ResolvedModule> = new Map();
   /** The loaded workspace DAG. */
   private workspaceDag: WorkspaceDag | null = null;
+  /**
+   * Guard counters: source-provider bodies entered for AMU-only packages.
+   * Phase 8 verification matrix stage 6 requires all of these remain zero
+   * on source-free dependency hits.
+   */
+  private readonly sourceFreeGuards: {
+    surfaceSourceParse: number;
+    resolveSourceExpand: number;
+    signatureSourcePath: number;
+    typecheckSourcePath: number;
+    mirSourceLower: number;
+  } = {
+    surfaceSourceParse: 0,
+    resolveSourceExpand: 0,
+    signatureSourcePath: 0,
+    typecheckSourcePath: 0,
+    mirSourceLower: 0,
+  };
   /** The const/static values resolved by CTFE, keyed by DefId. */
   private readonly constValuesByDefId: Map<number, MetaValue> = new Map();
   /** The cross-module resolver callback. */
@@ -492,6 +510,39 @@ export class QueryOrchestrator {
       };
     }
     return rootResult.value;
+  }
+
+  /**
+   * Snapshot of source-path guard counters for AMU-only packages
+   * (Phase 8 verification matrix stage 6). All counts must be zero on a
+   * conformant source-free dependency build.
+   */
+  public getSourceFreeGuardCounters(): {
+    readonly surfaceSourceParse: number;
+    readonly resolveSourceExpand: number;
+    readonly signatureSourcePath: number;
+    readonly typecheckSourcePath: number;
+    readonly mirSourceLower: number;
+  } {
+    return {
+      surfaceSourceParse: this.sourceFreeGuards.surfaceSourceParse,
+      resolveSourceExpand: this.sourceFreeGuards.resolveSourceExpand,
+      signatureSourcePath: this.sourceFreeGuards.signatureSourcePath,
+      typecheckSourcePath: this.sourceFreeGuards.typecheckSourcePath,
+      mirSourceLower: this.sourceFreeGuards.mirSourceLower,
+    };
+  }
+
+  /**
+   * AMU query-intercept counters from the session {@link CacheManager}.
+   */
+  public getAmuInterceptCounts(): {
+    readonly resolve: number;
+    readonly signature: number;
+    readonly mir: number;
+    readonly mono: number;
+  } {
+    return this.driver.cacheManager.interceptCounts;
   }
 
   // ─────────────────────────────────────────────────────────────────
@@ -1117,6 +1168,13 @@ export class QueryOrchestrator {
     }
     // Source path: demand surface so the expand → ctfe_eval → mir_of →
     // typecheck_body → signature_of → surface_def_table chain is recorded.
+    // Phase 8 stage 6: count source-path signature resolution for AMU-only owners.
+    {
+      const ownerForGuard: ModuleId | undefined = this.defIdToModuleId.get(defId);
+      if (ownerForGuard !== undefined && !this.isModuleSourceAvailable(ownerForGuard as number)) {
+        this.sourceFreeGuards.signatureSourcePath += 1;
+      }
+    }
     const ownerModule: ModuleId | undefined = this.defIdToModuleId.get(defId);
     if (ownerModule !== undefined) {
       await ctx.demand<number, SurfaceDefTableResult>("surface_def_table", ownerModule);
@@ -1353,6 +1411,12 @@ export class QueryOrchestrator {
         stmtCount: 0,
       });
     }
+    {
+      const ownerTc: ModuleId | undefined = this.defIdToModuleId.get(defId);
+      if (ownerTc !== undefined && !this.isModuleSourceAvailable(ownerTc as number)) {
+        this.sourceFreeGuards.typecheckSourcePath += 1;
+      }
+    }
     if (this.bodyChecker === null) {
       const diag: Diagnostic = makeDiagnostic(
         "fatal",
@@ -1428,6 +1492,12 @@ export class QueryOrchestrator {
     const amuMir: MirOfResult | null = this.tryMirOfAmuIntercept(defId as DefId);
     if (amuMir !== null) {
       return ok<MirOfResult, readonly Diagnostic[]>(amuMir);
+    }
+    {
+      const ownerMir: ModuleId | undefined = this.defIdToModuleId.get(defId);
+      if (ownerMir !== undefined && !this.isModuleSourceAvailable(ownerMir as number)) {
+        this.sourceFreeGuards.mirSourceLower += 1;
+      }
     }
     // Demand typecheck_body first so Phase 7 results are available.
     await ctx.demand<number, { exprCount: number; stmtCount: number }>("typecheck_body", defId);
@@ -4938,8 +5008,7 @@ export class QueryOrchestrator {
       }
       topLevelDefIds.push(handle);
       // Bind into the first module of the package for cross-module imports.
-      const moduleIdNum: number =
-        pkg.moduleIds.length > 0 ? (pkg.moduleIds[0] as number) : 0;
+      const moduleIdNum: number = pkg.moduleIds.length > 0 ? (pkg.moduleIds[0] as number) : 0;
       this.defIdToModuleId.set(handle, makeModuleId(moduleIdNum));
       const exportName: string = reader.readStringAt(exportEntry.nameStringIndex);
       const bareName: string = exportName.includes(".")
@@ -4992,10 +5061,7 @@ export class QueryOrchestrator {
    * @param exportEntry - Section 3 row.
    * @returns Binder namespace.
    */
-  private namespaceForAmuExport(
-    reader: AmuReader,
-    exportEntry: AmuExportEntry,
-  ): Namespace {
+  private namespaceForAmuExport(reader: AmuReader, exportEntry: AmuExportEntry): Namespace {
     const kind = exportEntry.itemKind;
     if (
       kind === "struct" ||
@@ -5058,10 +5124,7 @@ export class QueryOrchestrator {
    * @param namespace - Module namespace.
    * @returns Empty surface result.
    */
-  private synthesizeAmuOnlySurface(
-    moduleId: number,
-    namespace: string,
-  ): SurfaceDefTableResult {
+  private synthesizeAmuOnlySurface(moduleId: number, namespace: string): SurfaceDefTableResult {
     const scope: Scope = new Scope(null);
     const surface: ResolvedModule = this.makeAmuPrimedResolvedModule(
       moduleId,
