@@ -4052,8 +4052,42 @@ export class QueryOrchestrator {
       if (homePkg !== null && homePkg.name === pkg.name) {
         return;
       }
-      const remoteLocalCanon: number | undefined = this.amuBackedDefIdLocalCanon.get(remoteDefId);
-      const remotePkgHash: bigint | undefined = this.amuBackedDefIdPackageHash.get(remoteDefId);
+      let remoteLocalCanon: number | undefined = this.amuBackedDefIdLocalCanon.get(remoteDefId);
+      let remotePkgHash: bigint | undefined = this.amuBackedDefIdPackageHash.get(remoteDefId);
+      // Recover from dependency AMU Sec3 when the live DefId was not bound
+      // during the dependency's Sec3 write (nested helpers, late registration).
+      if (
+        (remoteLocalCanon === undefined || remotePkgHash === undefined) &&
+        homePkg !== null &&
+        homePkg.name !== pkg.name
+      ) {
+        const depHash: bigint = this.parsePackageHash(homePkg);
+        const depReaderResult = this.driver.cacheManager.getReaderForPackage(depHash);
+        if (depReaderResult.ok) {
+          const depReader = depReaderResult.value;
+          const symEntry = this.defTable.lookup(remoteDefId as DefId);
+          const wantName: string =
+            symEntry !== undefined
+              ? (this.amuExportNameForDef(remoteDefId as DefId) ?? symEntry.name)
+              : "";
+          if (wantName.length > 0) {
+            const depExports = depReader.readExports();
+            for (const exp of depExports) {
+              const expName: string = depReader.readStringAt(exp.nameStringIndex);
+              const bare: string = expName.includes(".")
+                ? (expName.split(".").pop() ?? expName)
+                : expName;
+              if (expName === wantName || bare === wantName) {
+                remoteLocalCanon = exp.canonicalId >>> 0;
+                remotePkgHash = depHash;
+                this.amuBackedDefIdLocalCanon.set(remoteDefId, remoteLocalCanon);
+                this.amuBackedDefIdPackageHash.set(remoteDefId, remotePkgHash);
+                break;
+              }
+            }
+          }
+        }
+      }
       if (remoteLocalCanon === undefined || remotePkgHash === undefined) {
         // Defining package has not written Sec3 yet, or symbol is not exportable.
         // mapSessionToCanonical fails closed (Phase 7 item 9).
@@ -4106,10 +4140,18 @@ export class QueryOrchestrator {
       if (itemKind === null) {
         continue;
       }
+      // Only promote helpers that belong to this package (Phase 7 item 8).
+      const home: WorkspaceDagPackage | null = this.packageForDefId(defId);
+      if (home !== null && home.name !== pkg.name) {
+        continue;
+      }
       localDefIds.add(defId);
       const exportName: string = this.amuExportNameForDef(defId) ?? entry.name;
       stringSet.add(exportName);
       exportCandidates.push({ defId, name: exportName, kind: itemKind });
+      if (!this.defIdToModuleId.has(defId) && pkg.moduleIds.length > 0) {
+        this.defIdToModuleId.set(defId, pkg.moduleIds[0]!);
+      }
     }
     // Promote same-package MIR-referenced helpers into Sec3 (Phase 7 item 8)
     // before finalizing Sec3 order. Foreign harvest runs only after Sec3 bind.
@@ -4141,6 +4183,11 @@ export class QueryOrchestrator {
         const exportName: string = this.amuExportNameForDef(id) ?? entry.name;
         stringSet.add(exportName);
         exportCandidates.push({ defId: id, name: exportName, kind: itemKind });
+        // Record module ownership for nested helpers so packageForDefId /
+        // packageHashForDefId remain stable for intercepts and Sec2b harvest.
+        if (!this.defIdToModuleId.has(id) && pkg.moduleIds.length > 0) {
+          this.defIdToModuleId.set(id, pkg.moduleIds[0]!);
+        }
       });
     }
     // Phase 7 item 11: deterministic unique Sec3 rows — one entry per DefId,
@@ -4634,6 +4681,51 @@ export class QueryOrchestrator {
    * @returns The package, or `null`.
    */
   private packageForDefId(defId: DefId): WorkspaceDagPackage | null {
+    const direct: WorkspaceDagPackage | null = this.packageForDefIdDirect(defId);
+    if (direct !== null) {
+      return direct;
+    }
+    // Nested decls (e.g. struct FatPtr inside a function body) are allocated
+    // with parentModule pointing at the enclosing module/function DefId.
+    // Walk that chain so Phase 7 item 8 can place them in the correct Sec3.
+    const seen: Set<number> = new Set();
+    let current: DefId | null = defId;
+    while (current !== null && !seen.has(current as number)) {
+      seen.add(current as number);
+      const entry = this.defTable.lookup(current);
+      if (entry === undefined) {
+        break;
+      }
+      if (entry.kind === "module") {
+        const byModuleName: WorkspaceDagPackage | null = this.packageForModuleSymbolName(
+          entry.name,
+        );
+        if (byModuleName !== null) {
+          return byModuleName;
+        }
+      }
+      if (entry.parentModule === null || entry.parentModule === current) {
+        break;
+      }
+      const parentDirect: WorkspaceDagPackage | null = this.packageForDefIdDirect(
+        entry.parentModule,
+      );
+      if (parentDirect !== null) {
+        return parentDirect;
+      }
+      current = entry.parentModule;
+    }
+    const absent: WorkspaceDagPackage | null = null;
+    return absent;
+  }
+
+  /**
+   * Direct package lookup without parentModule walking.
+   *
+   * @param defId - The DefId.
+   * @returns The owning package, or null.
+   */
+  private packageForDefIdDirect(defId: DefId): WorkspaceDagPackage | null {
     // Prefer the DefId→ModuleId index (covers top-level, extend, ephemeral
     // ownership recorded during resolve) before scanning maps.
     const indexedMid: ModuleId | undefined = this.defIdToModuleId.get(defId);
@@ -4662,6 +4754,35 @@ export class QueryOrchestrator {
     }
     const absent: WorkspaceDagPackage | null = null;
     return absent;
+  }
+
+  /**
+   * Resolve a package from a module symbol name / namespace (nested-decl recovery).
+   *
+   * @param moduleSymbolName - Name on the module DefId or workspace namespace.
+   * @returns Matching package, or null.
+   */
+  private packageForModuleSymbolName(moduleSymbolName: string): WorkspaceDagPackage | null {
+    if (this.workspaceDag === null) {
+      return null;
+    }
+    for (const pkg of this.workspaceDag.packages) {
+      if (pkg.name === moduleSymbolName) {
+        return pkg;
+      }
+      for (const modNs of pkg.modules) {
+        if (modNs === moduleSymbolName || modNs.endsWith(`.${moduleSymbolName}`)) {
+          return pkg;
+        }
+      }
+      for (const mid of pkg.moduleIds) {
+        const mod = this.workspace.getModule(mid);
+        if (mod !== undefined && mod.namespace === moduleSymbolName) {
+          return pkg;
+        }
+      }
+    }
+    return null;
   }
 
   /**
@@ -5112,6 +5233,7 @@ export class QueryOrchestrator {
       extendMethodToType: new Map(),
       extendInstanceMethods: new Map(),
       extendInstanceMethodDecls: new Map(),
+      extendInstanceMethodToType: new Map(),
       conformanceMethodDefIds: new Set(),
       conformanceMethodToInterface: new Map(),
       emitCapableExtendInstanceMethodDefIds: new Set(),

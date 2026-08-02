@@ -211,10 +211,18 @@ export class PackageLoader {
     this.diagnostics = diagnostics;
     this.sri = new SriValidator();
     this.searchPaths = searchPaths ?? defaultSearchPaths();
+    // exactOptionalPropertyTypes: only include keys that are actually set
+    // (do not assign `undefined` into optional boolean fields).
     this.ephemeralMetaOverrides = {
-      allowMetaReadEnv: options.allowMetaReadEnv,
-      allowMetaFilesystem: options.allowMetaFilesystem,
-      allowMetaNetwork: options.allowMetaNetwork,
+      ...(options.allowMetaReadEnv !== undefined
+        ? { allowMetaReadEnv: options.allowMetaReadEnv }
+        : {}),
+      ...(options.allowMetaFilesystem !== undefined
+        ? { allowMetaFilesystem: options.allowMetaFilesystem }
+        : {}),
+      ...(options.allowMetaNetwork !== undefined
+        ? { allowMetaNetwork: options.allowMetaNetwork }
+        : {}),
     };
     this.denyDependencySource = options.denyDependencySource === true;
     this.amuCacheRoot =
