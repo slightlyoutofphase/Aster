@@ -1,0 +1,37 @@
+diff --git a/src/compiler/driver/QueryOrchestrator.ts b/src/compiler/driver/QueryOrchestrator.ts
+index 2d10e6c..a1e6c02 100644
+--- a/src/compiler/driver/QueryOrchestrator.ts
++++ b/src/compiler/driver/QueryOrchestrator.ts
+@@ -1970,21 +1970,20 @@ export class QueryOrchestrator {
+    */
+   private readonly typeUnquoteResults: Map<Expr, TypeNode> = new Map();
+   /**
+-   * AMU Local Canonical ID → process-local handle DefId, keyed by
+-   * `"${packageHashHex}:${localCanonicalId}"` (Phase 7 items 4 / 8;
+-   * Non-negotiable rule 8 — keyed only by package hash + Local ID).
+-   */
+-  private readonly amuLocalToSessionDefId: Map<string, DefId> = new Map();
+-  /**
+-   * Handle DefId → package identity hash for AMU-backed symbols
+-   * (allocated via {@link sessionDefIdForAmuLocalExport}).
++   * Write-time only: live source DefId → Local Canonical ID for the package
++   * that was just emitted. Used so same-process `mir_of(liveDefId)` can
++   * locate the Sec3 row after `mir_of_module` wrote the AMU.
++   *
++   * NEVER used to allocate a process-local DefId from a Canonical ID.
++   * Executable linkage uses the Canonical ID itself (plan non-negotiable
++   * rule 8 / Phase 7 items 4–9).
+    */
+-  private readonly amuBackedDefIdPackageHash: Map<number, bigint> = new Map();
++  private readonly liveDefIdToLocalCanon: Map<number, number> = new Map();
+   /**
+-   * Handle DefId → Local Canonical ID for AMU-backed symbols (index-only
+-   * reverse of {@link amuLocalToSessionDefId}; never uses export names).
++   * Write-time only: live source DefId → package identity hash of the AMU
++   * that recorded the corresponding Local Canonical ID.
+    */
+-  private readonly amuBackedDefIdLocalCanon: Map<number, number> = new Map();
++  private readonly liveDefIdToPackageHash: Map<number, bigint> = new Map();
+
+   /**
+    * Ensure the cross-module resolver is initialized.
