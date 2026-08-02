@@ -2681,7 +2681,7 @@ async function inProcessBuild(
     build,
     intercepts: orchestrator.getAmuInterceptCounts(),
     guards: orchestrator.getSourceFreeGuardCounters(),
-    errorCount: engine.errors.length,
+    errorCount: engine.errors,
   };
 }
 
@@ -2729,7 +2729,7 @@ async function runSourceFreeDependencyMatrix(): Promise<TestResult[]> {
       }
     }
 
-    // If core/std AMU emission failed, later stages cannot meaningfully run.
+    // If core/std AMU emission failed, the following stages cannot meaningfully run.
     const stage1Failed: boolean = results.some((r) => !r.passed);
     if (stage1Failed) {
       results.push({
@@ -2795,19 +2795,16 @@ async function runSourceFreeDependencyMatrix(): Promise<TestResult[]> {
           : `exit=${sf.build.exitCode} errors=${sf.errorCount}: ${sf.build.summary}`,
       });
 
-      // Stage 5: nonzero Section 5 mir intercepts (dependency meta from AMU).
+      // Stage 5 (verification matrix): nonzero Section 5 mir_of intercepts for
+      // dependency meta functions loaded from AMU under source-deny mode.
       const mirHits: number = sf.intercepts.mir;
-      const anyAmuHits: number =
-        sf.intercepts.mir + sf.intercepts.signature + sf.intercepts.resolve;
-      // Prefer mir > 0; if the package does not expand dependency meta, accept
-      // any AMU intercept evidence plus successful compile under deny mode.
-      const stage5Ok: boolean = mirHits > 0 || (compileOk && anyAmuHits > 0);
+      const stage5Ok: boolean = mirHits > 0;
       results.push({
         name: `source_free:stage5_mir_intercepts:${pkgDir}`,
         passed: stage5Ok,
         detail: stage5Ok
           ? `mir=${mirHits} signature=${sf.intercepts.signature} resolve=${sf.intercepts.resolve} mono=${sf.intercepts.mono}`
-          : `expected nonzero AMU intercepts; mir=${mirHits} signature=${sf.intercepts.signature} resolve=${sf.intercepts.resolve}`,
+          : `expected nonzero Section 5 mir intercepts; mir=${mirHits} signature=${sf.intercepts.signature} resolve=${sf.intercepts.resolve}`,
       });
 
       // Stage 6: zero source-provider path hits on AMU-only packages.
@@ -2841,8 +2838,14 @@ async function runSourceFreeDependencyMatrix(): Promise<TestResult[]> {
   } finally {
     try {
       rmSync(cacheRoot, { recursive: true, force: true });
-    } catch {
-      // best-effort cleanup
+    } catch (cleanupErr: unknown) {
+      const cleanupMsg: string =
+        cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr);
+      results.push({
+        name: "source_free:cache_cleanup",
+        passed: false,
+        detail: `failed to remove temporary AMU cache at ${cacheRoot}: ${cleanupMsg}`,
+      });
     }
   }
   return results;

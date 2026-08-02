@@ -1171,7 +1171,7 @@ export class QueryOrchestrator {
     // Phase 8 stage 6: count source-path signature resolution for AMU-only owners.
     {
       const ownerForGuard: ModuleId | undefined = this.defIdToModuleId.get(defId);
-      if (ownerForGuard !== undefined && !this.isModuleSourceAvailable(ownerForGuard as number)) {
+      if (ownerForGuard !== undefined && !this.isModuleSourceAvailable(ownerForGuard)) {
         this.sourceFreeGuards.signatureSourcePath += 1;
       }
     }
@@ -1405,7 +1405,7 @@ export class QueryOrchestrator {
     // Phase 8 gate: AMU-backed DefIds have no source body to typecheck.
     // mir_of serves Sec5 MIR without demanding typecheck_body; if another
     // path demands it, succeed with zero counts and no BodyChecker walk.
-    if (this.amuBackedDefIdPackageHash.has(defId as DefId)) {
+    if (this.amuBackedDefIdPackageHash.has(defId)) {
       return ok<{ exprCount: number; stmtCount: number }, readonly Diagnostic[]>({
         exprCount: 0,
         stmtCount: 0,
@@ -1413,7 +1413,7 @@ export class QueryOrchestrator {
     }
     {
       const ownerTc: ModuleId | undefined = this.defIdToModuleId.get(defId);
-      if (ownerTc !== undefined && !this.isModuleSourceAvailable(ownerTc as number)) {
+      if (ownerTc !== undefined && !this.isModuleSourceAvailable(ownerTc)) {
         this.sourceFreeGuards.typecheckSourcePath += 1;
       }
     }
@@ -1495,7 +1495,7 @@ export class QueryOrchestrator {
     }
     {
       const ownerMir: ModuleId | undefined = this.defIdToModuleId.get(defId);
-      if (ownerMir !== undefined && !this.isModuleSourceAvailable(ownerMir as number)) {
+      if (ownerMir !== undefined && !this.isModuleSourceAvailable(ownerMir)) {
         this.sourceFreeGuards.mirSourceLower += 1;
       }
     }
@@ -2115,20 +2115,22 @@ export class QueryOrchestrator {
    */
   private readonly typeUnquoteResults: Map<Expr, TypeNode> = new Map();
   /**
-   * Write-time only: live source DefId → Local Canonical ID for the package
-   * that was just emitted. Used so same-process `mir_of(liveDefId)` can
-   * locate the Sec3 row after `mir_of_module` wrote the AMU.
-   *
-   * NEVER used to allocate a process-local DefId from a Canonical ID.
-   * Executable linkage uses the Canonical ID itself (plan non-negotiable
-   * rule 8 / Phase 7 items 4–9).
+   * Process-local handle DefId → package identity hash for AMU-backed
+   * symbols (Phase 7 / Phase 8 Sec3 priming). Keyed by branded DefId so
+   * packageHashForDefId and mir_of intercepts resolve without source.
    */
-  private readonly liveDefIdToLocalCanon: Map<number, number> = new Map();
+  private readonly amuBackedDefIdPackageHash: Map<number, bigint> = new Map();
   /**
-   * Write-time only: live source DefId → package identity hash of the AMU
-   * that recorded the corresponding Local Canonical ID.
+   * Process-local handle DefId → Local-Space Canonical ID (or Sec3 index
+   * encoded as Local Canonical ID) for AMU-backed symbols.
    */
-  private readonly liveDefIdToPackageHash: Map<number, bigint> = new Map();
+  private readonly amuBackedDefIdLocalCanon: Map<number, number> = new Map();
+  /**
+   * `(packageHash, Local Canonical ID)` session key → process-local handle
+   * DefId. Ensures repeated Sec3 lookups reuse the same opaque handle
+   * (Non-negotiable rule 8).
+   */
+  private readonly amuLocalToSessionDefId: Map<string, DefId> = new Map();
 
   /**
    * Ensure the cross-module resolver is initialized.
@@ -4148,7 +4150,7 @@ export class QueryOrchestrator {
       const seenDef: Set<number> = new Set();
       exportCandidates.sort((a, b) => (a.defId as number) - (b.defId as number));
       for (const cand of exportCandidates) {
-        const d: number = cand.defId as number;
+        const d: number = cand.defId;
         if (seenDef.has(d)) {
           continue;
         }
@@ -4935,8 +4937,9 @@ export class QueryOrchestrator {
    * @param moduleId - Workspace module id (number form).
    * @returns `true` when source providers may run for this module.
    */
-  private isModuleSourceAvailable(moduleId: number): boolean {
-    const mod = this.workspace.getModule(makeModuleId(moduleId));
+  private isModuleSourceAvailable(moduleId: ModuleId | number): boolean {
+    const rawId: number = moduleId;
+    const mod = this.workspace.getModule(makeModuleId(rawId));
     if (mod === undefined) {
       return true;
     }
@@ -5008,7 +5011,7 @@ export class QueryOrchestrator {
       }
       topLevelDefIds.push(handle);
       // Bind into the first module of the package for cross-module imports.
-      const moduleIdNum: number = pkg.moduleIds.length > 0 ? (pkg.moduleIds[0] as number) : 0;
+      const moduleIdNum: number = pkg.moduleIds.length > 0 ? pkg.moduleIds[0]! : 0;
       this.defIdToModuleId.set(handle, makeModuleId(moduleIdNum));
       const exportName: string = reader.readStringAt(exportEntry.nameStringIndex);
       const bareName: string = exportName.includes(".")
@@ -5034,21 +5037,22 @@ export class QueryOrchestrator {
       const modEntry = this.workspace.getModule(moduleId);
       const namespace: string =
         modEntry !== undefined ? modEntry.namespace : (pkg.modules[0] ?? pkg.name);
+      const moduleIdNum: number = moduleId;
       const surface: ResolvedModule = this.makeAmuPrimedResolvedModule(
-        moduleId as number,
+        moduleIdNum,
         namespace,
         scope,
         topLevelDefIds,
       );
       const result: SurfaceDefTableResult = {
-        moduleId: moduleId as number,
+        moduleId: moduleIdNum,
         rawModules: [],
         topLevelDefIds,
         surface,
         declByDefId: new Map(),
       };
-      this.surfaceResults.set(moduleId as number, result);
-      this.resolvedModules.set(moduleId as number, surface);
+      this.surfaceResults.set(moduleIdNum, result);
+      this.resolvedModules.set(moduleIdNum, surface);
       // Hot-bind the AMU reader to this module id for intercepts.
       this.driver.cacheManager.readAmu(moduleId, packageHash);
     }
