@@ -80,7 +80,7 @@ import {
   resolveValuePathInScope,
   type ImplicitUnquoteCallResolver,
 } from "../phase4_resolve/NameBinder";
-import { DefTable, type Scope, type Namespace } from "../phase4_resolve/DefTable";
+import { DefTable, Scope, type Namespace } from "../phase4_resolve/DefTable";
 import {
   SignatureChecker,
   type Signature,
@@ -118,7 +118,7 @@ import {
   type WitnessStamp,
 } from "../phase9_mono/WitnessStamper";
 import { Monomorphizer, emptySubsts } from "../phase9_mono/Monomorphizer";
-import type { WitnessEntry } from "../phase4_resolve/ConformanceEnv";
+import { ConformanceEnv, type WitnessEntry } from "../phase4_resolve/ConformanceEnv";
 import { CCodegen } from "../phase10_codegen_c/CCodegen";
 import type { CCodegenOutput } from "../phase10_codegen_c/CEmitter";
 import {
@@ -531,6 +531,10 @@ export class QueryOrchestrator {
       return err<readonly Diagnostic[], WorkspaceDag>(loadResult.error);
     }
     this.workspaceDag = loadResult.value;
+    // Phase 8 source-free: prime Sec3 Local exports into session DefIds and
+    // packageScopes so downstream source packages can resolve imports and
+    // demand signature_of / mir_of without dependency source.
+    this.primeAmuOnlyPackages();
     return ok<WorkspaceDag, readonly Diagnostic[]>(loadResult.value);
   };
 
@@ -585,6 +589,20 @@ export class QueryOrchestrator {
       );
       this.engine.emit(diag);
       return err<readonly Diagnostic[], SurfaceDefTableResult>([diag]);
+    }
+    // Phase 8 gate: AMU-only packages never parse source. Return the
+    // Sec3-primed surface produced by primeAmuOnlyPackages (or synthesize).
+    if (!this.isModuleSourceAvailable(moduleId)) {
+      const primed: SurfaceDefTableResult | undefined = this.surfaceResults.get(moduleId);
+      if (primed !== undefined) {
+        return ok<SurfaceDefTableResult, readonly Diagnostic[]>(primed);
+      }
+      const synthetic: SurfaceDefTableResult = this.synthesizeAmuOnlySurface(
+        moduleId,
+        modEntry.namespace,
+      );
+      this.surfaceResults.set(moduleId, synthetic);
+      return ok<SurfaceDefTableResult, readonly Diagnostic[]>(synthetic);
     }
     // Collect every parsed RawModule for this module (lex + parse).
     const moduleRawModules: RawModule[] = [];
@@ -706,6 +724,13 @@ export class QueryOrchestrator {
     ctx: QueryContext,
   ): Promise<Result<ExpandTopLevelMacrosResult, readonly Diagnostic[]>> => {
     await Promise.resolve();
+    // Phase 8: AMU-only modules have no top-level macros to expand from source.
+    if (!this.isModuleSourceAvailable(moduleId)) {
+      return ok<ExpandTopLevelMacrosResult, readonly Diagnostic[]>({
+        moduleId,
+        synthesizedDecls: [],
+      });
+    }
     // Demand surface_def_table first (§10.2 tier 2 demands tier 1).
     const surfaceResult = await ctx.demand<number, SurfaceDefTableResult>(
       "surface_def_table",
@@ -906,6 +931,25 @@ export class QueryOrchestrator {
     ctx: QueryContext,
   ): Promise<Result<ResolvedModule, readonly Diagnostic[]>> => {
     await Promise.resolve();
+    // Phase 8: AMU-only modules are fully primed from Sec3 — no source resolve.
+    if (!this.isModuleSourceAvailable(moduleId)) {
+      const existing: ResolvedModule | undefined = this.resolvedModules.get(moduleId);
+      if (existing !== undefined) {
+        this.tryResolveModuleAmuIntercept(moduleId);
+        return ok<ResolvedModule, readonly Diagnostic[]>(existing);
+      }
+      const surfaceResultEarly = await ctx.demand<number, SurfaceDefTableResult>(
+        "surface_def_table",
+        moduleId,
+      );
+      if (!surfaceResultEarly.ok) {
+        return err<readonly Diagnostic[], ResolvedModule>(surfaceResultEarly.error);
+      }
+      const resolved: ResolvedModule = surfaceResultEarly.value.surface;
+      this.resolvedModules.set(moduleId, resolved);
+      this.tryResolveModuleAmuIntercept(moduleId);
+      return ok<ResolvedModule, readonly Diagnostic[]>(resolved);
+    }
     // Demand surface_def_table (tier 1).
     const surfaceResult = await ctx.demand<number, SurfaceDefTableResult>(
       "surface_def_table",
@@ -1062,9 +1106,17 @@ export class QueryOrchestrator {
       this.engine.emit(diag);
       return err<readonly Diagnostic[], Signature>([diag]);
     }
-    // Locate owning module via query-owned maps and demand its surface so
-    // the expand → ctfe_eval → mir_of → typecheck_body → signature_of →
-    // surface_def_table chain is recorded.
+    // Phase 8 gate: try Section 3/5 signature intercept BEFORE demanding
+    // surface_def_table so dependency AMU hits never invoke source providers
+    // for that function (verification matrix stage 6).
+    this.registerEphemeralWithCheckers(defId as DefId);
+    this.checker.prepareDelegationExpansion();
+    const amuSigEarly: Signature | null = this.trySignatureOfAmuIntercept(defId as DefId);
+    if (amuSigEarly !== null) {
+      return ok<Signature, readonly Diagnostic[]>(this.checker.signatureOf(defId as DefId));
+    }
+    // Source path: demand surface so the expand → ctfe_eval → mir_of →
+    // typecheck_body → signature_of → surface_def_table chain is recorded.
     const ownerModule: ModuleId | undefined = this.defIdToModuleId.get(defId);
     if (ownerModule !== undefined) {
       await ctx.demand<number, SurfaceDefTableResult>("surface_def_table", ownerModule);
@@ -1074,7 +1126,6 @@ export class QueryOrchestrator {
         await ctx.demand<number, SurfaceDefTableResult>("surface_def_table", ephOwner);
       }
     }
-    this.registerEphemeralWithCheckers(defId as DefId);
     await this.expandTypePositionUnquotes(defId as DefId, ctx);
     this.checker.prepareDelegationExpansion();
     const amuSig: Signature | null = this.trySignatureOfAmuIntercept(defId as DefId);
@@ -1293,6 +1344,15 @@ export class QueryOrchestrator {
   ): Promise<Result<{ exprCount: number; stmtCount: number }, readonly Diagnostic[]>> => {
     await Promise.resolve();
     this.ensureQueryDrivenAnalysis();
+    // Phase 8 gate: AMU-backed DefIds have no source body to typecheck.
+    // mir_of serves Sec5 MIR without demanding typecheck_body; if another
+    // path demands it, succeed with zero counts and no BodyChecker walk.
+    if (this.amuBackedDefIdPackageHash.has(defId as DefId)) {
+      return ok<{ exprCount: number; stmtCount: number }, readonly Diagnostic[]>({
+        exprCount: 0,
+        stmtCount: 0,
+      });
+    }
     if (this.bodyChecker === null) {
       const diag: Diagnostic = makeDiagnostic(
         "fatal",
@@ -1494,6 +1554,9 @@ export class QueryOrchestrator {
     registerIntrinsics(this.defTable);
     this.ensureCrossResolver();
     for (const pkg of dag.packages) {
+      if (pkg.sourceAvailable === false) {
+        continue;
+      }
       for (const moduleId of pkg.moduleIds) {
         await ctx.demand<number, ResolvedModule>("parse_and_bind_module", moduleId);
       }
@@ -1705,6 +1768,11 @@ export class QueryOrchestrator {
     registerIntrinsics(this.defTable);
     this.ensureCrossResolver();
     for (const pkg of dag.packages) {
+      // Phase 8: AMU-only dependency packages are primed from Sec3 at load
+      // time; never demand parse_and_bind / surface / resolve from source.
+      if (pkg.sourceAvailable === false) {
+        continue;
+      }
       for (const moduleId of pkg.moduleIds) {
         // Demand parse_and_bind_module for each module. Modules with
         // parse/binding errors return err but their diagnostics have
@@ -1880,6 +1948,9 @@ export class QueryOrchestrator {
     registerIntrinsics(this.defTable);
     this.ensureCrossResolver();
     for (const pkg of this.workspaceDag!.packages) {
+      if (pkg.sourceAvailable === false) {
+        continue;
+      }
       for (const moduleId of pkg.moduleIds) {
         await ctx.demand<number, ResolvedModule>("parse_and_bind_module", moduleId);
       }
@@ -4786,6 +4857,227 @@ export class QueryOrchestrator {
    *
    * @param moduleId - The just-resolved module.
    */
+  /**
+   * Whether the package owning `moduleId` has loadable `.aster` sources.
+   *
+   * AMU-only / source-denied packages return `false` (Phase 8 gate).
+   *
+   * @param moduleId - Workspace module id (number form).
+   * @returns `true` when source providers may run for this module.
+   */
+  private isModuleSourceAvailable(moduleId: number): boolean {
+    const mod = this.workspace.getModule(makeModuleId(moduleId));
+    if (mod === undefined) {
+      return true;
+    }
+    return this.workspace.isPackageSourceAvailable(mod.packageName);
+  }
+
+  /**
+   * After `load_workspace`, prime every AMU-only package's Section 3 exports
+   * into session DefIds, `packageScopes`, and memoized surface/resolve results
+   * so import resolution and `signature_of` / `mir_of` intercepts work without
+   * dependency source (Phase 8 gate / rule 7).
+   */
+  private primeAmuOnlyPackages(): void {
+    const dag: WorkspaceDag | null = this.workspaceDag;
+    if (dag === null) {
+      return;
+    }
+    for (const pkg of dag.packages) {
+      if (pkg.sourceAvailable !== false) {
+        continue;
+      }
+      this.primeAmuOnlyPackage(pkg);
+    }
+  }
+
+  /**
+   * Prime one AMU-only package from its validated on-disk AMU.
+   *
+   * @param pkg - Workspace DAG package with `sourceAvailable === false`.
+   */
+  private primeAmuOnlyPackage(pkg: WorkspaceDagPackage): void {
+    const packageHash: bigint = this.parsePackageHash(pkg);
+    const readerResult = this.driver.cacheManager.getReaderForPackage(packageHash);
+    if (!readerResult.ok) {
+      this.engine.emit(
+        makeDiagnostic(
+          "fatal",
+          "E0304",
+          `source-free prime of package "${pkg.name}" failed: no validated AMU for identity ${pkg.identityHash}`,
+          SYNTHETIC_SPAN,
+          makeModuleId(0),
+        ),
+      );
+      return;
+    }
+    const reader = readerResult.value;
+    const exports = reader.readExports();
+    const scope: Scope = new Scope(null);
+    const topLevelDefIds: DefId[] = [];
+    // Ensure SignatureChecker exists so sessionDefIdForAmuLocalExport can prime.
+    this.ensureQueryDrivenAnalysis();
+    for (const exportEntry of exports) {
+      // Opaque liveSelf placeholder; sessionDefId allocates a fresh handle.
+      const liveSelf: DefId = this.defTable.allocDefId(
+        amuItemKindToSymbolKind(exportEntry.itemKind),
+        "_amu_prime",
+        SYNTHETIC_SPAN,
+        null,
+      );
+      const handle: DefId | null = this.sessionDefIdForAmuLocalExport(
+        reader,
+        packageHash,
+        exportEntry,
+        liveSelf,
+        isLocalCanonicalId(exportEntry.canonicalId) ? exportEntry.canonicalId >>> 0 : null,
+      );
+      if (handle === null) {
+        continue;
+      }
+      topLevelDefIds.push(handle);
+      // Bind into the first module of the package for cross-module imports.
+      const moduleIdNum: number =
+        pkg.moduleIds.length > 0 ? (pkg.moduleIds[0] as number) : 0;
+      this.defIdToModuleId.set(handle, makeModuleId(moduleIdNum));
+      const exportName: string = reader.readStringAt(exportEntry.nameStringIndex);
+      const bareName: string = exportName.includes(".")
+        ? (exportName.split(".").pop() ?? exportName)
+        : exportName;
+      this.nameToDefId.set(bareName, handle);
+      const ns: Namespace = this.namespaceForAmuExport(reader, exportEntry);
+      scope.overwrite(ns, bareName, handle, SYNTHETIC_SPAN);
+      // Meta functions also appear in value namespace for some resolvers.
+      if (ns === "macro") {
+        scope.overwrite("value", bareName, handle, SYNTHETIC_SPAN);
+      }
+    }
+    this.registerPackageScope(pkg.name, scope);
+    // Also register under each module namespace first segment.
+    for (const modNs of pkg.modules) {
+      const firstSeg: string = modNs.split(".", 1)[0] ?? modNs;
+      if (firstSeg !== pkg.name) {
+        this.registerPackageScope(firstSeg, scope);
+      }
+    }
+    for (const moduleId of pkg.moduleIds) {
+      const modEntry = this.workspace.getModule(moduleId);
+      const namespace: string =
+        modEntry !== undefined ? modEntry.namespace : (pkg.modules[0] ?? pkg.name);
+      const surface: ResolvedModule = this.makeAmuPrimedResolvedModule(
+        moduleId as number,
+        namespace,
+        scope,
+        topLevelDefIds,
+      );
+      const result: SurfaceDefTableResult = {
+        moduleId: moduleId as number,
+        rawModules: [],
+        topLevelDefIds,
+        surface,
+        declByDefId: new Map(),
+      };
+      this.surfaceResults.set(moduleId as number, result);
+      this.resolvedModules.set(moduleId as number, surface);
+      // Hot-bind the AMU reader to this module id for intercepts.
+      this.driver.cacheManager.readAmu(moduleId, packageHash);
+    }
+  }
+
+  /**
+   * Namespace for a Section 3 export based on item kind and funKind metadata.
+   *
+   * @param reader - AMU reader.
+   * @param exportEntry - Section 3 row.
+   * @returns Binder namespace.
+   */
+  private namespaceForAmuExport(
+    reader: AmuReader,
+    exportEntry: AmuExportEntry,
+  ): Namespace {
+    const kind = exportEntry.itemKind;
+    if (
+      kind === "struct" ||
+      kind === "enum" ||
+      kind === "union" ||
+      kind === "interface" ||
+      kind === "typeAlias" ||
+      kind === "opaqueType"
+    ) {
+      return "type";
+    }
+    const contract = reader.readSignaturePayloadAt(exportEntry.signatureOffset);
+    if (contract !== null && contract.funKind === "meta") {
+      return "macro";
+    }
+    return "value";
+  }
+
+  /**
+   * Build a minimal {@link ResolvedModule} for an AMU-only module.
+   *
+   * @param moduleId - Module id number.
+   * @param namespace - Module namespace path.
+   * @param scope - Scope populated from Sec3 export names.
+   * @param topLevelDefIds - Primed DefIds.
+   * @returns Synthetic resolved module (no AST).
+   */
+  private makeAmuPrimedResolvedModule(
+    moduleId: number,
+    namespace: string,
+    scope: Scope,
+    topLevelDefIds: readonly DefId[],
+  ): ResolvedModule {
+    return {
+      moduleId: makeModuleId(moduleId),
+      namespace,
+      rawModules: [],
+      moduleScope: scope,
+      fileScopes: [],
+      conformanceEnv: new ConformanceEnv(),
+      topLevelDefIds: [...topLevelDefIds],
+      extendStaticMethods: new Map(),
+      extendStaticMethodDecls: new Map(),
+      extendMethodToType: new Map(),
+      extendInstanceMethods: new Map(),
+      extendInstanceMethodDecls: new Map(),
+      conformanceMethodDefIds: new Set(),
+      conformanceMethodToInterface: new Map(),
+      emitCapableExtendInstanceMethodDefIds: new Set(),
+      desugaredOpenRecords: [],
+      importErrors: [],
+      bindingErrors: [],
+    };
+  }
+
+  /**
+   * Synthesize an empty AMU-only surface when prime did not populate one.
+   *
+   * @param moduleId - Module id.
+   * @param namespace - Module namespace.
+   * @returns Empty surface result.
+   */
+  private synthesizeAmuOnlySurface(
+    moduleId: number,
+    namespace: string,
+  ): SurfaceDefTableResult {
+    const scope: Scope = new Scope(null);
+    const surface: ResolvedModule = this.makeAmuPrimedResolvedModule(
+      moduleId,
+      namespace,
+      scope,
+      [],
+    );
+    return {
+      moduleId,
+      rawModules: [],
+      topLevelDefIds: [],
+      surface,
+      declByDefId: new Map(),
+    };
+  }
+
   private tryResolveModuleAmuIntercept(moduleId: number): void {
     const pkg: WorkspaceDagPackage | null = this.packageForModuleId(moduleId);
     if (pkg === null) {
