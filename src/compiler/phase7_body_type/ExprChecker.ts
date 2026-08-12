@@ -5693,11 +5693,41 @@ export class ExprChecker {
               });
             }
           } else {
-            this.diagnostics.push({
-              code: E0627_NON_EXHAUSTIVE_MATCH,
-              message: `Match on type is not exhaustive: missing 'else' branch or wildcard pattern`,
-              span: expr.span,
-            });
+            // AMU-backed enum: no AST in modulesByDefId. Fall back to
+            // the signature's fields as the variant list (enum variants
+            // are stored as fields with Void/unit types).
+            const sig = this.signatureChecker.signatureOf(repr.defId);
+            if (sig.kind === "enum") {
+              const allVariantNames = sig.fields.map((f) => f.name);
+              const matchedVariants = new Set<string>();
+              for (const c of expr.cases) {
+                const pat = c.pattern;
+                if (pat.kind === "Enum") {
+                  const last = pat.path.segments[pat.path.segments.length - 1];
+                  if (last) matchedVariants.add(last.name);
+                } else if (pat.kind === "Struct" && pat.path !== null) {
+                  const last = pat.path.segments[pat.path.segments.length - 1];
+                  if (last) matchedVariants.add(last.name);
+                } else if (pat.kind === "Ident") {
+                  matchedVariants.add(pat.name);
+                }
+              }
+              const missing = allVariantNames.filter((v) => !matchedVariants.has(v));
+              if (missing.length > 0) {
+                const enumName = sym !== undefined ? sym.name : "unknown";
+                this.diagnostics.push({
+                  code: E0627_NON_EXHAUSTIVE_MATCH,
+                  message: `Match on enum '${enumName}' is not exhaustive: missing variant(s) ${missing.join(", ")} or wildcard/else`,
+                  span: expr.span,
+                });
+              }
+            } else {
+              this.diagnostics.push({
+                code: E0627_NON_EXHAUSTIVE_MATCH,
+                message: `Match on type is not exhaustive: missing 'else' branch or wildcard pattern`,
+                span: expr.span,
+              });
+            }
           }
         } else if (repr.kind === "Struct" || repr.kind === "Opaque") {
           this.diagnostics.push({
@@ -7774,6 +7804,7 @@ export class ExprChecker {
       return expected;
     }
     // Spec §7.1: surrounding context does not expect this sum → error.
+
     this.diagnostics.push({
       code: E0619_TYPE_MISMATCH,
       message:

@@ -870,8 +870,8 @@ export class Monomorphizer {
           func: {
             kind: "Const",
             value: {
-              kind: "Int",
-              value: BigInt(concreteCallee),
+              kind: "GlobalRef",
+              defId: concreteCallee,
               type: this.interner.intern(voidType()),
             },
           },
@@ -1321,7 +1321,7 @@ export class Monomorphizer {
   /**
    * Extract a callee's `DefId` from a `Call` instruction's `func`
    * operand. Per `CfgBuilder.lowerCallExpr`, the callee DefId is
-   * encoded as a `Const` operand of kind `Int` with `value: DefId`.
+   * encoded as a `Const` operand of kind `GlobalRef` (or legacy `Int`).
    *
    * @param func - The `func` operand.
    * @returns The DefId, or `null` if the operand is not a static callee.
@@ -1331,12 +1331,15 @@ export class Monomorphizer {
       const value: DefId | null = null;
       return value;
     }
+    if (func.value.kind === "GlobalRef") {
+      return func.value.defId;
+    }
     if (func.value.kind !== "Int") {
       const value: DefId | null = null;
       return value;
     }
-    // CfgBuilder encodes DefIds as Int values that may be `number` or
-    // `bigint` depending on literal vs cast paths; normalize for DefTable.
+    // Legacy Int encoding: CfgBuilder may still produce Int for
+    // some paths (e.g. AMU-loaded MIR). Normalize for DefTable.
     const n: number = Number(func.value.value);
     if (!Number.isSafeInteger(n) || n < 0) {
       const value: DefId | null = null;

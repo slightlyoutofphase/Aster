@@ -325,6 +325,27 @@ export class BorrowChecker {
   }
 
   /**
+   * Merge extend-instance-method bindings from an external source (e.g.
+   * AMU priming) into the global table.  Unlike
+   * {@link registerFunDecl} — which merges as a side-effect of
+   * processing a concrete {@link FunDecl} AST — this method accepts
+   * the map directly so that AMU-only dependency packages (which have
+   * no rawModules / extendInstanceMethodDecls) can still contribute
+   * their method bindings to the CfgBuilder (Phase 8).
+   *
+   * Per Spec §11.4.2 Strict Unambiguous Priority, the first
+   * conformant method wins; subsequent registrations for the same
+   * key do not overwrite the existing entry.
+   */
+  public mergeExtendInstanceMethods(extendInstanceMethods: ReadonlyMap<string, DefId>): void {
+    for (const [key, methodDefId] of extendInstanceMethods) {
+      if (!this.globalExtendInstanceMethods.has(key)) {
+        this.globalExtendInstanceMethods.set(key, methodDefId);
+      }
+    }
+  }
+
+  /**
    * The number of lowered functions in the cache.
    */
   public get cachedCount(): number {

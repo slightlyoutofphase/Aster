@@ -278,6 +278,16 @@ export class DiagnosticEngine {
    *          abort.
    */
   public emit(d: Diagnostic, dependentModuleIds?: readonly ModuleId[]): EmitResult {
+    // Enforce `--max-errors` as a HARD cap on error-severity diagnostics.
+    // Once the cap is reached, additional error diagnostics are dropped
+    // (warnings/notes are still recorded). This prevents runaway duplicate
+    // emission from flooding stderr/JSON output when a caller ignores the
+    // `halted` return value — the `bad_code_full` test gate captures JSON
+    // diagnostics via a bounded pipe and cannot tolerate tens of thousands
+    // of duplicate error lines.
+    if (d.severity === "error" && this.errorCount >= this.maxErrors) {
+      return { halted: true, fatal: false };
+    }
     this.diagnostics.push(d);
     if (d.module !== null) {
       if (d.severity === "error" || d.severity === "fatal") {
@@ -371,5 +381,12 @@ export class DiagnosticEngine {
    */
   public hasErrors(): boolean {
     return this.errorCount > 0 || this.fatalEmitted;
+  }
+
+  /**
+   * Return a copy of all emitted diagnostics.
+   */
+  public getDiagnostics(): readonly Diagnostic[] {
+    return this.diagnostics;
   }
 }

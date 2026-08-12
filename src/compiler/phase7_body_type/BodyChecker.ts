@@ -537,8 +537,29 @@ export class BodyChecker {
     this.funDecls.set(defId, decl);
     this.moduleScopes.set(defId, moduleScope);
     this.moduleConformanceEnvs.set(defId, conformanceEnv);
-    this.moduleExtendStaticMethods.set(defId, extendStaticMethods);
-    this.moduleExtendInstanceMethods.set(defId, extendInstanceMethods);
+    // Merge the global union into the per-function map so that
+    // cross-module static methods (e.g. Ident::new from an AMU-backed
+    // dependency package) are visible to the body typechecker's
+    // Tier 1 method resolution without requiring every module to
+    // redeclare the dependency's extend blocks.  This is critical for
+    // source-free dependency compiles where AMU-primed packages
+    // contribute extend methods to the global union via
+    // registerFunDecl / mergeExtendStaticMethods, but the body
+    // typechecker only receives the per-function map.
+    const mergedStatic: Map<string, DefId> = new Map(extendStaticMethods);
+    for (const [key, methodDefId] of this.globalExtendStaticMethods) {
+      if (!mergedStatic.has(key)) {
+        mergedStatic.set(key, methodDefId);
+      }
+    }
+    this.moduleExtendStaticMethods.set(defId, mergedStatic);
+    const mergedInstance: Map<string, DefId> = new Map(extendInstanceMethods);
+    for (const [key, methodDefId] of this.globalExtendInstanceMethods) {
+      if (!mergedInstance.has(key)) {
+        mergedInstance.set(key, methodDefId);
+      }
+    }
+    this.moduleExtendInstanceMethods.set(defId, mergedInstance);
     // Macro expansion may rewrite the body before typecheck_body; drop any
     // stale TypedBody so the expanded AST is rechecked.
     this.cache.delete(defId);
@@ -575,6 +596,27 @@ export class BodyChecker {
   public mergeConformanceEnv(conformanceEnv: ConformanceEnv): void {
     for (const witness of conformanceEnv.all) {
       this.globalConformanceEnv.register(witness);
+    }
+  }
+
+  /**
+   * Merge a module's `extendStaticMethods` map into the global union
+   * without registering a function decl.
+   *
+   * This is used for AMU-only dependency packages whose extend
+   * blocks were reconstructed from Section 3 exports during
+   * priming. Without this pre-merge, cross-package static
+   * method calls (e.g. `Ident::new` from AMU-backed
+   * `core.meta.ast`) would fail to resolve in the body
+   * typechecker's Tier 1 inherent-method resolution during
+   * source-free compiles.
+   *
+   * @param extendStaticMethods - The module's `extendStaticMethods`
+   *                               map to merge into the global union.
+   */
+  public mergeExtendStaticMethods(extendStaticMethods: ReadonlyMap<string, DefId>): void {
+    for (const [key, methodDefId] of extendStaticMethods) {
+      this.globalExtendStaticMethods.set(key, methodDefId);
     }
   }
 

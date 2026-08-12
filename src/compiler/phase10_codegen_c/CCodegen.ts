@@ -48,7 +48,7 @@ import type { Workspace, ModuleEntry } from "../driver/Workspace";
 import type { ResolvedModule } from "../phase4_resolve/NameBinder";
 import type { MirBody, MirFunction } from "../mir/MirNodes";
 import type { MetaValue } from "../phase6_meta_ctfe/MetaVm";
-import type { ConformDecl, TypeNode, PathType, Path } from "../phase3_parser/AstNodes";
+import type { ConformDecl, TypeNode, PathType, Path, Attribute } from "../phase3_parser/AstNodes";
 import type { DiagnosticEngine } from "../driver/DiagnosticEngine";
 import { makeDiagnostic } from "../driver/DiagnosticEngine";
 import { SYNTHETIC_SPAN, span } from "../common/Span";
@@ -874,7 +874,12 @@ export class CCodegen {
       progress = false;
       const before: number = this.specializedMonoResults.length;
       for (const resolved of this.resolvedModules.values()) {
-        for (const defId of resolved.topLevelDefIds) {
+        const walkedDefIds: ReadonlySet<DefId> = new Set([
+          ...resolved.topLevelDefIds,
+          ...(resolved.extendStaticMethodDecls.keys() as unknown as ReadonlyArray<DefId>),
+          ...(resolved.extendInstanceMethodDecls.keys() as unknown as ReadonlyArray<DefId>),
+        ]);
+        for (const defId of walkedDefIds) {
           const entry: SymbolEntry | undefined = this.defTable.lookup(defId);
           if (entry === undefined || entry.kind !== "function") {
             continue;
@@ -883,6 +888,17 @@ export class CCodegen {
             continue;
           }
           const sig: Signature = this.checker.signatureOf(defId);
+          // Const/meta/intrinsic functions are CTFE-only — skip
+          // them in the demand-mono walk so their AMU-backed bodies
+          // (which may reference CTFE-only targets) are never lowered.
+          if (
+            sig.attributes.some(
+              (a: Attribute): boolean =>
+                a.name === "const" || a.name === "meta" || a.name === "intrinsic",
+            )
+          ) {
+            continue;
+          }
           if (sig.genericParams.length > 0) {
             continue;
           }
@@ -1636,20 +1652,20 @@ export class CCodegen {
    * referenced from any translation unit that includes this header.
    */
   private emitModuleFunctionPrototypes(emitter: CEmitter, resolved: ResolvedModule): void {
-    for (const defId of resolved.topLevelDefIds) {
+    const emitFunProto = (defId: DefId): void => {
       const entry: SymbolEntry | undefined = this.defTable.lookup(defId);
       if (entry === undefined) {
-        continue;
+        return;
       }
       if (entry.kind !== "function") {
-        continue;
+        return;
       }
       const sig: Signature = this.checker.signatureOf(defId);
       // Generic functions are emitted only as MonoIr specializations
       // with §19 mangling (`__<type_args>` / `__W<witness>`). Templates
       // are not C symbols (Master Plan §15.4 / §16 / §19).
       if (sig.genericParams.length > 0) {
-        continue;
+        return;
       }
       const mangledName: string =
         entry.kind === "function"
@@ -1672,6 +1688,21 @@ export class CCodegen {
       const paramTypes: string[] = sig.params.map((p) => this.typeNameOf(p.ty));
       const paramList: string = paramTypes.length > 0 ? paramTypes.join(", ") : "void";
       emitter.appendLine(`extern ${returnType} ${mangledName}(${paramList});`);
+    };
+    // Top-level functions.
+    for (const defId of resolved.topLevelDefIds) {
+      emitFunProto(defId);
+    }
+    // Extend instance methods (conformance/extend blocks). These are
+    // NOT in topLevelDefIds but ARE emitted as C functions in their
+    // defining translation unit. Without prototypes in the workspace
+    // header, cross-module calls to extend methods produce "implicit
+    // declaration" errors at C compile time.
+    for (const defId of resolved.extendInstanceMethodDecls.keys()) {
+      emitFunProto(defId);
+    }
+    for (const defId of resolved.extendStaticMethodDecls.keys()) {
+      emitFunProto(defId);
     }
     // Specialized monomorphizations owned by this module.
     for (const mono of this.specializedMonoResults) {
@@ -1721,8 +1752,149 @@ export class CCodegen {
       if (local === undefined) {
         continue;
       }
-      this.emitDependentTypedefs(emitter, local.type);
-      paramTypes.push(this.typeNameOf(this.interner.resolve(local.type)));
+      // Extend methods on generic types may have self-param MIR
+      // types as `Struct(Task, [])` or `Opaque(Task, [])` with empty
+      // args (the generic param was not recorded as an arg).  When
+      // the mono has type substitutions and the signature carries the
+      // same defId with populated args, substitute the mono's type
+      // args so the prototype matches the caller's concrete type.
+      // Also handles `Ref<Struct<Task, []>>` (the common case for
+      // `self: mut Task[T]` parameters) by unwrapping one Ref layer.
+      let paramType: TypeId = local.type;
+      const paramRepr: TypeRepr = this.interner.resolve(paramType);
+      let innerRepr: TypeRepr = paramRepr;
+      const isRefParam: boolean = innerRepr.kind === "Ref" || innerRepr.kind === "Ptr";
+      const isMutableRef: boolean =
+        paramRepr.kind === "Ref" && paramRepr.kind === "Ref" ? paramRepr.mutable : false;
+      if (isRefParam) {
+        const innerTypeId: TypeId = (paramRepr as { inner: TypeId }).inner;
+        innerRepr = this.interner.resolve(innerTypeId);
+      }
+      const isAggregate: boolean =
+        innerRepr.kind === "Opaque" ||
+        innerRepr.kind === "Struct" ||
+        innerRepr.kind === "Enum" ||
+        innerRepr.kind === "Union";
+      const innerDefId: number | undefined = isAggregate
+        ? (innerRepr as { defId: number }).defId
+        : undefined;
+      // Check whether any arg in the inner type resolves to a
+      // TypeVar whose id is a key in the mono's substitution map.
+      // The map keys are DefIds (generic param / TypeVar ids),
+      // while the args are TypeIds (interner indices), so we must
+      // resolve each arg to check.
+      const innerArgs: TypeId[] = isAggregate ? (innerRepr as { args: TypeId[] }).args : [];
+      // Check whether the inner aggregate type has TypeVar args that
+      // need substitution.  This can happen in two forms:
+      //   (a) args contain TypeVar TypeIds whose ids are keys in the
+      //       mono substitution map (the normal case for source-built MIR),
+      //   (b) args are empty but the signature's self-parameter type has
+      //       the same defId with populated args (the AMU-loaded case
+      //       where the MIR local references the generic definition with
+      //       no args recorded — the TypeVar was not materialized as an
+      //       arg TypeId in the serialized MIR).
+      const hasUnsubstitutedArg: boolean =
+        isAggregate &&
+        mono.substs.types.size > 0 &&
+        (innerArgs.some((arg: TypeId) => {
+          const argRepr: TypeRepr = this.interner.resolve(arg);
+          return argRepr.kind === "TypeVar" && mono.substs.types.has(argRepr.id);
+        }) ||
+          innerArgs.length === 0);
+      if (isAggregate && hasUnsubstitutedArg) {
+        // For function signatures, selfType is the Fn type (the
+        // function's own type), not the type of the self parameter.
+        // Extend methods on generic types (e.g. `extend Task do pub
+        // fun cancel(self: mut Task[T]) ...`) need the self-parameter's
+        // type as the substitution template.  Fall back to the first
+        // param's inner type when selfType is not an aggregate.
+        let selfRepr: TypeRepr = sig.selfType;
+        const selfIsAggregate: boolean =
+          selfRepr.kind === "Opaque" ||
+          selfRepr.kind === "Struct" ||
+          selfRepr.kind === "Enum" ||
+          selfRepr.kind === "Union";
+        if (!selfIsAggregate && sig.params.length > 0) {
+          let candidateRepr: TypeRepr = sig.params[0]!.ty;
+          if (candidateRepr.kind === "Ref" || candidateRepr.kind === "Ptr") {
+            candidateRepr = this.interner.resolve((candidateRepr as { inner: TypeId }).inner);
+          }
+          const candIsAggregate: boolean =
+            candidateRepr.kind === "Opaque" ||
+            candidateRepr.kind === "Struct" ||
+            candidateRepr.kind === "Enum" ||
+            candidateRepr.kind === "Union";
+          if (candIsAggregate && (candidateRepr as { args: TypeId[] }).args.length >= 0) {
+            selfRepr = candidateRepr;
+          }
+        }
+        const selfDefId: number | undefined =
+          selfRepr.kind === "Opaque" ||
+          selfRepr.kind === "Struct" ||
+          selfRepr.kind === "Enum" ||
+          selfRepr.kind === "Union"
+            ? (selfRepr as { defId: number }).defId
+            : undefined;
+        const selfArgs: TypeId[] =
+          selfRepr.kind === "Opaque" ||
+          selfRepr.kind === "Struct" ||
+          selfRepr.kind === "Enum" ||
+          selfRepr.kind === "Union"
+            ? (selfRepr as { args: TypeId[] }).args
+            : [];
+        // For the empty-args (AMU) case, the inner type's args are
+        // empty but the mono carries substitutions for the
+        // signature's generic params. Build a template type from
+        // the inner defId + generic params, then substitute.
+        if (mangledName.includes("cancel")) {
+          process.stderr.write(
+            `[MONO-DEBUG] name=${mangledName} innerDefId=${innerDefId} selfDefId=${selfDefId} innerArgs=[${innerArgs.length}] selfArgs=[${selfArgs.length}] sig.genericParams=[${sig.genericParams.length}] mono.substs.size=${mono.substs.types.size} mono.substs keys=[${[...mono.substs.types.keys()].join(",")}]\n`,
+          );
+        }
+        const selfMatchesInner: boolean =
+          selfDefId !== undefined &&
+          selfDefId === innerDefId &&
+          (selfArgs.length > 0 || sig.genericParams.length > 0);
+        if (selfMatchesInner) {
+          const substMap: Map<number, TypeId> = new Map();
+          for (const [tvId, concreteId] of mono.substs.types) {
+            substMap.set(tvId, concreteId);
+          }
+          // Use the signature's self-type as template when it has
+          // args; otherwise build from inner defId + genericParams.
+          let template: TypeRepr;
+          if (selfArgs.length > 0) {
+            template = selfRepr;
+          } else if (sig.genericParams.length > 0 && innerDefId !== undefined) {
+            const tvArgs: TypeId[] = sig.genericParams.map((gp: DefId): TypeId =>
+              this.interner.intern({ kind: "TypeVar", id: gp }),
+            );
+            template = {
+              kind: innerRepr.kind,
+              defId: innerDefId,
+              args: tvArgs,
+            } as TypeRepr;
+          } else {
+            template = selfRepr;
+          }
+          const substituted: TypeRepr = this.layout.substituteTypeVarsForCodegen(
+            template,
+            substMap,
+          );
+          if (isRefParam) {
+            const refKind: "Ref" | "Ptr" = paramRepr.kind === "Ref" ? "Ref" : "Ptr";
+            paramType = this.interner.intern({
+              kind: refKind,
+              inner: this.interner.intern(substituted),
+              mutable: isMutableRef,
+            });
+          } else {
+            paramType = this.interner.intern(substituted);
+          }
+        }
+      }
+      this.emitDependentTypedefs(emitter, paramType);
+      paramTypes.push(this.typeNameOf(this.interner.resolve(paramType)));
     }
     const paramList: string = paramTypes.length > 0 ? paramTypes.join(", ") : "void";
     emitter.appendLine(`extern ${returnType} ${mangledName}(${paramList});`);
@@ -2155,13 +2327,46 @@ export class CCodegen {
         // C codegen must NOT emit a function definition for these
         // declarations; only the forward `extern` prototype (already
         // emitted by `CDeclLowerning.emitExternForward`) is needed.
+        //
+        // `meta fun` declarations are expanded at compile time via CTFE
+        // and never exist as runtime C functions.
+        //
+        // `const fun` declarations are evaluated at compile time via
+        // CTFE. Their values are inlined by the evaluator and they must
+        // never be emitted as standalone C definitions. In source-free
+        // mode, AMU-backed const funs from dependency packages would
+        // otherwise reach this loop and trigger E0901 for callees that
+        // are only valid during CTFE (intrinsic / meta targets).
         if (this.checker.isExternFunction(defId) || this.checker.isMetaFunction(defId)) {
+          continue;
+        }
+        // Const functions are CTFE-only — their values are inlined by
+        // the evaluator. They must never be emitted as standalone C
+        // definitions. For source-declared funs the `const` attribute
+        // is injected by primeSignature; for AMU-backed funs it comes
+        // from the Sec3 contract funKind (Phase 8 item 3).
+        const sig: Signature = this.checker.signatureOf(defId);
+        if (
+          sig.attributes.some(
+            (a: Attribute): boolean => a.name === "const" || a.name === "intrinsic",
+          )
+        ) {
           continue;
         }
         functionDefIds.push(defId);
       }
     }
-    this.emitStringLiteralPools(emitter, functionDefIds, moduleEntry);
+    const prescanIfaceCallees: Set<DefId> = this.emitStringLiteralPools(
+      emitter,
+      functionDefIds,
+      moduleEntry,
+    );
+    // Pass 2b: emit forward declarations for interface method stubs
+    // discovered during the string-literal pre-scan. C requires a
+    // declaration before use; the stub bodies are emitted in
+    // Pass 3b (after all function definitions), but function bodies
+    // in Pass 3 may call these stubs.
+    this.emitBoundInterfaceMethodForwardDecls(emitter, prescanIfaceCallees);
     // Pass 3: emit non-generic function definitions. Generic DefIds are
     // never emitted as templates — Phase 10 consumes MonoIr only
     // (Master Plan §16), with §19 mangled specialization symbols.
@@ -2236,8 +2441,9 @@ export class CCodegen {
     emitter: CEmitter,
     functionDefIds: readonly DefId[],
     moduleEntry: ModuleEntry,
-  ): void {
+  ): Set<DefId> {
     let anyLiterals: boolean = false;
+    const prescanIfaceCallees: Set<DefId> = new Set();
     for (const defId of functionDefIds) {
       const sig: Signature = this.checker.signatureOf(defId);
       // Generic templates are never emitted as C symbols — only MonoIr
@@ -2291,8 +2497,12 @@ export class CCodegen {
         (methodDefId: DefId, placeTypeId: TypeId) =>
           this.resolveFinalizerName(methodDefId, placeTypeId),
       );
-      // Walk the MIR body to intern every string literal.
+      // Walk the MIR body to intern every string literal and collect
+      // bound interface method callees for forward-declaration.
       stmt.lowerBody(new CEmitter(), cleanedBody);
+      for (const ifaceMethodDefId of expr.getBoundInterfaceCallees()) {
+        prescanIfaceCallees.add(ifaceMethodDefId);
+      }
       const count: number = expr.stringLiteralCount;
       if (count > 0) {
         if (!anyLiterals) {
@@ -2360,6 +2570,9 @@ export class CCodegen {
             this.resolveFinalizerName(methodDefId, placeTypeId),
         );
         stmt.lowerBody(new CEmitter(), cleanedBody);
+        for (const ifaceMethodDefId of expr.getBoundInterfaceCallees()) {
+          prescanIfaceCallees.add(ifaceMethodDefId);
+        }
         const count: number = expr.stringLiteralCount;
         if (count > 0) {
           if (!anyLiterals) {
@@ -2375,6 +2588,7 @@ export class CCodegen {
       emitter.appendBlank();
     }
     void moduleEntry;
+    return prescanIfaceCallees;
   }
 
   /**
@@ -2636,7 +2850,118 @@ export class CCodegen {
       if (local === undefined) {
         continue;
       }
-      const pty: string = this.typeNameOf(this.interner.resolve(local.type));
+      // Apply the same aggregate-substitution fix as in
+      // emitMonoPrototype: when the mono has type substitutions
+      // and a parameter's inner aggregate type has args that are
+      // still TypeVars (keys in the mono substitution map),
+      // substitute from the signature's first param type.
+      let paramTypeId: TypeId = local.type;
+      const paramRepr: TypeRepr = this.interner.resolve(paramTypeId);
+      let innerRepr: TypeRepr = paramRepr;
+      const isRefParam: boolean = innerRepr.kind === "Ref" || innerRepr.kind === "Ptr";
+      if (isRefParam) {
+        const innerTypeId: TypeId = (paramRepr as { inner: TypeId }).inner;
+        innerRepr = this.interner.resolve(innerTypeId);
+      }
+      const isAggregate: boolean =
+        innerRepr.kind === "Opaque" ||
+        innerRepr.kind === "Struct" ||
+        innerRepr.kind === "Enum" ||
+        innerRepr.kind === "Union";
+      const innerDefId: number | undefined = isAggregate
+        ? (innerRepr as { defId: number }).defId
+        : undefined;
+      const innerArgs: TypeId[] = isAggregate ? (innerRepr as { args: TypeId[] }).args : [];
+      // Same dual-check as emitMonoPrototype: handle both the
+      // normal case (args contain TypeVar keys in the subst map)
+      // and the AMU-loaded case (args empty but signature's
+      // self-type carries generic args for the same defId).
+      const hasUnsubstitutedArg: boolean =
+        isAggregate &&
+        mono.substs.types.size > 0 &&
+        (innerArgs.some((arg: TypeId) => {
+          const argRepr: TypeRepr = this.interner.resolve(arg);
+          return argRepr.kind === "TypeVar" && mono.substs.types.has(argRepr.id);
+        }) ||
+          innerArgs.length === 0);
+      if (isAggregate && hasUnsubstitutedArg) {
+        let selfRepr: TypeRepr = sig.selfType;
+        const selfIsAggregate: boolean =
+          selfRepr.kind === "Opaque" ||
+          selfRepr.kind === "Struct" ||
+          selfRepr.kind === "Enum" ||
+          selfRepr.kind === "Union";
+        if (!selfIsAggregate && sig.params.length > 0) {
+          let candidateRepr: TypeRepr = sig.params[0]!.ty;
+          if (candidateRepr.kind === "Ref" || candidateRepr.kind === "Ptr") {
+            candidateRepr = this.interner.resolve((candidateRepr as { inner: TypeId }).inner);
+          }
+          const candIsAggregate: boolean =
+            candidateRepr.kind === "Opaque" ||
+            candidateRepr.kind === "Struct" ||
+            candidateRepr.kind === "Enum" ||
+            candidateRepr.kind === "Union";
+          if (candIsAggregate) {
+            selfRepr = candidateRepr;
+          }
+        }
+        const selfDefId: number | undefined =
+          selfRepr.kind === "Opaque" ||
+          selfRepr.kind === "Struct" ||
+          selfRepr.kind === "Enum" ||
+          selfRepr.kind === "Union"
+            ? (selfRepr as { defId: number }).defId
+            : undefined;
+        const selfArgs: TypeId[] =
+          selfRepr.kind === "Opaque" ||
+          selfRepr.kind === "Struct" ||
+          selfRepr.kind === "Enum" ||
+          selfRepr.kind === "Union"
+            ? (selfRepr as { args: TypeId[] }).args
+            : [];
+        const selfMatchesInner: boolean =
+          selfDefId !== undefined &&
+          selfDefId === innerDefId &&
+          (selfArgs.length > 0 || sig.genericParams.length > 0);
+        if (selfMatchesInner) {
+          const substMap: Map<number, TypeId> = new Map();
+          for (const [tvId, concreteId] of mono.substs.types) {
+            substMap.set(tvId, concreteId);
+          }
+          // Use the signature's self-type as template when it has
+          // args; otherwise build from inner defId + genericParams.
+          let template: TypeRepr;
+          if (selfArgs.length > 0) {
+            template = selfRepr;
+          } else if (sig.genericParams.length > 0 && innerDefId !== undefined) {
+            const tvArgs: TypeId[] = sig.genericParams.map((gp: DefId): TypeId =>
+              this.interner.intern({ kind: "TypeVar", id: gp }),
+            );
+            template = {
+              kind: innerRepr.kind,
+              defId: innerDefId,
+              args: tvArgs,
+            } as TypeRepr;
+          } else {
+            template = selfRepr;
+          }
+          const substituted: TypeRepr = this.layout.substituteTypeVarsForCodegen(
+            template,
+            substMap,
+          );
+          if (isRefParam) {
+            const refKind: "Ref" | "Ptr" = paramRepr.kind === "Ref" ? "Ref" : "Ptr";
+            paramTypeId = this.interner.intern({
+              kind: refKind,
+              inner: this.interner.intern(substituted),
+              mutable: paramRepr.kind === "Ref" ? paramRepr.mutable : false,
+            });
+          } else {
+            paramTypeId = this.interner.intern(substituted);
+          }
+        }
+      }
+      const pty: string = this.typeNameOf(this.interner.resolve(paramTypeId));
       paramDeclsParts.push(`${pty} _arg${i} __attribute__((unused))`);
     }
     const paramDecls: string = paramDeclsParts.length > 0 ? paramDeclsParts.join(", ") : "void";
@@ -2704,6 +3029,64 @@ export class CCodegen {
   }
 
   /**
+   * Emit forward declarations (prototypes) for interface method stubs.
+   * C requires a declaration before use. The stub bodies are emitted
+   * in {@link emitBoundInterfaceMethodStubs} (Pass 3b), but function
+   * bodies emitted in Pass 3 may call these stubs, so the forward
+   * declarations must appear before Pass 3.
+   *
+   * @param emitter           - The C emitter for this TU.
+   * @param boundIfaceCallees - Interface-method DefIds to forward-declare.
+   */
+  private emitBoundInterfaceMethodForwardDecls(
+    emitter: CEmitter,
+    boundIfaceCallees: ReadonlySet<DefId>,
+  ): void {
+    if (boundIfaceCallees.size === 0) {
+      return;
+    }
+    emitter.appendComment("=== Forward declarations for interface-method stubs ===");
+    for (const methodDefId of boundIfaceCallees) {
+      const entry: SymbolEntry | undefined = this.defTable.lookup(methodDefId);
+      if (entry === undefined) {
+        continue;
+      }
+      const sig: Signature = this.checker.signatureOf(methodDefId);
+      const modulePath: string =
+        this.namespaceOf(methodDefId) ?? this.modulePathOfInterfaceMethod(methodDefId);
+      const mangledName: string = this.mangleFunctionName(methodDefId, modulePath, entry.name);
+      // Build a proper prototype from the signature so the
+      // forward declaration matches the stub body emitted by
+      // emitBoundInterfaceMethodStubs.
+      let fRetType: string;
+      if (sig.raises.length > 0) {
+        const okTid = this.interner.intern(sig.returnType ?? { kind: "Void" });
+        const errTid = this.interner.intern(sig.raises[0]!);
+        this.emitDependentTypedefs(emitter, okTid);
+        this.emitDependentTypedefs(emitter, errTid);
+        const resultRecord = this.layout.registerResultType(okTid, errTid);
+        fRetType = resultRecord.cTypeName;
+      } else {
+        fRetType = this.returnTypeNameOf(sig.returnType);
+      }
+      const fParamTypes: string[] = [];
+      for (let pi = 0; pi < sig.params.length; pi++) {
+        const p = sig.params[pi]!;
+        if (pi === 0 && (p.ty.kind === "Ref" || p.ty.kind === "Ptr")) {
+          fParamTypes.push("void*");
+          continue;
+        }
+        const pTid = this.interner.intern(p.ty);
+        this.emitDependentTypedefs(emitter, pTid);
+        fParamTypes.push(this.typeNameOf(this.interner.resolve(pTid)));
+      }
+      const fParamList: string = fParamTypes.length > 0 ? fParamTypes.join(", ") : "void";
+      emitter.appendLine(`${fRetType} ${mangledName}(${fParamList});`);
+    }
+    emitter.appendBlank();
+  }
+
+  /**
    * Emit linkable stub bodies for interface methods referenced via
    * Tier 2/3 bound calls on non-existential receivers (Master Plan
    * §8.4 / Wave 3). Concrete conform methods remain the real
@@ -2743,7 +3126,17 @@ export class CCodegen {
       } else {
         returnType = this.returnTypeNameOf(sig.returnType);
       }
-      const paramTypes: string[] = sig.params.map((p) => this.typeNameOf(p.ty));
+      // Interface method stubs are no-op link-time placeholders.
+      // The self parameter (first param) uses the interface's
+      // existential Self type (e.g. `void**`), but callers pass
+      // concrete type pointers (e.g. `uint32_t*`).  Use `void*`
+      // for the self parameter so any concrete pointer matches.
+      const paramTypes: string[] = sig.params.map((p, i) => {
+        if (i === 0 && (p.ty.kind === "Ref" || p.ty.kind === "Ptr")) {
+          return "void*";
+        }
+        return this.typeNameOf(p.ty);
+      });
       const paramDecls: string =
         paramTypes.length > 0
           ? paramTypes.map((t, i) => `${t} _arg${i} __attribute__((unused))`).join(", ")

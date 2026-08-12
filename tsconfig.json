@@ -33,5 +33,5 @@
     "allowUnreachableCode": false,
     "allowUnusedLabels": false
   },
-  "exclude": ["patch*.ts", "refactor.ts"]
+  "exclude": ["patch*.ts", "refactor.ts", "scripts/sf_debug*.ts", "scripts/patch*.ts"]
 }

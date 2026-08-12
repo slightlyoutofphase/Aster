@@ -71,7 +71,7 @@ import { tmpdir } from "node:os";
 import { join, resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomUUID } from "node:crypto";
-import { existsSync, statSync, readFileSync } from "node:fs";
+import { existsSync, statSync, readFileSync, readdirSync } from "node:fs";
 
 /**
  * The supported `--emit` modes for the Studio compile endpoint.
@@ -601,6 +601,344 @@ function handlePackageSource(req: Request, res: Response): void {
 }
 
 /**
+ * The list of library packages that have prebuilt AMU cache files.
+ * These are the dependency packages (`core`, `std`, `external_a`,
+ * `external_b`) whose `.amu` files are generated during `--emit amu`
+ * and can be inspected via the AMU dump endpoint.
+ */
+const LIBRARY_PACKAGES: readonly string[] = ["core", "std", "external_a", "external_b"];
+
+/**
+ * The absolute path to the library packages root (`src/libaster/`).
+ */
+const LIBASTER_DIR: string = join(PROJECT_ROOT, "src", "libaster");
+
+/**
+ * The absolute path to the AMU cache root used by the studio for
+ * on-demand AMU generation. Separated from the project's main
+ * `.aster-cache` so studio dumps don't interfere with test runs.
+ */
+const STUDIO_AMU_CACHE: string = join(tmpdir(), "aster-studio-amu");
+
+/**
+ * Spawn the `asterc` CLI with the given arguments and capture
+ * stdout/stderr/exitCode. Used by the AMU dump and mono-JSON endpoints.
+ *
+ * @param args - The CLI arguments (after `build`/`dump`).
+ * @returns The captured stdout, stderr, and exit code.
+ */
+function spawnCliRaw(
+  args: readonly string[],
+): Promise<{ stdout: string; stderr: string; exitCode: number }> {
+  return new Promise((resolveFn, rejectFn) => {
+    const child = spawn("npx", ["tsx", CLI_PATH, ...args], {
+      cwd: PROJECT_ROOT,
+      env: process.env,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const stdoutChunks: Buffer[] = [];
+    const stderrChunks: Buffer[] = [];
+    child.stdout.on("data", (chunk: Buffer) => {
+      stdoutChunks.push(chunk);
+    });
+    child.stderr.on("data", (chunk: Buffer) => {
+      stderrChunks.push(chunk);
+    });
+    child.on("error", (err: Error) => {
+      rejectFn(err);
+    });
+    child.on("close", (code: number | null) => {
+      resolveFn({
+        stdout: Buffer.concat(stdoutChunks).toString("utf8"),
+        stderr: Buffer.concat(stderrChunks).toString("utf8"),
+        exitCode: code ?? 0,
+      });
+    });
+  });
+}
+
+/**
+ * Locate or generate the `.amu` file for a library package.
+ *
+ * If the package's AMU already exists in the studio cache, return its
+ * path directly. Otherwise, spawn `asterc build --emit amu` to generate
+ * it into the studio cache, then return the path.
+ *
+ * @param pkgName - The library package name (e.g. `"core"`).
+ * @returns The absolute path to the `.amu` file, or `null` on failure.
+ */
+async function ensureAmuForPackage(pkgName: string): Promise<{ path: string } | { error: string }> {
+  const pkgDir: string =
+    pkgName === "core" || pkgName === "std"
+      ? join(LIBASTER_DIR, pkgName)
+      : join(LIBASTER_DIR, "external", pkgName);
+  const manifest: string = join(pkgDir, "package.manifest");
+  if (!existsSync(manifest)) {
+    return { error: `Package manifest not found: ${manifest}` };
+  }
+  // Generate AMU into the studio cache.
+  const cacheRoot: string = STUDIO_AMU_CACHE;
+  const result = await spawnCliRaw([
+    "build",
+    manifest,
+    "--emit",
+    "amu",
+    "--amu-cache-root",
+    cacheRoot,
+  ]);
+  if (result.exitCode !== 0) {
+    return {
+      error: `AMU generation failed (exit ${result.exitCode}): ${result.stderr.slice(0, 500)}`,
+    };
+  }
+  // Find the generated .amu file in the cache.
+  const cacheDir: string = join(cacheRoot);
+  if (!existsSync(cacheDir)) {
+    return { error: `AMU cache directory not found: ${cacheDir}` };
+  }
+  const entries: string[] = [];
+  const subdirs: string[] = await readdir(cacheDir).catch((): string[] => []);
+  for (const sub of subdirs) {
+    const amuFile: string = join(cacheDir, sub, "module.amu");
+    if (existsSync(amuFile)) {
+      entries.push(amuFile);
+    }
+  }
+  if (entries.length === 0) {
+    return { error: "No .amu file found in cache after generation" };
+  }
+  // Return the most recently modified .amu (the one we just generated).
+  let newest: string = entries[0]!;
+  let newestMtime: number = statSync(newest).mtimeMs;
+  for (const f of entries) {
+    const m: number = statSync(f).mtimeMs;
+    if (m > newestMtime) {
+      newest = f;
+      newestMtime = m;
+    }
+  }
+  return { path: newest };
+}
+
+/**
+ * The response payload for `GET /api/amu-dump/:pkg`.
+ */
+export interface AmuDumpResponse {
+  /** Whether the dump succeeded. */
+  readonly ok: boolean;
+  /** The package name that was dumped. */
+  readonly package: string;
+  /** The human-readable AMU dump text (Section 0–6). */
+  readonly dump: string;
+  /** The absolute path to the `.amu` file that was dumped. */
+  readonly amuPath: string;
+  /** Wall-clock duration in milliseconds. */
+  readonly durationMs: number;
+  /** Error message (when `ok` is false). */
+  readonly error?: string;
+}
+
+/**
+ * Handle `GET /api/amu-dump/:pkg`.
+ *
+ * Generates (if needed) and dumps the AMU file for a library package
+ * (`core`, `std`, `external_a`, `external_b`). The dump text includes
+ * all six AMU sections: header, strings, dependencies, foreign symbols,
+ * exports, conformances, query edges, and unresolved Section 5 MIR.
+ *
+ * @param req - The Express request.
+ * @param res  - The Express response.
+ */
+async function handleAmuDump(req: Request, res: Response): Promise<void> {
+  const pkgRaw: string | string[] = req.params["pkg"] ?? "";
+  const pkg: string = typeof pkgRaw === "string" ? pkgRaw : (pkgRaw[0] ?? "");
+  if (!LIBRARY_PACKAGES.includes(pkg)) {
+    res.status(404).json({
+      ok: false,
+      error: `Unknown library package: ${pkg}. Available: ${LIBRARY_PACKAGES.join(", ")}`,
+    });
+    return;
+  }
+  const startedAt: number = Date.now();
+  const amuResult = await ensureAmuForPackage(pkg);
+  if (!("path" in amuResult)) {
+    res.json({
+      ok: false,
+      package: pkg,
+      dump: "",
+      amuPath: "",
+      durationMs: Date.now() - startedAt,
+      error: amuResult.error,
+    });
+    return;
+  }
+  const dumpResult = await spawnCliRaw(["dump", amuResult.path]);
+  res.json({
+    ok: dumpResult.exitCode === 0,
+    package: pkg,
+    dump: dumpResult.stdout,
+    amuPath: amuResult.path,
+    durationMs: Date.now() - startedAt,
+    error: dumpResult.exitCode !== 0 ? dumpResult.stderr.slice(0, 500) : undefined,
+  });
+}
+
+/**
+ * The response payload for `GET /api/library-packages`.
+ */
+export interface LibraryPackagesResponse {
+  /** The list of library packages with AMU dump support. */
+  readonly packages: readonly { readonly name: string; readonly description: string }[];
+}
+
+/**
+ * Handle `GET /api/library-packages`.
+ *
+ * Returns the list of library packages that support AMU dump inspection.
+ *
+ * @param _req - The Express request (unused).
+ * @param res  - The Express response.
+ */
+function handleLibraryPackages(_req: Request, res: Response): void {
+  const descriptions: ReadonlyRecord<string, string> = {
+    core: "Core runtime: Text, Span, Maybe, Task, MutBypass, intrinsics, meta AST",
+    std: "Standard library: Display, Writer, Reader, String, File, Mutex, Heap, Counted",
+    external_a: "External dependency package A (cross-package conformance tests)",
+    external_b: "External dependency package B (cross-package conformance tests)",
+  };
+  const packages = LIBRARY_PACKAGES.map((name) => ({
+    name,
+    description: descriptions[name] ?? "",
+  }));
+  res.json({ packages });
+}
+
+/**
+ * The response payload for `GET /api/stats`.
+ */
+export interface StatsResponse {
+  /** Whether the stats collection succeeded. */
+  readonly ok: boolean;
+  /** Test package count. */
+  readonly testPackageCount: number;
+  /** Library package count. */
+  readonly libraryPackageCount: number;
+  /** The list of test packages with metadata. */
+  readonly testPackages: readonly {
+    readonly name: string;
+    readonly isGoodCode: boolean;
+    readonly sourceBytes: number;
+    readonly sourceLines: number;
+  }[];
+  /** The list of library packages. */
+  readonly libraryPackages: readonly { readonly name: string; readonly description: string }[];
+  /** Compiler source file count. */
+  readonly compilerFileCount: number;
+  /** Compiler source total lines. */
+  readonly compilerTotalLines: number;
+  /** The AMU format version. */
+  readonly amuVersion: number;
+}
+
+/**
+ * Handle `GET /api/stats`.
+ *
+ * Returns aggregate project statistics: test package count, library
+ * package count, compiler source file count and total lines, and AMU
+ * format version. Used by the Studio's Stats Dashboard view.
+ *
+ * @param _req - The Express request (unused).
+ * @param res  - The Express response.
+ */
+async function handleStats(_req: Request, res: Response): Promise<void> {
+  const testPackages: {
+    name: string;
+    isGoodCode: boolean;
+    sourceBytes: number;
+    sourceLines: number;
+  }[] = [];
+  for (const name of KNOWN_PACKAGES) {
+    const mainFile: string = join(LIBASTER_TEST_DIR, name, `${name}.aster`);
+    if (!existsSync(mainFile)) {
+      continue;
+    }
+    const content: string = readFileSync(mainFile, { encoding: "utf8" });
+    testPackages.push({
+      name,
+      isGoodCode: name !== "comprehensive_bad_code",
+      sourceBytes: Buffer.byteLength(content, "utf8"),
+      sourceLines: content.split("\n").length,
+    });
+  }
+  const libraryPkgs: { name: string; description: string }[] = LIBRARY_PACKAGES.map(
+    (name): { name: string; description: string } => ({
+      name,
+      description:
+        name === "core"
+          ? "Core runtime: Text, Span, Maybe, Task, MutBypass, intrinsics, meta AST"
+          : name === "std"
+            ? "Standard library: Display, Writer, Reader, String, File, Mutex, Heap, Counted"
+            : name === "external_a"
+              ? "External dependency package A (cross-package conformance tests)"
+              : "External dependency package B (cross-package conformance tests)",
+    }),
+  );
+  // Count compiler source files and total lines.
+  const compilerDir: string = join(PROJECT_ROOT, "src", "compiler");
+  let compilerFileCount: number = 0;
+  let compilerTotalLines: number = 0;
+  try {
+    const walk = (dir: string): void => {
+      const entries: string[] = [];
+      try {
+        const list: string[] = [];
+        for (const e of readdirSync(dir)) {
+          list.push(e);
+        }
+        entries.push(...list);
+      } catch {
+        return;
+      }
+      for (const entry of entries) {
+        const full: string = join(dir, entry);
+        let isDir: boolean = false;
+        try {
+          isDir = statSync(full).isDirectory();
+        } catch {
+          continue;
+        }
+        if (isDir) {
+          walk(full);
+          continue;
+        }
+        if (entry.endsWith(".ts")) {
+          compilerFileCount += 1;
+          try {
+            const content: string = readFileSync(full, { encoding: "utf8" });
+            compilerTotalLines += content.split("\n").length;
+          } catch {
+            // skip unreadable
+          }
+        }
+      }
+    };
+    walk(compilerDir);
+  } catch {
+    // ignore
+  }
+  res.json({
+    ok: true,
+    testPackageCount: testPackages.length,
+    libraryPackageCount: libraryPkgs.length,
+    testPackages,
+    libraryPackages: libraryPkgs,
+    compilerFileCount,
+    compilerTotalLines,
+    amuVersion: 2,
+  });
+}
+
+/**
  * Construct and configure the Express application.
  *
  * @returns The configured Express `app`.
@@ -614,6 +952,9 @@ export function createStudioApp(): express.Express {
   app.post("/api/compile", handleCompile);
   app.get("/api/packages", handlePackages);
   app.get("/api/packages/:pkg", handlePackageSource);
+  app.get("/api/library-packages", handleLibraryPackages);
+  app.get("/api/amu-dump/:pkg", handleAmuDump);
+  app.get("/api/stats", handleStats);
   return app;
 }
 

@@ -45,6 +45,10 @@ yarn-error.log*
 *.tsbuildinfo
 next-env.d.ts
 local-*
+# Never commit compiled JS output from tsc — source is .ts only
+src/**/*.js
+src/**/*.js.map
+src/**/*.d.ts
 .claude
 .z-ai-config
 *.log

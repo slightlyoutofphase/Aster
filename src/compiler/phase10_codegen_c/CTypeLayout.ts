@@ -218,6 +218,14 @@ export class CTypeLayout {
   }
 
   /**
+   * Public entry point for TypeVar substitution, used by
+   * {@link CCodegen} to fix mono-prototype param types.
+   */
+  public substituteTypeVarsForCodegen(repr: TypeRepr, subst: Map<number, TypeId>): TypeRepr {
+    return this.substituteTypeVars(repr, subst);
+  }
+
+  /**
    * Construct a forward-declaration placeholder for a recursive type
    * cycle.
    *
@@ -347,7 +355,7 @@ export class CTypeLayout {
   /**
    * Compute the layout for a struct type (Master Plan §17.3).
    */
-  private layoutStruct(typeId: TypeId, defId: DefId, _args: readonly TypeId[]): CTypeRecord {
+  private layoutStruct(typeId: TypeId, defId: DefId, args: readonly TypeId[]): CTypeRecord {
     const entry: SymbolEntry | undefined = this.defTable.lookup(defId);
     const name: string = entry !== undefined ? entry.name : `anon_${defId as number}`;
     const modulePath: string = this.modulePathOf(defId);
@@ -355,6 +363,12 @@ export class CTypeLayout {
     const sig: Signature = this.checker.signatureOf(defId);
     const fields: readonly FieldInfo[] = sig.fields;
     const layout: LayoutInfo | null = sig.layout;
+    // Build a TypeVar→concrete substitution map from the generic
+    // signature's genericParams to the concrete type arguments, so
+    // generic struct fields like Matrix[F32,4,4].data: [T; N*M]
+    // resolve T→F32 instead of falling through to void*.
+    const subst: Map<number, TypeId> | null =
+      args.length > 0 ? new Map(sig.genericParams.map((gp, i) => [gp as number, args[i]!])) : null;
     this.defIdsInProgress.add(defId);
     try {
       const fieldDecls: string[] = [];
@@ -362,7 +376,8 @@ export class CTypeLayout {
       let maxAlign: number = 1;
       let hasNonZstField: boolean = false;
       for (const f of fields) {
-        const fieldLayout: CTypeRecord = this.layoutOf(this.interner.intern(f.ty));
+        const fieldTy: TypeRepr = subst !== null ? this.substituteTypeVars(f.ty, subst) : f.ty;
+        const fieldLayout: CTypeRecord = this.layoutOf(this.interner.intern(fieldTy));
         if (fieldLayout.isZst) {
           // §16.2.1 #2: ZST fields are stripped from composite layouts.
           continue;
@@ -377,7 +392,7 @@ export class CTypeLayout {
       const structBody: string =
         fieldDecls.length > 0 ? fieldDecls.join("\n") : "    ASTER_ZST_MEMBER;";
       const isZst: boolean = !hasNonZstField;
-      const repr: TypeRepr = { kind: "Struct", defId, args: [..._args] };
+      const repr: TypeRepr = { kind: "Struct", defId, args: [...args] };
       const attrs: string = this.layoutAttributes(layout);
       const typedefText: string = `typedef struct ${attrs}${cTypeName}_s {\n${structBody}\n} ${cTypeName};`;
       return {
@@ -398,7 +413,7 @@ export class CTypeLayout {
   /**
    * Compute the layout for an enum type (Master Plan §17.4).
    */
-  private layoutEnum(typeId: TypeId, defId: DefId, _args: readonly TypeId[]): CTypeRecord {
+  private layoutEnum(typeId: TypeId, defId: DefId, args: readonly TypeId[]): CTypeRecord {
     const entry: SymbolEntry | undefined = this.defTable.lookup(defId);
     const name: string = entry !== undefined ? entry.name : `anon_${defId as number}`;
     const modulePath: string = this.modulePathOf(defId);
@@ -406,6 +421,8 @@ export class CTypeLayout {
     const tagTypeName: string = mangleEnumTagName(modulePath, name);
     const sig: Signature = this.checker.signatureOf(defId);
     const fields: readonly FieldInfo[] = sig.fields;
+    const subst: Map<number, TypeId> | null =
+      args.length > 0 ? new Map(sig.genericParams.map((gp, i) => [gp as number, args[i]!])) : null;
     this.defIdsInProgress.add(defId);
     try {
       const variantDecls: string[] = [];
@@ -429,7 +446,7 @@ export class CTypeLayout {
         // structs (ZSTs) emit only the ASTER_ZST_MEMBER.
         const variantCName: string = `${mangleName({ modulePath, itemName: name, typeArgFingerprints: [], witnessShort: null })}_${sanitizedVariantName}_t`;
         const payloadDecls: string[] = [];
-        const payloadTy: TypeRepr = f.ty;
+        const payloadTy: TypeRepr = subst !== null ? this.substituteTypeVars(f.ty, subst) : f.ty;
         if (payloadTy.kind === "StructRecord") {
           for (const [fname, ftid] of payloadTy.fields) {
             const fl: CTypeRecord = this.layoutOf(ftid);
@@ -457,7 +474,9 @@ export class CTypeLayout {
             hasPayload = true;
           }
         } else {
-          const fieldLayout: CTypeRecord = this.layoutOf(this.interner.intern(payloadTy));
+          const payloadFieldTy: TypeRepr =
+            subst !== null ? this.substituteTypeVars(payloadTy, subst) : payloadTy;
+          const fieldLayout: CTypeRecord = this.layoutOf(this.interner.intern(payloadFieldTy));
           if (!fieldLayout.isZst) {
             // Single anonymous payload (tuple-of-one stored as bare type).
             payloadDecls.push(`    ${fieldLayout.cTypeName} _0;`);
@@ -498,7 +517,7 @@ export class CTypeLayout {
         `${variantDecls.join("\n")}\n\n` +
         `${variantStructDecls.join("\n\n")}\n\n` +
         `${parentBody}`;
-      const repr: TypeRepr = { kind: "Enum", defId, args: [..._args] };
+      const repr: TypeRepr = { kind: "Enum", defId, args: [...args] };
       const tagSize: number = fields.length <= 256 ? 1 : fields.length <= 65536 ? 2 : 4;
       return {
         typeId,
@@ -518,20 +537,23 @@ export class CTypeLayout {
   /**
    * Compute the layout for a union type (Master Plan §17.6).
    */
-  private layoutUnion(typeId: TypeId, defId: DefId, _args: readonly TypeId[]): CTypeRecord {
+  private layoutUnion(typeId: TypeId, defId: DefId, args: readonly TypeId[]): CTypeRecord {
     const entry: SymbolEntry | undefined = this.defTable.lookup(defId);
     const name: string = entry !== undefined ? entry.name : `anon_${defId as number}`;
     const modulePath: string = this.modulePathOf(defId);
     const cTypeName: string = mangleTypeName(modulePath, name);
     const sig: Signature = this.checker.signatureOf(defId);
     const fields: readonly FieldInfo[] = sig.fields;
+    const subst: Map<number, TypeId> | null =
+      args.length > 0 ? new Map(sig.genericParams.map((gp, i) => [gp as number, args[i]!])) : null;
     this.defIdsInProgress.add(defId);
     try {
       const fieldDecls: string[] = [];
       let maxSize: number = 0;
       let maxAlign: number = 1;
       for (const f of fields) {
-        const fieldLayout: CTypeRecord = this.layoutOf(this.interner.intern(f.ty));
+        const fieldTy: TypeRepr = subst !== null ? this.substituteTypeVars(f.ty, subst) : f.ty;
+        const fieldLayout: CTypeRecord = this.layoutOf(this.interner.intern(fieldTy));
         if (fieldLayout.isZst) {
           continue;
         }
@@ -551,7 +573,7 @@ export class CTypeLayout {
       // limitation and lets cyclic references between unions and other
       // aggregates compile cleanly.
       const typedefText: string = `typedef union ${cTypeName}_s {\n${body}\n} ${cTypeName};`;
-      const repr: TypeRepr = { kind: "Union", defId, args: [..._args] };
+      const repr: TypeRepr = { kind: "Union", defId, args: [...args] };
       return {
         typeId,
         repr,
@@ -582,6 +604,22 @@ export class CTypeLayout {
     const entry: SymbolEntry | undefined = this.defTable.lookup(defId);
     const name: string = entry !== undefined ? entry.name : `anon_${defId as number}`;
     if (entry !== undefined && (entry.kind === "associatedType" || entry.kind === "genericParam")) {
+      return {
+        typeId,
+        repr: { kind: "Opaque", defId, args: [...args] },
+        cTypeName: "void*",
+        isZst: false,
+        requiresTypedef: false,
+        typedefText: null,
+        sizeOf: 8,
+        alignOf: 8,
+      };
+    }
+    // `Self` and `Nat` are compile-time-only intrinsic types that
+    // must never appear as concrete C types.  If they reach codegen
+    // (e.g. leaked through an un-substituted generic signature),
+    // emit `void*` to avoid generating a bogus typedef.
+    if (name === "Self" || name === "Nat") {
       return {
         typeId,
         repr: { kind: "Opaque", defId, args: [...args] },
@@ -1203,13 +1241,119 @@ export class CTypeLayout {
   }
 
   /**
-   * Compute the layout for a type variable.
-   *
-   * Type variables only appear in generic function signatures; after
-   * monomorphization, they are substituted with concrete types. If a
-   * type variable somehow reaches the codegen (e.g. an un-monomorphized
-   * generic function), we treat it as `void*` to avoid blocking codegen.
+   * Recursively substitute {@link TypeVar} nodes in a {@link TypeRepr}
+   * using the given mapping.  Used by {@link layoutStruct},
+   * {@link layoutEnum}, and {@link layoutUnion} so that generic
+   * struct/enum/union fields resolve to their concrete type arguments
+   * (e.g. `Matrix[F32, 4, 4].data` gets `F32` instead of `void*`).
    */
+  private substituteTypeVars(repr: TypeRepr, subst: Map<number, TypeId>): TypeRepr {
+    // Helper: resolve a TypeId, substitute, intern back to TypeId.
+    const sub = (tid: TypeId): TypeId => {
+      const resolved: TypeRepr = this.substituteTypeVars(this.interner.resolve(tid), subst);
+      return this.interner.intern(resolved);
+    };
+    switch (repr.kind) {
+      case "TypeVar": {
+        const replacement: TypeId | undefined = subst.get(repr.id);
+        if (replacement !== undefined) {
+          return this.interner.resolve(replacement);
+        }
+        return repr;
+      }
+      case "Struct":
+      case "Enum":
+      case "Union":
+      case "Opaque":
+        return {
+          ...repr,
+          args: repr.args.map(sub),
+        };
+      case "EnumVariant":
+        return {
+          ...repr,
+          args: repr.args.map(sub),
+        };
+      case "Ref":
+        return {
+          ...repr,
+          inner: sub(repr.inner),
+        };
+      case "Ptr":
+        return {
+          ...repr,
+          inner: sub(repr.inner),
+        };
+      case "Tuple":
+        return {
+          ...repr,
+          elems: repr.elems.map(sub),
+        };
+      case "Array":
+        return {
+          ...repr,
+          elem: sub(repr.elem),
+        };
+      case "Span":
+        return {
+          ...repr,
+          elem: sub(repr.elem),
+        };
+      case "Fn":
+        return {
+          ...repr,
+          params: repr.params.map(sub),
+          ret: sub(repr.ret),
+          raises: repr.raises.map(sub),
+        };
+      case "Sum":
+        return {
+          ...repr,
+          arms: repr.arms.map(sub),
+        };
+      case "StructRecord": {
+        const newFields: [string, TypeId][] = [];
+        for (const [fname, ftid] of repr.fields) {
+          newFields.push([fname, sub(ftid)]);
+        }
+        return { ...repr, fields: new Map(newFields) };
+      }
+      case "Any":
+        return {
+          ...repr,
+          interfaces: repr.interfaces.map((iface) => ({
+            ...iface,
+            args: iface.args.map(sub),
+          })),
+          assocBounds: repr.assocBounds.map((b) => ({
+            ...b,
+            args: b.args.map(sub),
+            type: sub(b.type),
+          })),
+        };
+      case "Task":
+        return {
+          ...repr,
+          result: sub(repr.result),
+        };
+      case "MutBypass":
+        return {
+          ...repr,
+          inner: sub(repr.inner),
+        };
+      case "Maybe":
+        return {
+          ...repr,
+          inner: sub(repr.inner),
+        };
+      case "Primitive":
+      case "Never":
+      case "Void":
+      case "Error":
+        return repr;
+    }
+  }
+
   private layoutTypeVar(typeId: TypeId, id: number): CTypeRecord {
     return {
       typeId,

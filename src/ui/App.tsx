@@ -46,11 +46,21 @@ import { SourceEditor } from "./components/SourceEditor";
 import { DiagnosticList } from "./components/DiagnosticList";
 import { CFileViewer } from "./components/CFileViewer";
 import { JsonTree } from "./components/JsonTree";
+import { AmuDumpViewer } from "./components/AmuDumpViewer";
+import { IrInspector } from "./components/IrInspector";
+import { StatsDashboard } from "./components/StatsDashboard";
+
+/**
+ * The top-level view mode: the compiler workspace (source editor +
+ * output panel), the AMU binary format inspector (dump viewer for
+ * library packages), or the project statistics dashboard.
+ */
+type ViewMode = "compiler" | "amu-inspector" | "stats";
 
 /**
  * The tab identifiers for the right-hand output panel.
  */
-type OutputTab = "diagnostics" | "c" | "ast" | "mir";
+type OutputTab = "diagnostics" | "c" | "ast" | "mir" | "ir-inspector";
 
 /**
  * The default source code shown when the Studio UI first loads. A
@@ -81,11 +91,15 @@ interface HeaderProps {
   readonly compiling: boolean;
   /** Callback when the user clicks "Compile". */
   readonly onCompile: () => void;
+  /** The current view mode. */
+  readonly viewMode: ViewMode;
+  /** Callback when the user changes the view mode. */
+  readonly onChangeViewMode: (mode: ViewMode) => void;
 }
 
 /**
  * The {@link Header} sub-component: the top bar with the package
- * selector, emit-mode selector, and compile button.
+ * selector, emit-mode selector, compile button, and view-mode toggle.
  *
  * @param props - The component props.
  * @returns The rendered header.
@@ -99,44 +113,81 @@ function Header(props: HeaderProps): ReactNode {
           v0.0.0
         </span>
       </div>
-      <div className="ml-4 flex items-center gap-2">
-        <label htmlFor="pkg-select" className="text-xs font-medium text-zinc-400">
-          Load Package:
-        </label>
-        <select
-          id="pkg-select"
-          value={props.selectedPackage}
-          onChange={(e) => props.onSelectPackage(e.target.value)}
-          className="rounded border border-zinc-700 bg-zinc-900 px-2 py-1 text-xs text-zinc-200">
-          <option value="">— none —</option>
-          {props.packages.map((p) => (
-            <option key={p.name} value={p.name}>
-              {p.name} {p.isGoodCode ? "" : "(bad code)"}
-            </option>
-          ))}
-        </select>
-      </div>
-      <div className="ml-auto flex items-center gap-2">
-        <label htmlFor="emit-select" className="text-xs font-medium text-zinc-400">
-          Emit:
-        </label>
-        <select
-          id="emit-select"
-          value={props.emit}
-          onChange={(e) => props.onChangeEmit(e.target.value as StudioEmitMode)}
-          className="rounded border border-zinc-700 bg-zinc-900 px-2 py-1 text-xs text-zinc-200">
-          <option value="c">C source</option>
-          <option value="ast-json">AST (JSON)</option>
-          <option value="ir-json">MIR (JSON)</option>
-        </select>
+      {/* View mode toggle */}
+      <div className="flex items-center gap-0.5 rounded-lg border border-zinc-800 bg-zinc-900 p-0.5">
         <button
           type="button"
-          onClick={props.onCompile}
-          disabled={props.compiling}
-          className="rounded bg-emerald-600 px-4 py-1 text-xs font-semibold text-white transition-colors hover:bg-emerald-500 disabled:cursor-not-allowed disabled:bg-zinc-700 disabled:text-zinc-500">
-          {props.compiling ? "Compiling..." : "Compile"}
+          onClick={() => props.onChangeViewMode("compiler")}
+          className={`rounded-md px-3 py-1 text-xs font-medium transition-colors ${
+            props.viewMode === "compiler"
+              ? "bg-zinc-700 text-zinc-100"
+              : "text-zinc-400 hover:text-zinc-200"
+          }`}>
+          Compiler
+        </button>
+        <button
+          type="button"
+          onClick={() => props.onChangeViewMode("amu-inspector")}
+          className={`rounded-md px-3 py-1 text-xs font-medium transition-colors ${
+            props.viewMode === "amu-inspector"
+              ? "bg-zinc-700 text-zinc-100"
+              : "text-zinc-400 hover:text-zinc-200"
+          }`}>
+          AMU Inspector
+        </button>
+        <button
+          type="button"
+          onClick={() => props.onChangeViewMode("stats")}
+          className={`rounded-md px-3 py-1 text-xs font-medium transition-colors ${
+            props.viewMode === "stats"
+              ? "bg-zinc-700 text-zinc-100"
+              : "text-zinc-400 hover:text-zinc-200"
+          }`}>
+          Stats
         </button>
       </div>
+      {props.viewMode === "compiler" && (
+        <>
+          <div className="ml-2 flex items-center gap-2">
+            <label htmlFor="pkg-select" className="text-xs font-medium text-zinc-400">
+              Load Package:
+            </label>
+            <select
+              id="pkg-select"
+              value={props.selectedPackage}
+              onChange={(e) => props.onSelectPackage(e.target.value)}
+              className="rounded border border-zinc-700 bg-zinc-900 px-2 py-1 text-xs text-zinc-200">
+              <option value="">— none —</option>
+              {props.packages.map((p) => (
+                <option key={p.name} value={p.name}>
+                  {p.name} {p.isGoodCode ? "" : "(bad code)"}
+                </option>
+              ))}
+            </select>
+          </div>
+          <div className="ml-auto flex items-center gap-2">
+            <label htmlFor="emit-select" className="text-xs font-medium text-zinc-400">
+              Emit:
+            </label>
+            <select
+              id="emit-select"
+              value={props.emit}
+              onChange={(e) => props.onChangeEmit(e.target.value as StudioEmitMode)}
+              className="rounded border border-zinc-700 bg-zinc-900 px-2 py-1 text-xs text-zinc-200">
+              <option value="c">C source</option>
+              <option value="ast-json">AST (JSON)</option>
+              <option value="ir-json">MIR (JSON)</option>
+            </select>
+            <button
+              type="button"
+              onClick={props.onCompile}
+              disabled={props.compiling}
+              className="rounded bg-emerald-600 px-4 py-1 text-xs font-semibold text-white transition-colors hover:bg-emerald-500 disabled:cursor-not-allowed disabled:bg-zinc-700 disabled:text-zinc-500">
+              {props.compiling ? "Compiling..." : "Compile"}
+            </button>
+          </div>
+        </>
+      )}
     </header>
   );
 }
@@ -170,10 +221,17 @@ function OutputPanel(props: OutputPanelProps): ReactNode {
     { id: "c", label: "C Output" },
     { id: "ast", label: "AST" },
     { id: "mir", label: "MIR" },
+    { id: "ir-inspector", label: "IR Inspector" },
   ];
 
   const diagCount: number = props.response?.diagnostics.length ?? 0;
   const cFileCount: number = props.response ? Object.keys(props.response.cFiles).length : 0;
+  const fnCount: number = props.response?.irJson
+    ? (props.response.irJson as { modules: { functions: unknown[] }[] }).modules.reduce(
+        (s, m) => s + m.functions.length,
+        0,
+      )
+    : 0;
 
   return (
     <div className="flex h-full flex-col">
@@ -185,6 +243,8 @@ function OutputPanel(props: OutputPanelProps): ReactNode {
             badge = ` (${diagCount})`;
           } else if (tab.id === "c" && cFileCount > 0) {
             badge = ` (${cFileCount})`;
+          } else if (tab.id === "ir-inspector" && fnCount > 0) {
+            badge = ` (${fnCount})`;
           }
           return (
             <button
@@ -202,7 +262,8 @@ function OutputPanel(props: OutputPanelProps): ReactNode {
           );
         })}
       </div>
-      <div className="flex-1 overflow-auto bg-zinc-950">
+      <div
+        className={`flex-1 ${props.activeTab === "ir-inspector" ? "overflow-hidden" : "overflow-auto"} bg-zinc-950`}>
         {props.compiling && <div className="px-3 py-4 text-sm text-zinc-400">Compiling...</div>}
         {!props.compiling && props.error !== null && (
           <div className="px-3 py-4 text-sm text-red-400">Error: {props.error}</div>
@@ -240,6 +301,7 @@ function OutputPanel(props: OutputPanelProps): ReactNode {
                 )}
               </div>
             )}
+            {props.activeTab === "ir-inspector" && <IrInspector response={props.response} />}
           </>
         )}
       </div>
@@ -268,6 +330,7 @@ export function App(): ReactNode {
   const [response, setResponse] = useState<CompileResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<OutputTab>("diagnostics");
+  const [viewMode, setViewMode] = useState<ViewMode>("compiler");
 
   // On mount, fetch the prewritten packages list.
   useEffect(() => {
@@ -356,26 +419,38 @@ export function App(): ReactNode {
           onChangeEmit={onChangeEmit}
           compiling={compiling}
           onCompile={onCompile}
+          viewMode={viewMode}
+          onChangeViewMode={setViewMode}
         />
-        <main className="flex flex-1 overflow-hidden">
-          <section className="flex w-1/2 flex-col border-r border-zinc-800">
-            <div className="shrink-0 border-b border-zinc-800 bg-zinc-900/50 px-3 py-1 text-[10px] font-mono uppercase tracking-wider text-zinc-500">
-              Source
-            </div>
-            <div className="flex-1 overflow-hidden">
-              <SourceEditor value={source} onChange={setSource} />
-            </div>
-          </section>
-          <section className="flex w-1/2 flex-col">
-            <OutputPanel
-              activeTab={activeTab}
-              onChangeTab={setActiveTab}
-              response={response}
-              compiling={compiling}
-              error={error}
-            />
-          </section>
-        </main>
+        {viewMode === "compiler" ? (
+          <main className="flex flex-1 overflow-hidden">
+            <section className="flex w-1/2 flex-col border-r border-zinc-800">
+              <div className="shrink-0 border-b border-zinc-800 bg-zinc-900/50 px-3 py-1 text-[10px] font-mono uppercase tracking-wider text-zinc-500">
+                Source
+              </div>
+              <div className="flex-1 overflow-hidden">
+                <SourceEditor value={source} onChange={setSource} />
+              </div>
+            </section>
+            <section className="flex w-1/2 flex-col">
+              <OutputPanel
+                activeTab={activeTab}
+                onChangeTab={setActiveTab}
+                response={response}
+                compiling={compiling}
+                error={error}
+              />
+            </section>
+          </main>
+        ) : viewMode === "amu-inspector" ? (
+          <main className="flex flex-1 overflow-hidden">
+            <AmuDumpViewer className="w-full" />
+          </main>
+        ) : (
+          <main className="flex flex-1 overflow-hidden">
+            <StatsDashboard className="w-full" />
+          </main>
+        )}
       </div>
     ),
     [
@@ -390,6 +465,7 @@ export function App(): ReactNode {
       activeTab,
       response,
       error,
+      viewMode,
     ],
   );
 

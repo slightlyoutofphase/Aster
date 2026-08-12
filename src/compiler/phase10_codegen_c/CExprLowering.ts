@@ -665,6 +665,17 @@ export class CExprLowering {
             };
           }
           if (baseRepr.kind === "Array") {
+            // When the array's C layout uses `void*` elements
+            // (unsubstituted generic struct) but the type system
+            // knows the concrete element type, cast the base to the
+            // correct pointer type before indexing.
+            const elemLayout = this.layout.layoutOf(baseRepr.elem);
+            if (elemLayout.cTypeName !== "void*") {
+              return {
+                expr: `((${elemLayout.cTypeName}*)${expr}._data)[${this.lowerOperand(proj.offset)}]`,
+                projectedType: baseRepr.elem,
+              };
+            }
             return {
               expr: `${expr}._data[${this.lowerOperand(proj.offset)}]`,
               projectedType: baseRepr.elem,
@@ -687,6 +698,13 @@ export class CExprLowering {
               };
             }
             if (innerRepr.kind === "Array") {
+              const innerElemLayout = this.layout.layoutOf(innerRepr.elem);
+              if (innerElemLayout.cTypeName !== "void*") {
+                return {
+                  expr: `((${innerElemLayout.cTypeName}*)(*${expr})._data)[${this.lowerOperand(proj.offset)}]`,
+                  projectedType: innerRepr.elem,
+                };
+              }
               return {
                 expr: `(*${expr})._data[${this.lowerOperand(proj.offset)}]`,
                 projectedType: innerRepr.elem,
@@ -1031,7 +1049,16 @@ export class CExprLowering {
       if (index < 0 || index >= sig.fields.length) {
         return err("IndexOutOfRange");
       }
-      return ok(this.interner.intern(sig.fields[index]!.ty));
+      // Substitute generic type arguments into the field type
+      // (see the identical block in fieldTypeByIndex for rationale).
+      let fieldTy: TypeRepr = sig.fields[index]!.ty;
+      if (innerRepr.args.length > 0 && sig.genericParams.length > 0) {
+        const subst: Map<number, TypeId> = new Map(
+          sig.genericParams.map((gp, i) => [gp as number, innerRepr.args[i]!]),
+        );
+        fieldTy = this.layout.substituteTypeVarsForCodegen(fieldTy, subst);
+      }
+      return ok(this.interner.intern(fieldTy));
     }
     return err("NotComposite");
   }
@@ -1664,7 +1691,18 @@ export class CExprLowering {
       if (index < 0 || index >= sig.fields.length) {
         return err("IndexOutOfRange");
       }
-      return ok(this.interner.intern(sig.fields[index]!.ty));
+      // Substitute generic type arguments into the field type so
+      // projections on parameterized structs (e.g. Matrix[F32,4,4].data)
+      // yield the concrete field type (Array[F32;16]) rather than the
+      // unsubstituted generic (Array[T; Rows*Cols]).
+      let fieldTy: TypeRepr = sig.fields[index]!.ty;
+      if (innerRepr.args.length > 0 && sig.genericParams.length > 0) {
+        const subst: Map<number, TypeId> = new Map(
+          sig.genericParams.map((gp, i) => [gp as number, innerRepr.args[i]!]),
+        );
+        fieldTy = this.layout.substituteTypeVarsForCodegen(fieldTy, subst);
+      }
+      return ok(this.interner.intern(fieldTy));
     }
     return err("NotComposite");
   }
@@ -2609,6 +2647,18 @@ export class CExprLowering {
     }
 
     if (calleeDefId !== undefined) {
+      // `meta fun` and `@const` declarations are CTFE-only —
+      // they must never be emitted as runtime C calls.  `@intrinsic`
+      // functions are NOT CTFE-only; they lower to C expressions via
+      // the intrinsic callback registry and MUST fall through to the
+      // lookup below.
+      if (this.checker.isMetaFunction(calleeDefId)) {
+        return "0";
+      }
+      const calleeSigAttrs: Signature = this.checker.signatureOf(calleeDefId);
+      if (calleeSigAttrs.attributes.some((a): boolean => a.name === "const")) {
+        return "0";
+      }
       // Master Plan §16 / §19: generic callees MUST resolve to a
       // specialized MonoIr symbol (`__<type_args>` / `__W<witness>`).
       // Never emit an unspecialized template name — those are not C symbols.

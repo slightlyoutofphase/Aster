@@ -465,6 +465,20 @@ export class SignatureChecker {
     readonly decl: ConformDecl | ExtendDecl;
     readonly moduleScope: ScopeType;
   }[] = [];
+  /**
+   * Object identities of `RawModule`s already registered via
+   * {@link registerModule}. The demand-driven query architecture calls
+   * {@link registerAnalysisModulesOnSignatureChecker} (which calls
+   * {@link registerModule}) on every query provider entry point; without
+   * this guard, the same module's delegation blocks would be pushed into
+   * {@link delegationBlocks} thousands of times, causing runaway duplicate
+   * diagnostic emission (e.g. E0421 emitted once per duplicate block during
+   * lazy expansion). Only genuinely new `RawModule` objects — produced by
+   * macro expansion or fresh resolution — are registered; the
+   * `delegatesExpanded` flag is reset only when a new module adds new
+   * delegation blocks.
+   */
+  private readonly registeredRawModules: Set<RawModule> = new Set();
   /** Whether delegation expansion is currently traversing registered blocks. */
   private expandingDelegates: boolean = false;
   /** Whether all currently registered delegation blocks have been expanded. */
@@ -569,14 +583,33 @@ export class SignatureChecker {
    * the AST node matching a given `DefId` during signature resolution.
    * Called once per module after Phase 4 binding.
    *
+   * Idempotent: a second call with the same `RawModule` object reference is
+   * a no-op. This is essential because the demand-driven query orchestrator
+   * invokes {@link registerAnalysisModulesOnSignatureChecker} on every query
+   * provider entry point; without idempotency the same module's delegation
+   * blocks would accumulate thousands of duplicates, producing runaway
+   * duplicate diagnostic emission during lazy delegation expansion. Only a
+   * genuinely new `RawModule` object (from fresh resolution or macro
+   * expansion) triggers registration and the `delegatesExpanded` reset.
+   *
    * @param module       - The parsed `RawModule`.
    * @param moduleScope  - The module's resolved top-level scope.
    */
   public registerModule(module: RawModule, moduleScope: ScopeType): void {
+    if (this.registeredRawModules.has(module)) {
+      return;
+    }
+    this.registeredRawModules.add(module);
+    const beforeDelegationCount: number = this.delegationBlocks.length;
     for (const decl of module.decls) {
       this.registerDecl(decl, moduleScope);
     }
-    this.delegatesExpanded = false;
+    // Only reset the expansion flag when this module actually contributed
+    // new delegation blocks; otherwise a re-resolution that adds no new
+    // delegate declarations would needlessly re-run expansion.
+    if (this.delegationBlocks.length > beforeDelegationCount) {
+      this.delegatesExpanded = false;
+    }
   }
 
   /**

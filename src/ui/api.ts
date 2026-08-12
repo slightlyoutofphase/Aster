@@ -213,3 +213,143 @@ export async function fetchPackageSource(pkg: string): Promise<ApiResult<Package
   const data: unknown = await resp.json();
   return { ok: true, value: data as PackageSourceResponse };
 }
+
+/**
+ * A library package entry returned by `GET /api/library-packages`.
+ */
+export interface LibraryPackageEntry {
+  /** The package name (e.g. `"core"`). */
+  readonly name: string;
+  /** A human-readable description of the package's contents. */
+  readonly description: string;
+}
+
+/**
+ * The response payload for `GET /api/library-packages`.
+ */
+export interface LibraryPackagesResponse {
+  readonly packages: readonly LibraryPackageEntry[];
+}
+
+/**
+ * The response payload for `GET /api/amu-dump/:pkg`.
+ */
+export interface AmuDumpResponse {
+  /** Whether the dump succeeded. */
+  readonly ok: boolean;
+  /** The package name that was dumped. */
+  readonly package: string;
+  /** The human-readable AMU dump text (Section 0–6). */
+  readonly dump: string;
+  /** The absolute path to the `.amu` file that was dumped. */
+  readonly amuPath: string;
+  /** Wall-clock duration in milliseconds. */
+  readonly durationMs: number;
+  /** Error message (when `ok` is false). */
+  readonly error?: string;
+}
+
+/**
+ * List the library packages that support AMU dump inspection by invoking
+ * the `GET /api/library-packages` endpoint on the Studio server.
+ *
+ * @returns The {@link ApiResult} of {@link LibraryPackagesResponse}.
+ */
+export async function listLibraryPackages(): Promise<ApiResult<LibraryPackagesResponse>> {
+  let resp: Response;
+  try {
+    resp = await fetch("/api/library-packages", { method: "GET" });
+  } catch (e) {
+    const msg: string = e instanceof Error ? e.message : String(e);
+    return { ok: false, message: `List library packages failed: ${msg}` };
+  }
+  if (!resp.ok) {
+    const text: string = await resp.text();
+    return { ok: false, message: formatHttpError(resp.status, text) };
+  }
+  const data: unknown = await resp.json();
+  return { ok: true, value: data as LibraryPackagesResponse };
+}
+
+/**
+ * Dump the AMU file for a library package by invoking the
+ * `GET /api/amu-dump/:pkg` endpoint on the Studio server.
+ *
+ * @param pkg - The library package name (e.g. `"core"`).
+ * @returns The {@link ApiResult} of {@link AmuDumpResponse}.
+ */
+export async function dumpAmu(pkg: string): Promise<ApiResult<AmuDumpResponse>> {
+  let resp: Response;
+  try {
+    resp = await fetch(`/api/amu-dump/${encodeURIComponent(pkg)}`, {
+      method: "GET",
+    });
+  } catch (e) {
+    const msg: string = e instanceof Error ? e.message : String(e);
+    return { ok: false, message: `AMU dump request failed: ${msg}` };
+  }
+  if (!resp.ok) {
+    const text: string = await resp.text();
+    return { ok: false, message: formatHttpError(resp.status, text) };
+  }
+  const data: unknown = await resp.json();
+  return { ok: true, value: data as AmuDumpResponse };
+}
+
+/**
+ * A test-package stats entry returned by `GET /api/stats`.
+ */
+export interface StatsTestPackage {
+  /** The package name. */
+  readonly name: string;
+  /** Whether the package is expected to compile cleanly. */
+  readonly isGoodCode: boolean;
+  /** The source file size in bytes. */
+  readonly sourceBytes: number;
+  /** The source file line count. */
+  readonly sourceLines: number;
+}
+
+/**
+ * The response payload for `GET /api/stats`.
+ */
+export interface StatsResponse {
+  /** Whether the stats collection succeeded. */
+  readonly ok: boolean;
+  /** Test package count. */
+  readonly testPackageCount: number;
+  /** Library package count. */
+  readonly libraryPackageCount: number;
+  /** The list of test packages with metadata. */
+  readonly testPackages: readonly StatsTestPackage[];
+  /** The list of library packages. */
+  readonly libraryPackages: readonly { readonly name: string; readonly description: string }[];
+  /** Compiler source file count. */
+  readonly compilerFileCount: number;
+  /** Compiler source total lines. */
+  readonly compilerTotalLines: number;
+  /** The AMU format version. */
+  readonly amuVersion: number;
+}
+
+/**
+ * Fetch project statistics by invoking the `GET /api/stats` endpoint
+ * on the Studio server.
+ *
+ * @returns The {@link ApiResult} of {@link StatsResponse}.
+ */
+export async function fetchStats(): Promise<ApiResult<StatsResponse>> {
+  let resp: Response;
+  try {
+    resp = await fetch("/api/stats", { method: "GET" });
+  } catch (e) {
+    const msg: string = e instanceof Error ? e.message : String(e);
+    return { ok: false, message: `Stats request failed: ${msg}` };
+  }
+  if (!resp.ok) {
+    const text: string = await resp.text();
+    return { ok: false, message: formatHttpError(resp.status, text) };
+  }
+  const data: unknown = await resp.json();
+  return { ok: true, value: data as StatsResponse };
+}

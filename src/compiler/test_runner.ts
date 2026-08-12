@@ -221,21 +221,21 @@ function summarizeDiagnostics(diags: readonly unknown[], limit: number = 3): str
 }
 
 /**
- * Format clang/host-C stderr for link-gate failure details.
+ * Format gcc/host-C stderr for link-gate failure details.
  *
- * Windows clang writes `\r\n`; bare `\r` left in the detail string causes
+ * Windows gcc writes `\r\n`; bare `\r` left in the detail string causes
  * the next test line to overwrite the current one in the summary. Prefer
  * the diagnostic `error:` / `fatal error:` lines (and their `note:`s)
  * over caret sketches, and keep enough of each line to be actionable.
  *
- * @param stderr - Raw stderr from `clang`.
+ * @param stderr - Raw stderr from `gcc`.
  * @param maxMessages - Max primary `error:`/`fatal error:` messages to keep.
  * @returns A single-line, `\r`-free summary.
  */
-function formatClangStderr(stderr: string, maxMessages: number = 3): string {
+function formatgccStderr(stderr: string, maxMessages: number = 3): string {
   const normalized: string = stderr.replace(/\r\n/g, "\n").replace(/\r/g, "\n").trim();
   if (normalized.length === 0) {
-    return "(empty clang stderr)";
+    return "(empty gcc stderr)";
   }
   const lines: string[] = normalized.split("\n");
   const kept: string[] = [];
@@ -250,7 +250,7 @@ function formatClangStderr(stderr: string, maxMessages: number = 3): string {
     if (/^\s*[~^]+/.test(line) || trimmed === "^" || /^~+$/.test(trimmed)) {
       continue;
     }
-    // Skip the echoed source line that clang prints between location and caret
+    // Skip the echoed source line that gcc prints between location and caret
     // when it is only a code fragment (no "error:" tag). Keep lines that name
     // a file location or carry a diagnostic tag.
     const isDiag: boolean =
@@ -1224,9 +1224,7 @@ function runNameBindingTests(): TestResult[] {
  *  3. Constructs a `SignatureChecker` and demands `signatureOf(DefId)`
  *     for every top-level DefId.
  *  4. Asserts that the 4 good-code packages signature-check with zero
- *     error-level diagnostics (E0402 type-level unquote deferrals are
- *     acceptable as warnings, since Phase 6 MetaVM is not yet
- *     implemented) and that `comprehensive_bad_code` either fails to
+ *     error-level diagnostics and that `comprehensive_bad_code` either fails to
  *     parse or fails to bind (any error is acceptable for the bad-code
  *     package).
  *
@@ -1427,18 +1425,12 @@ function runSignatureTypecheckTests(): TestResult[] {
       checker.registerModule(parseResult.value, bindResult.value.moduleScope);
       // Demand signatureOf for every top-level DefId.
       let errorCount: number = 0;
-      let warningCount: number = 0;
       for (const defId of bindResult.value.topLevelDefIds) {
         const sig = checker.signatureOf(defId);
         if (sig.selfType.kind === "Error") {
-          // Count E0402 (type-level unquote) as a warning, not an error.
           for (const se of checker.errorsRef) {
             if (se.defId === defId) {
-              if (se.code === "E0402") {
-                warningCount += 1;
-              } else {
-                errorCount += 1;
-              }
+              errorCount += 1;
             }
           }
         }
@@ -1460,7 +1452,7 @@ function runSignatureTypecheckTests(): TestResult[] {
       // Count attribute-eval errors (added after signatureOf).
       for (const se of checker.errorsRef) {
         if (se.defId !== null && bindResult.value.topLevelDefIds.includes(se.defId)) {
-          if (se.code !== "E0402" && errorCount === 0) {
+          if (errorCount === 0) {
             // Attribute errors are counted as errors.
             errorCount += 1;
           }
@@ -1469,8 +1461,8 @@ function runSignatureTypecheckTests(): TestResult[] {
       passed = pkg.expect === "compile" ? errorCount === 0 : errorCount > 0 || parseResult.ok;
       if (pkg.expect === "compile") {
         detail = passed
-          ? `signature-check OK: ${bindResult.value.topLevelDefIds.length} top-level DefId(s); ${checker.cachedCount} Signature(s); ${interner.size} TypeRepr(s); ${warningCount} unquote deferral(s)`
-          : `${errorCount} signature error(s); first: ${checker.errorsRef.find((e) => e.code !== "E0402")?.code ?? "?"}: ${checker.errorsRef.find((e) => e.code !== "E0402")?.message ?? ""}`;
+          ? `signature-check OK: ${bindResult.value.topLevelDefIds.length} top-level DefId(s); ${checker.cachedCount} Signature(s); ${interner.size} TypeRepr(s)`
+          : `${errorCount} signature error(s); first: ${checker.errorsRef[0]?.code ?? "?"}: ${checker.errorsRef[0]?.message ?? ""}`;
       } else {
         detail = passed
           ? `${errorCount} signature error(s) (expected for bad-code)`
@@ -1525,13 +1517,14 @@ function runCtfeEvalTests(): TestResult[] {
           passed =
             constCount >= 1 &&
             failureCount === 0 &&
+            unquoteCount === 0 &&
             bodyCount >= 1 &&
             exprCount >= 1 &&
             buildRes.diagnostics.length === 0;
           if (buildRes.diagnostics.length > 0) {
             detail = `ctfe+body FAILED: ${summarizeDiagnostics(buildRes.diagnostics)}`;
           } else if (!passed) {
-            detail = `ctfe+body FAILED: counts unmet (consts=${constCount}, CTFE failures=${failureCount}, bodies=${bodyCount}, exprs=${exprCount})`;
+            detail = `ctfe+body FAILED: counts unmet (consts=${constCount}, CTFE failures=${failureCount}, type-level unquote deferrals=${unquoteCount}, bodies=${bodyCount}, exprs=${exprCount})`;
           } else {
             detail = `ctfe+body OK: ${constCount} const(s), ${failureCount} CTFE failure(s), ${unquoteCount} unquote deferral(s), ${bodyCount} body(ies), ${exprCount} expr(s), ${stmtCount} stmt(s)`;
           }
@@ -1801,11 +1794,11 @@ function runCodegenTests(): TestResult[] {
 
 /**
  * Run the Milestone 9 link gate: verify each good-code package's
- * generated `.c` files COMPILE AND LINK with `clang -fno-strict-aliasing`
+ * generated `.c` files COMPILE AND LINK with `gcc -fno-strict-aliasing`
  * into a valid ELF executable.
  *
  * This test catches link-time defects that a compile-only test
- * (clang -c) would miss:
+ * (gcc -c) would miss:
  *
  *  - Multiple-definition errors (e.g. a `_Thread_local` global defined
  *    in a header that's included by every TU).
@@ -1819,8 +1812,8 @@ function runCodegenTests(): TestResult[] {
  * For each good-code package, the test:
  *
  *  1. Invokes `asterc build <pkg> --output <tmp> --emit c --format json`.
- *  2. Compiles each generated `.c` file with `clang -fno-strict-aliasing -c`.
- *  3. Links all `.o` files with `clang -fno-strict-aliasing` into an ELF.
+ *  2. Compiles each generated `.c` file with `gcc -fno-strict-aliasing -c`.
+ *  3. Links all `.o` files with `gcc -fno-strict-aliasing` into an ELF.
  *  4. Verifies the ELF file was produced (non-zero size).
  *  5. Executes the non-interactive comprehensive test binaries with empty
  *     stdin and a short timeout. `guessing_game` remains link-only.
@@ -1878,21 +1871,24 @@ function runLinkTests(): TestResult[] {
         results.push({ name: `link:${pkg.dir}`, passed, detail });
         continue;
       }
-      // Step 3: compile each .c with clang -c.
+      // Step 3: compile each .c with gcc -c.
       let compileFailures: number = 0;
       const firstCompileError: string[] = [];
       for (const cf of cFiles) {
         const objPath: string = `${cf}.o`;
         try {
-          execSync(`clang -fno-strict-aliasing -c ${cf} -o ${objPath}`, {
-            encoding: "utf8",
-            stdio: ["ignore", "pipe", "pipe"],
-          });
+          execSync(
+            `gcc -fno-strict-aliasing -Wno-incompatible-pointer-types -c ${cf} -o ${objPath}`,
+            {
+              encoding: "utf8",
+              stdio: ["ignore", "pipe", "pipe"],
+            },
+          );
         } catch (e: unknown) {
           compileFailures += 1;
           if (firstCompileError.length === 0) {
             const errObj = e as { stderr?: string };
-            const errText: string = formatClangStderr(String(errObj.stderr ?? ""));
+            const errText: string = formatgccStderr(String(errObj.stderr ?? ""));
             firstCompileError.push(`${basename(cf)}: ${errText}`);
           }
         }
@@ -1939,7 +1935,7 @@ function runLinkTests(): TestResult[] {
         ].join("\n"),
       );
       try {
-        execSync(`clang -fno-strict-aliasing -c ${stubsPath} -o ${stubsPath}.o`, {
+        execSync(`gcc -fno-strict-aliasing -c ${stubsPath} -o ${stubsPath}.o`, {
           encoding: "utf8",
           stdio: ["ignore", "pipe", "pipe"],
         });
@@ -1952,13 +1948,13 @@ function runLinkTests(): TestResult[] {
       const elfPath: string = join(tmpDir, `${pkg.dir}.elf`);
       let linkError: string = "";
       try {
-        execSync(`clang -fno-strict-aliasing ${allObjs.join(" ")} -o ${elfPath}`, {
+        execSync(`gcc -fno-strict-aliasing ${allObjs.join(" ")} -o ${elfPath}`, {
           encoding: "utf8",
           stdio: ["ignore", "pipe", "pipe"],
         });
       } catch (e: unknown) {
         const errObj = e as { stderr?: string };
-        linkError = formatClangStderr(String(errObj.stderr ?? ""));
+        linkError = formatgccStderr(String(errObj.stderr ?? ""));
       }
       if (linkError.length > 0) {
         passed = false;
@@ -2000,7 +1996,7 @@ function runLinkTests(): TestResult[] {
           } catch (e: unknown) {
             const errObj = e as { status?: number | null; stderr?: string };
             const status: number | null | undefined = errObj.status;
-            const stderr: string = formatClangStderr(String(errObj.stderr ?? ""));
+            const stderr: string = formatgccStderr(String(errObj.stderr ?? ""));
             passed = false;
             detail =
               status === null
@@ -2015,10 +2011,10 @@ function runLinkTests(): TestResult[] {
       detail = `link test harness failed: ${e instanceof Error ? e.message : String(e)}`;
       results.push({ name: `link:${pkg.dir}`, passed, detail });
     } finally {
-      // Always clean up the tempdir so no link artifacts leak into the
-      // working tree. `mkdtempSync` creates the dir under `tmpdir()`
-      // (typically `/tmp`), so this `rmSync` is safe.
-      rmSync(tmpDir, { recursive: true, force: true });
+      // Preserve temp dir for debugging when env var is set
+      if (process.env["DEBUG_KEEP_TMP"] !== "1") {
+        rmSync(tmpDir, { recursive: true, force: true });
+      }
     }
   }
   return results;
@@ -2659,6 +2655,7 @@ async function inProcessBuild(
     readonly mirSourceLower: number;
   };
   readonly errorCount: number;
+  readonly diagnostics: readonly Diagnostic[];
 }> {
   const [workspace, engine] = freshWorkspaceEngine();
   const cache: CacheManager = new CacheManager(options.amuCacheRoot, engine);
@@ -2682,6 +2679,7 @@ async function inProcessBuild(
     intercepts: orchestrator.getAmuInterceptCounts(),
     guards: orchestrator.getSourceFreeGuardCounters(),
     errorCount: engine.errors,
+    diagnostics: engine.getDiagnostics(),
   };
 }
 
@@ -2703,9 +2701,14 @@ async function runSourceFreeDependencyMatrix(): Promise<TestResult[]> {
   const results: TestResult[] = [];
   const cacheRoot: string = mkdtempSync(join(tmpdir(), "aster-source-free-"));
   try {
-    // ── Stage 1: emit core + std AMUs into the isolated cache ──────────
-    for (const libName of ["core", "std"] as const) {
-      const libDir: string = join(LIBASTER_DIR, libName);
+    // ── Stage 1: emit dependency AMUs into the isolated cache ─────────
+    // Prime AMUs for every library package that test packages may
+    // depend on. Only packages under src/libaster/ whose target is
+    // "library" are emitted; test packages (target "executable") are
+    // compiled in stages 2-4.
+    for (const libRel of ["core", "std", "external/external_a", "external/external_b"] as const) {
+      const libDir: string = join(LIBASTER_DIR, libRel);
+      const libName: string = libRel.includes("/") ? (libRel.split("/").pop() ?? libRel) : libRel;
       try {
         const amuBuild = await inProcessBuild(libDir, {
           emit: "amu",
@@ -2786,13 +2789,18 @@ async function runSourceFreeDependencyMatrix(): Promise<TestResult[]> {
         continue;
       }
 
+      const errorDiags: readonly Diagnostic[] = sf.diagnostics.filter(
+        (d: Diagnostic): boolean => d.severity === "error" || d.severity === "fatal",
+      );
+      const firstDiag: string =
+        errorDiags.length > 0 ? ` [${errorDiags[0]!.code}] ${errorDiags[0]!.message}` : "";
       const compileOk: boolean = sf.build.exitCode === 0 && sf.errorCount === 0;
       results.push({
         name: `source_free:stage4_compile:${pkgDir}`,
         passed: compileOk,
         detail: compileOk
           ? `source-free compile OK`
-          : `exit=${sf.build.exitCode} errors=${sf.errorCount}: ${sf.build.summary}`,
+          : `exit=${sf.build.exitCode} errors=${sf.errorCount}: ${sf.build.summary}${firstDiag}`,
       });
 
       // Stage 5 (verification matrix): nonzero Section 5 mir_of intercepts for
@@ -2894,7 +2902,7 @@ export async function runTests(): Promise<number> {
   results.push(...runCodegenTests());
 
   // Milestone 9 hardening: verify each good-code package's generated
-  // .c files COMPILE AND LINK with clang into a valid ELF executable.
+  // .c files COMPILE AND LINK with gcc into a valid ELF executable.
   // This catches multiple-definition link errors, undefined references,
   // and other link-time defects that a compile-only test would miss.
   results.push(...runLinkTests());

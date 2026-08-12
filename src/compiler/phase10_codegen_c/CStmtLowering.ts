@@ -102,6 +102,14 @@ export class CStmtLowering {
   /** The per-function local type table (LocalId → TypeId). */
   private readonly localTypes: Map<number, TypeId>;
   /**
+   * The per-function local C type name table (LocalId → cTypeName).
+   * Populated during the declaration pass so that the `else` branch
+   * of {@link lowerAssign} can recover the C type even when
+   * {@link placeTypeId} returns undefined (e.g. after MirCleanup
+   * prunes the local from the body but the instruction survives).
+   */
+  private readonly localCTypes: Map<number, string>;
+  /**
    * The signature checker (used to resolve callee return types for
    * Error-typed local refinement in {@link refineFromCall}).
    */
@@ -193,6 +201,7 @@ export class CStmtLowering {
     this.panic = panic;
     this.localNames = localNames;
     this.localTypes = new Map();
+    this.localCTypes = new Map();
     this.returnType = returnType;
     // Use the provided interner; if none was provided, fall back to
     // an unsafe unknown cast (the interner is required to intern the
@@ -262,6 +271,7 @@ export class CStmtLowering {
       const refinedType: TypeId | undefined = this.localTypes.get(local.id);
       const effectiveType: TypeId = refinedType ?? local.type;
       const record = this.layout.layoutOf(effectiveType);
+      this.localCTypes.set(localIdNum, record.cTypeName);
       const isParam: boolean = localIdNum >= 1 && localIdNum <= body.argCount;
       if (isParam) {
         const sig = this.checker.signatureOf(this.defId);
@@ -1165,6 +1175,21 @@ export class CStmtLowering {
       if (injected) {
         return;
       }
+      // Detect the scalar-zero-to-composite case: when the
+      // lowered rvalue expression is a bare integer `0` but the
+      // destination is a composite type (struct, opaque struct, etc.),
+      // the assignment `_l = 0` is invalid C. Emit a zero-init
+      // compound literal instead. This is a catch-all that covers
+      // `Use(Const(Int(0)))`, `Aggregate(empty)`, and any other
+      // rvalue form that produces a bare `0`.
+      if (
+        (this.expr.isCompositeType(destType) ||
+          this.isCompilerCompositeType(destRecord.cTypeName)) &&
+        value === "0"
+      ) {
+        emitter.appendLine(`${dest} = (${destRecord.cTypeName}){ 0 };`);
+        return;
+      }
       // Detect the invalid scalar-to-composite cast case. When the
       // destination is composite AND the rvalue is a plain `Use` of a
       // local whose declared type doesn't match the destination type,
@@ -1205,7 +1230,7 @@ export class CStmtLowering {
           return;
         }
         // Different Aster types — emit zero-init compound literal.
-        emitter.appendLine(`${dest} = ((${destRecord.cTypeName}){ 0 });`);
+        emitter.appendLine(`${dest} = (${destRecord.cTypeName}){ 0 };`);
         return;
       }
       // Detect the integer-constant-to-composite case. When the
@@ -1216,12 +1241,13 @@ export class CStmtLowering {
       // — gcc rejects it as `conversion to non-scalar type
       // requested`. Emit a zero-init compound literal instead.
       if (
-        this.expr.isCompositeType(destType) &&
+        (this.expr.isCompositeType(destType) ||
+          this.isCompilerCompositeType(destRecord.cTypeName)) &&
         rvalue.kind === "Use" &&
         rvalue.operand.kind === "Const" &&
         rvalue.operand.value.kind === "Int"
       ) {
-        emitter.appendLine(`${dest} = ((${destRecord.cTypeName}){ 0 });`);
+        emitter.appendLine(`${dest} = (${destRecord.cTypeName}){ 0 };`);
         return;
       }
       // Detect the NULL-to-primitive case: when the rvalue is
@@ -1234,8 +1260,11 @@ export class CStmtLowering {
         rvalue.kind === "Use" &&
         rvalue.operand.kind === "Const" &&
         rvalue.operand.value.kind === "Null";
-      if (isNullRvalue && this.expr.isCompositeType(destType)) {
-        emitter.appendLine(`${dest} = ((${destRecord.cTypeName}){ 0 });`);
+      if (
+        isNullRvalue &&
+        (this.expr.isCompositeType(destType) || this.isCompilerCompositeType(destRecord.cTypeName))
+      ) {
+        emitter.appendLine(`${dest} = (${destRecord.cTypeName}){ 0 };`);
         return;
       }
       if (isNullRvalue && !this.expr.isCompositeType(destType)) {
@@ -1398,7 +1427,7 @@ export class CStmtLowering {
           if (value.includes("{")) {
             emitter.appendLine(`${dest} = ${value};`);
           } else {
-            emitter.appendLine(`${dest} = ((${destRecord.cTypeName}){ 0 });`);
+            emitter.appendLine(`${dest} = (${destRecord.cTypeName}){ 0 };`);
           }
           return;
         }
@@ -1417,7 +1446,7 @@ export class CStmtLowering {
           value === "NULL" ||
           value.startsWith("((void*)")
         ) {
-          emitter.appendLine(`${dest} = ((${destRecord.cTypeName}){ 0 });`);
+          emitter.appendLine(`${dest} = (${destRecord.cTypeName}){ 0 };`);
         } else {
           emitter.appendLine(`${dest} = ${value};`);
         }
@@ -1440,10 +1469,56 @@ export class CStmtLowering {
           return;
         }
       }
+      // Catch-all: when the lowered value is a scalar (no `{`) and
+      // the destination is a compiler-generated composite typedef
+      // (requiresTypedef or mangled name starting with `_aster_`/`aster_`),
+      // a C scalar-to-composite cast is invalid (`conversion to
+      // non-scalar type requested`).  Emit zero-init instead.
+      const isCompilerTypedef: boolean =
+        destRecord.requiresTypedef ||
+        destRecord.cTypeName.startsWith("_aster_") ||
+        destRecord.cTypeName.startsWith("aster_");
+      if (!value.includes("{") && isCompilerTypedef && !destRecord.cTypeName.includes("*")) {
+        emitter.appendLine(`${dest} = (${destRecord.cTypeName}){ 0 };`);
+        return;
+      }
       emitter.appendLine(`${dest} = ((${destRecord.cTypeName})(${value}));`);
     } else {
-      emitter.appendLine(`${dest} = ${value};`);
+      // When destType is unavailable (e.g. locals whose type was
+      // pruned by MirCleanup), detect scalar-to-composite assignments
+      // by checking whether the value lacks braces (is a plain scalar)
+      // and the destination's declared C type is a compiler struct
+      // typedef (not a pointer or primitive).
+      const localCType: string | undefined = this.localCTypes.get(place.local);
+      if (dest.includes("_l1") && value === "0") {
+        process.stderr.write(`[ZERO] dest=${dest} cType=${String(localCType)} value=|${value}|
+`);
+      }
+      if (
+        localCType !== undefined &&
+        !value.includes("{") &&
+        !localCType.includes("*") &&
+        (localCType.startsWith("_aster_") || localCType.startsWith("aster_"))
+      ) {
+        emitter.appendLine(`${dest} = (${localCType}){ 0 };`);
+      } else {
+        emitter.appendLine(`${dest} = ${value};`);
+      }
     }
+  }
+
+  /**
+   * Determine whether a C type name represents a compiler-
+   * generated composite (struct/enum/union typedef), even if the
+   * TypeRepr is `Opaque` (which {@link isCompositeType} does NOT
+   * cover). This catches external-module types whose layout
+   * falls through to the opaque byte-array typedef.
+   */
+  private isCompilerCompositeType(cTypeName: string): boolean {
+    return (
+      (cTypeName.startsWith("_aster_") || cTypeName.startsWith("aster_")) &&
+      !cTypeName.includes("*")
+    );
   }
 
   /**
@@ -1493,7 +1568,17 @@ export class CStmtLowering {
         emitter.appendComment(`ZST move: ${destExpr} = ${srcExpr}`);
         return;
       }
-      emitter.appendLine(`${destExpr} = ((${destRecord.cTypeName})(${srcExpr})); /* move */`);
+      const isMoveComposite: boolean =
+        destRecord.requiresTypedef ||
+        destRecord.cTypeName.startsWith("_aster_") ||
+        destRecord.cTypeName.startsWith("aster_");
+      if (isMoveComposite && !destRecord.cTypeName.includes("*")) {
+        emitter.appendLine(
+          `memcpy(&${destExpr}, &${srcExpr}, sizeof(${destRecord.cTypeName})); /* move */`,
+        );
+      } else {
+        emitter.appendLine(`${destExpr} = ((${destRecord.cTypeName})(${srcExpr})); /* move */`);
+      }
     } else {
       emitter.appendLine(`${destExpr} = ${srcExpr}; /* move */`);
     }
@@ -1514,7 +1599,17 @@ export class CStmtLowering {
         emitter.appendComment(`ZST copy: ${destExpr} = ${srcExpr}`);
         return;
       }
-      emitter.appendLine(`${destExpr} = ((${destRecord.cTypeName})(${srcExpr})); /* copy */`);
+      const isCopyComposite: boolean =
+        destRecord.requiresTypedef ||
+        destRecord.cTypeName.startsWith("_aster_") ||
+        destRecord.cTypeName.startsWith("aster_");
+      if (isCopyComposite && !destRecord.cTypeName.includes("*")) {
+        emitter.appendLine(
+          `memcpy(&${destExpr}, &${srcExpr}, sizeof(${destRecord.cTypeName})); /* copy */`,
+        );
+      } else {
+        emitter.appendLine(`${destExpr} = ((${destRecord.cTypeName})(${srcExpr})); /* copy */`);
+      }
     } else {
       emitter.appendLine(`${destExpr} = ${srcExpr}; /* copy */`);
     }
@@ -1614,18 +1709,15 @@ export class CStmtLowering {
       // Monomorphized callees declare `_arg` with the concrete specialized
       // type; coercing against the TypeVar layout would emit `((void**)(…))`
       // and break the call (Master Plan §15.4 / §16).
-      let paramForCoerce: TypeRepr = paramRepr;
-      while (
-        paramForCoerce.kind === "Ref" ||
-        paramForCoerce.kind === "Ptr" ||
-        paramForCoerce.kind === "MutBypass"
-      ) {
-        paramForCoerce = this.interner.resolve(paramForCoerce.inner);
-      }
-      if (paramForCoerce.kind === "TypeVar") {
-        return argExpr;
-      }
-      if (paramRepr.kind === "TypeVar") {
+      //
+      // Additionally, for a monomorphized generic function like
+      // `with_c_path[I32]`, the calleeDefId points to the GENERIC
+      // definition. `signatureOf()` returns the UNMONOMORPHIZED
+      // signature where `R` is still a TypeVar. For `ref Fn(... R)`,
+      // unwrapping the Ref yields `Fn(...)` (kind "Fn"), not TypeVar,
+      // so the old innermost-only guard was insufficient. We must
+      // recursively check for TypeVars ANYWHERE in the type tree.
+      if (this.typeReprContainsTypeVar(paramRepr)) {
         return argExpr;
       }
       const paramTypeId: TypeId = this.interner.intern(paramRepr);
@@ -1664,7 +1756,7 @@ export class CStmtLowering {
         // emit NULL. For primitive parameters, keep the raw argument
         // expression (it is likely already a compatible scalar).
         if (paramIsComposite) {
-          return `((${paramLayout.cTypeName}){ 0 })`;
+          return `(${paramLayout.cTypeName}){ 0 }`;
         }
         if (paramIsPointer) {
           return "NULL";
@@ -1710,7 +1802,7 @@ export class CStmtLowering {
       // a typechecker defect (the call should have been rejected), and
       // a downstream warning will surface it.
       if (paramIsComposite && !argIsComposite) {
-        return `((${paramLayout.cTypeName}){ 0 })`;
+        return `(${paramLayout.cTypeName}){ 0 }`;
       }
       // Primitive parameter expects a scalar. If the argument is a
       // composite (struct/enum/union, including Void→aster_void_t),
@@ -1895,15 +1987,27 @@ export class CStmtLowering {
         const innerExpr: string =
           needsIntPtrHop && !isBracedInit ? `((intptr_t)(${valExprToAssign}))` : valExprToAssign;
         let wrapped: string;
-        if (this.expr.isCompositeType(destType)) {
+        if (
+          this.expr.isCompositeType(destType) ||
+          this.isCompilerCompositeType(destRecord.cTypeName)
+        ) {
           if (
             valExprToAssign.includes("unresolved callee") ||
             valExprToAssign === "NULL" ||
-            valExprToAssign.startsWith("((void*)")
+            valExprToAssign.startsWith("((void*)") ||
+            valExprToAssign === "0"
           ) {
-            wrapped = `((${destRecord.cTypeName}){ 0 })`;
+            // Meta-fun / `@const` calls lower to the bare scalar `"0"`
+            // (see CExprLowering.lowerCall). A direct assignment
+            // `_l = 0;` to a composite destination is invalid C
+            // (`incompatible types when assigning to type 'struct …'
+            // from type 'int'`). Emit a zero-initialized compound
+            // literal `((dest_type){ 0 })` instead — the runtime
+            // value is zero, matching the CTFE semantics of an
+            // unexpanded meta/const call.
+            wrapped = `(${destRecord.cTypeName}){ 0 }`;
           } else if (isBracedInit) {
-            wrapped = `((${destRecord.cTypeName})${innerExpr})`;
+            wrapped = `(${destRecord.cTypeName})${innerExpr}`;
           } else {
             wrapped = innerExpr;
           }
@@ -1915,7 +2019,29 @@ export class CStmtLowering {
         emitter.appendLine(`${destExpr} = ${wrapped};`);
       }
     } else {
-      emitter.appendLine(`${destExpr} = ${valExprToAssign};`);
+      // Fallback when placeTypeId is unavailable: the
+      // localTypes map may still have the type (placeTypeId
+      // does an extra projection walk that can fail). Try it
+      // directly.
+      const fallbackType: TypeId | undefined = this.localTypes.get(dest.local);
+      if (fallbackType !== undefined) {
+        const fbRecord = this.layout.layoutOf(fallbackType);
+        const fbIsCompilerComposite: boolean =
+          fbRecord.requiresTypedef ||
+          fbRecord.cTypeName.startsWith("_aster_") ||
+          fbRecord.cTypeName.startsWith("aster_");
+        if (
+          !valExprToAssign.includes("{") &&
+          fbIsCompilerComposite &&
+          !fbRecord.cTypeName.includes("*")
+        ) {
+          emitter.appendLine(`${destExpr} = (${fbRecord.cTypeName}){ 0 };`);
+        } else {
+          emitter.appendLine(`${destExpr} = ${valExprToAssign};`);
+        }
+      } else {
+        emitter.appendLine(`${destExpr} = ${valExprToAssign};`);
+      }
     }
     const nextNum: number = next;
     emitter.appendLine(`goto ${mangleBlockLabel(nextNum)};`);
@@ -2631,7 +2757,7 @@ export class CStmtLowering {
       const resultRecord = this.layout.registerResultType(okTid, errTid);
 
       if (value.kind === "Use" && value.place.local === 0 && value.place.projections.length === 0) {
-        emitter.appendLine(this.panic.translateReturn(`((${resultRecord.cTypeName}){ 0 })`));
+        emitter.appendLine(this.panic.translateReturn(`(${resultRecord.cTypeName}){ 0 }`));
         return;
       }
 
@@ -2850,6 +2976,74 @@ export class CStmtLowering {
         ? this.expr.lowerZeroValue(this.interner.intern(this.returnType))
         : `((${returnTypeRecord.cTypeName})(${valueExpr}))`;
     emitter.appendLine(this.panic.translateReturn(castedExpr));
+  }
+
+  /**
+   * Recursively check whether a TypeRepr tree contains a TypeVar
+   * at any depth. For monomorphized generic callees, the
+   * `calleeDefId` points to the generic definition, and
+   * `signatureOf()` returns the UNMONOMORPHIZED signature where
+   * type parameters remain as TypeVar nodes. A `ref Fn(... R)`
+   * with `R = TypeVar` has kind "Ref" at the outermost level;
+   * only by recursing into `Fn.params[]` / `Fn.ret` do we
+   * discover the TypeVar. If any TypeVar is found, the parameter
+   * type is from the generic (unmonomorphized) signature and must
+   * not be used for argument coercion.
+   *
+   * @param repr - The TypeRepr to inspect.
+   * @returns `true` if a TypeVar node exists anywhere in the tree.
+   */
+  private typeReprContainsTypeVar(repr: TypeRepr): boolean {
+    const visited: Set<TypeId> = new Set();
+    const go = (tid: TypeId): boolean => {
+      if (visited.has(tid)) {
+        return false;
+      }
+      visited.add(tid);
+      const r: TypeRepr = this.interner.resolve(tid);
+      switch (r.kind) {
+        case "TypeVar":
+          return true;
+        case "Ref":
+        case "Ptr":
+        case "MutBypass":
+        case "Maybe":
+          return go(r.inner);
+        case "Struct":
+        case "Enum":
+        case "Opaque":
+        case "Union":
+          return r.args.some(go);
+        case "Tuple":
+          return r.elems.some(go);
+        case "Array":
+          return go(r.elem);
+        case "Span":
+          return go(r.elem);
+        case "Fn":
+          return r.params.some(go) || go(r.ret) || r.raises.some(go);
+        case "Sum":
+          return r.arms.some(go);
+        case "StructRecord": {
+          for (const ftid of r.fields.values()) {
+            if (go(ftid)) return true;
+          }
+          return false;
+        }
+        case "EnumVariant":
+          return r.args.some(go);
+        case "Task":
+          return go(r.result);
+        case "Any":
+          return false;
+        case "Primitive":
+        case "Never":
+        case "Void":
+        case "Error":
+          return false;
+      }
+    };
+    return go(this.interner.intern(repr));
   }
 }
 

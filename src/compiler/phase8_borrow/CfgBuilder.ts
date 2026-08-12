@@ -3324,6 +3324,15 @@ export class CfgBuilder {
     }
     if (expr.op === "mut") {
       const innerType: TypeId = this.inferExprType(expr.operand);
+      // Range slicing (e.g. `buffer[0..128]`) produces a `Ref(Span(T))`.
+      // When `mut` is applied to such an operand, we must NOT wrap it
+      // in another `Ref` — that would produce `Ref(Ref(Span(T)))`,
+      // which CTypeLayout renders as a double pointer (`T**`). The
+      // operand is already a reference; `mut` is a pass-through.
+      const innerRepr: TypeRepr = this.interner.resolve(innerType);
+      if (innerRepr.kind === "Ref") {
+        return operand;
+      }
       const refType: TypeId = this.interner.intern({
         kind: "Ref",
         inner: innerType,
@@ -3574,6 +3583,37 @@ export class CfgBuilder {
       const receiverPath: Path = this.pendingEnumVariantReceiverPath;
       const receiverOperand: Operand = this.lowerPathExpr(receiverPath, expr.span);
       argOperands.unshift(receiverOperand);
+    }
+    // Spec §4.7 / §8.5: View coercion at call arguments.
+    // When the typechecker validated an implicit view coercion
+    // (e.g. `my_text |> hash_bytes()` where `MyText` has
+    // `view fun as_slice -> ref Span[Byte]`), Phase 7 accepted the
+    // argument but Phase 8 must emit the actual view-function call.
+    // We detect the mismatch here and insert a Borrow + Call to the
+    // view function before the main call.
+    if (calleeDefId !== null) {
+      const calleeSig: Signature = this.signatureChecker.signatureOf(calleeDefId);
+      const paramCount: number = calleeSig.params.length;
+      for (let ai: number = 0; ai < argOperands.length && ai < paramCount; ai++) {
+        const argOp: Operand = argOperands[ai]!;
+        const argType: TypeId = this.typeOfOperand(argOp);
+        const paramRepr: TypeRepr = calleeSig.params[ai]!.ty;
+        const paramType: TypeId = this.interner.intern(paramRepr);
+        if (argType === paramType) {
+          continue;
+        }
+        const viewResult = this.findSingleStepView(argType, paramType);
+        if (!viewResult.ok) {
+          continue;
+        }
+        const viewOperand: Operand = this.emitViewCoercionCall(
+          argOp,
+          argType,
+          viewResult.value,
+          expr.span,
+        );
+        argOperands[ai] = viewOperand;
+      }
     }
     // Closure / local callable without a Fn TypeRepr yet: avoid emitting
     // a Call whose func operand is Const(Null) (Wave 3 fail-closed).
@@ -8968,6 +9008,146 @@ export class CfgBuilder {
    */
   private makeGlobalRefOperand(defId: DefId, type: TypeId): Operand {
     return this.makeConstOperand({ kind: "GlobalRef", defId, type });
+  }
+
+  /**
+   * Find a single-step view function that converts `from` type to a
+   * type compatible with `to`.  Mirrors {@link ExprChecker.collectCompatibleViewReturns}
+   * but operates on the CfgBuilder's available state.
+   *
+   * @param from - The argument's TypeId.
+   * @param to   - The parameter's TypeId.
+   * @returns The view function's DefId, or `null` if none found.
+   */
+  private findSingleStepView(from: TypeId, to: TypeId): Result<DefId, "NoViewFound"> {
+    const typeDefIds: DefId[] = this.viewSourceDefIdsForCfg(from);
+    if (typeDefIds.length === 0) {
+      return err("NoViewFound");
+    }
+    let found: DefId | undefined;
+    for (const typeDefId of typeDefIds) {
+      const prefix: string = `${typeDefId as number}::`;
+      for (const [key, methodDefId] of this.extendInstanceMethods) {
+        if (!key.startsWith(prefix)) {
+          continue;
+        }
+        if (!this.signatureChecker.isViewFunction(methodDefId)) {
+          continue;
+        }
+        const sig: Signature = this.signatureChecker.signatureOf(methodDefId);
+        if (sig.kind !== "function" || sig.returnType === null) {
+          continue;
+        }
+        const retTypeId: TypeId = this.interner.intern(sig.returnType);
+        if (this.typesCompatibleInCfg(retTypeId, to)) {
+          if (found !== undefined) {
+            // Ambiguous — more than one view matches. Bail out.
+            return err("NoViewFound");
+          }
+          found = methodDefId;
+        }
+      }
+    }
+    if (found !== undefined) {
+      return ok(found);
+    }
+    return err("NoViewFound");
+  }
+
+  /**
+   * Resolve the nominal DefId(s) for view-function lookup.
+   * Mirrors {@link ExprChecker.viewSourceDefIds}.
+   */
+  private viewSourceDefIdsForCfg(valueType: TypeId): DefId[] {
+    let repr: TypeRepr = this.interner.resolve(valueType);
+    while (repr.kind === "Ref" || repr.kind === "MutBypass") {
+      repr = this.interner.resolve(repr.inner);
+    }
+    const ids: DefId[] = [];
+    if (
+      repr.kind === "Struct" ||
+      repr.kind === "Enum" ||
+      repr.kind === "Union" ||
+      repr.kind === "Opaque"
+    ) {
+      ids.push(repr.defId);
+    }
+    return ids;
+  }
+
+  /**
+   * Minimal type-compatibility check for view coercion.
+   * Handles Ref-peeling and structurally-compatible Spans.
+   */
+  private typesCompatibleInCfg(a: TypeId, b: TypeId): boolean {
+    if (a === b) {
+      return true;
+    }
+    const ra: TypeRepr = this.interner.resolve(a);
+    const rb: TypeRepr = this.interner.resolve(b);
+    // Ref<T> compatible with Ref<U> when T compatible with U.
+    if (ra.kind === "Ref" && rb.kind === "Ref") {
+      return this.typesCompatibleInCfg(ra.inner, rb.inner);
+    }
+    // Span<T> compatible with Span<U> when T compatible with U.
+    if (ra.kind === "Span" && rb.kind === "Span") {
+      return this.typesCompatibleInCfg(ra.elem, rb.elem);
+    }
+    return false;
+  }
+
+  /**
+   * Emit a Borrow + Call to a view function, returning the result operand.
+   *
+   * @param argOp     - The original argument operand.
+   * @param argType   - The argument's TypeId.
+   * @param viewDefId - The view function's DefId.
+   * @param span      - Source span for diagnostics.
+   * @returns The view call's result operand.
+   */
+  private emitViewCoercionCall(
+    argOp: Operand,
+    argType: TypeId,
+    viewDefId: DefId,
+    span: SourceSpan,
+  ): Operand {
+    const viewSig: Signature = this.signatureChecker.signatureOf(viewDefId);
+    const retType: TypeId =
+      viewSig.returnType !== null
+        ? this.interner.intern(viewSig.returnType)
+        : this.interner.intern(errorType());
+    // The view function takes `self: ref T`. Borrow the argument.
+    const refTypeId: TypeId = this.interner.intern({
+      kind: "Ref",
+      inner: argType,
+      mutable: false,
+    });
+    const refLocal: LocalId = this.allocLocal(refTypeId);
+    if (argOp.kind === "Use") {
+      this.emitBorrow(place(refLocal), argOp.place, "Shared", span);
+    } else {
+      // Const operand: assign to a local first, then borrow.
+      const valLocal: LocalId = this.allocLocal(argType);
+      this.emitAssign(place(valLocal), { kind: "Use", operand: argOp });
+      this.emitBorrow(place(refLocal), place(valLocal), "Shared", span);
+    }
+    // Emit the view call.
+    const dest: LocalId = this.allocLocal(retType);
+    const nextBlock: number = this.allocBlockId();
+    this.callCount += 1;
+    this.pushInstr({
+      kind: "Call",
+      dest: place(dest),
+      func: this.makeGlobalRefOperand(viewDefId, this.interner.intern(voidType())),
+      args: [{ kind: "Use", place: place(refLocal) }],
+      next: makeBlockId(nextBlock),
+      unwind: this.currentUnwindBlockId !== null ? makeBlockId(this.currentUnwindBlockId) : null,
+      span,
+    });
+    this.finishBlock();
+    this.currentBlockId = nextBlock;
+    this.currentInstrs = [];
+    return { kind: "Use", place: place(dest) };
   }
 }
 
