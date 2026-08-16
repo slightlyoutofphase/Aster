@@ -847,6 +847,15 @@ const PRELUDE_BOUNDS_CHECKS: string = `
 static inline size_t _aster_bounds_check(size_t idx, size_t len) {
     if (idx >= len) aster_panic("Index out of bounds");
     return idx;
+}
+/* Per EVEN_NEWER_ISSUES.md Issue 4: failable indexing helper.
+ * Returns 1 (true) if idx < len, 0 (false) otherwise.
+ * Used by the C codegen for the failable index pattern a[?i]
+ * (Spec §7.8) to decide between Maybe.some and Maybe.none
+ * without panicking.
+ */
+static inline int _aster_failable_bounds_check(size_t idx, size_t len) {
+    return idx < len ? 1 : 0;
 }`;
 
 const PRELUDE_CLOSURE_TASK_VTABLES: string = `

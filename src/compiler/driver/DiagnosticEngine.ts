@@ -23,8 +23,12 @@
  * that have produced `error`/`fatal` diagnostics. The Taint Barrier (§14.10)
  * consults this registry before serializing any module to `.amu`.
  *
- * The `--max-errors` flag (default 50) caps the number of error-level
+ * The `--max-errors` flag (default 100) caps the number of error-level
  * diagnostics before the engine forces an early intra-phase halt.
+ *
+ * Per EVEN_NEWER_ISSUES.md Issue 6, the default was raised from 50 to
+ * 100 so that the comprehensive bad-code suite can emit its complete
+ * diagnostic set (75 distinct diagnostics) without truncation.
  */
 
 import { ModuleId } from "../common/Symbol";
@@ -227,12 +231,12 @@ export class DiagnosticEngine {
   /**
    * Construct a `DiagnosticEngine`.
    *
-   * @param maxErrors    - The `--max-errors` cap (default 50).
+   * @param maxErrors    - The `--max-errors` cap (default 100).
    * @param fileResolver - A function mapping a {@link FileId} index to its
    *                       display path, used when formatting diagnostics.
    */
   public constructor(
-    maxErrors: number = 50,
+    maxErrors: number = 100,
     fileResolver: (fileId: number) => string = () => "<unknown>",
   ) {
     this.maxErrors = maxErrors;
@@ -314,7 +318,10 @@ export class DiagnosticEngine {
     }
     this.diagnostics.push(d);
     if (d.module !== null) {
-      if (d.severity === "error" || d.severity === "fatal") {
+      // Note: "fatal" severity is already handled (and returned) at the
+      // top of this method, so only "error" diagnostics reach this point
+      // with error-level severity. Warnings and notes do not taint.
+      if (d.severity === "error") {
         this.taint.taint(d.module, dependentModuleIds);
       }
     }

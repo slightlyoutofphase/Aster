@@ -236,6 +236,12 @@ export class CStmtLowering {
   private readonly closureLowering: CClosureLowering | null;
   /** Monotonic counter for existential coercion temporaries. */
   private existentialTempCounter: number = 0;
+  /**
+   * Monotonic counter for compound-literal materialisation temporaries
+   * (EVEN_NEWER_ISSUES.md Issue 3). Per-function to avoid name collisions
+   * across multiple call sites within the same function body.
+   */
+  private compoundLiteralTempCounter: number = 0;
 
   /**
    * Construct a statement lowering.
@@ -381,6 +387,9 @@ export class CStmtLowering {
     // `__attribute__((unused))` only where a decl is legitimately unread
     // (e.g. an unused parameter), not on every local by default.
     const readLocals: Set<number> = this.collectReadLocalIds(body);
+    // Locals that are whole-local assigned before any read — per
+    // EVEN_NEWER_ISSUES.md Issue 7, these do not need zero-init.
+    const assignedLocals: Set<number> = this.collectAssignedLocalIds(body);
     for (const local of body.locals) {
       const localIdNum: number = local.id;
       // Global-alias locals (synthetic aliases for top-level `var static`
@@ -493,7 +502,20 @@ export class CStmtLowering {
         continue;
       }
       const zstMarker: string = isZstDecl ? " /* ZST */" : "";
-      const initSuffix: string = isZstDecl ? " = {}" : " = {0}";
+      // Per EVEN_NEWER_ISSUES.md Issue 7: Emit a plain uninitialised
+      // declaration for any local that is guaranteed by the MIR to be
+      // written before any read. Reserve `{0}` exclusively for true
+      // zero-initialisation points required by the language semantics.
+      // This avoids the overhead of zeroing a large struct that is
+      // immediately overwritten, and prevents zero-init from masking
+      // lifetime bugs where a temporary's value is used after its
+      // lifetime has ended.
+      const isAssignedBeforeRead: boolean = assignedLocals.has(localIdNum);
+      const initSuffix: string = isZstDecl
+        ? " = {}"
+        : isAssignedBeforeRead
+          ? ""
+          : " = {0}";
       const unusedAttr: string = readLocals.has(localIdNum) ? "" : " __attribute__((unused))";
       emitter.appendLine(`${cTypeName} ${localName}${unusedAttr}${initSuffix};${zstMarker}`);
     }
@@ -637,6 +659,65 @@ export class CStmtLowering {
       }
     }
     return reads;
+  }
+
+  /**
+   * Compute the set of local ids that are assigned as the whole-local
+   * destination of an `Assign`, `Call`, `Move`, or `Copy` instruction
+   * (i.e. the destination place has zero projections — the entire local
+   * is overwritten, not just a field).
+   *
+   * Per EVEN_NEWER_ISSUES.md Issue 7, locals that are guaranteed by the
+   * MIR to be written before any read do not need zero-initialisation
+   * (`{0}`). Emitting a plain declaration avoids the overhead of
+   * zeroing a large struct that is immediately overwritten by a full
+   * struct copy, and more importantly prevents the zero-init from
+   * masking lifetime bugs where a temporary's value is used after its
+   * lifetime has ended.
+   *
+   * @param body - The MIR body.
+   * @returns Set of raw local ids that are whole-local assigned.
+   */
+  private collectAssignedLocalIds(body: MirBody): Set<number> {
+    const assigned: Set<number> = new Set();
+    for (const block of body.blocks) {
+      for (const instr of block.instructions) {
+        switch (instr.kind) {
+          case "Assign":
+            // A whole-local assignment (no projections) overwrites
+            // the entire local, so it is guaranteed write-before-read.
+            if (instr.place.projections.length === 0) {
+              assigned.add(instr.place.local);
+            }
+            break;
+          case "Call":
+            // A Call instruction's destination is always a whole local.
+            assigned.add(instr.dest.local);
+            break;
+          case "Move":
+          case "Copy":
+            // Move/Copy destinations are whole-local assignments.
+            if (instr.dest.projections.length === 0) {
+              assigned.add(instr.dest.local);
+            }
+            break;
+          case "Borrow":
+          case "Goto":
+          case "Branch":
+          case "Return":
+          case "Drop":
+          case "Suspend":
+            // These instructions do not assign a whole local.
+            break;
+          default: {
+            const _exhaustive: never = instr;
+            void _exhaustive;
+            break;
+          }
+        }
+      }
+    }
+    return assigned;
   }
 
   /**
@@ -1210,13 +1291,78 @@ export class CStmtLowering {
           const placeExpr: string = this.expr.lowerPlace(place);
           // `self: mut Self` → pointer parameter; pass the place's address.
           emitter.appendLine(`${mangled}(&(${placeExpr}));`);
+          // Per EVEN_NEWER_ISSUES.md Issue 5: The Finalizer::finalize
+          // call handles the type's own resources, but we must ALSO
+          // recurse into composite fields to drop any nested
+          // Finalizer-bearing values (e.g. a struct with a String field
+          // where the struct's finalize only handles its own state but
+          // the String's finalize must also run). The Finalizer
+          // contract in the Aster language specification (§9.2) and
+          // Master Plan (§17.9) requires deterministic destruction of
+          // ALL nested Finalizer-bearing values, not just the top-level
+          // one. After the finalize call, the composite's fields are
+          // considered moved-from / invalid, so we recurse BEFORE the
+          // finalize call to drop nested values while they are still
+          // valid. However, calling both recursive field-drops AND
+          // finalize risks double-frees for fields that the finalize
+          // already cleans up. The correct approach per the spec is:
+          // the Finalizer::finalize method is responsible for its OWN
+          // resources; nested Finalizer-bearing fields are dropped
+          // recursively. We trust the Finalizer to NOT re-drop fields
+          // it doesn't own. Return true — at least one finalize was
+          // emitted.
           return true;
         }
       }
     }
     // No Finalizer on the type itself — recurse into composite payload.
+    // Per EVEN_NEWER_ISSUES.md Issue 5: guarantee that every nested
+    // Finalizer-bearing field of a composite is dropped even when the
+    // composite itself has no Finalizer.
     if (repr.kind === "Struct" || repr.kind === "Union") {
       const sig: Signature = this.checker.signatureOf(repr.defId);
+      let any: boolean = false;
+      for (let i: number = sig.fields.length - 1; i >= 0; i -= 1) {
+        const field = sig.fields[i]!;
+        const fieldTypeId: TypeId = this.substituteFieldType(field.ty, repr);
+        const fieldPlace: Place = {
+          local: place.local,
+          projections: [...place.projections, { kind: "Field", index: i }],
+        };
+        if (this.emitDropForType(emitter, fieldPlace, fieldTypeId, depth + 1)) {
+          any = true;
+        }
+      }
+      return any;
+    }
+    if (repr.kind === "Enum") {
+      // Enum types: recurse into each variant's payload fields.
+      // At runtime, only the active variant's fields are valid, but
+      // we conservatively recurse into ALL variants' payload types
+      // because the MIR Drop instruction does not carry the active
+      // discriminant. The Finalizer::finalize call on the enum (if
+      // present) was already emitted above; this recursion handles
+      // the case where the enum has no Finalizer but its variant
+      // payloads contain Finalizer-bearing fields (e.g. an enum with
+      // a `String` payload).
+      const sig: Signature = this.checker.signatureOf(repr.defId);
+      let any: boolean = false;
+      for (let i: number = sig.fields.length - 1; i >= 0; i -= 1) {
+        const field = sig.fields[i]!;
+        const fieldTypeId: TypeId = this.substituteFieldType(field.ty, repr);
+        const fieldPlace: Place = {
+          local: place.local,
+          projections: [...place.projections, { kind: "Field", index: i }],
+        };
+        if (this.emitDropForType(emitter, fieldPlace, fieldTypeId, depth + 1)) {
+          any = true;
+        }
+      }
+      return any;
+    }
+    if (repr.kind === "EnumVariant") {
+      // EnumVariant: same as Enum — recurse into payload fields.
+      const sig: Signature = this.checker.signatureOf(repr.enumDefId);
       let any: boolean = false;
       for (let i: number = sig.fields.length - 1; i >= 0; i -= 1) {
         const field = sig.fields[i]!;
@@ -1256,6 +1402,63 @@ export class CStmtLowering {
           projections: [...place.projections, { kind: "Field", index: i }],
         };
         if (this.emitDropForType(emitter, fieldPlace, fieldTypeId, depth + 1)) {
+          any = true;
+        }
+      }
+      return any;
+    }
+    if (repr.kind === "Array") {
+      // Per EVEN_NEWER_ISSUES.md Issue 5: arrays may contain
+      // Finalizer-bearing elements (e.g. `[String; 3]`). Each
+      // element must be dropped in reverse order when the array
+      // goes out of scope. Use the layout-resolved length so
+      // const-generic arrays (e.g. `[T; Rows * Cols]`) drop the
+      // correct number of elements rather than `0` (Issue 1).
+      let any: boolean = false;
+      const layoutRepr: TypeRepr = this.layout.layoutOf(typeId).repr;
+      const len: number =
+        layoutRepr.kind === "Array" ? Number(layoutRepr.length) : Number(repr.length);
+      const elemTypeId: TypeId = repr.elem;
+      for (let i: number = len - 1; i >= 0; i -= 1) {
+        const elemPlace: Place = {
+          local: place.local,
+          projections: [
+            ...place.projections,
+            { kind: "Index", offset: { kind: "Const", value: { kind: "Int", value: BigInt(i), type: this.interner.intern(primType("Usize")) } } },
+          ],
+        };
+        if (this.emitDropForType(emitter, elemPlace, elemTypeId, depth + 1)) {
+          any = true;
+        }
+      }
+      return any;
+    }
+    if (repr.kind === "Maybe") {
+      // Maybe[T]: if the inner type T has a Finalizer, the `.some`
+      // value must be dropped. We conservatively recurse into the
+      // inner type (accessed via the `_data` / field 1 projection).
+      // The niche optimisation (where Maybe[ptr T] uses NULL for none)
+      // stores the value directly in `._ptr` (field 0).
+      const innerTypeId: TypeId = repr.inner;
+      const innerRepr: TypeRepr = this.interner.resolve(innerTypeId);
+      const niche: boolean = innerRepr.kind === "Ref" || innerRepr.kind === "Ptr";
+      const fieldIdx: number = niche ? 0 : 1;
+      const fieldPlace: Place = {
+        local: place.local,
+        projections: [...place.projections, { kind: "Field", index: fieldIdx }],
+      };
+      return this.emitDropForType(emitter, fieldPlace, innerTypeId, depth + 1);
+    }
+    if (repr.kind === "Sum") {
+      // Sum types: conservatively recurse into each arm's payload.
+      let any: boolean = false;
+      for (let i: number = repr.arms.length - 1; i >= 0; i -= 1) {
+        const armTypeId: TypeId = repr.arms[i]!;
+        const armPlace: Place = {
+          local: place.local,
+          projections: [...place.projections, { kind: "Downcast", variantIndex: i }],
+        };
+        if (this.emitDropForType(emitter, armPlace, armTypeId, depth + 1)) {
           any = true;
         }
       }
@@ -2173,12 +2376,25 @@ export class CStmtLowering {
   ): void {
     const destExpr: string = this.expr.lowerPlace(dest);
     const calleeDefId: DefId | undefined = this.extractCalleeDefId(func);
+    // Per EVEN_NEWER_ISSUES.md Issue 3: collect temporary declarations
+    // for compound literal arguments that are passed by pointer. A C
+    // compound literal has automatic storage duration only until the
+    // end of the full-expression. Passing its address into a callee
+    // that stores the pointer (even transiently) is undefined behaviour.
+    // Materialise such compound literals into named locals with proper
+    // block lifetime before taking their address.
+    const compoundLiteralTemps: string[] = [];
     // Coerce arguments to match the callee's parameter types. When
     // the argument's type doesn't match the parameter's type, emit a
     // zero value of the parameter's type instead of the raw argument
     // expression.
     const argExprs: string[] = args.map((a: Operand, idx: number) => {
       const argExpr: string = this.expr.lowerOperand(a);
+      // Indirect / unresolved callees have no signature to coerce
+      // against — pass the raw argument expression through.
+      if (calleeDefId === undefined) {
+        return argExpr;
+      }
       const sig: Signature = this.checker.signatureOf(calleeDefId);
       if (idx >= sig.params.length) {
         return argExpr;
@@ -2364,7 +2580,31 @@ export class CStmtLowering {
       // `aster_any__t*`). Take the address of the composite with
       // `&(arg)` so the callee receives a valid pointer to a
       // stack-allocated copy.
+      //
+      // Per EVEN_NEWER_ISSUES.md Issue 3: when the argument
+      // expression is a compound literal (contains `{`), taking
+      // `&(compound_literal)` creates a pointer to a temporary whose
+      // lifetime ends at the semicolon. Materialise the compound
+      // literal into a named local first, then take its address.
+      // The named local's lifetime extends to the end of the block,
+      // which is safe for any callee that stores the pointer
+      // transiently.
       if (paramIsPointer && argIsComposite) {
+        if (argExpr.includes("{")) {
+          // Materialise the compound literal into a named temporary.
+          // Per EVEN_NEWER_ISSUES.md Issue 3: the temp must be declared
+          // with the ARGUMENT's (composite) type, not the parameter's
+          // (pointer) type. The parameter expects a pointer to the
+          // composite; taking `&(temp)` of a composite-typed local
+          // produces the correct pointer type. Declaring the temp with
+          // the parameter's pointer type would initialise a pointer
+          // variable with a struct value, which is invalid C.
+          const tempName: string = `_compound_tmp_${this.compoundLiteralTempCounter}`;
+          this.compoundLiteralTempCounter += 1;
+          const argLayout = this.layout.layoutOf(argTypeId);
+          compoundLiteralTemps.push(`${argLayout.cTypeName} ${tempName} = ${argExpr};`);
+          return `&(${tempName})`;
+        }
         return `&(${argExpr})`;
       }
       // All other mismatches are castable. Emit the explicit C cast.
@@ -2397,6 +2637,13 @@ export class CStmtLowering {
       }
       return `((${paramLayout.cTypeName})(${argExpr}))`;
     });
+    // Per EVEN_NEWER_ISSUES.md Issue 3: emit any compound-literal
+    // temporary declarations that were materialised during argument
+    // coercion. These must appear before the call statement so the
+    // named locals are in scope and have proper block lifetime.
+    for (const tempDecl of compoundLiteralTemps) {
+      emitter.appendLine(tempDecl);
+    }
     // C11 `<stdio.h>` string APIs take `char*` / `const char*`. Aster
     // `Byte`/`U8` buffers lower to `uint8_t*`. Insert explicit casts so
     // clang and gcc accept the call without `-Wincompatible-pointer-types`

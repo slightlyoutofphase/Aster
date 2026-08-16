@@ -698,6 +698,33 @@ export class CExprLowering {
   }
 
   /**
+   * Resolve the concrete element count of an array `TypeId` by
+   * consulting the type layout.
+   *
+   * The raw `TypeRepr.length` returned by {@link TypeInterner.resolve}
+   * may be `0n` for const-generic arrays whose length is a compile-time
+   * expression (e.g. `[T; Rows * Cols]`) rather than an integer literal;
+   * the layout evaluates the const expression via the signature
+   * checker's `arrayLengthConsts` / `constValues` tables (see
+   * {@link CTypeLayout.layoutArray}) and returns the true element count.
+   *
+   * Callers that emit `_aster_bounds_check` for fixed-size array indexing
+   * MUST use this method instead of reading `TypeRepr.length` directly,
+   * otherwise const-generic arrays will be bounds-checked against `0`
+   * and panic on every access — a direct violation of the Master Plan
+   * §1.1 "Bounds-Checked Indexing" mandate and EVEN_NEWER_ISSUES.md
+   * Issue 1.
+   *
+   * @param arrayTypeId - The `TypeId` of the `[T; N]` array type.
+   * @returns The resolved element count, or `0n` if the type is not an
+   *          array or the length cannot be determined.
+   */
+  private resolveArrayLength(arrayTypeId: TypeId): bigint {
+    const layoutRepr: TypeRepr = this.layout.layoutOf(arrayTypeId).repr;
+    return layoutRepr.kind === "Array" ? layoutRepr.length : 0n;
+  }
+
+  /**
    * Apply a single projection to a C expression, tracking the
    * projected type through the projection chain.
    *
@@ -799,14 +826,18 @@ export class CExprLowering {
         // Determine the projected type for type-tracking purposes,
         // and emit the correct C access form based on the base type:
         //  - `Span[T]` (structurally `{ T* data_ptr; size_t len; }`):
-        //    indexing yields `(${expr}.data_ptr[${index}])`, accessing
-        //    the `data_ptr` field and then indexing into the raw
-        //    element pointer (Spec §4.1, §17.16).
+        //    indexing yields `(${expr}.data_ptr[_aster_bounds_check(${index}, ${expr}.len)])`,
+        //    accessing the `data_ptr` field and then indexing into
+        //    the raw element pointer with a runtime bounds check
+        //    (Spec §4.1, §17.12, §17.16, Master Plan §1.1).
         //  - `[T; N]` (C layout `{ T _data[N]; }`): indexing yields
-        //    `(${expr}._data[${index}])`, accessing the inline array
-        //    field (Spec §17.12).
+        //    `(${expr}._data[_aster_bounds_check(${index}, N)])`,
+        //    accessing the inline array field with a compile-time-
+        //    known length check (Spec §17.12).
         //  - `Ptr<T>` (raw pointer): indexing yields
         //    `(${expr}[${index}])` using C pointer arithmetic.
+        //    Raw pointers carry no length metadata, so no runtime
+        //    bounds check is emitted (unsafe by design).
         //  - `Ref<T>` (reference): auto-dereferences through the
         //    reference first, then indexes the inner type. Emits
         //    `(*${expr}).<field>[${index}]` or `(*${expr})[${index}]`
@@ -817,15 +848,31 @@ export class CExprLowering {
         //    `bytes` is typed as `Error` during CfgBuilder lowering
         //    but refined to `Ref<Span<U8>>` during C codegen).
         //  - Unknown / Error: fall back to `._data[${index}]` (default fallback, which produces valid C for arrays).
+        //
+        // Per Master Plan §1.1 "Bounds-Checked Indexing" mandate and
+        // EVEN_NEWER_ISSUES.md Issue 1, every dynamic index that
+        // reaches generated C MUST be guarded by `_aster_bounds_check`
+        // prior to the memory access, for both `Span[T]` / `Text` /
+        // `Bytes` and fixed-size arrays. Only raw `Ptr<T>` indexing
+        // is exempt (it carries no length metadata).
+        const rawIndexExpr: string = this.lowerOperand(proj.offset);
         if (currentType !== undefined) {
           const baseRepr: TypeRepr = this.interner.resolve(currentType);
           if (baseRepr.kind === "Span") {
+            // Span[T]: bounds-check against the .len field.
+            const checkedIdx: string = `_aster_bounds_check(${rawIndexExpr}, ${expr}.len)`;
             return {
-              expr: `${expr}.data_ptr[${this.lowerOperand(proj.offset)}]`,
+              expr: `${expr}.data_ptr[${checkedIdx}]`,
               projectedType: baseRepr.elem,
             };
           }
           if (baseRepr.kind === "Array") {
+            // [T; N]: bounds-check against the compile-time length N.
+            // Use the layout-resolved length so const-generic arrays
+            // (e.g. `[T; Rows * Cols]`) are checked against the
+            // evaluated constant rather than the raw `0n` sentinel.
+            const arrayLen: string = String(this.resolveArrayLength(currentType));
+            const checkedIdx: string = `_aster_bounds_check(${rawIndexExpr}, ${arrayLen})`;
             // When the array's C layout uses `void*` elements
             // (unsubstituted generic struct) but the type system
             // knows the concrete element type, cast the base to the
@@ -833,18 +880,19 @@ export class CExprLowering {
             const elemLayout = this.layout.layoutOf(baseRepr.elem);
             if (elemLayout.cTypeName !== "void*") {
               return {
-                expr: `((${elemLayout.cTypeName}*)${expr}._data)[${this.lowerOperand(proj.offset)}]`,
+                expr: `((${elemLayout.cTypeName}*)${expr}._data)[${checkedIdx}]`,
                 projectedType: baseRepr.elem,
               };
             }
             return {
-              expr: `${expr}._data[${this.lowerOperand(proj.offset)}]`,
+              expr: `${expr}._data[${checkedIdx}]`,
               projectedType: baseRepr.elem,
             };
           }
           if (baseRepr.kind === "Ptr") {
+            // Ptr<T>: raw pointer — no bounds check (no length metadata).
             return {
-              expr: `${expr}[${this.lowerOperand(proj.offset)}]`,
+              expr: `${expr}[${rawIndexExpr}]`,
               projectedType: baseRepr.inner,
             };
           }
@@ -853,34 +901,41 @@ export class CExprLowering {
             const innerTypeId: TypeId = baseRepr.inner;
             const innerRepr: TypeRepr = this.interner.resolve(innerTypeId);
             if (innerRepr.kind === "Span") {
+              // Ref<Span[T]>: bounds-check against the dereferenced .len.
+              const checkedIdx: string = `_aster_bounds_check(${rawIndexExpr}, (*${expr}).len)`;
               return {
-                expr: `(*${expr}).data_ptr[${this.lowerOperand(proj.offset)}]`,
+                expr: `(*${expr}).data_ptr[${checkedIdx}]`,
                 projectedType: innerRepr.elem,
               };
             }
             if (innerRepr.kind === "Array") {
+              // Ref<[T; N]>: bounds-check against the compile-time length N.
+              // Use the layout-resolved length for const-generic arrays.
+              const arrayLen: string = String(this.resolveArrayLength(innerTypeId));
+              const checkedIdx: string = `_aster_bounds_check(${rawIndexExpr}, ${arrayLen})`;
               const innerElemLayout = this.layout.layoutOf(innerRepr.elem);
               if (innerElemLayout.cTypeName !== "void*") {
                 return {
-                  expr: `((${innerElemLayout.cTypeName}*)(*${expr})._data)[${this.lowerOperand(proj.offset)}]`,
+                  expr: `((${innerElemLayout.cTypeName}*)(*${expr})._data)[${checkedIdx}]`,
                   projectedType: innerRepr.elem,
                 };
               }
               return {
-                expr: `(*${expr})._data[${this.lowerOperand(proj.offset)}]`,
+                expr: `(*${expr})._data[${checkedIdx}]`,
                 projectedType: innerRepr.elem,
               };
             }
             if (innerRepr.kind === "Ptr") {
+              // Ref<Ptr<T>>: raw pointer — no bounds check.
               return {
-                expr: `(*${expr})[${this.lowerOperand(proj.offset)}]`,
+                expr: `(*${expr})[${rawIndexExpr}]`,
                 projectedType: innerRepr.inner,
               };
             }
           }
         }
         return {
-          expr: `${expr}._data[${this.lowerOperand(proj.offset)}]`,
+          expr: `${expr}._data[${rawIndexExpr}]`,
           projectedType: undefined,
         };
       }
@@ -889,13 +944,25 @@ export class CExprLowering {
         // `Subscript[Range]` → `Span[T]`). The C layout of `Span[T]`
         // is `{ T* data_ptr; size_t len; }`, so a subslice from
         // `from` to `to` produces `{ &data_ptr[from], to - from }`.
+        //
+        // Per Master Plan §1.1 "Bounds-Checked Indexing" mandate and
+        // EVEN_NEWER_ISSUES.md Issue 1, both `from` and `to` are
+        // validated via `_aster_bounds_check` before being used in
+        // pointer arithmetic. For a range `[from, to)` on a
+        // collection of length `len`, both `from` and `to` must be
+        // in `[0, len]` (both endpoints are valid positions — from
+        // == len and to == len produce an empty slice at the end).
+        // We check `_aster_bounds_check(from, len + 1)` and
+        // `_aster_bounds_check(to, len + 1)`, which allows idx <= len.
         const fromExpr: string = this.lowerIndexBoundOperand(proj.from);
         const toExpr: string = this.lowerIndexBoundOperand(proj.to);
         if (currentType !== undefined) {
           const baseRepr: TypeRepr = this.interner.resolve(currentType);
           let innerRepr: TypeRepr = baseRepr;
+          let innerTypeId: TypeId | undefined = currentType;
           let isRef = false;
           if (innerRepr.kind === "Ref" || innerRepr.kind === "Ptr") {
+            innerTypeId = innerRepr.inner;
             innerRepr = this.interner.resolve(innerRepr.inner);
             isRef = true;
           }
@@ -904,8 +971,12 @@ export class CExprLowering {
               this.interner.intern({ kind: "Span", elem: innerRepr.elem }),
             ).cTypeName;
             const dataAccess: string = isRef ? `(*${expr}).data_ptr` : `${expr}.data_ptr`;
+            // Span.len is the runtime length. Bounds-check both from and to.
+            const lenExpr: string = isRef ? `(*${expr}).len` : `${expr}.len`;
+            const checkedFrom: string = `_aster_bounds_check(${fromExpr}, ${lenExpr} + 1)`;
+            const checkedTo: string = `_aster_bounds_check(${toExpr}, ${lenExpr} + 1)`;
             return {
-              expr: `((${spanType}){ .data_ptr = &${dataAccess}[${fromExpr}], .len = (${toExpr} - ${fromExpr}) })`,
+              expr: `((${spanType}){ .data_ptr = &${dataAccess}[${checkedFrom}], .len = (${checkedTo} - ${checkedFrom}) })`,
               projectedType: this.interner.intern({ kind: "Span", elem: innerRepr.elem }),
             };
           }
@@ -914,8 +985,17 @@ export class CExprLowering {
               this.interner.intern({ kind: "Span", elem: innerRepr.elem }),
             ).cTypeName;
             const dataAccess: string = isRef ? `(*${expr})._data` : `${expr}._data`;
+            // Array length is a compile-time constant N. Use the
+            // layout-resolved length so const-generic arrays are
+            // checked against the evaluated constant, not the raw 0n.
+            const arrayLen: string =
+              innerTypeId !== undefined
+                ? String(this.resolveArrayLength(innerTypeId))
+                : String(innerRepr.length);
+            const checkedFrom: string = `_aster_bounds_check(${fromExpr}, ${arrayLen} + 1)`;
+            const checkedTo: string = `_aster_bounds_check(${toExpr}, ${arrayLen} + 1)`;
             return {
-              expr: `((${spanType}){ .data_ptr = &${dataAccess}[${fromExpr}], .len = (${toExpr} - ${fromExpr}) })`,
+              expr: `((${spanType}){ .data_ptr = &${dataAccess}[${checkedFrom}], .len = (${checkedTo} - ${checkedFrom}) })`,
               projectedType: this.interner.intern({ kind: "Span", elem: innerRepr.elem }),
             };
           }
@@ -1210,14 +1290,19 @@ export class CExprLowering {
       if (index < 0 || index >= sig.fields.length) {
         return err("IndexOutOfRange");
       }
-      // Substitute generic type arguments into the field type
-      // (see the identical block in fieldTypeByIndex for rationale).
+      // Instantiate the field type: substitute generic type arguments
+      // AND evaluate const-generic array lengths (e.g. `[T; Rows*Cols]`
+      // → `[F32; 16]`). Using bare `substituteTypeVarsForCodegen` would
+      // leave const-generic array lengths as the `0n` sentinel, causing
+      // `_aster_bounds_check` to panic on every array index access
+      // (EVEN_NEWER_ISSUES.md Issue 1).
       let fieldTy: TypeRepr = sig.fields[index]!.ty;
       if (innerRepr.args.length > 0 && sig.genericParams.length > 0) {
-        const subst: Map<number, TypeId> = new Map(
-          sig.genericParams.map((gp, i) => [gp as number, innerRepr.args[i]!]),
+        fieldTy = this.layout.instantiatedFieldType(
+          innerRepr.defId,
+          innerRepr.args,
+          fieldTy,
         );
-        fieldTy = this.layout.substituteTypeVarsForCodegen(fieldTy, subst);
       }
       return ok(this.interner.intern(fieldTy));
     }
@@ -1852,16 +1937,20 @@ export class CExprLowering {
       if (index < 0 || index >= sig.fields.length) {
         return err("IndexOutOfRange");
       }
-      // Substitute generic type arguments into the field type so
-      // projections on parameterized structs (e.g. Matrix[F32,4,4].data)
-      // yield the concrete field type (Array[F32;16]) rather than the
-      // unsubstituted generic (Array[T; Rows*Cols]).
+      // Instantiate the field type: substitute generic type arguments
+      // AND evaluate const-generic array lengths (e.g. `[T; Rows*Cols]`
+      // → `[F32; 16]`) so projections on parameterized structs (e.g.
+      // `Matrix[F32,4,4].data`) yield the concrete field type. Using
+      // bare `substituteTypeVarsForCodegen` would leave const-generic
+      // array lengths as the `0n` sentinel, causing
+      // `_aster_bounds_check` to panic on every access (Issue 1).
       let fieldTy: TypeRepr = sig.fields[index]!.ty;
       if (innerRepr.args.length > 0 && sig.genericParams.length > 0) {
-        const subst: Map<number, TypeId> = new Map(
-          sig.genericParams.map((gp, i) => [gp as number, innerRepr.args[i]!]),
+        fieldTy = this.layout.instantiatedFieldType(
+          innerRepr.defId,
+          innerRepr.args,
+          fieldTy,
         );
-        fieldTy = this.layout.substituteTypeVarsForCodegen(fieldTy, subst);
       }
       return ok(this.interner.intern(fieldTy));
     }
@@ -2017,6 +2106,19 @@ export class CExprLowering {
       if (opType !== undefined) {
         const opLayout = this.layout.layoutOf(opType);
         isOpPointer = opLayout.cTypeName === "void*" || opLayout.cTypeName.endsWith("*");
+        // Per EVEN_NEWER_ISSUES.md Issue 2: also recognise the operand
+        // as a pointer when its Aster type is Ref or Ptr, even if the C
+        // type name does not end with `*` (e.g. a typedef to a pointer).
+        // This ensures pointer-to-pointer casts emit a direct C cast
+        // `((target_type)(expr))` instead of going through `uintptr_t`,
+        // which would break layout-compatible bit-casts like
+        // `addr(span_val) as ptr Text`.
+        if (!isOpPointer) {
+          const opRepr: TypeRepr = this.interner.resolve(opType);
+          if (opRepr.kind === "Ref" || opRepr.kind === "Ptr") {
+            isOpPointer = true;
+          }
+        }
       }
     }
     if (isTargetPointer && !isOpPointer) {
@@ -2104,6 +2206,15 @@ export class CExprLowering {
    * lvalue (e.g. `NULL` from a Null constant), `&NULL` is invalid C.
    * Emit `NULL` instead — the runtime loses the borrow address, but
    * the C compiles.
+   *
+   * Per EVEN_NEWER_ISSUES.md Issue 2: When the borrowed place's type
+   * is `Ref<T>` or `Ptr<T>` (the place already holds a pointer value),
+   * and the place has no projections (whole-local borrow), taking
+   * `&(ptr_local)` gives a pointer-to-pointer. This is incorrect for
+   * the `addr(x) as ptr T` pattern — the intent is to obtain the
+   * pointer value itself for a layout-compatible bit-cast, not to
+   * create a double indirection. In this case, emit the place
+   * expression directly (the pointer value) instead of `&(place)`.
    */
   private lowerRef(place: Place): string {
     const placeExpr: string = this.lowerPlace(place);
@@ -2114,6 +2225,21 @@ export class CExprLowering {
       placeExpr.includes("NULL");
     if (isNonLvalue) {
       return `NULL`;
+    }
+    // Per EVEN_NEWER_ISSUES.md Issue 2: when the place's type is
+    // already a pointer (Ref or Ptr) and the place has no projections,
+    // the place already holds an address. Taking `&(ptr_local)` would
+    // create a pointer-to-pointer, which is wrong for the
+    // `addr(x) as ptr T` bit-cast pattern. Emit the place expression
+    // directly — it IS the address.
+    if (place.projections.length === 0) {
+      const placeType: TypeId | undefined = this.localTypes.get(place.local);
+      if (placeType !== undefined) {
+        const repr: TypeRepr = this.interner.resolve(placeType);
+        if (repr.kind === "Ref" || repr.kind === "Ptr") {
+          return placeExpr;
+        }
+      }
     }
     return `(&${placeExpr})`;
   }
@@ -2578,7 +2704,10 @@ export class CExprLowering {
         // return `elem` repeated `length` times so the wrapping logic
         // in `lowerAggregate` treats each element uniformly (only
         // wrapping when the element type is itself composite).
-        const len: number = Number(repr.length);
+        // Use the layout-resolved length so const-generic arrays
+        // (e.g. `[T; Rows * Cols]`) expand to the correct element
+        // count rather than `0` (EVEN_NEWER_ISSUES.md Issue 1).
+        const len: number = Number(this.resolveArrayLength(typeId));
         const out: TypeId[] = [];
         for (let i: number = 0; i < len; i += 1) {
           out.push(repr.elem);
@@ -2917,6 +3046,26 @@ export class CExprLowering {
         // Builtins are intercepted via the
         // IntrinsicRegistry by their source name.
         if (entry.parentModule === null) {
+          // Per EVEN_NEWER_ISSUES.md Issue 2: The `addr` builtin
+          // unconditionally wraps its argument in `&(...)`. But when
+          // the argument is already a pointer (Ref/Ptr) — e.g. the
+          // result of a Borrow from a Subslice — taking `&(pointer)`
+          // produces a pointer-to-pointer, which breaks the
+          // `addr(x) as ptr T` bit-cast pattern. The MIR CfgBuilder
+          // sometimes generates `addr(borrow_result)` where the
+          // Borrow already produced the address; in that case the
+          // `addr` call is redundant and the argument IS the address.
+          // Return the argument directly instead of wrapping it.
+          if (entry.name === "addr" && args.length === 1) {
+            const argTypeId: TypeId | undefined =
+              argTypeIds !== undefined ? argTypeIds[0] : undefined;
+            if (argTypeId !== undefined) {
+              const argRepr: TypeRepr = this.interner.resolve(argTypeId);
+              if (argRepr.kind === "Ref" || argRepr.kind === "Ptr") {
+                return args[0]!;
+              }
+            }
+          }
           const builtinCallback = this.intrinsics.lookup(entry.name);
           if (builtinCallback !== undefined) {
             return builtinCallback(args);

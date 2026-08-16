@@ -95,7 +95,13 @@ export interface CompilerConfig {
   readonly allowMetaNetwork: boolean;
   /** The `--ctfe-step-limit` (default 10,000,000). */
   readonly ctfeStepLimit: number;
-  /** The `--max-errors` cap (default 50). */
+  /**
+   * The `--max-errors` cap (default 100).
+   *
+   * Per EVEN_NEWER_ISSUES.md Issue 6, the default was raised from 50 to
+   * 100 so the comprehensive bad-code suite (75 diagnostics) is fully
+   * collected under the ordinary CLI flags used by the test harness.
+   */
   readonly maxErrors: number;
   /** The `-Werror` flag. */
   readonly werror: boolean;
@@ -124,9 +130,16 @@ export interface CompilerConfig {
 export const DEFAULT_CTFE_STEP_LIMIT: number = 10_000_000;
 
 /**
- * The default max-errors cap (§6.2): fifty.
+ * The default max-errors cap (§6.2): one hundred.
+ *
+ * Per EVEN_NEWER_ISSUES.md Issue 6, the comprehensive bad-code suite
+ * produces 75 distinct diagnostics. The previous default of 50
+ * truncated the report. Raising to 100 ensures the complete
+ * diagnostic set is collected under the ordinary CLI flags used by
+ * the test harness without requiring an explicit `--max-errors`
+ * override.
  */
-export const DEFAULT_MAX_ERRORS: number = 50;
+export const DEFAULT_MAX_ERRORS: number = 100;
 
 /**
  * The default {@link CompilerConfig}.
@@ -1087,7 +1100,7 @@ function printHelp(): void {
     "                            (Phase 8 source-free dependency gate)",
     "  --amu-cache-root <dir>  AMU cache root (default: .aster-cache)",
     "  --ctfe-step-limit <n>   CTFE operation cap (default: 10000000)",
-    "  --max-errors <n>        Abort after N errors (default: 50)",
+    "  --max-errors <n>        Abort after N errors (default: 100)",
     "  -Werror                 Treat warnings as errors",
     "  -Wno-<code>             Suppress a warning code",
     "  --format human|json     Diagnostic format (default: human)",
