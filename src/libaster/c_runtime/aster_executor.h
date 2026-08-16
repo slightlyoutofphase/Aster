@@ -792,7 +792,17 @@ static void* worker_main(void* arg) {
             }
         } else {
             os_mutex_lock(&g_park_mutex);
-            if (!global_queue_pop(&task)) {
+            /*
+             * Close the shutdown race: check the flag under the same mutex
+             * that protects the broadcast.  A worker that reaches this point
+             * after aster_executor_shutdown has set the flag and broadcast
+             * will see the flag and leave without parking, so the subsequent
+             * pthread_join cannot hang.
+             */
+            if (atomic_load_explicit(&g_shutdown, memory_order_acquire)) {
+                os_mutex_unlock(&g_park_mutex);
+                /* Fall out to the while condition, which will exit. */
+            } else if (!global_queue_pop(&task)) {
                 atomic_fetch_add(&g_parked_threads, 1);
                 os_cond_wait(&g_park_cond, &g_park_mutex);
                 atomic_fetch_sub(&g_parked_threads, 1);
@@ -906,12 +916,17 @@ void aster_spawn_task(void* coro_ptr, void* vtable_ptr) {
 }
 
 void aster_executor_shutdown(void) {
+    /*
+     * Perform the flag store under the park mutex so that it is atomic
+     * with respect to the workers' decision to park.  Any worker that
+     * subsequently acquires the mutex will observe the flag and will not
+     * enter os_cond_wait, guaranteeing that the joins below cannot hang.
+     */
+    os_mutex_lock(&g_park_mutex);
     if (atomic_exchange(&g_shutdown, true) == true) {
+        os_mutex_unlock(&g_park_mutex);
         return; // Already shut down
     }
-
-    // Wake all threads so they can exit gracefully
-    os_mutex_lock(&g_park_mutex);
     os_cond_broadcast(&g_park_cond);
     os_mutex_unlock(&g_park_mutex);
     
