@@ -5025,6 +5025,7 @@ export class QueryOrchestrator {
       const args: readonly string[] = [
         "-c",
         "-fno-strict-aliasing",
+        "-static",
         `-I${outputDir}`,
         "-o",
         objPath,
@@ -5069,7 +5070,7 @@ export class QueryOrchestrator {
     const rootName: string = this.workspaceDag !== null ? this.workspaceDag.rootPackage : "a.out";
     const binName: string = platform() === "win32" ? `${rootName}.exe` : rootName;
     const binPath: string = join(outputDir, binName);
-    const args: string[] = ["-fno-strict-aliasing", "-o", binPath, ...objFiles];
+    const args: string[] = ["-fno-strict-aliasing", "-static", "-o", binPath, ...objFiles];
     const result: SpawnSyncReturns<string> = spawnSync(cc, args, { encoding: "utf8" });
     if (result.error !== undefined || result.status !== 0) {
       const detail: string =

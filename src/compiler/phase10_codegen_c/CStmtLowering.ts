@@ -511,11 +511,7 @@ export class CStmtLowering {
       // lifetime bugs where a temporary's value is used after its
       // lifetime has ended.
       const isAssignedBeforeRead: boolean = assignedLocals.has(localIdNum);
-      const initSuffix: string = isZstDecl
-        ? " = {}"
-        : isAssignedBeforeRead
-          ? ""
-          : " = {0}";
+      const initSuffix: string = isZstDecl ? " = {}" : isAssignedBeforeRead ? "" : " = {0}";
       const unusedAttr: string = readLocals.has(localIdNum) ? "" : " __attribute__((unused))";
       emitter.appendLine(`${cTypeName} ${localName}${unusedAttr}${initSuffix};${zstMarker}`);
     }
@@ -1424,7 +1420,17 @@ export class CStmtLowering {
           local: place.local,
           projections: [
             ...place.projections,
-            { kind: "Index", offset: { kind: "Const", value: { kind: "Int", value: BigInt(i), type: this.interner.intern(primType("Usize")) } } },
+            {
+              kind: "Index",
+              offset: {
+                kind: "Const",
+                value: {
+                  kind: "Int",
+                  value: BigInt(i),
+                  type: this.interner.intern(primType("Usize")),
+                },
+              },
+            },
           ],
         };
         if (this.emitDropForType(emitter, elemPlace, elemTypeId, depth + 1)) {

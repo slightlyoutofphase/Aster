@@ -1882,7 +1882,7 @@ function runLinkTests(): TestResult[] {
         const objPath: string = `${cf}.o`;
         try {
           execSync(
-            `gcc -fno-strict-aliasing -Werror=incompatible-pointer-types -c ${cf} -o ${objPath}`,
+            `gcc -fno-strict-aliasing -static -Werror=incompatible-pointer-types -c ${cf} -o ${objPath}`,
             {
               encoding: "utf8",
               stdio: ["ignore", "pipe", "pipe"],
@@ -1939,7 +1939,7 @@ function runLinkTests(): TestResult[] {
         ].join("\n"),
       );
       try {
-        execSync(`gcc -fno-strict-aliasing -c ${stubsPath} -o ${stubsPath}.o`, {
+        execSync(`gcc -fno-strict-aliasing -static -c ${stubsPath} -o ${stubsPath}.o`, {
           encoding: "utf8",
           stdio: ["ignore", "pipe", "pipe"],
         });
@@ -1949,10 +1949,11 @@ function runLinkTests(): TestResult[] {
         void 0;
       }
       const allObjs: string[] = [...objFiles, `${stubsPath}.o`];
-      const elfPath: string = join(tmpDir, `${pkg.dir}.elf`);
+      const elfPath: string =
+        platform() === "win32" ? join(tmpDir, `${pkg.dir}.exe`) : join(tmpDir, `${pkg.dir}.elf`);
       let linkError: string = "";
       try {
-        execSync(`gcc -fno-strict-aliasing ${allObjs.join(" ")} -o ${elfPath}`, {
+        execSync(`gcc -fno-strict-aliasing -static ${allObjs.join(" ")} -o ${elfPath}`, {
           encoding: "utf8",
           stdio: ["ignore", "pipe", "pipe"],
         });

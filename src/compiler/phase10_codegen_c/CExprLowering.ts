@@ -1298,11 +1298,7 @@ export class CExprLowering {
       // (EVEN_NEWER_ISSUES.md Issue 1).
       let fieldTy: TypeRepr = sig.fields[index]!.ty;
       if (innerRepr.args.length > 0 && sig.genericParams.length > 0) {
-        fieldTy = this.layout.instantiatedFieldType(
-          innerRepr.defId,
-          innerRepr.args,
-          fieldTy,
-        );
+        fieldTy = this.layout.instantiatedFieldType(innerRepr.defId, innerRepr.args, fieldTy);
       }
       return ok(this.interner.intern(fieldTy));
     }
@@ -1946,11 +1942,7 @@ export class CExprLowering {
       // `_aster_bounds_check` to panic on every access (Issue 1).
       let fieldTy: TypeRepr = sig.fields[index]!.ty;
       if (innerRepr.args.length > 0 && sig.genericParams.length > 0) {
-        fieldTy = this.layout.instantiatedFieldType(
-          innerRepr.defId,
-          innerRepr.args,
-          fieldTy,
-        );
+        fieldTy = this.layout.instantiatedFieldType(innerRepr.defId, innerRepr.args, fieldTy);
       }
       return ok(this.interner.intern(fieldTy));
     }
