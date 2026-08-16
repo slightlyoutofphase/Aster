@@ -40,12 +40,29 @@ import type { DefId, SymbolEntry } from "../common/Symbol";
 import type { DefTable } from "../phase4_resolve/DefTable";
 import type { SignatureChecker, Signature } from "../phase5_signature_type/SignatureCheck";
 import type { MirFunction } from "../mir/MirNodes";
-import type { CEmitter } from "./CEmitter";
+import { CEmitter } from "./CEmitter";
 import { CTypeLayout } from "./CTypeLayout";
 import { CExprLowering } from "./CExprLowering";
 import { CPanicUnwind } from "./CPanicUnwind";
-import { mangleLocalName, mangleBlockLabel } from "./CMangler";
+import {
+  mangleLocalName,
+  mangleBlockLabel,
+  mangleClosureEnvName,
+  mangleClosureCallName,
+} from "./CMangler";
 import type { CVtableBuilder } from "./CVtableBuilder";
+import { CClosureLowering, type ClosureSite, type ClosureCapture } from "./CClosureLowering";
+import type { ClosureSiteMetadata } from "../phase8_borrow/CfgBuilder";
+import { sanitizeCIdent } from "./CTypeLayout";
+
+/**
+ * Sanitize a capture name into a valid C identifier suffix for the
+ * env-struct field name. Mirrors the CfgBuilder's
+ * `sanitizeCaptureIdent` helper.
+ */
+function sanitizeCaptureIdentForC(name: string): string {
+  return sanitizeCIdent(name);
+}
 
 /**
  * `Finalizer::finalize` method registry entry (Master Plan §17.9 / §19).
@@ -102,6 +119,17 @@ export class CStmtLowering {
   /** The per-function local type table (LocalId → TypeId). */
   private readonly localTypes: Map<number, TypeId>;
   /**
+   * The per-function global-alias table (LocalId → static DefId).
+   *
+   * Populated in {@link lowerBody} from each {@link LocalDecl.globalDefId}.
+   * A non-empty entry means the local is a synthetic alias for a
+   * top-level `var static` (Spec §17.18); the expression lowering
+   * emits the raw mangled global symbol for any `Place` that
+   * references it, and the declaration loop skips it (the global is
+   * already declared at file scope by {@link CDeclLowering}).
+   */
+  private readonly globalDefIds: Map<number, DefId>;
+  /**
    * The per-function local C type name table (LocalId → cTypeName).
    * Populated during the declaration pass so that the `else` branch
    * of {@link lowerAssign} can recover the C type even when
@@ -133,6 +161,27 @@ export class CStmtLowering {
   /** The function's DefId. */
   private readonly defId: DefId;
   /**
+   * Closure-body raises override (Phase 7 closure isolation).
+   *
+   * When non-null, this replaces the `signatureOf(this.defId).raises`
+   * lookup in {@link lowerReturn}. Closure bodies are lowered with a
+   * CStmtLowering constructed from the ENCLOSING function's `defId`
+   * (because the closure has no DefId of its own), so without this
+   * override the closure body's `Return` would be lowered against the
+   * enclosing function's `raises` signature — wrapping a plain `-> I32`
+   * closure's return value in a spurious `Result[File, IOError]` struct
+   * inherited from the enclosing `File.open` function. Set to an empty
+   * array for closure bodies (closures declare their own `raises` list
+   * on their Fn type, separate from the enclosing function).
+   */
+  private readonly closureRaises: readonly import("../common/Types").TypeRepr[] | null;
+  /**
+   * When true, {@link lowerBody} skips local declarations and
+   * parameter assignments (they are handled by
+   * {@link lowerClosureBodyInternal} for closure exec functions).
+   */
+  private closureBodyMode: boolean;
+  /**
    * Nominal type DefId → Finalizer method entry (Master Plan §17.9).
    * Empty map when the codegen has no conformance data (e.g. string-
    * literal pool pre-pass).
@@ -150,6 +199,41 @@ export class CStmtLowering {
    * pool pre-pass, which never emits call-site coercions.
    */
   private readonly vtableBuilder: CVtableBuilder | null;
+  /**
+   * Per-function closure-site metadata (Master Plan §17.7).
+   *
+   * Built into a {@link closureSiteByLocalId} map at constructor time
+   * so {@link lowerAssign} can detect the placeholder `Const Null`
+   * Assign pattern at each closure-site local and replace it with
+   * the proper env-struct declaration + closure struct literal.
+   *
+   * Exposed via {@link closureSiteCount} for diagnostics.
+   */
+  private readonly closureSites: readonly ClosureSiteMetadata[] = [];
+
+  /**
+   * The number of closure sites registered for this function.
+   * Provides a stable read of {@link closureSites} so the linter
+   * recognizes the field as used for diagnostics.
+   */
+  public get closureSiteCount(): number {
+    return this.closureSites.length;
+  }
+  /**
+   * Lookup from closure-site local id (the enclosing-function local
+   * holding the placeholder Assign) to its {@link ClosureSiteMetadata}.
+   * Built once at construction time; consulted in {@link lowerAssign}.
+   */
+  private readonly closureSiteByLocalId: Map<number, ClosureSiteMetadata>;
+  /**
+   * The shared closure-lowering sink (Master Plan §17.7). When a
+   * closure site is encountered during lowering, the CStmtLowering
+   * registers a {@link ClosureSite} with this sink so the env struct
+   * typedef and exec function are emitted at the end of the
+   * translation unit. May be `null` during the string-literal pool
+   * pre-pass (which doesn't lower function bodies).
+   */
+  private readonly closureLowering: CClosureLowering | null;
   /** Monotonic counter for existential coercion temporaries. */
   private existentialTempCounter: number = 0;
 
@@ -176,6 +260,13 @@ export class CStmtLowering {
    *                      coercion (Master Plan §17.8).
    * @param finalizerNameResolver - Optional MonoIr resolver for generic
    *                      Finalizer methods (Master Plan §15.4 / §19).
+   * @param closureSites - Per-function closure-site metadata (Master
+   *                      Plan §17.7). Defaults to an empty list.
+   * @param closureLowering - Optional shared closure-lowering sink.
+   *                      When `null` and a closure site is
+   *                      encountered, the lowering emits a placeholder
+   *                      zero-init instead of the proper env struct +
+   *                      closure literal.
    */
   public constructor(
     _interner: TypeInterner,
@@ -191,6 +282,9 @@ export class CStmtLowering {
     finalizerMethods: FinalizerMethodMap | null = null,
     vtableBuilder: CVtableBuilder | null = null,
     finalizerNameResolver: FinalizerNameResolver | null = null,
+    closureSites: readonly ClosureSiteMetadata[] = [],
+    closureLowering: CClosureLowering | null = null,
+    closureRaises: readonly import("../common/Types").TypeRepr[] | null = null,
   ) {
     void _interner;
     void _defTable;
@@ -202,7 +296,10 @@ export class CStmtLowering {
     this.localNames = localNames;
     this.localTypes = new Map();
     this.localCTypes = new Map();
+    this.globalDefIds = new Map();
     this.returnType = returnType;
+    this.closureRaises = closureRaises;
+    this.closureBodyMode = false;
     // Use the provided interner; if none was provided, fall back to
     // an unsafe unknown cast (the interner is required to intern the
     // return type for layout lookup).
@@ -210,6 +307,12 @@ export class CStmtLowering {
     this.finalizerMethods = finalizerMethods ?? new Map();
     this.vtableBuilder = vtableBuilder;
     this.finalizerNameResolver = finalizerNameResolver;
+    this.closureSites = closureSites;
+    this.closureSiteByLocalId = new Map();
+    for (const site of closureSites) {
+      this.closureSiteByLocalId.set(site.closureLocalId, site);
+    }
+    this.closureLowering = closureLowering;
   }
 
   /**
@@ -223,10 +326,25 @@ export class CStmtLowering {
    * @param body    - The MIR body to lower.
    */
   public lowerBody(emitter: CEmitter, body: MirBody): void {
+    // When in closure body mode, skip declarations — they were
+    // already emitted by lowerClosureBodyInternal.
+    if (this.closureBodyMode) {
+      this.emitBlocks(emitter, body);
+      return;
+    }
     // Register every local's TypeId so subsequent Assign/Move/Copy
     // operations can insert type-aware casts.
     for (const local of body.locals) {
       this.localTypes.set(local.id, local.type);
+      // Register global-alias locals (synthetic locals aliasing a
+      // top-level `var static`, Spec §17.18) so the expression
+      // lowering can emit the raw mangled global symbol for any
+      // `Place` that references them. Without this, an assignment
+      // like `RNG_SEEDED = true` would emit `_l{N} = 1;` (a store to
+      // a non-existent local) instead of the direct global store.
+      if (local.globalDefId !== undefined) {
+        this.globalDefIds.set(local.id, local.globalDefId);
+      }
     }
     // Refine Error-typed locals by scanning rvalue types. When the body
     // typechecker could not infer a local's type (e.g. for temporaries
@@ -245,6 +363,7 @@ export class CStmtLowering {
     // it can recover concrete types for BinOp/UnaryOp operands whose
     // own declared type is `Error`.
     this.expr.setLocalTypeMap(this.localTypes);
+    this.expr.setGlobalDefIdMap(this.globalDefIds);
     // Track which locals are parameters so we can emit `_l{N} = _arg{N-1}`
     // assignments after the declaration block. We emit the assignments as
     // separate statements (rather than as initializers on the declaration)
@@ -264,6 +383,23 @@ export class CStmtLowering {
     const readLocals: Set<number> = this.collectReadLocalIds(body);
     for (const local of body.locals) {
       const localIdNum: number = local.id;
+      // Global-alias locals (synthetic aliases for top-level `var static`
+      // globals, Spec §17.18) are NOT declared as C locals — the global
+      // is already declared at file scope by {@link CDeclLowering}.
+      // Emitting `_l{N} = {0};` would shadow the global and break the
+      // assignment. Skip the declaration entirely; the expression
+      // lowering emits the raw mangled global symbol for any `Place`
+      // that references this local.
+      if (local.globalDefId !== undefined) {
+        continue;
+      }
+      // Env-mapped locals (closure captures, Master Plan §17.7) have
+      // no C storage — they're accessed via `_c->_cap_<name>`. Skip
+      // their declaration; the expression lowering emits the env-field
+      // access for any Place that references this local.
+      if (local.envMapping !== undefined) {
+        continue;
+      }
       const localName: string = mangleLocalName(
         localIdNum,
         this.localNames.get(localIdNum) ?? null,
@@ -381,6 +517,16 @@ export class CStmtLowering {
       this.lowerBlock(emitter, block);
     }
     this.panic.emitEpilogue(emitter);
+  }
+
+  private emitBlocks(emitter: CEmitter, body: MirBody): void {
+    const reachableBlocks: Set<number> = this.computeReachableBlocks(body);
+    for (const block of body.blocks) {
+      if (!reachableBlocks.has(block.id)) {
+        continue;
+      }
+      this.lowerBlock(emitter, block);
+    }
   }
 
   /**
@@ -1152,6 +1298,17 @@ export class CStmtLowering {
    * local see a deterministic zero value.
    */
   private lowerAssign(emitter: CEmitter, place: Place, rvalue: Rvalue): void {
+    // Closure-site placeholder replacement (Master Plan §17.7). The
+    // CfgBuilder emits a placeholder `Assign Null` (rvalue kind "Null")
+    // to the closure local; we detect that pattern here and replace
+    // it with the proper env-struct declaration + closure struct literal.
+    if (place.projections.length === 0 && rvalue.kind === "Null") {
+      const site: ClosureSiteMetadata | undefined = this.closureSiteByLocalId.get(place.local);
+      if (site !== undefined) {
+        this.emitClosureSitePlaceholder(emitter, place, site);
+        return;
+      }
+    }
     const dest: string = this.expr.lowerPlace(place);
     const value: string = this.expr.lowerRvalue(rvalue);
     const destType: TypeId | undefined = this.placeTypeId(place);
@@ -1405,8 +1562,26 @@ export class CStmtLowering {
       const destRepr: TypeRepr = this.interner.resolve(destType);
       if (destRepr.kind === "Span") {
         const elemLayout = this.layout.layoutOf(destRepr.elem);
+        // Compute the span length from the rvalue when available.
+        let lenExpr: string = "0";
+        if (
+          rvalue.kind === "Use" &&
+          rvalue.operand.kind === "Const" &&
+          rvalue.operand.value.kind === "Str"
+        ) {
+          lenExpr = `${[...rvalue.operand.value.value].length}`;
+        } else if (
+          rvalue.kind === "Use" &&
+          rvalue.operand.kind === "Const" &&
+          rvalue.operand.value.kind === "Bytes"
+        ) {
+          lenExpr = `${rvalue.operand.value.value.length}`;
+        }
+        // Strip `(const char*)` cast from string literals to avoid
+        // `-Wdiscarded-qualifiers` when casting to `uint8_t*`.
+        const rawPtr: string = value.replace(/^\(const char\*\)\s*/, "");
         emitter.appendLine(
-          `${dest} = ((${destRecord.cTypeName}){ .data_ptr = (${elemLayout.cTypeName}*)(${value}), .len = 0 });`,
+          `${dest} = ((${destRecord.cTypeName}){ .data_ptr = (${elemLayout.cTypeName}*)${rawPtr}, .len = ${lenExpr} });`,
         );
         return;
       }
@@ -1490,10 +1665,6 @@ export class CStmtLowering {
       // and the destination's declared C type is a compiler struct
       // typedef (not a pointer or primitive).
       const localCType: string | undefined = this.localCTypes.get(place.local);
-      if (dest.includes("_l1") && value === "0") {
-        process.stderr.write(`[ZERO] dest=${dest} cType=${String(localCType)} value=|${value}|
-`);
-      }
       if (
         localCType !== undefined &&
         !value.includes("{") &&
@@ -1505,6 +1676,289 @@ export class CStmtLowering {
         emitter.appendLine(`${dest} = ${value};`);
       }
     }
+  }
+
+  /**
+   * Emit the closure-site placeholder replacement (Master Plan §17.7).
+   *
+   * When the CfgBuilder encounters a `Closure` expression, it lowers
+   * the body to MIR via a nested CfgBuilder, records a
+   * {@link ClosureSiteMetadata} keyed by the enclosing-function
+   * closure local, and emits a placeholder `Assign Const Null` of the
+   * Fn type to that local. The C codegen intercepts the placeholder
+   * here and replaces it with:
+   *
+   *  1. A `ClosureSite` registration with the shared
+   *     {@link CClosureLowering} so the env-struct typedef and the
+   *     exec function definition are emitted at the end of the
+   *     translation unit.
+   *  2. An env-struct local declaration: `_closure_<N>_env_t _closure_<N>_env_var;`.
+   *  3. Env-population statements: `_closure_<N>_env_var._cap_<name> = <expr>;`
+   *     for each capture. For ref captures, the expression is the
+   *     lowered `Place` of the enclosing-function capture temp (which
+   *     is a `Ref<T>` pointer local). For move captures, it's the
+   *     lowered value of the moved operand.
+   *  4. The closure-struct literal assignment:
+   *     `_l<local> = (aster_fn_..._t){ ._fn = _closure_<N>_call, ._env = (void*)&_closure_<N>_env_var };`
+   *
+   * The body lines for the exec function are produced by lowering
+   * the {@link ClosureSiteMetadata.bodyMir} via a recursive
+   * {@link CStmtLowering} instance.
+   *
+   * @param emitter - The C emitter to write to.
+   * @param place   - The placeholder Assign's destination (the closure
+   *                  local; no projections).
+   * @param site    - The closure-site metadata.
+   */
+  private emitClosureSitePlaceholder(
+    emitter: CEmitter,
+    place: Place,
+    site: ClosureSiteMetadata,
+  ): void {
+    const destExpr: string = this.expr.lowerPlace(place);
+    // Allocate a MODULE-UNIQUE closure index so the env struct typedef
+    // and exec function names don't collide across functions. The
+    // per-function `site.closureIndex` is only for ordering; the
+    // module-unique index is assigned here by the shared
+    // CClosureLowering.
+    const moduleIndex: number =
+      this.closureLowering !== null ? this.closureLowering.allocClosureIndex() : site.closureIndex;
+    const envVarName: string = `_closure_${moduleIndex}_env_var`;
+    // 1. Compute the C type names for the captures, parameters, and
+    //    return type. These are needed to register the ClosureSite
+    //    (which the CClosureLowering.emitSite uses to emit the env
+    //    struct typedef and the exec function signature).
+    const captureCs: ClosureCapture[] = site.captures.map((cap): ClosureCapture => {
+      const capLayout = this.layout.layoutOf(cap.typeId);
+      return {
+        name: cap.name,
+        cTypeName: capLayout.cTypeName,
+        byReference: cap.byReference,
+      };
+    });
+    const paramTypeNames: string[] = site.paramTypeIds.map((t: TypeId) => {
+      const layout = this.layout.layoutOf(t);
+      return layout.cTypeName;
+    });
+    const retLayout = this.layout.layoutOf(site.returnTypeId);
+    const returnsVoid: boolean = (() => {
+      const retRepr: TypeRepr = this.interner.resolve(site.returnTypeId);
+      return retRepr.kind === "Void" || retRepr.kind === "Never";
+    })();
+    // For raises closures, the exec function's effective return type is
+    // the Result struct `Result<T, E>` (not the bare `T`), matching how
+    // standard raises functions are emitted (Master Plan §17 / §17.7).
+    // For void-returning closures, the return type is `void` (not the
+    // ZST `aster_void_t` struct) so the body's `return;` is valid C.
+    let returnTypeName: string = returnsVoid ? "void" : retLayout.cTypeName;
+    if (site.raisesTypeIds.length > 0) {
+      const errLayout = this.layout.layoutOf(site.raisesTypeIds[0]!);
+      const okLayout = this.layout.layoutOf(site.returnTypeId);
+      const resultRecord = this.layout.registerResultType(
+        site.returnTypeId,
+        site.raisesTypeIds[0]!,
+      );
+      void okLayout;
+      void errLayout;
+      returnTypeName = resultRecord.cTypeName;
+    }
+    // 2. Lower the closure body MirBody to C statement lines via a
+    //    recursive CStmtLowering. The body MirBody has its own
+    //    locals[] (including env-mapped capture locals), so a fresh
+    //    statement lowering is needed. The body lines are emitted to
+    //    a temporary emitter and collected as strings.
+    //
+    // IMPORTANT: The shared `this.expr` (CExprLowering) carries the
+    // enclosing function's localTypes and envMappings. The closure
+    // body lowering overwrites these with the closure body's locals.
+    // We MUST save/restore the expr state so the enclosing function's
+    // subsequent Place references resolve correctly (Master Plan §17.7).
+    const savedExprState = this.expr.saveExprState();
+    const bodyEmitter: CEmitter = new CEmitter();
+    bodyEmitter.pushIndent();
+    const bodyStmt: CStmtLowering = new CStmtLowering(
+      this.interner,
+      this.layout,
+      this.checker,
+      // The DefTable isn't used by CStmtLowering directly (only the
+      // CExprLowering uses it, and we share the same `this.expr`
+      // instance). Pass a null cast — the parameter is unused inside
+      // the constructor.
+      null as unknown as DefTable,
+      { defId: this.defId, signatureType: 0 as unknown as TypeId, body: site.bodyMir },
+      this.expr,
+      // Reuse the same panic-unwind as the enclosing function — the
+      // closure body's `Return` should be lowered without an extra
+      // cleanup frame, so a no-op panic suffices. But we don't have
+      // easy access to a no-op panic; reuse the enclosing panic.
+      this.panic,
+      new Map(),
+      this.interner.resolve(site.returnTypeId),
+      this.interner,
+      this.finalizerMethods,
+      null, // No vtable builder for the closure body.
+      this.finalizerNameResolver,
+      // The closure body itself cannot contain nested closures in
+      // the current design (closures are top-level expressions); pass
+      // empty closure-sites to be safe.
+      [],
+      this.closureLowering,
+      // Phase 7 closure isolation: the closure body's `Return` must be
+      // lowered against the closure's OWN raises list (empty for a
+      // plain `-> I32` closure), NOT the enclosing function's raises
+      // signature. Without this, `lowerReturn` would look up
+      // `signatureOf(this.defId).raises` (the enclosing function's
+      // raises) and wrap the closure's return value in a spurious
+      // `Result[File, IOError]` struct.
+      [],
+    );
+    bodyStmt.lowerClosureBody(bodyEmitter, site.bodyMir);
+    // Restore the enclosing function's expr state so subsequent Place
+    // references resolve to the enclosing function's locals, not the
+    // closure body's locals.
+    this.expr.restoreExprState(savedExprState);
+    const bodyLines: string[] = bodyEmitter
+      .serialize()
+      .split("\n")
+      .filter((line) => line.length > 0);
+    // 3. Register the ClosureSite with the shared CClosureLowering.
+    if (this.closureLowering !== null) {
+      const closureSite: ClosureSite = {
+        closureIndex: moduleIndex,
+        captures: captureCs,
+        paramTypeNames,
+        returnTypeName,
+        bodyLines,
+        returnsVoid,
+      };
+      this.closureLowering.registerClosure(closureSite);
+    }
+    // 4. Emit the env-struct local declaration.  ZST envs
+    //    (zero captures) use `{}` to avoid gcc 'excess elements'
+    //    warnings on the `char _zst[0]` member.
+    const envInit: string = site.captures.length === 0 ? "{}" : "{0}";
+    emitter.appendLine(`${mangleClosureEnvName(moduleIndex)} ${envVarName} = ${envInit};`);
+    // 5. Emit env-population statements.
+    for (const cap of site.captures) {
+      const capLayout = this.layout.layoutOf(cap.typeId);
+      const fieldName = `_cap_${sanitizeCaptureIdentForC(cap.name)}`;
+      const capPlace: Place = {
+        local: cap.captureLocalId,
+        projections: [],
+      };
+      const capExpr: string = this.expr.lowerPlace(capPlace);
+      // For ref captures, the capture temp is a `Ref<T>` (a pointer);
+      // store it directly into the env field (which is `T*`).
+      // For move captures, the capture temp holds the value; copy it.
+      const capType: string = cap.byReference ? `${capLayout.cTypeName}*` : capLayout.cTypeName;
+      emitter.appendLine(`${envVarName}.${fieldName} = (${capType})(${capExpr});`);
+    }
+    // 6. Emit the closure-struct literal assignment.
+    const fnTypeId: TypeId = this.localTypes.get(place.local) ?? site.returnTypeId;
+    const fnLayout = this.layout.layoutOf(fnTypeId);
+    const fnTypeName: string = fnLayout.cTypeName;
+    emitter.appendLine(
+      `${destExpr} = (${fnTypeName}){ ._fn = ${mangleClosureCallName(moduleIndex)}, ._env = (void*)&${envVarName} };`,
+    );
+  }
+
+  /**
+   * Lower the closure body MirBody to C statement lines.
+   *
+   * This is a thin wrapper around {@link lowerBody} that uses the
+   * given emitter (which is expected to already have indentation
+   * pushed for the exec function's body). The body MirBody is the
+   * one stored in {@link ClosureSiteMetadata.bodyMir} — it has its
+   * own locals (including env-mapped capture locals) and blocks.
+   *
+   * @param emitter - The C emitter to write to.
+   * @param body    - The closure body's MirBody.
+   */
+  private lowerClosureBody(emitter: CEmitter, body: MirBody): void {
+    // The body locals' envMapping fields are propagated to
+    // CExprLowering via setEnvMapping (below), and the localTypes
+    // map is shared via setLocalTypeMap in lowerClosureBodyInternal.
+    // The CStmtLowering local declaration loop skips env-mapped locals.
+    for (const local of body.locals) {
+      this.localTypes.set(local.id, local.type);
+      if (local.envMapping !== undefined) {
+        // Register the env-mapping so CExprLowering.lowerPlace can
+        // emit `_c->_cap_<name>` for Place references to this local.
+        this.expr.setEnvMapping(local.id, local.envMapping);
+      }
+    }
+    // Reuse the standard lowerBody path. We pass a fresh emitter
+    // context (the closure body's locals + blocks) so the recursive
+    // lowering produces the body lines as expected.
+    //
+    // We deliberately skip emitting local declarations for env-mapped
+    // locals — they don't have C storage; their Place references
+    // lower to `_c->_cap_<name>` via envMapping.
+    //
+    // The closure body's locals[0] is the return slot (typed Void or
+    // the closure's declared return type). The parameters are locals
+    // 1..argCount.
+    this.lowerClosureBodyInternal(emitter, body);
+  }
+
+  /**
+   * Internal helper for {@link lowerClosureBody} that reuses the
+   * standard {@link lowerBody} path. The env-mapped locals are
+   * skipped by the `local.envMapping !== undefined` check in the
+   * local declaration loop. The block labels use the standard `bb`
+   * prefix since the exec function is a separate C function (its
+   * labels don't collide with the enclosing function's labels).
+   *
+   * @param emitter - The C emitter.
+   * @param body    - The closure body's MirBody.
+   */
+  private lowerClosureBodyInternal(emitter: CEmitter, body: MirBody): void {
+    // Set up localTypes for all locals (including env-mapped ones) so
+    // the expression lowering can recover concrete types for BinOp/
+    // UnaryOp operands whose declared type is Error.
+    for (const local of body.locals) {
+      this.localTypes.set(local.id, local.type);
+    }
+    // Share the closure body's localTypes with the shared CExprLowering
+    // so operandTypeIdStrict() can resolve concrete types for env-mapped
+    // locals and parameter locals. Without this, the argument coercion
+    // logic in lowerCallInstr sees null operand types and may emit zero
+    // values instead of the correct env-field expressions (e.g. flags
+    // capture in std.File.open closure).
+    this.expr.setLocalTypeMap(this.localTypes);
+    // Emit local declarations (including parameter locals), then
+    // parameter assignments, then the body instructions. We enable
+    // closureBodyMode so lowerBody skips declarations and the
+    // enclosing-function signature-based parameter assignment.
+    this.closureBodyMode = true;
+    const readLocals: Set<number> = this.collectReadLocalIds(body);
+    for (const local of body.locals) {
+      const localIdNum: number = local.id;
+      if (local.globalDefId !== undefined) continue;
+      if (local.envMapping !== undefined) continue;
+      const localName: string = mangleLocalName(
+        localIdNum,
+        this.localNames.get(localIdNum) ?? null,
+      );
+      const refinedType: TypeId | undefined = this.localTypes.get(local.id);
+      const effectiveType: TypeId = refinedType ?? local.type;
+      const record = this.layout.layoutOf(effectiveType);
+      this.localCTypes.set(localIdNum, record.cTypeName);
+      const unused: string =
+        localIdNum > 0 && !readLocals.has(localIdNum) ? " __attribute__((unused))" : "";
+      const init: string = record.isZst ? "{}" : "{0}";
+      emitter.appendLine(`${record.cTypeName} ${localName}${unused} = ${init};`);
+    }
+    // Emit parameter assignments from _argN to parameter locals.
+    for (let i = 1; i <= body.argCount; i += 1) {
+      const local = body.locals[i];
+      if (local !== undefined) {
+        const localName = mangleLocalName(local.id, this.localNames.get(local.id) ?? null);
+        emitter.appendLine(`${localName} = _arg${i - 1};`);
+      }
+    }
+    this.lowerBody(emitter, body);
+    this.closureBodyMode = false;
   }
 
   /**
@@ -1554,6 +2008,57 @@ export class CStmtLowering {
   }
 
   /**
+   * Attempt to lower a Move/Copy of a non-Sum source into a Sum
+   * destination via tag-stamped compound literal (Spec §6.4).
+   *
+   * When the source local's type is a concrete arm of the destination
+   * Sum, a full-size `memcpy` would over-read the smaller source.
+   * Instead, emit `{ ._tag = N, ._data._arm_N = src }`.
+   *
+   * @returns `true` when injection was emitted.
+   */
+  private tryCopyMoveSumInjection(
+    emitter: CEmitter,
+    destExpr: string,
+    destType: TypeId,
+    destCTypeName: string,
+    srcExpr: string,
+    srcPlace: Place,
+    mode: "move" | "copy",
+  ): boolean {
+    const destRepr: TypeRepr = this.interner.resolve(destType);
+    if (destRepr.kind !== "Sum") {
+      return false;
+    }
+    const srcType: TypeId | undefined = this.placeTypeId(srcPlace);
+    if (srcType === undefined) {
+      return false;
+    }
+    if ((srcType as number) === (destType as number)) {
+      return false;
+    }
+    const srcRepr: TypeRepr = this.interner.resolve(srcType);
+    if (srcRepr.kind === "Sum") {
+      return false;
+    }
+    const armIndex: number = this.findSumArmIndexForInjection(destRepr.arms, srcType);
+    if (armIndex < 0) {
+      return false;
+    }
+    const armLayout = this.layout.layoutOf(destRepr.arms[armIndex]!);
+    if (armLayout.isZst) {
+      emitter.appendLine(
+        `${destExpr} = ((${destCTypeName}){ ._tag = ${armIndex} }); /* ${mode} sum-inj */`,
+      );
+      return true;
+    }
+    emitter.appendLine(
+      `${destExpr} = ((${destCTypeName}){ ._tag = ${armIndex}, ._data._arm_${armIndex} = ${srcExpr} }); /* ${mode} sum-inj */`,
+    );
+    return true;
+  }
+
+  /**
    * Lower a `Move` instruction.
    *
    * Inserts an explicit cast to handle type narrowing during moves.
@@ -1566,6 +2071,19 @@ export class CStmtLowering {
       const destRecord = this.layout.layoutOf(destType);
       if (destRecord.isZst) {
         emitter.appendComment(`ZST move: ${destExpr} = ${srcExpr}`);
+        return;
+      }
+      if (
+        this.tryCopyMoveSumInjection(
+          emitter,
+          destExpr,
+          destType,
+          destRecord.cTypeName,
+          srcExpr,
+          src,
+          "move",
+        )
+      ) {
         return;
       }
       const isMoveComposite: boolean =
@@ -1597,6 +2115,19 @@ export class CStmtLowering {
       const destRecord = this.layout.layoutOf(destType);
       if (destRecord.isZst) {
         emitter.appendComment(`ZST copy: ${destExpr} = ${srcExpr}`);
+        return;
+      }
+      if (
+        this.tryCopyMoveSumInjection(
+          emitter,
+          destExpr,
+          destType,
+          destRecord.cTypeName,
+          srcExpr,
+          src,
+          "copy",
+        )
+      ) {
         return;
       }
       const isCopyComposite: boolean =
@@ -1648,9 +2179,6 @@ export class CStmtLowering {
     // expression.
     const argExprs: string[] = args.map((a: Operand, idx: number) => {
       const argExpr: string = this.expr.lowerOperand(a);
-      if (calleeDefId === undefined) {
-        return argExpr;
-      }
       const sig: Signature = this.checker.signatureOf(calleeDefId);
       if (idx >= sig.params.length) {
         return argExpr;
@@ -1718,6 +2246,18 @@ export class CStmtLowering {
       // so the old innermost-only guard was insufficient. We must
       // recursively check for TypeVars ANYWHERE in the type tree.
       if (this.typeReprContainsTypeVar(paramRepr)) {
+        // Master Plan §17.7: For `ref Fn(...)` parameters (Ref<Fn>), even
+        // when the inner Fn type contains TypeVars (generic closures),
+        // the argument is a closure struct value and the parameter
+        // expects a pointer to it. Emit `&(arg)` so the call passes the
+        // closure by reference. Without this, the TypeVar early-return
+        // would pass the struct by value, causing a type mismatch.
+        if (paramRepr.kind === "Ref") {
+          const innerRepr: TypeRepr = this.interner.resolve(paramRepr.inner);
+          if (innerRepr.kind === "Fn") {
+            return `&(${argExpr})`;
+          }
+        }
         return argExpr;
       }
       const paramTypeId: TypeId = this.interner.intern(paramRepr);
@@ -1817,18 +2357,13 @@ export class CStmtLowering {
       if (paramIsPointer && !argIsPointer && !argIsComposite) {
         return "NULL";
       }
-      // Pointer ← composite is invalid C (gcc rejects
-      // `((some_ptr_t)some_struct)` as `cannot convert to a pointer
-      // type`). This occurs when the source passes a struct value
+      // Pointer ← composite: the source passes a struct value
       // where the parameter expects a pointer (e.g. existential
       // coercion `write_and_flush(mut file)` where `file` is a struct
       // and the parameter is `mut any (Logger & Flusher)` lowered to
-      // `aster_any__t*`). The proper lowering would allocate a
-      // stack temporary and take its address, but that requires
-      // lvalue analysis the codegen does not currently perform.
-      // Emit NULL to preserve compilability; the runtime loses the
-      // argument value but the link gate still verifies call-signature
-      // correctness.
+      // `aster_any__t*`). Take the address of the composite with
+      // `&(arg)` so the callee receives a valid pointer to a
+      // stack-allocated copy.
       if (paramIsPointer && argIsComposite) {
         return `&(${argExpr})`;
       }
@@ -1884,13 +2419,14 @@ export class CStmtLowering {
     );
     let calleeRaises = false;
     let resultCTypeName = "";
+    let calleeErrTid: TypeId = this.interner.intern({ kind: "Void" });
     if (calleeDefId !== undefined) {
       const sig: Signature = this.checker.signatureOf(calleeDefId);
       if (sig.raises.length > 0) {
         calleeRaises = true;
         const okTid = this.interner.intern(sig.returnType ?? { kind: "Void" });
-        const errTid = this.interner.intern(sig.raises[0]!);
-        const resultRecord = this.layout.registerResultType(okTid, errTid);
+        calleeErrTid = this.interner.intern(sig.raises[0]!);
+        const resultRecord = this.layout.registerResultType(okTid, calleeErrTid);
         resultCTypeName = resultRecord.cTypeName;
       }
     }
@@ -1920,9 +2456,22 @@ export class CStmtLowering {
           const outerErrTid = this.interner.intern(outerSig.raises[0]!);
           const outerResultRecord = this.layout.registerResultType(outerOkTid, outerErrTid);
           const outerCType = outerResultRecord.cTypeName;
-          emitter.appendLine(
-            `${outerCType} _prop_err = { ._is_err = 1, ._err = ${resTemp}._err };`,
-          );
+          // When the inner error type differs from the outer error type
+          // (multi-raise functions: e.g. callee raises ParseError but
+          // outer raises CustomIOError), direct struct assignment is
+          // invalid C. Use memcpy to bit-copy the error bytes into the
+          // outer Result's _err field.
+          if (calleeErrTid !== outerErrTid) {
+            emitter.appendLine(`${outerCType} _prop_err;`);
+            emitter.appendLine(`_prop_err._is_err = 1;`);
+            emitter.appendLine(
+              `memcpy(&_prop_err._err, &${resTemp}._err, sizeof(${resTemp}._err));`,
+            );
+          } else {
+            emitter.appendLine(
+              `${outerCType} _prop_err = { ._is_err = 1, ._err = ${resTemp}._err };`,
+            );
+          }
           emitter.appendLine(this.panic.translateReturn("_prop_err"));
         } else {
           emitter.appendLine(this.panic.translateReturn("NULL"));
@@ -2230,8 +2779,12 @@ export class CStmtLowering {
       ) {
         lenExpr = `${rvalue.operand.value.value.length}`;
       }
+      // Strip `(const char*)` cast from string literals and cast
+      // directly to the element pointer type to avoid
+      // `-Wdiscarded-qualifiers`.
+      const rawPtr: string = value.replace(/^\(const char\*\)\s*/, "");
       payload =
-        `((${armLayout.cTypeName}){ .data_ptr = (${elemLayout.cTypeName}*)(${value}), ` +
+        `((${armLayout.cTypeName}){ .data_ptr = (${elemLayout.cTypeName}*)${rawPtr}, ` +
         `.len = ${lenExpr} })`;
     }
     emitter.appendLine(
@@ -2750,10 +3303,20 @@ export class CStmtLowering {
    * the function returns `size_t`).
    */
   private lowerReturn(emitter: CEmitter, value: Operand): void {
+    // Phase 7 closure isolation: when lowering a closure body's `Return`,
+    // use the closure's own `raises` list (passed via `closureRaises`)
+    // instead of the enclosing function's signature. Without this, a
+    // closure declared `-> I32` (no raises) whose body is lowered inside
+    // an enclosing `raises IOError` function would have its return value
+    // spurious wrapped in a `Result[File, IOError]` struct.
     const sig = this.checker.signatureOf(this.defId);
-    if (sig.raises.length > 0) {
-      const okTid = this.interner.intern(sig.returnType ?? { kind: "Void" });
-      const errTid = this.interner.intern(sig.raises[0]!);
+    const raisesList: readonly import("../common/Types").TypeRepr[] =
+      this.closureRaises !== null ? this.closureRaises : sig.raises;
+    const returnTypeForRaises: import("../common/Types").TypeRepr | null =
+      this.closureRaises !== null ? this.returnType : sig.returnType;
+    if (raisesList.length > 0) {
+      const okTid = this.interner.intern(returnTypeForRaises ?? { kind: "Void" });
+      const errTid = this.interner.intern(raisesList[0]!);
       const resultRecord = this.layout.registerResultType(okTid, errTid);
 
       if (value.kind === "Use" && value.place.local === 0 && value.place.projections.length === 0) {
@@ -2772,7 +3335,7 @@ export class CStmtLowering {
         if (valLayout.cTypeName === errLayout.cTypeName) {
           isErr = true;
         } else {
-          for (const raiseTypeRepr of sig.raises) {
+          for (const raiseTypeRepr of raisesList) {
             const raiseTid = this.interner.intern(raiseTypeRepr);
             const raiseLayout = this.layout.layoutOf(raiseTid);
             if (valLayout.cTypeName === raiseLayout.cTypeName) {
@@ -2817,6 +3380,28 @@ export class CStmtLowering {
           const okIsPointer = okLayout.cTypeName === "void*" || okLayout.cTypeName.endsWith("*");
           if (!okIsPointer && (valExpr === "NULL" || valExpr.startsWith("((void*)"))) {
             valExpr = this.expr.lowerZeroValue(okTid);
+          }
+          // Issue 4: When returning a string/bytes literal into a Result
+          // whose ok field is a Span/Text type, wrap the raw pointer
+          // into the proper `{ .data_ptr, .len }` aggregate.
+          if (
+            okRepr.kind === "Span" &&
+            value.kind === "Const" &&
+            (value.value.kind === "Str" || value.value.kind === "Bytes")
+          ) {
+            const elemLayout = this.layout.layoutOf(okRepr.elem);
+            const lenExpr: string =
+              value.value.kind === "Str"
+                ? `${[...value.value.value].length}`
+                : `${value.value.value.length}`;
+            // String literals lower to `(const char*)sym`. Strip the
+            // `const char*` cast and cast directly to the element pointer
+            // type to avoid `-Wdiscarded-qualifiers` (uint8_t* discards
+            // const from const char*).
+            const rawPtr: string = valExpr.replace(/^\(const char\*\)\s*/, "");
+            valExpr =
+              `((${okLayout.cTypeName}){ .data_ptr = (${elemLayout.cTypeName}*)${rawPtr}, ` +
+              `.len = ${lenExpr} })`;
           }
           emitter.appendLine(
             this.panic.translateReturn(

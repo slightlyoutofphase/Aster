@@ -264,6 +264,39 @@ export function mangleTypeName(modulePath: string, typeName: string): string {
 }
 
 /**
+ * Mangle a struct/enum/union typedef name WITH generic instantiation
+ * fingerprints.
+ *
+ * Per Master Plan remediation Phase 4, distinct generic instantiations
+ * of the same aggregate type must produce distinct C typedefs so the
+ * C linker never conflates them (e.g. `Matrix[F32,4,4]` ≠
+ * `Matrix[F32,2,2]`, `OptimizedHeader[8]` ≠ `OptimizedHeader[16]`).
+ *
+ * Each type-argument fingerprint is joined into the mangled name per
+ * the standard {@link mangleName} convention. When the `fingerprints`
+ * array is empty, this falls back to the unparameterized
+ * {@link mangleTypeName} form so non-generic aggregates keep their
+ * existing symbol names.
+ *
+ * @param modulePath    - The type's defining module path.
+ * @param typeName      - The type's source name.
+ * @param fingerprints  - One sanitized fingerprint per generic argument
+ *                        (type args use their C type name; const args
+ *                        use a `k<value>` prefix).
+ * @returns The mangled typedef identifier.
+ */
+export function mangleTypeNameWithArgs(
+  modulePath: string,
+  typeName: string,
+  fingerprints: readonly string[],
+): string {
+  if (fingerprints.length === 0) {
+    return mangleTypeName(modulePath, typeName);
+  }
+  return `${mangleName({ modulePath, itemName: typeName, typeArgFingerprints: [...fingerprints], witnessShort: null })}_t`;
+}
+
+/**
  * Mangle a top-level constant's C symbol name.
  *
  * Top-level Aster `const` declarations compile to `static const` C
@@ -486,12 +519,27 @@ export function mangleAsyncPollName(asyncIndex: number): string {
  * Per §17.4, the enum's tag enum is emitted as a separate typedef so
  * variant types can reference it.
  *
- * @param modulePath - The enum's defining module path.
- * @param enumName   - The enum's source name.
+ * Per Master Plan §19 and remediation Phase 4, distinct generic
+ * instantiations of the same enum must produce distinct C tag-typedef
+ * names so the C linker never conflates them (e.g.
+ * `PollResult[TaskA]` ≠ `PollResult[TaskB]`,
+ * `Result[I32, IOError]` ≠ `Result[F64, IOError]`).
+ *
+ * @param modulePath    - The enum's defining module path.
+ * @param enumName      - The enum's source name.
+ * @param typeArgFingerprints - Optional fingerprints per generic argument
+ *                        (same scheme as {@link mangleTypeNameWithArgs}).
+ *                        When absent or empty, the unparameterized form
+ *                        is used (backward compatible with non-generic
+ *                        enums).
  * @returns The mangled enum-tag typedef name.
  */
-export function mangleEnumTagName(modulePath: string, enumName: string): string {
-  return `${mangleName({ modulePath, itemName: enumName, typeArgFingerprints: [], witnessShort: null })}_tag_t`;
+export function mangleEnumTagName(
+  modulePath: string,
+  enumName: string,
+  typeArgFingerprints?: readonly string[],
+): string {
+  return `${mangleName({ modulePath, itemName: enumName, typeArgFingerprints: typeArgFingerprints ?? [], witnessShort: null })}_tag_t`;
 }
 
 /**

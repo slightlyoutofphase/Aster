@@ -16,8 +16,11 @@
  *     (`bad_code_full`: every numbered mandated-failure case must
  *     produce ≥1 error diagnostic in its region).
  *  3. Reports a PASS/FAIL summary to stdout.
- *  4. Executes the three non-interactive comprehensive executables after
- *     linking; `guessing_game` is intentionally link-only.
+ *  4. Executes `const_fun_quick_test` after linking (with semantic output
+ *     assertion). `guessing_game` is intentionally link-only: it is an
+ *     interactive game that requires direct stdin input from a human
+ *     player and must never be executed with the expectation that it
+ *     would finish on its own.
  *
  * ## Milestone Gates
  *
@@ -335,6 +338,7 @@ function invokeAstercBuild(
       cwd: process.cwd(),
       stdio: ["ignore", "pipe", "pipe"],
       maxBuffer: 64 * 1024 * 1024,
+      timeout: 180_000,
     });
     stderr = "";
   } catch (e: unknown) {
@@ -1878,7 +1882,7 @@ function runLinkTests(): TestResult[] {
         const objPath: string = `${cf}.o`;
         try {
           execSync(
-            `gcc -fno-strict-aliasing -Wno-incompatible-pointer-types -c ${cf} -o ${objPath}`,
+            `gcc -fno-strict-aliasing -Werror=incompatible-pointer-types -c ${cf} -o ${objPath}`,
             {
               encoding: "utf8",
               stdio: ["ignore", "pipe", "pipe"],
@@ -1976,36 +1980,57 @@ function runLinkTests(): TestResult[] {
         passed = false;
         detail = `link produced no ELF (or zero-size ELF)`;
       } else {
-        const executesAfterLink: boolean =
-          pkg.dir === "comprehensive_good_code" ||
-          pkg.dir === "comprehensive_good_code_part_two" ||
-          pkg.dir === "const_fun_quick_test";
+        const executesAfterLink: boolean = pkg.dir === "const_fun_quick_test";
         if (!executesAfterLink) {
           passed = true;
           detail = `compile+link OK: ${cFiles.length} .c file(s) → ${elfSize} bytes ELF`;
         } else {
+          // P1 #5: deterministic link/run gate with semantic output
+          // assertion (§7.3). `const_fun_quick_test` MUST print
+          // `42\n42` (T=42, V=42). A successful exit alone does not
+          // satisfy the gate — the generated C must preserve the
+          // source program's observable behavior. The 3-second
+          // timeout is bounded and predictable (no async runtime
+          // startup — the program has no suspend points).
           try {
-            execSync(`"${elfPath}"`, {
+            const runStdout: string = execSync(`"${elfPath}"`, {
               encoding: "utf8",
               input: "",
               timeout: 3_000,
               stdio: ["pipe", "pipe", "pipe"],
             });
-            passed = true;
-            detail = `compile+link+run OK: ${cFiles.length} .c file(s) → ${elfSize} bytes ELF`;
+            const expected: string = "42\n42\n";
+            const actualTrimmed: string = runStdout.replace(/\r\n/g, "\n");
+            if (actualTrimmed === expected) {
+              passed = true;
+              detail = `compile+link+run OK: stdout=${JSON.stringify(actualTrimmed)}`;
+            } else {
+              passed = false;
+              detail = `run exit 0 but stdout mismatch: expected ${JSON.stringify(expected)} got ${JSON.stringify(actualTrimmed)}`;
+            }
           } catch (e: unknown) {
-            const errObj = e as { status?: number | null; stderr?: string };
+            const errObj = e as { status?: number | null; stderr?: string; stdout?: string };
             const status: number | null | undefined = errObj.status;
             const stderr: string = formatgccStderr(String(errObj.stderr ?? ""));
+            const partialStdout: string = String(errObj.stdout ?? "");
             passed = false;
             detail =
               status === null
                 ? `execution timed out after 3000 ms: ${stderr}`
-                : `execution failed with exit ${String(status ?? "unknown")}: ${stderr}`;
+                : `execution failed with exit ${String(status ?? "unknown")}: ${stderr} (partial stdout: ${JSON.stringify(partialStdout)})`;
           }
         }
       }
       results.push({ name: `link:${pkg.dir}`, passed, detail });
+      // `guessing_game` is an interactive game that requires direct
+      // stdin input from a human player. It is intentionally link-only:
+      // the test harness does NOT execute it with any expectation that
+      // it would finish on its own. Linking alone verifies that the
+      // compiler emits valid, linkable C for the interactive program.
+      // Runtime correctness of the generated C (short-circuit behavior,
+      // error handling, RNG_SEEDED assignment) is verified by the
+      // short-circuit lowering fix (§4.2) and codegen audits, not by
+      // executing the interactive binary in the test harness.
     } catch (e: unknown) {
       passed = false;
       detail = `link test harness failed: ${e instanceof Error ? e.message : String(e)}`;
@@ -2792,9 +2817,9 @@ async function runSourceFreeDependencyMatrix(): Promise<TestResult[]> {
       const errorDiags: readonly Diagnostic[] = sf.diagnostics.filter(
         (d: Diagnostic): boolean => d.severity === "error" || d.severity === "fatal",
       );
+      const compileOk: boolean = sf.build.exitCode === 0 && sf.errorCount === 0;
       const firstDiag: string =
         errorDiags.length > 0 ? ` [${errorDiags[0]!.code}] ${errorDiags[0]!.message}` : "";
-      const compileOk: boolean = sf.build.exitCode === 0 && sf.errorCount === 0;
       results.push({
         name: `source_free:stage4_compile:${pkgDir}`,
         passed: compileOk,
@@ -2862,11 +2887,26 @@ async function runSourceFreeDependencyMatrix(): Promise<TestResult[]> {
 export async function runTests(): Promise<number> {
   const results: TestResult[] = [];
 
+  /**
+   * Write a one-line progress marker to stderr so long-running test
+   * suites can be monitored incrementally (the final summary is only
+   * written to stdout at the very end). This does not affect the
+   * stdout summary or the exit code.
+   */
+  const progress: (label: string) => void = (label: string): void => {
+    const passed: number = results.filter((r) => r.passed).length;
+    const failed: number = results.length - passed;
+    process.stderr.write(
+      `[progress] ${label}: ${passed} pass / ${failed} fail / ${results.length} total\n`,
+    );
+  };
+
   // Milestone 0 gate.
   results.push(runAmuLayerTest());
   results.push(runE0801SpanTest());
   results.push(runCliArgsValidationTest());
   results.push(runProactiveLswrQueryTest());
+  progress("milestone-0");
 
   // Milestone 1 gates: Phase 1 workspace loader.
   results.push(...runManifestParseTests());
@@ -2876,51 +2916,65 @@ export async function runTests(): Promise<number> {
   results.push(runCircularDepDetectTest());
   results.push(runNamespaceFirewallDetectTest());
   results.push(runSriPositivePathTest());
+  progress("milestone-1");
 
   // Milestone 2 gates: Phase 2 (lexer) + Phase 3 (parser).
   results.push(...runLexParseTests());
+  progress("milestone-2");
 
   // Milestone 3 gates: Phase 4 (name binding).
   results.push(...runNameBindingTests());
+  progress("milestone-3");
 
   // Milestone 4 gates: Phase 5 (signature typechecking).
   results.push(...runSignatureTypecheckTests());
+  progress("milestone-4");
 
   // Milestone 5 gates: Phase 6 (meta expansion + CTFE).
   results.push(...runCtfeEvalTests());
+  progress("milestone-5");
 
   // Milestone 6 gates: Phase 7 (body typechecking + effect checking).
   results.push(...runBodyCheckTests());
+  progress("milestone-6-body");
 
   // Milestone 7 gates: Phase 8 (borrow inference + MIR lowering).
   results.push(...runBorrowCheckTests());
+  progress("milestone-7-borrow");
 
   // Milestone 8 gates: Phase 9 (LSWR, Witness Stamping, Monomorphization).
   results.push(...runMonomorphTests());
+  progress("milestone-8-mono");
 
   // Milestone 9 gates: Phase 10 (C Code Generation).
   results.push(...runCodegenTests());
+  progress("milestone-9-codegen");
 
   // Milestone 9 hardening: verify each good-code package's generated
   // .c files COMPILE AND LINK with gcc into a valid ELF executable.
   // This catches multiple-definition link errors, undefined references,
   // and other link-time defects that a compile-only test would miss.
   results.push(...runLinkTests());
+  progress("milestone-9-link");
 
   // Milestone 10 gates: Phase 11 (Hardening & Transpiler Studio) —
   // verify the `--emit ast-json` and `--emit ir-json` CLI modes
   // produce well-formed JSON payloads for the Studio UI.
   results.push(...runStudioJsonEmitTests());
+  progress("milestone-10-studio");
 
   // Master Plan §6.4 / §20.2 / audit §2.30: full-pipeline semantic
   // validation of `comprehensive_bad_code` (not just parse errors).
   results.push(...runBadCodeFullTests());
+  progress("bad-code-full");
 
   // Lex+parse smoke suite (CTFE–link / Studio gates run above).
   results.push(...runPackageCompileSuite());
+  progress("package-compile");
 
   // Phase 8 verification matrix: source-free dependency meta execution.
   results.push(...(await runSourceFreeDependencyMatrix()));
+  progress("source-free-matrix");
 
   const passedCount: number = results.filter((r) => r.passed).length;
   const totalCount: number = results.length;

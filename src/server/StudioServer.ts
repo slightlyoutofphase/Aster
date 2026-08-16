@@ -847,10 +847,14 @@ export interface StatsResponse {
  * package count, compiler source file count and total lines, and AMU
  * format version. Used by the Studio's Stats Dashboard view.
  *
+ * The handler is synchronous because all filesystem access uses the
+ * blocking `*Sync` APIs from `node:fs`; the Express router invokes it
+ * without `await`.
+ *
  * @param _req - The Express request (unused).
  * @param res  - The Express response.
  */
-async function handleStats(_req: Request, res: Response): Promise<void> {
+function handleStats(_req: Request, res: Response): void {
   const testPackages: {
     name: string;
     isGoodCode: boolean;
@@ -901,10 +905,12 @@ async function handleStats(_req: Request, res: Response): Promise<void> {
       }
       for (const entry of entries) {
         const full: string = join(dir, entry);
-        let isDir: boolean = false;
+        let isDir: boolean;
         try {
           isDir = statSync(full).isDirectory();
-        } catch {
+        } catch (statErr) {
+          const statMsg: string = statErr instanceof Error ? statErr.message : String(statErr);
+          process.stderr.write(`[studio] stat failed for ${full}: ${statMsg}\n`);
           continue;
         }
         if (isDir) {
@@ -916,15 +922,17 @@ async function handleStats(_req: Request, res: Response): Promise<void> {
           try {
             const content: string = readFileSync(full, { encoding: "utf8" });
             compilerTotalLines += content.split("\n").length;
-          } catch {
-            // skip unreadable
+          } catch (readErr) {
+            const readMsg: string = readErr instanceof Error ? readErr.message : String(readErr);
+            process.stderr.write(`[studio] failed to read compiler source ${full}: ${readMsg}\n`);
           }
         }
       }
     };
     walk(compilerDir);
-  } catch {
-    // ignore
+  } catch (walkErr) {
+    const walkMsg: string = walkErr instanceof Error ? walkErr.message : String(walkErr);
+    process.stderr.write(`[studio] compiler stats walk failed for ${compilerDir}: ${walkMsg}\n`);
   }
   res.json({
     ok: true,

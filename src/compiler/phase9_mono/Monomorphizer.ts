@@ -71,6 +71,7 @@ import type {
   Rvalue,
   Constant,
 } from "../mir/MirNodes";
+import type { ClosureCaptureMetadata, ClosureSiteMetadata } from "../phase8_borrow/CfgBuilder";
 import type { ConformanceEnv, WitnessId } from "../phase4_resolve/ConformanceEnv";
 import type { SourceSpan } from "../common/Span";
 import { SYNTHETIC_SPAN } from "../common/Span";
@@ -153,6 +154,12 @@ export interface MonoResult {
   readonly instrCount: number;
   /** The number of nested generic call sites detected in the substituted MIR. */
   readonly nestedGenericCallCount: number;
+  /**
+   * Closure sites discovered during MIR construction (CfgBuilder).
+   * TypeIds within each site's metadata are already substituted to
+   * their concrete forms (matching the mono's substitution map).
+   */
+  readonly closureSites: readonly ClosureSiteMetadata[];
 }
 
 /**
@@ -436,6 +443,7 @@ export class Monomorphizer {
       blockCount: 0,
       instrCount: 0,
       nestedGenericCallCount: 0,
+      closureSites: [],
     };
   }
 
@@ -474,6 +482,7 @@ export class Monomorphizer {
         blockCount: 0,
         instrCount: 0,
         nestedGenericCallCount: 0,
+        closureSites: [],
       };
     }
     // Step 4: Substitute types in the MIR body.
@@ -506,6 +515,30 @@ export class Monomorphizer {
     for (const block of rewrittenBody.blocks) {
       instrCount += block.instructions.length;
     }
+    // Step 8: Substitute closure sites. Each closure's TypeIds
+    // (param types, return type, raises types, capture types) and its
+    // body MIR reference the source function's generic params. Apply
+    // the same substitution so the C codegen sees concrete types.
+    const substitutedClosureSites: readonly ClosureSiteMetadata[] = sourceMir.closureSites.map(
+      (site: ClosureSiteMetadata): ClosureSiteMetadata => {
+        const substBodyMir: MirBody = this.substituteMirBody(site.bodyMir, substs);
+        return {
+          ...site,
+          captures: site.captures.map((cap: ClosureCaptureMetadata): ClosureCaptureMetadata => ({
+            ...cap,
+            typeId: this.substituteType(cap.typeId, substs),
+          })),
+          paramTypeIds: site.paramTypeIds.map((tid: TypeId): TypeId =>
+            this.substituteType(tid, substs),
+          ),
+          returnTypeId: this.substituteType(site.returnTypeId, substs),
+          raisesTypeIds: site.raisesTypeIds.map((tid: TypeId): TypeId =>
+            this.substituteType(tid, substs),
+          ),
+          bodyMir: substBodyMir,
+        };
+      },
+    );
     return {
       sourceDefId: defId,
       substs,
@@ -516,6 +549,7 @@ export class Monomorphizer {
       blockCount: rewrittenBody.blocks.length,
       instrCount,
       nestedGenericCallCount: nestedCallCount,
+      closureSites: substitutedClosureSites,
     };
   }
 
@@ -586,6 +620,7 @@ export class Monomorphizer {
       branchCount: 0,
       diagnosticCount: 0,
       typeInfoAccessorCallees: new Set<DefId>(),
+      closureSites: [],
     };
     this.borrowChecker.primeMir(primed);
     this.amuCache.recordIntercept("mono");
@@ -1000,6 +1035,9 @@ export class Monomorphizer {
    * @returns A new constant with substituted types.
    */
   private substituteConstant(c: Constant, substs: Substs): Constant {
+    if (c.kind === "GlobalRef") {
+      return { ...c, type: this.substituteType(c.type, substs) };
+    }
     if (c.kind === "Int" || c.kind === "Float" || c.kind === "Null") {
       return { ...c, type: this.substituteType(c.type, substs) };
     }

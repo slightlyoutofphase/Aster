@@ -43,6 +43,7 @@ import {
   mangleResultTypeName,
 } from "./CMangler";
 import { sanitizeCIdent } from "./CTypeLayout";
+import { getSharedIntrinsicRegistry, type IntrinsicRegistry } from "./IntrinsicRegistry";
 
 /**
  * A single (ConcreteType, Interface) conformance pair awaiting vtable
@@ -93,6 +94,16 @@ export class CVtableBuilder {
   private trampolineCount: number = 0;
   /** The total number of vtable instances emitted. */
   private vtableCount: number = 0;
+  /**
+   * The shared intrinsic-emission registry (§17.20). Consulted by
+   * {@link emitPair} when a concrete conformance method carries an
+   * `@intrinsic("…")` attribute, so the trampoline body emits the
+   * intrinsic operation inline rather than naming a non-existent
+   * standalone function (the `@intrinsic` body is a `panic` stub that
+   * the C-emitter intercepts only at direct call sites — the
+   * trampoline must therefore inline the same operation).
+   */
+  private readonly intrinsics: IntrinsicRegistry;
 
   /**
    * Construct a vtable builder.
@@ -119,6 +130,7 @@ export class CVtableBuilder {
     this.layout = layout;
     this.functionNameMangler = functionNameMangler;
     this.extendInstanceMethods = extendInstanceMethods;
+    this.intrinsics = getSharedIntrinsicRegistry();
   }
 
   /**
@@ -259,6 +271,12 @@ export class CVtableBuilder {
       let hasRet: boolean = false;
       const paramDecls: string[] = ["void* _self"];
       const forwardArgs: string[] = [];
+      // Dereferenced-value argument forms for `@intrinsic` trampolines
+      // (§17.20): intrinsic callbacks operate on values, so each param's
+      // pointer is dereferenced to the pointee. Parallel to
+      // {@link forwardArgs} which carries the C call-site forms (which
+      // may be pointers for `ref T` params).
+      const intrinsicFwdArgs: string[] = [];
 
       const keyPair: string = `${pair.concreteDefId as number}::${pair.interfaceDefId as number}::${methodName}`;
       const key: string = `${pair.concreteDefId as number}::${methodName}`;
@@ -327,12 +345,24 @@ export class CVtableBuilder {
             const pLayout = this.layout.layoutOf(paramTypeId);
             paramDecls.push(`${pLayout.cTypeName} _p${i}`);
             let fArg = `_p${i}`;
+            // The dereferenced-value form of the argument, for
+            // `@intrinsic` trampolines (§17.20). Intrinsic callbacks
+            // operate on VALUES, so `ref T` params (which arrive as
+            // pointers) must be dereferenced to the pointee before
+            // being passed to the registry callback. The pointee type
+            // is the concrete param's C type with any trailing `*`
+            // stripped (e.g. `float*` → `float`).
+            let intrinsicArg = `_p${i}`;
             if (concreteSig !== null && i < concreteSig.params.length) {
               const cParam = concreteSig.params[i];
               if (cParam !== undefined) {
                 const cParamTid = this.checker.internerRef.intern(cParam.ty);
                 const cParamLayout = this.layout.layoutOf(cParamTid);
                 const cParamCType = cParamLayout.cTypeName;
+                const pointee: string = cParamCType.endsWith("*")
+                  ? cParamCType.slice(0, -1)
+                  : cParamCType;
+                intrinsicArg = pointee !== "void" ? `(*(${pointee}*)_p${i})` : `(*(void**)_p${i})`;
                 if (cParamCType !== pLayout.cTypeName) {
                   if (cParamCType.endsWith("*")) {
                     fArg = `(${cParamCType})_p${i}`;
@@ -343,6 +373,7 @@ export class CVtableBuilder {
               }
             }
             forwardArgs.push(fArg);
+            intrinsicFwdArgs.push(intrinsicArg);
           }
         }
       }
@@ -362,12 +393,19 @@ export class CVtableBuilder {
       // Function prototypes are already declared in aster_workspace.h
 
       let selfArg = "(void*)_self";
+      // The concrete self C type (stripped of any trailing `*` so it
+      // names the pointee type). Used by the {@link buildIntrinsicSelfArg}
+      // path below to emit a dereferenced lvalue for `@intrinsic`
+      // trampolines — the intrinsic callbacks operate on values, not
+      // pointers, so the trampoline must dereference `void* _self`.
+      let concreteSelfCType: string | null = null;
       if (concreteSig !== null && concreteSig.params.length > 0 && this.layout !== null) {
         const cSelfParam = concreteSig.params[0];
         if (cSelfParam !== undefined) {
           const cSelfTid = this.checker.internerRef.intern(cSelfParam.ty);
           const cSelfLayout = this.layout.layoutOf(cSelfTid);
           const cSelfCType = cSelfLayout.cTypeName;
+          concreteSelfCType = cSelfCType.endsWith("*") ? cSelfCType.slice(0, -1) : cSelfCType;
           if (cSelfCType.endsWith("*") || cSelfCType === "void*") {
             selfArg = `(${cSelfCType})_self`;
           } else {
@@ -380,7 +418,38 @@ export class CVtableBuilder {
         `static inline __attribute__((unused)) ${retCType} ${trampolineName}(${paramDecls.join(", ")})`,
       );
       const argsStr: string = forwardArgs.length > 0 ? `, ${forwardArgs.join(", ")}` : "";
-      const callExpr: string = `${mangledConcreteFn}(${selfArg}${argsStr})`;
+      // Spec §17.20: `@intrinsic("…")` conformance methods (generated by
+      // `core.ops.impls.aster`) have a `panic` stub body that the C-emitter
+      // intercepts ONLY at direct call sites. The standalone mangled
+      // function is therefore never emitted, and a trampoline that names it
+      // produces an undefined reference at link time. When the concrete
+      // method carries an `@intrinsic` attribute, inline the operation via
+      // the {@link IntrinsicRegistry} instead — this fills the vtable slot
+      // with a valid C expression and eliminates the undefined reference.
+      const intrinsicName: string | undefined =
+        concreteSig !== null ? this.findIntrinsicName(concreteSig) : undefined;
+      let callExpr: string;
+      if (intrinsicName !== undefined) {
+        const intrinsicCallback = this.intrinsics.lookup(intrinsicName);
+        if (intrinsicCallback !== undefined) {
+          // Build a dereferenced self lvalue so both binary ops (return
+          // a value) and compound-assignment ops (mutate in place)
+          // produce valid C. The pointee type is `concreteSelfCType`
+          // (the self param's type with any trailing `*` stripped).
+          const pointee: string =
+            concreteSelfCType !== null && concreteSelfCType !== "void" ? concreteSelfCType : "void";
+          const intrinsicSelf: string =
+            pointee !== "void" ? `(*(${pointee}*)_self)` : `(*(void**)_self)`;
+          callExpr = intrinsicCallback([intrinsicSelf, ...intrinsicFwdArgs]);
+        } else {
+          // Unknown intrinsic: fall back to the mangled call. This will
+          // fail at link time if the vtable slot is ever instantiated,
+          // surfacing the missing intrinsic registration loudly.
+          callExpr = `${mangledConcreteFn}(${selfArg}${argsStr})`;
+        }
+      } else {
+        callExpr = `${mangledConcreteFn}(${selfArg}${argsStr})`;
+      }
       if (hasRet) {
         if (retCType !== concreteRetCType && retCType !== "void") {
           if (
@@ -473,6 +542,32 @@ export class CVtableBuilder {
    */
   public get emittedVtableCount(): number {
     return this.vtableCount;
+  }
+
+  /**
+   * Find the `@intrinsic("…")` attribute's string value in a concrete
+   * conformance method's signature.
+   *
+   * Mirrors {@link CExprLowering.findIntrinsicName} so the vtable builder
+   * can decide whether to inline an intrinsic operation in the trampoline
+   * body (Spec §17.20) or emit a forwarding call to the mangled concrete
+   * function.
+   *
+   * @param sig - The concrete method's signature.
+   * @returns The intrinsic name, or `undefined` if not annotated.
+   */
+  private findIntrinsicName(sig: Signature): string | undefined {
+    const intrinsicAttr = sig.attributes.find((a) => a.name === "intrinsic" && a.args.length > 0);
+    if (intrinsicAttr === undefined) {
+      const noAttr: string | undefined = undefined;
+      return noAttr;
+    }
+    const arg = intrinsicAttr.args[0];
+    if (arg === undefined || arg.kind !== "StringLit") {
+      const notStr: string | undefined = undefined;
+      return notStr;
+    }
+    return arg.value;
   }
 }
 

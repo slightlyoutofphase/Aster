@@ -44,6 +44,7 @@ import {
   mangleTypeInfoAccessorName,
   mangleEnumVariantTag,
   mangleStringLiteralName,
+  mangleStaticName,
 } from "./CMangler";
 
 export type ProjectionTypeReason =
@@ -164,6 +165,23 @@ export class CExprLowering {
   private readonly mirFunc: MirFunction;
   /** The per-function local name table (LocalId → source name). */
   private readonly localNames: Map<number, string> = new Map();
+  /**
+   * The per-function global-alias table (LocalId → static DefId),
+   * shared from {@link CStmtLowering}. When a `Place` references a
+   * local in this map, {@link lowerPlace} emits the raw mangled
+   * global symbol (computed via {@link #namespaceResolver} +
+   * {@link mangleStaticName}) instead of the usual `_l{index}` local
+   * name. This is how `StaticGlobal = value` assignments reach the
+   * file-scope global (Spec §17.18).
+   */
+  private globalDefIds: Map<number, DefId> = new Map();
+  /**
+   * Memoized mangled C symbols for global-alias locals (LocalId →
+   * mangled static symbol). Populated lazily by {@link lowerPlace}
+   * on first reference to a global-alias local, so the module-path
+   * resolution and mangling run at most once per alias per function.
+   */
+  private readonly globalSymbolCache: Map<number, string> = new Map();
   /** The string-literal pool (deduplicated by value). */
   private readonly stringLiterals: string[] = [];
   /** The string-literal dedup map (value → index). */
@@ -218,6 +236,21 @@ export class CExprLowering {
    * a concrete type for operands whose own declared type is `Error`.
    */
   private localTypes: Map<number, TypeId> = new Map();
+
+  /**
+   * Per-function env-mapping table for closure-body locals (Master
+   * Plan §17.7). When a {@link Place} refers to a local in this map,
+   * {@link lowerPlace} emits `<envVarName>-><fieldName>` (a field of
+   * the closure's env struct) instead of the usual `_l{index}` local
+   * name.
+   *
+   * Populated by {@link setEnvMapping} when the CStmtLowering
+   * initializes the closure-body lowering context.
+   */
+  private readonly envMappings: Map<
+    number,
+    { readonly envVarName: string; readonly fieldName: string; readonly byReference: boolean }
+  > = new Map();
 
   /**
    * Interface-method DefIds that need stub definitions in this TU.
@@ -292,6 +325,88 @@ export class CExprLowering {
    */
   public setLocalTypeMap(localTypes: Map<number, TypeId>): void {
     this.localTypes = localTypes;
+  }
+
+  /**
+   * Save the current expression-lowering state (localTypes + envMappings)
+   * so a nested closure-body lowering can use a fresh state and restore
+   * the enclosing function's state afterward. Without this, the closure
+   * body's lowerBody call overwrites the shared expr's localTypes with
+   * the closure body's locals, causing subsequent enclosing-function
+   * Place references to resolve to undefined types (Master Plan §17.7).
+   *
+   * @returns An opaque state handle to pass to {@link restoreExprState}.
+   */
+  public saveExprState(): {
+    localTypes: Map<number, TypeId>;
+    envMappings: Map<
+      number,
+      { readonly envVarName: string; readonly fieldName: string; readonly byReference: boolean }
+    >;
+  } {
+    return {
+      localTypes: this.localTypes,
+      envMappings: new Map(this.envMappings),
+    };
+  }
+
+  /**
+   * Restore the expression-lowering state saved by {@link saveExprState}.
+   *
+   * @param state - The state handle from {@link saveExprState}.
+   */
+  public restoreExprState(state: {
+    localTypes: Map<number, TypeId>;
+    envMappings: Map<
+      number,
+      { readonly envVarName: string; readonly fieldName: string; readonly byReference: boolean }
+    >;
+  }): void {
+    this.localTypes = state.localTypes;
+    this.envMappings.clear();
+    for (const [k, v] of state.envMappings) {
+      this.envMappings.set(k, v);
+    }
+  }
+
+  /**
+   * Register an env-mapping for a closure-body local (Master Plan
+   * §17.7).
+   *
+   * When the CStmtLowering initializes the closure-body lowering
+   * context, it calls this for each env-mapped local in the body's
+   * locals[] array. Subsequent {@link lowerPlace} calls for that
+   * local emit `<envVarName>-><fieldName>` instead of the usual
+   * `_l{index}` local name.
+   *
+   * @param localId    - The closure-body local id (env-mapped).
+   * @param envMapping - The env-mapping descriptor.
+   */
+  public setEnvMapping(
+    localId: number,
+    envMapping: {
+      readonly envVarName: string;
+      readonly fieldName: string;
+      readonly byReference: boolean;
+    },
+  ): void {
+    this.envMappings.set(localId, envMapping);
+  }
+
+  /**
+   * Install the per-function global-alias table (LocalId → static DefId).
+   *
+   * Shared by {@link CStmtLowering.lowerBody} so the expression lowering
+   * can recognize synthetic locals that alias a top-level `var static`
+   * (Spec §17.18). For any `Place` referencing such a local,
+   * {@link lowerPlace} emits the raw mangled global symbol instead of
+   * the usual `_l{index}` local name, producing a direct store/load
+   * against the file-scope global (e.g. `_aster_pkg__RNG_SEEDED = 1;`).
+   *
+   * @param globalDefIds - The shared global-alias table.
+   */
+  public setGlobalDefIdMap(globalDefIds: Map<number, DefId>): void {
+    this.globalDefIds = globalDefIds;
   }
 
   /**
@@ -504,6 +619,52 @@ export class CExprLowering {
    */
   public lowerPlace(p: Place): string {
     const localIdNum: number = p.local;
+    // Master Plan §17.7: if this local is an env-mapped closure-body
+    // capture, emit `<envVarName>-><fieldName>` (a field of the
+    // closure's env struct) instead of the usual `_l{index}` local
+    // name. The local has no C storage — its Place references lower
+    // directly to env-field accesses. Deref projections (auto-added
+    // for `byReference` captures by the CfgBuilder's `placeOfLocal`)
+    // wrap the env-field access in `(*...)` to yield the captured
+    // value.
+    const envMapping = this.envMappings.get(localIdNum);
+    if (envMapping !== undefined) {
+      // For byReference captures, the env field is a POINTER (`T* _cap_<name>`)
+      // but the local's type is the pointee `T`. Dereference the pointer
+      // so reads/writes go through to the captured variable. For byValue
+      // (move) captures, the env field holds the value directly.
+      const fieldExpr: string = `${envMapping.envVarName}->${envMapping.fieldName}`;
+      let expr: string = envMapping.byReference ? `(*${fieldExpr})` : fieldExpr;
+      let currentType: TypeId | undefined = this.localTypes.get(localIdNum);
+      for (const proj of p.projections) {
+        const result: ProjectionResult = this.applyProjectionTyped(expr, proj, currentType);
+        expr = result.expr;
+        currentType = result.projectedType;
+      }
+      return expr;
+    }
+    // Spec §17.18: if this local is a synthetic alias for a top-level
+    // `var static` global, emit the raw mangled global symbol instead
+    // of the usual `_l{index}` local name. This makes
+    // `StaticGlobal = value` assignments (and reads of the same global
+    // via its alias local) produce direct C references to the
+    // file-scope global (e.g. `_aster_pkg__RNG_SEEDED`). The symbol is
+    // computed once per local and memoized in {@link #globalSymbolCache}
+    // so repeated references don't re-resolve the module path.
+    const globalDefId: DefId | undefined = this.globalDefIds.get(localIdNum);
+    if (globalDefId !== undefined) {
+      const cached: string | undefined = this.globalSymbolCache.get(localIdNum);
+      if (cached !== undefined) {
+        return cached;
+      }
+      const modulePath: string = this.modulePathOf(globalDefId);
+      const entry: SymbolEntry | undefined = this.defTable.lookup(globalDefId);
+      const staticName: string =
+        entry !== undefined ? entry.name : `_aster_${modulePath.split(/\.|::/).join("__")}__static`;
+      const mangled: string = mangleStaticName(modulePath, staticName);
+      this.globalSymbolCache.set(localIdNum, mangled);
+      return mangled;
+    }
     const baseName: string = mangleLocalName(localIdNum, this.localNames.get(localIdNum) ?? null);
     // Detect the void*-typed-base-with-projections case. If the base
     // local's type lowers to `void*` in C (Error, Ptr<Void>, or
@@ -1917,7 +2078,14 @@ export class CExprLowering {
       }
       case "Void":
         return "((void)0)";
-      case "Fn":
+      case "Fn": {
+        // Per Master Plan §17.7, a zero-initialized closure struct is
+        // `((fn_type){ 0 })`. The C codegen registers a concrete
+        // ClosureSite at the placeholder `Assign Const Null` site so
+        // this branch only fires for genuine zero-initialization.
+        const record = this.layout.layoutOf(typeId);
+        return `((${record.cTypeName}){ 0 })`;
+      }
       case "Sum":
       case "Never":
       case "TypeVar":
@@ -2358,7 +2526,19 @@ export class CExprLowering {
         const sig: Signature = this.checker.signatureOf(defId);
         const out: TypeId[] = [];
         for (const f of sig.fields) {
-          const fieldTypeId: TypeId = this.interner.intern(f.ty);
+          // Apply TypeVar substitution AND const-generic-dependent
+          // array length re-evaluation (Phase 4) so the field type
+          // matches the type used by `CTypeLayout.layoutStruct` when
+          // emitting the struct's C typedef. Without this, the
+          // expression lowering would use the UNINSTANTIATED field
+          // type (with TypeVars), producing a different C type name
+          // than the struct definition — a type-mismatch error at
+          // C compile time. This defect was masked before the
+          // Phase 4 name-mangling fix because all instantiations
+          // shared the same mangled typedef name.
+          const instantiatedFieldTy: TypeRepr =
+            repr.args.length > 0 ? this.layout.instantiatedFieldType(defId, repr.args, f.ty) : f.ty;
+          const fieldTypeId: TypeId = this.interner.intern(instantiatedFieldTy);
           const fieldLayout = this.layout.layoutOf(fieldTypeId);
           if (fieldLayout.isZst) {
             continue;
@@ -2430,19 +2610,12 @@ export class CExprLowering {
         return [repr.inner];
       }
       case "Task": {
-        // Task<T> is a runtime struct with 4 fields (§17.13):
-        //   void* _frame;
-        //   const aster_task_vtable_t* _vtable;
-        //   uint8_t _ready;
-        //   uint8_t _cancelled;
-        // The Aggregate provides all 4 fields positionally. Return
-        // the 4 field types so the per-field type coercion can cast
-        // each operand to the correct C type. Without this, the
-        // vtable field (a user-defined `_aster_core__TaskVTable_t*`)
-        // would be emitted as-is, causing a gcc
-        // `incompatible-pointer-types` error because the field
-        // expects `const aster_task_vtable_t*` (the runtime's
-        // struct type).
+        // Task<T> now delegates to layoutStruct (core.aster's struct Task[T])
+        // which has fields: coro_ptr: ptr Void, vtable: ptr TaskVTable[T],
+        // consumed: Bool, is_spawned: Bool. Return the 4 field types for
+        // per-field type coercion. (If layoutTask falls back to the
+        // standalone layout, the fields are _frame/_vtable/_ready/_cancelled
+        // — same structural types: void*, void*, uint8, uint8.)
         const voidPtrType: TypeId = this.interner.intern({
           kind: "Ptr",
           inner: this.interner.intern({ kind: "Void" }),
@@ -2469,10 +2642,18 @@ export class CExprLowering {
         const notComposite: TypeId[] | null = null;
         return notComposite;
       }
+      case "Fn": {
+        // Fn types are now closure structs (Master Plan §17.7). A
+        // closure literal is registered by `CStmtLowering` at the
+        // placeholder `Assign Const Null` site, so sub-initialization
+        // via Aggregate does not apply here. Return `null` so
+        // `lowerAggregate` treats the rvalue as a scalar wrapping.
+        const notComposite: TypeId[] | null = null;
+        return notComposite;
+      }
       case "Primitive":
       case "Ref":
       case "Ptr":
-      case "Fn":
       case "Never":
       case "Void":
       case "TypeVar":
@@ -2518,12 +2699,14 @@ export class CExprLowering {
       case "Primitive":
       case "Ref":
       case "Ptr":
-      case "Fn":
       case "Never":
       case "TypeVar":
       case "Opaque":
       case "Error":
         return false;
+      case "Fn":
+        // Fn types are now closure structs (Master Plan §17.7).
+        return true;
     }
   }
 
@@ -2752,39 +2935,42 @@ export class CExprLowering {
         return `${mangledName}(${args.join(", ")})`;
       }
     }
-    // Indirect call through a function-pointer value. When the MIR
-    // Call's `func` operand is a `Use` of a local whose type is a `Fn`
-    // TypeRepr (or a `Ref` to a `Fn`, which is how `ref (ptr Byte) -> R`
-    // parameters are represented), the local's C declaration already
-    // uses the function-pointer typedef emitted by
+    // Indirect call through a closure struct value (Master Plan §17.7).
+    // When the MIR Call's `func` operand is a `Use` of a local whose
+    // type is a `Fn` TypeRepr (or a `Ref` to a `Fn`), the local's C
+    // declaration uses the closure-struct typedef emitted by
     // {@link CTypeLayout.layoutFn} (e.g.
     // `aster_fn_void__uint8_t__t _l5;` for a direct `Fn` local, or
     // `aster_fn_void__uint8_t__t* _l5;` for a `ref Fn` parameter).
-    // Calling such a local directly as `_l5(args...)` (for `Fn`) or
-    // `(*_l5)(args...)` (for `ref Fn`) is well-formed C. This handles
-    // `action(addr(stack_buf[0]))` in `with_c_path` (where `action` is
-    // a `ref (ptr Byte) -> R` parameter) and similar function-pointer-
-    // parameter call sites.
+    // Calling such a local dispatches through the closure's `._fn`
+    // pointer with `._env` as the leading argument:
+    //
+    //   Fn local:        `_l5._fn(_l5._env, args...)`
+    //   ref Fn local:    `(*_l5)._fn((*_l5)._env, args...)`
+    //
+    // This is the §17.7 closure-call protocol; it is what makes the
+    // env struct reachable from inside the exec function and what
+    // makes a global `fun` reference coercible to a closure.
     if (funcOperand !== null && funcOperand.kind === "Use") {
       const funcTypeId: TypeId | undefined = this.operandTypeId(funcOperand);
       if (funcTypeId !== undefined) {
         const funcRepr: TypeRepr = this.interner.resolve(funcTypeId);
-        // Direct function-pointer local: type is `Fn`.
+        // Direct closure-struct local: type is `Fn`.
         if (funcRepr.kind === "Fn") {
           const funcExpr: string = this.lowerOperand(funcOperand);
-          return `${funcExpr}(${args.join(", ")})`;
+          const argsList: string = args.length > 0 ? `, ${args.join(", ")}` : "";
+          return `${funcExpr}._fn(${funcExpr}._env${argsList})`;
         }
-        // Reference-to-function-pointer parameter: type is `Ref<Fn>`.
-        // The C declaration is `fn_ptr_typedef* local`, so we emit
-        // `(*local)(args...)` to dereference the reference and call
-        // the underlying function pointer (Spec §6.3: `ref T`
-        // parameters are passed by pointer in C, and calling through
-        // a `ref Fn` requires dereferencing the pointer first).
+        // Reference-to-closure parameter: type is `Ref<Fn>`.
+        // The C declaration is `fn_struct_typedef* local`, so we
+        // dereference the pointer before accessing `._fn` / `._env`
+        // (Spec §6.3: `ref T` parameters are passed by pointer in C).
         if (funcRepr.kind === "Ref") {
           const innerRepr: TypeRepr = this.interner.resolve(funcRepr.inner);
           if (innerRepr.kind === "Fn") {
             const funcExpr: string = this.lowerOperand(funcOperand);
-            return `(*${funcExpr})(${args.join(", ")})`;
+            const argsList: string = args.length > 0 ? `, ${args.join(", ")}` : "";
+            return `(*${funcExpr})._fn((*${funcExpr})._env${argsList})`;
           }
         }
       }

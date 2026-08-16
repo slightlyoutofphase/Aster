@@ -214,6 +214,15 @@ export class DiagnosticEngine {
   private readonly taint: TaintRegistry;
   /** A resolver from {@link FileId} to a display path, for formatting. */
   private readonly fileResolver: (fileId: number) => string;
+  /**
+   * Deduplication set for emitted diagnostics (§6.3 Memoization of Poison).
+   *
+   * Tracks `(code, message, span)` fingerprints so that distinct query
+   * paths visiting the same source location do not re-emit an identical
+   * diagnostic. The first emission is recorded; subsequent emissions of
+   * the same tuple are silently dropped.
+   */
+  private readonly seenKeys: Set<string> = new Set();
 
   /**
    * Construct a `DiagnosticEngine`.
@@ -278,6 +287,21 @@ export class DiagnosticEngine {
    *          abort.
    */
   public emit(d: Diagnostic, dependentModuleIds?: readonly ModuleId[]): EmitResult {
+    // Fatal diagnostics are never deduped — they must abort immediately.
+    if (d.severity === "fatal") {
+      this.diagnostics.push(d);
+      this.fatalEmitted = true;
+      return { halted: true, fatal: true };
+    }
+    // §6.3 Memoization of Poison: deduplicate identical diagnostics.
+    // Multiple query paths can visit the same source location and emit
+    // the same (code, message, span) tuple. Only the first emission is
+    // recorded; subsequent duplicates are silently dropped.
+    const fingerprint: string = `${d.code}:${d.message}:${d.span.file}:${d.span.line}:${d.span.column}:${d.span.length}`;
+    if (this.seenKeys.has(fingerprint)) {
+      return CONTINUE_RESULT;
+    }
+    this.seenKeys.add(fingerprint);
     // Enforce `--max-errors` as a HARD cap on error-severity diagnostics.
     // Once the cap is reached, additional error diagnostics are dropped
     // (warnings/notes are still recorded). This prevents runaway duplicate
@@ -293,10 +317,6 @@ export class DiagnosticEngine {
       if (d.severity === "error" || d.severity === "fatal") {
         this.taint.taint(d.module, dependentModuleIds);
       }
-    }
-    if (d.severity === "fatal") {
-      this.fatalEmitted = true;
-      return { halted: true, fatal: true };
     }
     if (d.severity === "error") {
       this.errorCount += 1;

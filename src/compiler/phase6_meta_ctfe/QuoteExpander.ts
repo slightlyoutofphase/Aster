@@ -779,6 +779,37 @@ export class QuoteExpander {
   }
 
   /**
+   * Convert a single-Expr-position field MetaValue to an Expr, handling
+   * AstList slice unquotes by wrapping them as a Block Expr.
+   *
+   * Per Master Plan §12.3.1, a `#{statements[0..n]}` slice unquote may
+   * appear in a single-Expr expression position such as `handle do #{…}
+   * end`. The unquote evaluates to an AstList MetaValue, but
+   * {@link payloadOf} only resolves handle-typed MetaValues (DeclHandle /
+   * ExprHandle / TypeHandle / PatHandle) and returns null for AstList.
+   * Without this helper, the Handle body would collapse to
+   * `ErrorExpr` and every spliced statement (e.g. `Display::fmt` calls
+   * produced by the `println` macro) would be silently dropped from the
+   * expanded body.
+   *
+   * This helper materializes the AstList items as `Stmt[]` and wraps
+   * them in a synthetic `Block` Expr, preserving the spliced statements
+   * for downstream body checking / MIR lowering.
+   *
+   * @param v - Field MetaValue (AstList, Array, handle, or absent).
+   * @returns Expr — a Block when the field is a slice unquote, the
+   *          materialized Expr for handle-typed fields, or ErrorExpr
+   *          when the field is absent.
+   */
+  private asExprOrBlock(v: MetaValue | undefined): Expr {
+    if (v !== undefined && (v.kind === "AstList" || v.kind === "Array")) {
+      const stmts: Stmt[] = this.listPayloads(v).map((p) => this.asStmt(p));
+      return { kind: "Block", stmts, span: SYNTHETIC_SPAN };
+    }
+    return this.asExpr(this.payloadOf(v));
+  }
+
+  /**
    * Cast payload to TypeNode.
    *
    * @param p - Payload.
@@ -1313,17 +1344,20 @@ export class QuoteExpander {
           modifiers: this.modsFrom(fields[4]),
           span,
         };
-      case "Conform":
+      case "Conform": {
+        const tgtPayload: unknown = this.payloadOf(fields[0]);
+        const ifacePayload: unknown = this.payloadOf(fields[1]);
         return {
           kind: "Conform",
-          targetType: this.asTypeNode(this.payloadOf(fields[0])),
-          ifaceType: this.asTypeNode(this.payloadOf(fields[1])),
+          targetType: this.asTypeNode(tgtPayload),
+          ifaceType: this.asTypeNode(ifacePayload),
           whereClauses: this.listPayloads(fields[2]).map((p) => this.asWhereClause(p)),
           members: this.listPayloads(fields[3]).map((p) => p as ConformMember),
           attributes: this.attrsFrom(fields[4]),
           modifiers: this.modsFrom(fields[5]),
           span,
         };
+      }
       case "Extend":
         return {
           kind: "Extend",
@@ -1454,14 +1488,23 @@ export class QuoteExpander {
       case "Defer":
         return {
           kind: "Defer",
-          expr: this.asExpr(this.payloadOf(fields[0])),
+          // Use {@link asExprOrBlock} so that a `#{statements[0..n]}`
+          // slice unquote in expression position is wrapped as a Block
+          // Expr rather than collapsing to ErrorExpr (Master Plan
+          // §12.3.1). Without this, `payloadOf` returns null for
+          // AstList/Array MetaValues and the spliced statements are
+          // silently dropped.
+          expr: this.asExprOrBlock(fields[0]),
           attributes: this.attrsFrom(fields[1]),
           span,
         };
       case "Expr":
         return {
           kind: "Expr",
-          expr: this.asExpr(this.payloadOf(fields[0])),
+          // Same slice-unquote fix as Defer: a `#{statements[0..n]}`
+          // splice in expression-statement position must wrap as a
+          // Block Expr so the spliced statements survive reconstruction.
+          expr: this.asExprOrBlock(fields[0]),
           attributes: this.attrsFrom(fields[1]),
           span,
         };
@@ -1705,47 +1748,36 @@ export class QuoteExpander {
           span,
         };
       case "If": {
-        // condition + thenBody stmts + elseIfs + elseBody — variable length.
-        // Emission packs: condition, ...thenBody, ...elseIfs, ...elseBody
-        // without separators. Materialize conservatively as condition + rest
-        // as thenBody (else chains are nested Condition/ElseIf payloads).
+        // Layout: condition, thenBodyCount, ...thenBody, elseIfsCount,
+        // ...elseIfs, elseBodyCount, ...elseBody. The integer count
+        // markers precisely delimit the three variable-length sections
+        // (Phase 4 item: reliable If reconstruction — the prior approach
+        // that guessed section boundaries from payload `kind` values
+        // conflated thenBody and elseBody when no elseIfs were present,
+        // silently dropping the else branch and causing E0602 on
+        // reconstructed if-expressions).
         const condition: Condition = this.asCondition(this.payloadOf(fields[0]));
-        const rest: unknown[] = this.tailPayloads(fields, 1);
+        let idx: number = 1;
+        const thenBodyCount: number = Number(this.fieldInt(fields[idx]));
+        idx += 1;
         const thenBody: Stmt[] = [];
+        for (let i: number = 0; i < thenBodyCount; i++) {
+          thenBody.push(this.asStmt(this.payloadOf(fields[idx])));
+          idx += 1;
+        }
+        const elseIfsCount: number = Number(this.fieldInt(fields[idx]));
+        idx += 1;
         const elseIfs: ElseIf[] = [];
+        for (let i: number = 0; i < elseIfsCount; i++) {
+          elseIfs.push(this.payloadOf(fields[idx]) as ElseIf);
+          idx += 1;
+        }
+        const elseBodyCount: number = Number(this.fieldInt(fields[idx]));
+        idx += 1;
         const elseBody: Stmt[] = [];
-        for (const p of rest) {
-          if (p !== null && typeof p === "object" && "kind" in p) {
-            const k: unknown = (p as { readonly kind: unknown }).kind;
-            if (
-              k === "ElseIf" ||
-              ("condition" in p &&
-                "thenBody" in p &&
-                k !== "Let" &&
-                k !== "Var" &&
-                k !== "Defer" &&
-                k !== "Expr" &&
-                k !== "Decl" &&
-                k !== "ErrorStmt")
-            ) {
-              elseIfs.push(p as unknown as ElseIf);
-            } else if (
-              k === "Let" ||
-              k === "Var" ||
-              k === "Defer" ||
-              k === "Expr" ||
-              k === "Decl" ||
-              k === "ErrorStmt"
-            ) {
-              if (elseIfs.length === 0) {
-                thenBody.push(this.asStmt(p));
-              } else {
-                elseBody.push(this.asStmt(p));
-              }
-            } else {
-              thenBody.push(this.asStmt(p));
-            }
-          }
+        for (let i: number = 0; i < elseBodyCount; i++) {
+          elseBody.push(this.asStmt(this.payloadOf(fields[idx])));
+          idx += 1;
         }
         return {
           kind: "If",
@@ -1817,7 +1849,15 @@ export class QuoteExpander {
         };
       }
       case "Handle": {
-        const expr: Expr = this.asExpr(this.payloadOf(fields[0]));
+        // The Handle body (`handle do EXPR end`) is a single Expr field,
+        // but `#{statements[0..n]}` slice unquotes evaluate to an AstList
+        // MetaValue. Use {@link asExprOrBlock} to wrap the spliced
+        // statements as a Block Expr so the body is preserved (Master
+        // Plan §12.3.1). Without this, `payloadOf` returns null for
+        // AstList and the Handle body collapses to ErrorExpr, silently
+        // dropping every spliced statement (e.g. `Display::fmt` calls
+        // emitted by the `println` macro).
+        const expr: Expr = this.asExprOrBlock(fields[0]);
         const cases: MatchCase[] = this.tailPayloads(fields, 1).map((p) => this.asMatchCase(p));
         return { kind: "Handle", expr, cases, span };
       }
@@ -3361,8 +3401,11 @@ export class QuoteExpander {
           "If",
           [
             this.compileCondition(expr.condition, emitter),
+            emitter.constInt(BigInt(expr.thenBody.length), emitter.voidTypeId),
             ...expr.thenBody.map((s) => this.compileStmt(s, emitter)),
+            emitter.constInt(BigInt(expr.elseIfs.length), emitter.voidTypeId),
             ...expr.elseIfs.map((b) => this.compileElseIf(b, emitter)),
+            emitter.constInt(BigInt(expr.elseBody?.length ?? 0), emitter.voidTypeId),
             ...(expr.elseBody ?? []).map((s) => this.compileStmt(s, emitter)),
           ],
           expr.span,

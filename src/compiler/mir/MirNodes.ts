@@ -281,6 +281,53 @@ export interface LocalDecl {
   readonly mutable: boolean;
   /** The source span of the local's declaration, or undefined if synthetic. */
   readonly span?: SourceSpan;
+  /**
+   * The DefId of a top-level `static` global that this synthetic
+   * local aliases (Master Plan §17.18).
+   *
+   * When non-`undefined`, this local is a compile-time alias for a
+   * workspace `static` declaration. The MIR `Place` referring to this
+   * local lowers in C to the raw global symbol (e.g.
+   * `_aster_pkg__NAME`) rather than the usual `_l{index}` local name,
+   * so `StaticGlobal = value` assignments emit a direct store to the
+   * global. Reads of `static`/`const` globals continue to use
+   * `Constant(GlobalRef)` operands; this field is only needed for
+   * the assignment-target case (which requires a `Place`, not an
+   * `Operand`).
+   */
+  readonly globalDefId?: DefId;
+  /**
+   * Optional closure-environment field mapping (Master Plan §17.7).
+   *
+   * When non-`undefined`, this local does NOT allocate its own C
+   * storage. Instead, every `Place` referring to this local lowers
+   * to `<envVarName>-><fieldName>` (a field of the closure's
+   * environment struct). The local's declared `type` is the captured
+   * variable's type (NOT `Ref<T>`); when `byReference` is `true`,
+   * the env field's C type is `T*` and the C access needs a leading
+   * `*` dereference — the CfgBuilder emits a `Deref` projection when
+   * lowering access paths so the C codegen produces
+   * `(*_c->_cap_<name>)` automatically.
+   *
+   * This field is set on locals created inside the closure body's
+   * nested {@link CfgBuilder} for each captured variable name. The
+   * enclosing function's MIR body never sees this field — its
+   * capture temps live in their own distinct `LocalDecl`s (typed
+   * `Ref<T>`) and feed the env-struct population statements emitted
+   * by {@link CStmtLowering} at the placeholder Assign site.
+   */
+  readonly envMapping?: {
+    /** The env-pointer variable name in scope at the use site (e.g. `_c`). */
+    readonly envVarName: string;
+    /** The env struct field name (e.g. `_cap_counter`). */
+    readonly fieldName: string;
+    /**
+     * Whether the env field is a pointer to the captured value
+     * (`true` for `ref`/`mut` captures per Master Plan §17.7) or
+     * the captured value itself (`false` for `move fun` captures).
+     */
+    readonly byReference: boolean;
+  };
 }
 
 /**

@@ -312,5 +312,6 @@ pub fun test_derive_and_runtime_info() do
     end
 end
 
-pub fun main() do
+pub fun main() -> I32 do
+  return 0
 end

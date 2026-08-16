@@ -1205,22 +1205,30 @@ export class ExprChecker {
         lookupInScopeChain(this.bodyContext.currentScope, "value", segName) ??
         this.bodyContext.moduleScope.lookupLocal("value", segName);
       if (valueBinding !== null) {
-        // Check that no type binding shadows this name in the type
-        // namespace — if a type binding exists, the path-with-generics
-        // interpretation wins (e.g. `Maybe[Text]` where `Maybe` is a
-        // builtin type, not a value).
         const typeBinding =
           lookupInScopeChain(this.bodyContext.currentScope, "type", segName) ??
           this.bodyContext.moduleScope.lookupLocal("type", segName);
         // Generic function instantiation (`with_c_path[I32](...)`) is
-        // distinct from array/span indexing. Function names live in the
-        // value namespace, so rewriting `[I32]` as a Subscript index on
-        // the Fn value is incorrect (Spec §7.8 vs generic call syntax).
+        // distinct from array/span indexing.  Function names live in
+        // the value namespace, so rewriting `[I32]` as a Subscript index
+        // on the Fn value is incorrect (Spec §7.8 vs generic call syntax).
         // Keep the Path-with-generics form; `checkCall` applies the
         // type arguments.
-        const valueSig: Signature = this.signatureChecker.signatureOf(valueBinding.defId);
-        const isGenericFunctionValue: boolean =
-          valueSig.kind === "function" && valueSig.genericParams.length > 0;
+        //
+        // Ephemeral local DefIds (negative) are never generic functions —
+        // they are always local variables.  Calling `signatureOf` on a
+        // negative DefId can collide with AMU-primed entries in
+        // source-free compilation (e.g. defId -1 may alias a dependency
+        // item's signature), producing a spurious `isGenericFunctionValue`
+        // that suppresses index reinterpretation.  Skip the signature
+        // lookup entirely for ephemeral locals.
+        const isEphemeralLocal: boolean = (valueBinding.defId as number) < 0;
+        let isGenericFunctionValue: boolean = false;
+        if (!isEphemeralLocal) {
+          const valueSig: Signature = this.signatureChecker.signatureOf(valueBinding.defId);
+          isGenericFunctionValue =
+            valueSig.kind === "function" && valueSig.genericParams.length > 0;
+        }
         if (typeBinding === null && !isGenericFunctionValue) {
           // Reinterpret each generic arg as a successive index
           // access. `bytes[i][j]` would parse as a single Path
@@ -1272,6 +1280,21 @@ export class ExprChecker {
     const moduleMacro = this.bodyContext.moduleScope.lookupLocal("macro", first);
     if (moduleMacro !== null && path.segments.length === 1) {
       return this.typeIdOfDefId(moduleMacro.defId);
+    }
+    // Type-namespace fallback for single-segment paths (§11.9 / §12.4).
+    // Struct, enum, and union names live in the type namespace. When used
+    // in expression context (e.g., as a type argument to a meta function
+    // like `select_type_by_size(CompactStruct)`), they must be resolvable.
+    // This is also the path for struct/enum constructors used as values.
+    if (path.segments.length === 1) {
+      const localType = lookupInScopeChain(this.bodyContext.currentScope, "type", first);
+      if (localType !== null) {
+        return this.typeIdOfDefId(localType.defId);
+      }
+      const moduleType = this.bodyContext.moduleScope.lookupLocal("type", first);
+      if (moduleType !== null) {
+        return this.typeIdOfDefId(moduleType.defId);
+      }
     }
     // Phase 6 item 8: expanded quote free names tagged with originModuleId
     // resolve against the synthesizing macro's defining module (e.g.
@@ -1589,9 +1612,28 @@ export class ExprChecker {
     }
     const lastSegment = path.segments[path.segments.length - 1]!;
     const name: string = lastSegment.name;
-    const typeBinding =
+    let typeBinding =
       lookupInScopeChain(this.bodyContext.currentScope, "type", name) ??
       this.bodyContext.moduleScope.lookupLocal("type", name);
+    // Phase 6 item 8: expanded quote free names tagged with originModuleId
+    // resolve against the synthesizing macro's defining module (e.g.
+    // `FormatOptions` inside `std.println`'s quote body). Without this
+    // fallback, a struct literal produced by macro expansion fails with
+    // E0620 when the caller's module does not import the struct.
+    if (typeBinding === null) {
+      const originId: number | undefined =
+        lastSegment.originModuleId ?? path.segments[0]!.originModuleId;
+      if (originId !== undefined) {
+        const originDef: DefId | null = this.bodyContext.resolveOriginModuleName(
+          originId,
+          name,
+          "type",
+        );
+        if (originDef !== null) {
+          typeBinding = { defId: originDef, name, span: lastSegment.span };
+        }
+      }
+    }
     if (typeBinding === null) {
       this.diagnostics.push({
         code: E0620_UNRESOLVED_NAME,
@@ -3205,11 +3247,26 @@ export class ExprChecker {
               // argument's inferred type against the parameter's
               // declared type (which may contain TypeVars) to infer
               // the generic type arguments.
+              //
+              // For `type T` parameters (isTypeParam: true, §11),
+              // the argument is a type expression, not a value
+              // expression. Type-check it as a type and use the
+              // resulting TypeId directly. This handles meta function
+              // calls like `select_type_by_size(CompactStruct)`.
               const argTypeIds: TypeId[] = [];
               for (let i: number = 0; i < expr.args.length; i++) {
                 const arg: Arg = expr.args[i]!;
-                const argTypeId: TypeId = this.checkExpr(arg.expr, null);
-                argTypeIds.push(argTypeId);
+                const param: ParamInfo | undefined = params[i];
+                if (param !== undefined && param.isTypeParam) {
+                  // Type argument: resolve the expression as a type.
+                  // For a Path expression like `CompactStruct`, this
+                  // resolves to the struct/enum/union type.
+                  const argTypeId: TypeId = this.checkExpr(arg.expr, null);
+                  argTypeIds.push(argTypeId);
+                } else {
+                  const argTypeId: TypeId = this.checkExpr(arg.expr, null);
+                  argTypeIds.push(argTypeId);
+                }
               }
               // If the callee is generic, infer the type arguments
               // by unifying each parameter's declared type with the
@@ -3479,9 +3536,34 @@ export class ExprChecker {
       const valueBinding =
         lookupInScopeChain(this.bodyContext.currentScope, "value", firstName) ??
         this.bodyContext.moduleScope.lookupLocal("value", firstName);
-      const typeBinding =
+      let typeBinding =
         lookupInScopeChain(this.bodyContext.currentScope, "type", firstName) ??
         this.bodyContext.moduleScope.lookupLocal("type", firstName);
+      // Phase 6 item 8: expanded quote free names tagged with originModuleId
+      // resolve against the synthesizing macro's defining module (e.g.
+      // `Display` inside `std.println`'s `Display::fmt(...)` expansion).
+      // Without this fallback, a Tier-2 interface method call produced by
+      // macro expansion fails with E0620 when the caller's module does not
+      // import the interface.
+      if (typeBinding === null) {
+        const originId: number | undefined =
+          expr.callee.path.segments[0]!.originModuleId ??
+          expr.callee.path.segments[1]!.originModuleId;
+        if (originId !== undefined) {
+          const originDef: DefId | null = this.bodyContext.resolveOriginModuleName(
+            originId,
+            firstName,
+            "type",
+          );
+          if (originDef !== null) {
+            typeBinding = {
+              defId: originDef,
+              name: firstName,
+              span: expr.callee.path.segments[0]!.span,
+            };
+          }
+        }
+      }
       if (valueBinding !== null && typeBinding === null) {
         let receiverExpr: Expr = {
           kind: "Path",
@@ -3723,6 +3805,36 @@ export class ExprChecker {
     for (let i: number = 0; i < expr.args.length; i++) {
       const arg: Arg = expr.args[i]!;
       if (i >= fixedParamCount) {
+        void this.checkExpr(arg.expr, null);
+        continue;
+      }
+      // `type T` parameters (isTypeParam, §11) accept type arguments,
+      // not value arguments. The argument expression names a type
+      // (e.g., `CompactStruct` in `select_type_by_size(CompactStruct)`).
+      // Skip value-level type compatibility checks — the argument's
+      // type IS the type itself, and the parameter's declared type is
+      // voidType() (a placeholder). Just check the expression for
+      // cascading errors and move on.
+      //
+      // We look up ParamInfo from the callee's signature. If
+      // `calleeSigForWhere` was set (generic callee), use it directly.
+      // Otherwise, resolve the callee DefId from the path expression
+      // to obtain the signature and check isTypeParam.
+      let isTypeParamPos: boolean = false;
+      if (calleeSigForWhere !== null && calleeSigForWhere.kind === "function") {
+        const calleeParamInfo: ParamInfo | undefined = calleeSigForWhere.params[i];
+        isTypeParamPos = calleeParamInfo !== undefined && calleeParamInfo.isTypeParam;
+      } else if (expr.callee.kind === "Path") {
+        const calleeDefId: DefId | null = this.resolveValuePathDefId(expr.callee.path);
+        if (calleeDefId !== null) {
+          const sig: Signature = this.signatureChecker.signatureOf(calleeDefId);
+          if (sig.kind === "function") {
+            const calleeParamInfo: ParamInfo | undefined = sig.params[i];
+            isTypeParamPos = calleeParamInfo !== undefined && calleeParamInfo.isTypeParam;
+          }
+        }
+      }
+      if (isTypeParamPos) {
         void this.checkExpr(arg.expr, null);
         continue;
       }
@@ -4260,15 +4372,40 @@ export class ExprChecker {
         if (methodLookup.ok) {
           // Apply the resolved method signature. The receiver-form
           // passes `self` implicitly, so we use `includeSelf: true`.
-          // Generic args from the bound interface (e.g. `T` for
-          // `Logger[T]`) are not yet supported in bounds; pass an
-          // empty array. The return type is substituted accordingly.
+          // Resolve the bound interface's generic args (e.g. `T` for
+          // `Logger[T]`) so that method return/param types referencing
+          // the interface's generics are correctly substituted.
+          //
+          // When explicit generic args are present (e.g. `Logger[String]`
+          // in `where L: Logger[String]`), resolve each one. Otherwise
+          // (e.g. `where L: Logger`), fall back to the interface's own
+          // `selfType.args` — the TypeVar representations of its
+          // declared generic params (e.g. `[TypeVar(T_defId)]` for
+          // `interface Logger[T]`). This ensures `substituteTypeVars`
+          // in `applyInterfaceMethodSignature` maps the method's
+          // inherited generic param DefIds to the correct TypeVars,
+          // preserving type consistency even when the where clause
+          // omits explicit instantiation.
+          const boundGenericArgs: TypeId[] =
+            seg.generics.length > 0
+              ? seg.generics.map((ga: GenericArg): TypeId => {
+                  if (ga.kind === "Type") {
+                    return this.resolveTypeNodeInBodyScope(ga.ty);
+                  }
+                  // Const-generic (Expr-kind) arg: evaluate via CTFE
+                  // and intern the resulting value type.
+                  const exprType: TypeId = this.checkExpr(ga.expr, null);
+                  return exprType;
+                })
+              : ifaceSig.selfType.kind === "Opaque"
+                ? [...ifaceSig.selfType.args]
+                : [];
           // Tier-3 receivers are the generic parameter itself; Self
           // stays as the TypeVar (already the concrete Self stand-in).
           return ok(
             this.applyInterfaceMethodSignature(
               methodLookup.value,
-              [],
+              boundGenericArgs,
               callArgs,
               span,
               /* includeSelf */ true,
@@ -6943,10 +7080,11 @@ export class ExprChecker {
         // variant payloads, the payload field types are recorded in
         // the enum's signature `fields` list with composite names of
         // the form `VariantName.fieldName`. Tuple-style variant
-        // payloads are not currently recorded in the signature
-        // (Phase 5 stores only the max-payload size for layout); we
-        // conservatively bind their sub-patterns against `Error` so
-        // that subsequent typechecks can recover.
+        // payloads carry positional field types that Phase 5 records
+        // only as the aggregate payload TypeId (not as individual
+        // named fields). The pattern binder conservatively resolves
+        // positional sub-patterns against `Error` so that subsequent
+        // typechecks can recover.
         let resolvedType = type;
         let enumRepr: TypeRepr = this.interner.resolve(resolvedType);
         while (enumRepr.kind === "Ref") {
@@ -7925,14 +8063,23 @@ export class ExprChecker {
       const absent: DefId | null = null;
       return absent;
     }
-    // Single-segment: local / module / imported value, then macro
+    // Single-segment: module-level / imported value, then macro
     // namespace for sibling `meta fun` callees (Spec §11).
+    //
+    // IMPORTANT: do NOT look up locals (currentScope).  Ephemeral local
+    // DefIds (negative, monotonic) can collide with AMU-loaded dependency
+    // DefIds in source-free compilation.  When a local variable is the
+    // callee of a call expression, its function TYPE is already extracted
+    // by `checkPathExpr` → `typeIdOfDefId` → `localTypeOf`; the generic
+    // instantiation path below calls `signatureOf(defId)` which would
+    // resolve the ephemeral local's DefId to a wrong dependency function
+    // signature, replacing the correct function-type return with an
+    // unrelated type (e.g. `TypeNode` instead of `U32`).  Locals have
+    // no meaningful top-level signature for generic instantiation.
     if (path.segments.length === 1) {
       const name: string = path.segments[0]!.name;
       const binding =
-        lookupInScopeChain(this.bodyContext.currentScope, "value", name) ??
         this.bodyContext.moduleScope.lookupLocal("value", name) ??
-        lookupInScopeChain(this.bodyContext.currentScope, "macro", name) ??
         this.bodyContext.moduleScope.lookupLocal("macro", name);
       if (binding !== null) {
         return binding.defId;
@@ -7953,12 +8100,11 @@ export class ExprChecker {
       return absent;
     }
     // Multi-segment package-qualified value (`core.unsafe_detach`):
-    // look up the final segment in the value namespace (imports flatten
+    // look up the final segment in the MODULE scope (imports flatten
     // to the last name in the module scope for most packages).
+    // Same rationale as above: do not resolve locals here.
     const lastName: string = path.segments[path.segments.length - 1]!.name;
-    const lastBinding =
-      lookupInScopeChain(this.bodyContext.currentScope, "value", lastName) ??
-      this.bodyContext.moduleScope.lookupLocal("value", lastName);
+    const lastBinding = this.bodyContext.moduleScope.lookupLocal("value", lastName);
     if (lastBinding === null) {
       const absent: DefId | null = null;
       return absent;

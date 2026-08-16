@@ -500,6 +500,31 @@ export class MetaVm {
   private arenaConstructOwner: QuoteExpander | null = null;
 
   /**
+   * Optional async const/static value demander (Phase 6 / remediation
+   * for const/static dependency propagation — PROJECT_STATUS_REPORT §4.3).
+   *
+   * When the MetaVm encounters a `GlobalRef` `Constant` operand referring
+   * to a top-level `const` or `static` declaration, it must resolve that
+   * reference to the declaration's CTFE-evaluated `MetaValue` so that
+   * const/static initializers referencing other consts (e.g.
+   * `const T: Usize = S + 2`) compute the correct value instead of
+   * `Unit` (which previously produced `{0}` in emitted C).
+   *
+   * The demander demands `ctfe_eval` for the referenced DefId through
+   * the active query context (demand-driven, memoized, cycle-safe).
+   */
+  private asyncConstValueDemander: ((defId: DefId) => Promise<MetaValue | null>) | null = null;
+
+  /**
+   * Per-instance cache of resolved const/static `MetaValue`s keyed by
+   * DefId. Populated lazily by {@link preResolveGlobalRefs} before each
+   * `execBody` execution and consulted by {@link evalConstant} when a
+   * `GlobalRef` constant is evaluated. Const/static values are immutable
+   * once computed, so caching across executions is safe.
+   */
+  private readonly constValueCache: Map<number, MetaValue> = new Map();
+
+  /**
    * Whether `--profile-meta` counters are collected (Phase 10 items 1-2).
    */
   private profileMetaEnabled: boolean = false;
@@ -595,6 +620,26 @@ export class MetaVm {
    */
   public setUnsafeFunctionProvider(provider: ((defId: DefId) => boolean) | null): void {
     this.unsafeFunctionProvider = provider;
+  }
+
+  /**
+   * Wire the async const/static value demander (Phase 6 / remediation
+   * for const/static dependency propagation — PROJECT_STATUS_REPORT §4.3).
+   *
+   * The demander resolves a `GlobalRef` to a top-level const/static DefId
+   * by demanding `ctfe_eval` for it through the active query context.
+   * This lets const/static initializers that reference other consts
+   * (e.g. `const T: Usize = S + 2`) resolve `S` to its actual value.
+   *
+   * @param demander - Async callback that resolves a const/static DefId
+   *                   to its CTFE-evaluated `MetaValue` (or `null` when
+   *                   the DefId is not a const/static or evaluation
+   *                   fails).
+   */
+  public setAsyncConstValueDemander(
+    demander: ((defId: DefId) => Promise<MetaValue | null>) | null,
+  ): void {
+    this.asyncConstValueDemander = demander;
   }
 
   /**
@@ -1258,6 +1303,14 @@ export class MetaVm {
     for (let i: number = body.argCount + 1; i < body.locals.length; i++) {
       locals[i] = metaUnit();
     }
+    // Pre-resolve all GlobalRef constants in this body to their
+    // const/static MetaValues before synchronous execution begins
+    // (PROJECT_STATUS_REPORT §4.3). This lets const/static initializers
+    // that reference other consts (e.g. `const T = S + 2`) resolve `S`
+    // to its actual value instead of Unit. The resolution is async
+    // because it demands `ctfe_eval` through the query context; the
+    // interpreter's hot loop stays synchronous and consults the cache.
+    await this.preResolveGlobalRefs(body);
     let currentBlock: BlockId = makeBlockId(0);
     while (true) {
       if (!this.tick()) {
@@ -1504,8 +1557,16 @@ export class MetaVm {
     if (lhs.kind === "Text" && rhs.kind === "Text") {
       return this.evalTextBinOp(op, lhs.s, rhs.s);
     }
-    // Fallback: comparison ops return false; arithmetic returns Unit.
-    if (op === "Eq" || op === "Ne" || op === "Lt" || op === "Le" || op === "Gt" || op === "Ge") {
+    // Fallback for mismatched types: Eq returns false (values are
+    // not equal), Ne returns true (values are definitely not equal).
+    // Other comparison ops return false (undefined ordering).
+    if (op === "Eq") {
+      return metaBool(false);
+    }
+    if (op === "Ne") {
+      return metaBool(true);
+    }
+    if (op === "Lt" || op === "Le" || op === "Gt" || op === "Ge") {
       return metaBool(false);
     }
     return metaUnit();
@@ -1739,6 +1800,180 @@ export class MetaVm {
   }
 
   /**
+   * Pre-resolve all `GlobalRef` constants in a MIR body to their
+   * const/static `MetaValue`s before synchronous execution begins.
+   *
+   * Per the demand-driven architecture (Master Plan §12.1 / §12.4), a
+   * const/static initializer that references another const/static
+   * (e.g. `const T: Usize = S + 2`) must demand `ctfe_eval` for the
+   * referenced DefId so the reference resolves to the actual value
+   * rather than `Unit`. Because `evalOperand`/`evalConstant` are
+   * synchronous (they run inside the interpreter's hot loop), the
+   * resolution must happen before the loop starts. Each resolved value
+   * is cached in {@link constValueCache} so subsequent reads during
+   * execution are free.
+   *
+   * @param body - The MIR body about to be executed.
+   */
+  private async preResolveGlobalRefs(body: MirBody): Promise<void> {
+    if (this.asyncConstValueDemander === null) {
+      return;
+    }
+    const defIds: Set<number> = this.collectGlobalRefDefIds(body);
+    for (const rawId of defIds) {
+      if (this.constValueCache.has(rawId)) {
+        continue;
+      }
+      const defId: DefId = rawId as DefId;
+      const value: MetaValue | null = await this.asyncConstValueDemander(defId);
+      if (value !== null) {
+        this.constValueCache.set(rawId, value);
+      }
+    }
+  }
+
+  /**
+   * Collect every `DefId` referenced by a `GlobalRef` `Constant` operand
+   * anywhere in a MIR body's instructions.
+   *
+   * Scans all instructions in all blocks and recursively visits every
+   * `Operand` carried by rvalues, branch conditions, call args, return
+   * values, and projection index offsets.
+   *
+   * @param body - The MIR body to scan.
+   * @returns A set of raw DefId numbers.
+   */
+  private collectGlobalRefDefIds(body: MirBody): Set<number> {
+    const result: Set<number> = new Set<number>();
+    for (const block of body.blocks) {
+      for (const instr of block.instructions) {
+        this.collectGlobalRefsFromInstr(instr, result);
+      }
+    }
+    return result;
+  }
+
+  /**
+   * Collect `GlobalRef` DefIds from a single instruction's operands.
+   *
+   * @param instr - The instruction.
+   * @param acc   - The accumulator set.
+   */
+  private collectGlobalRefsFromInstr(instr: MirInstr, acc: Set<number>): void {
+    switch (instr.kind) {
+      case "Assign":
+        this.collectGlobalRefsFromRvalue(instr.rvalue, acc);
+        break;
+      case "Call":
+        this.collectGlobalRefsFromOperand(instr.func, acc);
+        for (const arg of instr.args) {
+          this.collectGlobalRefsFromOperand(arg, acc);
+        }
+        break;
+      case "Branch":
+        this.collectGlobalRefsFromOperand(instr.cond, acc);
+        break;
+      case "Return":
+        this.collectGlobalRefsFromOperand(instr.value, acc);
+        break;
+      case "Borrow":
+        this.collectGlobalRefsFromPlace(instr.place, acc);
+        break;
+      case "Move":
+      case "Copy":
+        this.collectGlobalRefsFromPlace(instr.src, acc);
+        break;
+      case "Drop":
+        this.collectGlobalRefsFromPlace(instr.place, acc);
+        break;
+      case "Goto":
+      case "Suspend":
+        break;
+      default: {
+        const _exhaustive: never = instr;
+        void _exhaustive;
+      }
+    }
+  }
+
+  /**
+   * Collect `GlobalRef` DefIds from an rvalue's operands.
+   *
+   * @param rv  - The rvalue.
+   * @param acc - The accumulator set.
+   */
+  private collectGlobalRefsFromRvalue(rv: Rvalue, acc: Set<number>): void {
+    switch (rv.kind) {
+      case "Use":
+        this.collectGlobalRefsFromOperand(rv.operand, acc);
+        break;
+      case "BinOp":
+        this.collectGlobalRefsFromOperand(rv.lhs, acc);
+        this.collectGlobalRefsFromOperand(rv.rhs, acc);
+        break;
+      case "UnaryOp":
+        this.collectGlobalRefsFromOperand(rv.operand, acc);
+        break;
+      case "Cast":
+        this.collectGlobalRefsFromOperand(rv.operand, acc);
+        break;
+      case "Ref":
+      case "Ptr":
+        this.collectGlobalRefsFromPlace(rv.place, acc);
+        break;
+      case "Len":
+      case "Discriminant":
+        this.collectGlobalRefsFromOperand(rv.operand, acc);
+        break;
+      case "Aggregate":
+        for (const f of rv.fields) {
+          this.collectGlobalRefsFromOperand(f, acc);
+        }
+        break;
+      case "Repeat":
+        this.collectGlobalRefsFromOperand(rv.operand, acc);
+        break;
+      case "Null":
+        break;
+      default: {
+        const _exhaustive: never = rv;
+        void _exhaustive;
+      }
+    }
+  }
+
+  /**
+   * Collect a `GlobalRef` DefId from an operand, if it is a `Const`
+   * operand carrying a `GlobalRef` constant.
+   *
+   * @param op  - The operand.
+   * @param acc - The accumulator set.
+   */
+  private collectGlobalRefsFromOperand(op: Operand, acc: Set<number>): void {
+    if (op.kind === "Const" && op.value.kind === "GlobalRef") {
+      acc.add(op.value.defId);
+    }
+  }
+
+  /**
+   * Collect `GlobalRef` DefIds from a place's projection index/subslice
+   * offset operands.
+   *
+   * @param p   - The place.
+   * @param acc - The accumulator set.
+   */
+  private collectGlobalRefsFromPlace(p: Place, acc: Set<number>): void {
+    for (const proj of p.projections) {
+      if (proj.kind === "Index") {
+        this.collectGlobalRefsFromOperand(proj.offset, acc);
+      } else if (proj.kind === "Subslice") {
+        this.collectGlobalRefsFromOperand(proj.from, acc);
+        this.collectGlobalRefsFromOperand(proj.to, acc);
+      }
+    }
+  }
+
+  /**
    * Evaluate a `Constant` to a `MetaValue`.
    *
    * @param constant - The constant.
@@ -1760,14 +1995,21 @@ export class MetaVm {
         return metaText(constant.value);
       case "Bytes":
         return { kind: "Bytes", data: constant.value };
-      case "GlobalRef":
+      case "GlobalRef": {
         // A GlobalRef references a top-level const/static by DefId.
-        // The CTFE interpreter's constValueCache (if populated) has
-        // the resolved value. The MetaVm base class does not have
-        // access to the cache, so it returns Unit. The CtfeInterpreter
-        // subclass overrides this via its lowerPathExpr which checks
-        // the cache before emitting a GlobalRef.
+        // The pre-resolution pass (execBody → preResolveGlobalRefs)
+        // demands ctfe_eval for each referenced const/static and caches
+        // the resulting MetaValue before synchronous execution begins.
+        // This lets const/static initializers that reference other
+        // consts (e.g. `const T = S + 2`) resolve `S` to its actual
+        // value instead of Unit (which previously produced `{0}` in
+        // emitted C — PROJECT_STATUS_REPORT §4.3).
+        const cached: MetaValue | undefined = this.constValueCache.get(constant.defId);
+        if (cached !== undefined) {
+          return cached;
+        }
         return metaUnit();
+      }
       default: {
         const _exhaustive: never = constant;
         void _exhaustive;

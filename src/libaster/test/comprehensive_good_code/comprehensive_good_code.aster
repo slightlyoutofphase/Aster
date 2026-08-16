@@ -1286,5 +1286,6 @@ pub fun test_more_meta() do
     let sq: U32 = SumSquares10
 end
 
-pub fun main() do
+pub fun main() -> I32 do
+  return 0
 end

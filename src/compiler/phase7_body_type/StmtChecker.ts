@@ -303,6 +303,7 @@ export class StmtChecker {
           name,
           nameIdent.span,
         );
+        void defId;
         (decl as { defId?: DefId }).defId = defId;
       }
       this.bodyContext.currentScope.insert(ns, name, defId, nameIdent.span);

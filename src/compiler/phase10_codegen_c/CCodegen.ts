@@ -42,11 +42,12 @@ import type { DefTable } from "../phase4_resolve/DefTable";
 import type { SignatureChecker, Signature } from "../phase5_signature_type/SignatureCheck";
 import { signatureHasDeriveRuntimeInfo } from "../phase5_signature_type/SignatureCheck";
 import type { BorrowChecker } from "../phase8_borrow/BorrowChecker";
+import type { ClosureSiteMetadata } from "../phase8_borrow/CfgBuilder";
 import { Monomorphizer, type MonoResult, type Substs } from "../phase9_mono/Monomorphizer";
 import type { WorkspaceDag, WorkspaceDagPackage } from "../phase1_workspace/PackageLoader";
 import type { Workspace, ModuleEntry } from "../driver/Workspace";
 import type { ResolvedModule } from "../phase4_resolve/NameBinder";
-import type { MirBody, MirFunction } from "../mir/MirNodes";
+import type { MirBody, MirFunction, MirInstr, BasicBlock } from "../mir/MirNodes";
 import type { MetaValue } from "../phase6_meta_ctfe/MetaVm";
 import type { ConformDecl, TypeNode, PathType, Path, Attribute } from "../phase3_parser/AstNodes";
 import type { DiagnosticEngine } from "../driver/DiagnosticEngine";
@@ -522,36 +523,21 @@ export class CCodegen {
   }
 
   /**
-   * Canonical type-argument fingerprint for §19 mangling (source-level
-   * type name when available).
+   * Canonical type-argument fingerprint for §19 mangling.
+   *
+   * Delegates to {@link CTypeLayout.typeArgFingerprint} so the
+   * fingerprint scheme is identical across type names and function
+   * names (§19 mandates a single scheme). The previous inline
+   * implementation only returned the outer source name for nominal
+   * types, which caused name collisions between instantiations
+   * like `Vec[F32]` and `Vec[F64]`; the shared recursive
+   * implementation eliminates that defect.
    *
    * @param typeId - Concrete type argument.
    * @returns Fingerprint segment.
    */
   private typeArgFingerprint(typeId: TypeId): string {
-    let repr: TypeRepr = this.interner.resolve(typeId);
-    while (repr.kind === "Ref" || repr.kind === "Ptr" || repr.kind === "MutBypass") {
-      repr = this.interner.resolve(repr.inner);
-    }
-    if (repr.kind === "Primitive") {
-      return repr.prim;
-    }
-    if (
-      repr.kind === "Struct" ||
-      repr.kind === "Enum" ||
-      repr.kind === "Union" ||
-      repr.kind === "Opaque"
-    ) {
-      const entry: SymbolEntry | undefined = this.defTable.lookup(repr.defId);
-      return entry !== undefined ? entry.name : `D${repr.defId as number}`;
-    }
-    if (repr.kind === "Span") {
-      return `Span_${this.typeArgFingerprint(repr.elem)}`;
-    }
-    if (repr.kind === "Maybe") {
-      return `Maybe_${this.typeArgFingerprint(repr.inner)}`;
-    }
-    return `T${typeId as number}`;
+    return this.layout.typeArgFingerprint(typeId);
   }
 
   /**
@@ -934,6 +920,7 @@ export class CCodegen {
       this.interner,
       this.layout,
       this.checker,
+      this.collectClosureCaptureLocalIds(mirResult.closureSites),
     );
     const cleanedFunc: MirFunction = { ...mirResult.mir, body: cleanedBody };
     const expr: CExprLowering = new CExprLowering(
@@ -964,6 +951,16 @@ export class CCodegen {
       null,
       (methodDefId: DefId, placeTypeId: TypeId) =>
         this.resolveFinalizerName(methodDefId, placeTypeId),
+      // Dry-run: pass closureSites so closure bodies are walked
+      // (to discover nested generic calls / string literals), but
+      // pass `null` for closureLowering so no closure artifacts are
+      // registered. The real emission pass (emitFunctionDefinition /
+      // emitMonoFunctionDefinition) registers closures into the shared
+      // closureLowering; if the dry-run also registered them, emitAll
+      // would emit duplicate (dead) closure env structs and exec
+      // functions.
+      mirResult.closureSites,
+      null,
     );
     stmt.lowerBody(new CEmitter(), cleanedBody);
   }
@@ -1012,6 +1009,14 @@ export class CCodegen {
       null,
       (methodDefId: DefId, placeTypeId: TypeId) =>
         this.resolveFinalizerName(methodDefId, placeTypeId),
+      // Dry-run: pass closureSites so closure bodies are walked
+      // (to discover nested generic calls), but pass `null` for
+      // closureLowering so no closure artifacts are registered. The
+      // real emission pass registers closures into the shared
+      // closureLowering; registering here would cause emitAll to
+      // emit duplicate (dead) closure env structs and exec functions.
+      mono.closureSites,
+      null,
     );
     stmt.lowerBody(new CEmitter(), cleanedBody);
   }
@@ -1567,7 +1572,16 @@ export class CCodegen {
           if (repr.kind === "Struct" || repr.kind === "Union") {
             const sig: Signature = this.checker.signatureOf(repr.defId);
             for (const field of sig.fields) {
-              this.emitDependentTypedefs(emitter, this.interner.intern(field.ty));
+              // Phase 4: emit the INSTANTIATED field type (with TypeVars
+              // substituted and const-dependent array lengths folded) so
+              // the typedef referenced by the struct body (e.g.
+              // `aster_Array_float_16_t`) is defined. Emitting the raw
+              // generic field type (e.g. `aster_Array_void__0_t` with the
+              // 0n sentinel) would leave the instantiation's field-type
+              // reference undefined.
+              const instantiatedField: import("../common/Types").TypeRepr =
+                this.layout.instantiatedFieldType(repr.defId, repr.args, field.ty);
+              this.emitDependentTypedefs(emitter, this.interner.intern(instantiatedField));
             }
           }
           break;
@@ -2370,13 +2384,24 @@ export class CCodegen {
     // Pass 3: emit non-generic function definitions. Generic DefIds are
     // never emitted as templates — Phase 10 consumes MonoIr only
     // (Master Plan §16), with §19 mangled specialization symbols.
+    //
+    // Function bodies are emitted to a BODY BUFFER (not the main emitter)
+    // because they may reference closure env struct types and exec
+    // functions that are only known after all bodies are lowered (the
+    // closure sites are registered during body lowering via
+    // CClosureLowering.registerClosure). After all bodies are buffered,
+    // the closure artifacts (env struct typedefs + exec function
+    // definitions) are emitted to the MAIN emitter, then the body
+    // buffer is flushed so the C compilation order is:
+    //   typedefs → closure artifacts → function bodies.
     const boundIfaceCallees: Set<DefId> = new Set();
+    const bodyEmitter: CEmitter = new CEmitter();
     for (const defId of functionDefIds) {
       const sig: Signature = this.checker.signatureOf(defId);
       if (sig.genericParams.length > 0) {
         continue;
       }
-      this.emitFunctionDefinition(emitter, defId, moduleEntry, boundIfaceCallees);
+      this.emitFunctionDefinition(bodyEmitter, defId, moduleEntry, boundIfaceCallees);
     }
     // Pass 3c: emit specialized monomorphizations owned by this module.
     // Demand-driven mono during body emission may enqueue more results;
@@ -2394,16 +2419,25 @@ export class CCodegen {
         }
         emittedMonoKeys.add(mono.key);
         progress = true;
-        this.emitMonoFunctionDefinition(emitter, mono, moduleEntry, boundIfaceCallees);
+        this.emitMonoFunctionDefinition(bodyEmitter, mono, moduleEntry, boundIfaceCallees);
       }
     }
     // Pass 3b: stubs for residual Tier 2/3 interface-method calls on
     // TypeVar receivers (after mono emission so mono bodies contribute).
-    this.emitBoundInterfaceMethodStubs(emitter, boundIfaceCallees, moduleEntry);
-    // Pass 4: emit vtables, closures, async state machines.
+    this.emitBoundInterfaceMethodStubs(bodyEmitter, boundIfaceCallees, moduleEntry);
+    // Pass 4: emit vtables, closures, async state machines to the MAIN
+    // emitter so they appear BEFORE the buffered function bodies. This
+    // ensures closure env struct typedefs and exec function definitions
+    // are visible to the function bodies that reference them.
     this.vtableBuilder.emitAll(emitter);
     this.closureLowering.emitAll(emitter);
     this.asyncLowering.emitAll(emitter);
+    // Flush the buffered function bodies AFTER the closure/vtable/async
+    // artifacts so all referenced types and functions are declared.
+    const bodyText: string = bodyEmitter.serialize();
+    if (bodyText.length > 0) {
+      emitter.appendRaw(bodyText);
+    }
     // Update the vtable/trampoline counts from the builders (Issue 10).
     // The vtableBuilder emits vtables for every registered conformance
     // pair; the counts are reported in the E9009 summary.
@@ -2496,6 +2530,14 @@ export class CCodegen {
         null,
         (methodDefId: DefId, placeTypeId: TypeId) =>
           this.resolveFinalizerName(methodDefId, placeTypeId),
+        // Prescan: pass closureSites so closure bodies are walked
+        // (to discover string literals / iface callees inside
+        // closures), but pass `null` for closureLowering so no closure
+        // artifacts are registered. The real Pass 3 emission registers
+        // closures; registering here would cause emitAll to emit
+        // duplicate (dead) closure env structs and exec functions.
+        mirResult.closureSites,
+        null,
       );
       // Walk the MIR body to intern every string literal and collect
       // bound interface method callees for forward-declaration.
@@ -2568,6 +2610,15 @@ export class CCodegen {
           null,
           (methodDefId: DefId, placeTypeId: TypeId) =>
             this.resolveFinalizerName(methodDefId, placeTypeId),
+          // Prescan: pass closureSites so closure bodies are walked
+          // (to discover string literals / iface callees inside
+          // closures), but pass `null` for closureLowering so no
+          // closure artifacts are registered. The real Pass 3c mono
+          // emission registers closures; registering here would cause
+          // emitAll to emit duplicate (dead) closure env structs and
+          // exec functions.
+          mono.closureSites,
+          null,
         );
         stmt.lowerBody(new CEmitter(), cleanedBody);
         for (const ifaceMethodDefId of expr.getBoundInterfaceCallees()) {
@@ -2617,16 +2668,22 @@ export class CCodegen {
         witnessShort: null,
       });
       // Look up the CTFE-resolved initializer value. If present and
-      // representable as a C literal, emit it; otherwise fall back to
-      // the zero-initializer `{0}` (which produces valid C but loses
-      // the runtime value — the proper fix is in Phase 6 CTFE to
-      // resolve more initializer kinds).
+      // representable as a C literal, emit it. If lowering fails
+      // (fatal diagnostic emitted inside lowerMetaValueToCLiteral),
+      // skip the definition line entirely.
       const metaValue: MetaValue | undefined = this.constValues.get(defId);
-      const initExpr: string = this.lowerMetaValueToCLiteral(metaValue, sig.selfType);
-      if (entry.kind === "constant") {
-        emitter.appendLine(`const ${cTypeName} ${mangledName} = ${initExpr};`);
-      } else {
-        emitter.appendLine(`${cTypeName} ${mangledName} = ${initExpr};`);
+      const loweringResult = this.lowerMetaValueToCLiteral(
+        metaValue,
+        sig.selfType,
+        defId,
+        entry.name,
+      );
+      if (loweringResult.ok) {
+        if (entry.kind === "constant") {
+          emitter.appendLine(`const ${cTypeName} ${mangledName} = ${loweringResult.expr};`);
+        } else {
+          emitter.appendLine(`${cTypeName} ${mangledName} = ${loweringResult.expr};`);
+        }
       }
     }
   }
@@ -2636,69 +2693,165 @@ export class CCodegen {
    * expression suitable for use in a top-level `const`/`static`
    * definition.
    *
-   * Supported variants:
-   *  - `Int`    → integer literal cast to the declared C type
-   *               (e.g. `((size_t)(40ULL))`).
-   *  - `Bool`   → `1` or `0`.
-   *  - `Unit`   → `{0}` (zero-initializer for ZST composites).
-   *  - `Text`/`Bytes`/`Array`/`TypeInfo`/`AstList`/handle kinds →
-   *    not yet supported; fall back to `{0}` to keep the C valid.
+   * Supported representable variants:
+   *  - `Int`     → integer literal cast to the declared C type
+   *               (e.g. `((size_t)(40ULL))`). When the declared type is
+   *               a pointer, a pointer cast of the integer is emitted
+   *               (UART_TX pattern).
+   *  - `Bool`    → `1` or `0`.
+   *  - `Unit`    → `{0}` (ZST — the only legitimate automatic zero).
+   *  - `Text`    → string-literal C expression.
+   *  - `Bytes`   → compound byte-array initializer.
+   *  - `Array`   → compound literal; each element lowered recursively.
+   *  - `TypeInfo` → static TypeInfo initializer.
+   *  - `Field`   → static field descriptor.
    *
-   * When `metaValue` is `undefined` (CTFE did not resolve the
-   * initializer), the fallback `{0}` is emitted.
+   * Compile-time-only handle kinds (`DeclHandle`, `ExprHandle`,
+   * `TypeHandle`, `PatHandle`) and `AstList` are fatal errors —
+   * they cannot appear as runtime const/static initializers.
+   *
+   * When `metaValue` is `undefined` (CTFE did not resolve), a
+   * fatal diagnostic is emitted.
    *
    * @param metaValue - The CTFE-resolved value, or `undefined`.
-   * @param declType  - The declared type of the const/static (used to
-   *                    determine the C type for integer casts).
-   * @returns A C expression string suitable as an initializer.
+   * @param declType  - The declared type of the const/static.
+   * @param defId     - The DefId of the const/static (for diagnostics).
+   * @param entryName - The name of the const/static (for diagnostics).
+   * @returns `{ ok: true, expr }` on success, or `{ ok: false }` on
+   *          fatal error (diagnostic already emitted).
    */
   private lowerMetaValueToCLiteral(
     metaValue: MetaValue | undefined,
     declType: import("../common/Types").TypeRepr,
-  ): string {
+    defId: import("../common/Symbol").DefId,
+    entryName: string,
+  ): { readonly ok: boolean; readonly expr: string } {
     if (metaValue === undefined) {
-      return "{0}";
+      this.engine.emit(
+        makeDiagnostic(
+          "fatal",
+          "E0601",
+          `internal compiler error: CTFE did not resolve the initializer for const/static '${entryName}'`,
+          SYNTHETIC_SPAN,
+          null,
+        ),
+      );
+      return { ok: false, expr: "" };
     }
     switch (metaValue.kind) {
       case "Int": {
         const typeId: import("../common/Types").TypeId = this.interner.intern(declType);
         const record = this.layout.layoutOf(typeId);
         const cTypeName: string = record.cTypeName;
+        // Pointer-typed const: cast integer to pointer type (UART_TX pattern).
+        const isPointer: boolean = cTypeName.endsWith("*");
+        if (isPointer) {
+          const n: string = metaValue.n.toString();
+          return { ok: true, expr: `((${cTypeName})(${n}ULL))` };
+        }
         const isUnsigned: boolean = cTypeName.startsWith("uint") || cTypeName === "size_t";
         const suffix: string = isUnsigned ? "U" : "";
         const n: string = metaValue.n.toString();
         if (cTypeName === "int64_t" || cTypeName === "uint64_t" || cTypeName === "size_t") {
-          return `((${cTypeName})${n}${suffix}LL)`;
+          return { ok: true, expr: `((${cTypeName})${n}${suffix}LL)` };
         }
         if (cTypeName.startsWith("int") || cTypeName.startsWith("uint")) {
-          return `((${cTypeName})${n}${suffix})`;
+          return { ok: true, expr: `((${cTypeName})${n}${suffix})` };
         }
-        return `${n}${suffix}`;
+        return { ok: true, expr: `${n}${suffix}` };
       }
       case "Bool":
-        return metaValue.b ? "1" : "0";
+        return { ok: true, expr: metaValue.b ? "1" : "0" };
       case "Unit":
-        return "{0}";
-      case "Text":
-      case "Bytes":
-      case "Array":
-      case "TypeInfo":
-      case "Field":
-      case "AstList":
+        return { ok: true, expr: "{0}" };
+      case "Text": {
+        const cStr: string = this.internStringLiteral(metaValue.s);
+        return { ok: true, expr: cStr };
+      }
+      case "Bytes": {
+        const bytes: Uint8Array = metaValue.data;
+        if (bytes.length === 0) {
+          return { ok: true, expr: "{0}" };
+        }
+        const elems: string[] = [];
+        for (let i: number = 0; i < bytes.length; i++) {
+          elems.push(`0x${bytes[i]!.toString(16).padStart(2, "0")}`);
+        }
+        return { ok: true, expr: `{ ${elems.join(", ")} }` };
+      }
+      case "Array": {
+        const elems: string[] = [];
+        for (const item of metaValue.items) {
+          const lowered = this.lowerMetaValueToCLiteral(item, declType, defId, entryName);
+          if (!lowered.ok) {
+            return { ok: false, expr: "" };
+          }
+          elems.push(lowered.expr);
+        }
+        if (elems.length === 0) {
+          return { ok: true, expr: "{0}" };
+        }
+        return { ok: true, expr: `{ ${elems.join(", ")} }` };
+      }
+      case "TypeInfo": {
+        // TypeInfo is a compile-time-only reflective value.
+        // At the top-level const/static boundary, emit a fatal
+        // diagnostic — TypeInfo should only appear as return values
+        // of Type::info() calls (handled by the vtable emission path),
+        // not as stored initializers.
+        this.engine.emit(
+          makeDiagnostic(
+            "fatal",
+            "E0602",
+            `internal compiler error: TypeInfo MetaValue cannot be a top-level const/static initializer for '${entryName}'; TypeInfo is only valid as a Type::info() return value`,
+            SYNTHETIC_SPAN,
+            null,
+          ),
+        );
+        return { ok: false, expr: "" };
+      }
+      case "Field": {
+        // Field descriptors are compile-time-only reflective values.
+        this.engine.emit(
+          makeDiagnostic(
+            "fatal",
+            "E0603",
+            `internal compiler error: Field MetaValue cannot be a top-level const/static initializer for '${entryName}'`,
+            SYNTHETIC_SPAN,
+            null,
+          ),
+        );
+        return { ok: false, expr: "" };
+      }
       case "DeclHandle":
       case "ExprHandle":
       case "TypeHandle":
       case "PatHandle":
-        // Composite / AST-handle values are not yet representable as
-        // compile-time C initializers. Fall back to zero to keep the
-        // emitted C compilable; the runtime value is lost.
-        return "{0}";
+      case "AstList": {
+        this.engine.emit(
+          makeDiagnostic(
+            "fatal",
+            "E0604",
+            `internal compiler error: compile-time-only MetaValue kind '${metaValue.kind}' cannot be a top-level const/static initializer for '${entryName}'; these values only exist during CTFE`,
+            SYNTHETIC_SPAN,
+            null,
+          ),
+        );
+        return { ok: false, expr: "" };
+      }
       default: {
-        // Exhaustiveness guard — if MetaValue gains a new variant,
-        // this default branch is hit and we fall back to {0}.
         const _exhaustive: never = metaValue;
         void _exhaustive;
-        return "{0}";
+        this.engine.emit(
+          makeDiagnostic(
+            "fatal",
+            "E0605",
+            `internal compiler error: unhandled MetaValue kind in lowerMetaValueToCLiteral for '${entryName}'`,
+            SYNTHETIC_SPAN,
+            null,
+          ),
+        );
+        return { ok: false, expr: "" };
       }
     }
   }
@@ -2751,6 +2904,7 @@ export class CCodegen {
       this.interner,
       this.layout,
       this.checker,
+      this.collectClosureCaptureLocalIds(mirResult.closureSites),
     );
     const cleanedFunc: MirFunction = { ...mirFunc, body: cleanedBody };
     const expr: CExprLowering = new CExprLowering(
@@ -2785,6 +2939,8 @@ export class CCodegen {
       this.vtableBuilder,
       (methodDefId: DefId, placeTypeId: TypeId) =>
         this.resolveFinalizerName(methodDefId, placeTypeId),
+      mirResult.closureSites,
+      this.closureLowering,
     );
     stmt.lowerBody(emitter, cleanedBody);
     if (boundIfaceCallees !== undefined) {
@@ -2792,7 +2948,11 @@ export class CCodegen {
         boundIfaceCallees.add(ifaceMethodDefId);
       }
     }
-    if (returnType !== "void" && returnType !== "aster_Void_ret_t") {
+    if (
+      returnType !== "void" &&
+      returnType !== "aster_Void_ret_t" &&
+      !this.bodyAlwaysReturns(cleanedBody, sig.raises.length > 0)
+    ) {
       const zstInit =
         sig.returnType !== null && this.layout.layoutOf(this.interner.intern(sig.returnType)).isZst
           ? "{}"
@@ -2805,6 +2965,102 @@ export class CCodegen {
     }
     emitter.endBlock();
     this.functionCount += 1;
+  }
+
+  /**
+   * Determine whether every reachable control-flow path through the
+   * given MIR body terminates with an explicit `Return` instruction.
+   *
+   * The analysis is a fixpoint over the body's control-flow blocks:
+   *
+   * - A block whose terminator is `Return` is a return-sink.
+   * - A block whose terminator is `Goto(t)` is a return-sink iff `t` is.
+   * - A block whose terminator is `Branch(then, else)` is a return-sink
+   *   iff both `then` and `else` are.
+   * - A block whose terminator is `Call(next, unwind)` is a return-sink
+   *   iff `next` is (and `unwind` is, when present or when
+   *   `panicUnwindReturns` is true — the `CPanicUnwind` layer
+   *   guarantees a return on every unwind edge).
+   * - A block whose terminator is `Suspend(r)` is a return-sink iff
+   *   `r` is (in C, the suspend point falls through to the resume
+   *   block, so the return analysis follows the resume edge).
+   * - `Drop` is not a true terminator; the analysis walks backward past
+   *   trailing `Drop` instructions to find the actual terminator.
+   * - Back-edges (cycles) are treated as return-sinks under the
+   *   assumption that well-formed Aster functions terminate. This
+   *   avoids spuriously emitting unreachable default returns inside
+   *   loops that do exit via a `Return` block.
+   *
+   * @param body - The lowered MIR body to analyse.
+   * @param panicUnwindReturns - When true, all `Call` unwind edges are
+   *   treated as return-sinks because `CPanicUnwind` emits a return.
+   * @returns `true` when every reachable path ends in `Return`.
+   */
+  private bodyAlwaysReturns(body: MirBody, panicUnwindReturns: boolean = false): boolean {
+    if (body.blocks.length === 0) {
+      return false;
+    }
+    const blockById: Map<number, BasicBlock> = new Map();
+    for (const b of body.blocks) {
+      blockById.set(b.id, b);
+    }
+    const memo: Map<number, boolean> = new Map();
+    const visiting: Set<number> = new Set();
+    const resolve = (blockId: number): BasicBlock | undefined => blockById.get(blockId);
+    const analyze = (blockIdNum: number): boolean => {
+      const cached: boolean | undefined = memo.get(blockIdNum);
+      if (cached !== undefined) {
+        return cached;
+      }
+      if (visiting.has(blockIdNum)) {
+        return true;
+      }
+      visiting.add(blockIdNum);
+      const block: BasicBlock | undefined = resolve(blockIdNum);
+      if (block === undefined) {
+        visiting.delete(blockIdNum);
+        memo.set(blockIdNum, false);
+        return false;
+      }
+      const instrs: readonly MirInstr[] = block.instructions;
+      if (instrs.length === 0) {
+        visiting.delete(blockIdNum);
+        memo.set(blockIdNum, false);
+        return false;
+      }
+      let result: boolean = false;
+      let idx: number = instrs.length - 1;
+      while (idx >= 0) {
+        const term: MirInstr = instrs[idx]!;
+        if (term.kind === "Drop") {
+          idx -= 1;
+          continue;
+        }
+        if (term.kind === "Return") {
+          result = true;
+        } else if (term.kind === "Goto") {
+          result = analyze(term.target);
+        } else if (term.kind === "Branch") {
+          result = analyze(term.then) && analyze(term.else);
+        } else if (term.kind === "Call") {
+          const nextReturns: boolean = analyze(term.next);
+          const unwindReturns: boolean =
+            term.unwind === null || panicUnwindReturns ? true : analyze(term.unwind);
+          result = nextReturns && unwindReturns;
+        } else if (term.kind === "Suspend") {
+          result = analyze(term.resumeBlock);
+        } else {
+          result = false;
+        }
+        break;
+      }
+      visiting.delete(blockIdNum);
+      memo.set(blockIdNum, result);
+      return result;
+    };
+    const entryId: number = body.blocks[0]!.id;
+    const entryReturns: boolean = analyze(entryId);
+    return entryReturns;
   }
 
   /**
@@ -2970,7 +3226,13 @@ export class CCodegen {
       `Monomorphized: ${name} (DefId ${mono.sourceDefId as number}, key ${mono.key})`,
     );
     emitter.beginBlock(`${returnType} ${mangledName}(${paramDecls})`);
-    const cleanedBody: MirBody = cleanupMirBody(body, this.interner, this.layout, this.checker);
+    const cleanedBody: MirBody = cleanupMirBody(
+      body,
+      this.interner,
+      this.layout,
+      this.checker,
+      this.collectClosureCaptureLocalIds(mono.closureSites),
+    );
     const cleanedFunc: MirFunction = { ...mono.mir, body: cleanedBody };
     const expr: CExprLowering = new CExprLowering(
       this.interner,
@@ -3006,6 +3268,8 @@ export class CCodegen {
       this.vtableBuilder,
       (methodDefId: DefId, placeTypeId: TypeId) =>
         this.resolveFinalizerName(methodDefId, placeTypeId),
+      mono.closureSites,
+      this.closureLowering,
     );
     stmt.lowerBody(emitter, cleanedBody);
     if (boundIfaceCallees !== undefined) {
@@ -3013,7 +3277,11 @@ export class CCodegen {
         boundIfaceCallees.add(ifaceMethodDefId);
       }
     }
-    if (returnType !== "void" && returnType !== "aster_Void_ret_t") {
+    if (
+      returnType !== "void" &&
+      returnType !== "aster_Void_ret_t" &&
+      !this.bodyAlwaysReturns(cleanedBody, sig.raises.length > 0)
+    ) {
       const zstInit =
         substReturn !== null && this.layout.layoutOf(this.interner.intern(substReturn)).isZst
           ? "{}"
@@ -3231,6 +3499,23 @@ export class CCodegen {
    */
   private sanitizeFileName(namespace: string): string {
     return namespace.replace(/\.|::/g, "_");
+  }
+
+  /**
+   * Collect the closure capture temp local IDs from a function's
+   * closure-site metadata. These IDs are passed to {@link cleanupMirBody}
+   * so MirCleanup preserves capture temps (and their Borrow sources)
+   * that are read by the C codegen's env-population statements but
+   * not by any MIR instruction (Master Plan §17.7).
+   */
+  private collectClosureCaptureLocalIds(closureSites: readonly ClosureSiteMetadata[]): Set<number> {
+    const ids: Set<number> = new Set<number>();
+    for (const site of closureSites) {
+      for (const cap of site.captures) {
+        ids.add(cap.captureLocalId);
+      }
+    }
+    return ids;
   }
 
   /**

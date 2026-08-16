@@ -156,17 +156,24 @@ import type {
   DeclModifier,
   RawModule,
   Expr,
+  Stmt,
   TypeNode,
   ConformDecl,
   StructDecl,
   EnumDecl,
+  EnumVariantPayload,
   UnionDecl,
+  InterfaceDecl,
+  InterfaceMember,
+  TypeAliasDecl,
   GenericArg,
+  GenericParams,
   Attribute,
   WhereClause,
   DeclIdent,
   FunBody,
   Arg,
+  Param,
 } from "../phase3_parser/AstNodes";
 import {
   BUILTINS_BY_NAME,
@@ -370,6 +377,19 @@ export class QueryOrchestrator {
   };
   /** The const/static values resolved by CTFE, keyed by DefId. */
   private readonly constValuesByDefId: Map<number, MetaValue> = new Map();
+
+  // ── Registration epoch guard (performance) ──
+  // Bumped whenever resolvedModules grows; checked by ensureQueryDrivenAnalysis()
+  // to skip redundant re-registration of all analysis modules.
+  /** Monotonic counter bumped whenever a new module is added to resolvedModules. */
+  private registrationEpoch: number = 0;
+  /** The epoch at which the last full registration was performed. */
+  private lastRegisteredEpoch: number = -1;
+  /** Per-checker epoch guards: skip registerAnalysisModulesOn* when epoch unchanged. */
+  private lastSigRegEpoch: number = -1;
+  private lastBodyRegEpoch: number = -1;
+  private lastBorrowRegEpoch: number = -1;
+  private lastCtfeRegEpoch: number = -1;
   /** The cross-module resolver callback. */
   private crossResolver: CrossModuleResolver | null = null;
   /** The cross-module static-method resolver callback. */
@@ -1023,6 +1043,7 @@ export class QueryOrchestrator {
       }
       const resolved: ResolvedModule = surfaceResultEarly.value.surface;
       this.resolvedModules.set(moduleId, resolved);
+      this.registrationEpoch++;
       this.tryResolveModuleAmuIntercept(moduleId);
       return ok<ResolvedModule, readonly Diagnostic[]>(resolved);
     }
@@ -1112,6 +1133,7 @@ export class QueryOrchestrator {
       );
     }
     this.resolvedModules.set(moduleId, resolved);
+    this.registrationEpoch++;
     const firstSeg: string = modEntry.namespace.split(".", 1)[0] ?? modEntry.namespace;
     this.registerPackageScope(firstSeg, resolved.moduleScope);
     // Refresh query-driven Decl indices with finalized AST (includes macros).
@@ -1459,7 +1481,7 @@ export class QueryOrchestrator {
       const diag: Diagnostic = makeDiagnostic(
         "error",
         "E0001",
-        `typecheck_body: no FunDecl registered for DefId ${defId}`,
+        `typecheck_body: no FunDecl registered for DefId ${defId}${this.amuBackedDefIdPackageHash.has(defId) ? " (AMU-backed, skipping)" : ""}`,
         SYNTHETIC_SPAN,
         makeModuleId(0),
       );
@@ -2208,7 +2230,44 @@ export class QueryOrchestrator {
    * inner expression identity (Phase 2: `signature_of` suspends and
    * demands `ctfe_eval` before Phase 5 resolution consumes them).
    */
-  private readonly typeUnquoteResults: Map<Expr, TypeNode> = new Map();
+  private readonly typeUnquoteResults: Map<string, TypeNode> = new Map();
+
+  /**
+   * Create a deterministic key for a type-position unquote expression,
+   * using its source span (file:line:col:len) instead of object identity.
+   * This ensures the `unquoteEvaluator` hook can match expressions even
+   * when the TypeNode carrying the expression has been cloned or
+   * transformed during resolution.
+   *
+   * @param expr - The unquote expression.
+   * @returns A string key based on the expression's source span.
+   */
+  private unquoteExprKey(expr: Expr): string {
+    const s: SourceSpan = expr.span;
+    return `${s.file as number}:${s.line}:${s.column}:${s.length}`;
+  }
+  /**
+   * Pending type-position unquote evaluations for generic declarations.
+   *
+   * When `expandTypePositionUnquotes` encounters an unquote in a generic
+   * struct/enum/union field that depends on abstract const-generic params,
+   * CTFE cannot evaluate it immediately. Instead, the ephemeral function
+   * DefId and the enclosing declaration's generic parameter info are stored
+   * here for on-demand just-in-time evaluation when concrete generic
+   * arguments become available (e.g., during monomorphization or codegen).
+   *
+   * Keyed by the original declaration's DefId. Each entry records the
+   * unquote expression, the ephemeral function DefId created for CTFE,
+   * and the generic parameters of the enclosing declaration.
+   */
+  private readonly pendingTypeUnquotes: Map<
+    DefId,
+    readonly {
+      readonly unquoteExpr: Expr;
+      readonly ephDefId: DefId;
+      readonly ownerGenericParams: GenericParams | null;
+    }[]
+  > = new Map();
   /**
    * Process-local handle DefId → package identity hash for AMU-backed
    * symbols (Phase 7 / Phase 8 Sec3 priming). Keyed by branded DefId so
@@ -2330,14 +2389,27 @@ export class QueryOrchestrator {
    * first demanded (Phase 1 items 4–5). No temporary DefIds and no private
    * CTFE instance for expand. Idempotent: refreshes registrations from
    * {@link analysisModules} without replacing live checker instances.
+   *
+   * Performance: guarded by the registration epoch. If no new modules have
+   * been added since the last call (registrationEpoch === lastRegisteredEpoch),
+   * the expensive per-module re-registration is skipped entirely, making this
+   * O(1) instead of O(F × (S+I+W)).
    */
   private ensureQueryDrivenAnalysis(): void {
+    if (this.registrationEpoch === this.lastRegisteredEpoch) {
+      // No new modules since last registration — skip all re-registration.
+      // wireUnquoteEvaluator / wireCtfeExternalProviders are idempotent and cheap.
+      this.wireUnquoteEvaluator();
+      this.wireCtfeExternalProviders();
+      return;
+    }
     this.setupSignatureChecker();
     this.setupBodyChecker();
     this.setupBorrowChecker();
     this.setupCtfeInterpreter();
     this.wireUnquoteEvaluator();
     this.wireCtfeExternalProviders();
+    this.lastRegisteredEpoch = this.registrationEpoch;
   }
 
   /**
@@ -2630,8 +2702,38 @@ export class QueryOrchestrator {
             span: call.span,
           };
         }
-        const handle = this.ctfe!.allocAst(quoted, UNTAGGED_HYGIENE_ID, null);
-        metaArgs.push({ kind: "ExprHandle", id: handle });
+        // Spec §12.2: when the argument is an explicit `quote do ... end`
+        // expression, unwrap the Quote and store its body as the ExprHandle.
+        // Without this, the raw Quote expression is stored as the
+        // ExprHandle, and the subsequent `#{param}` splicing inserts a Quote
+        // expression into the expanded body — which the CfgBuilder lowers
+        // to arena-construct calls (E0901 in generated C). Auto-quote
+        // (storing the raw expression as an ExprHandle) is only correct
+        // for non-Quote arguments like `"{}"` or `T`.
+        if (quoted.kind === "Quote") {
+          // Unwrap `quote do <expr> end` to the inner expression. When
+          // the body is a single expression statement, extract the
+          // expression directly. For multi-statement bodies, wrap as a
+          // Block expression. This avoids re-entering CTFE (which would
+          // create an ephemeral function with `TypeNode` return type and
+          // trigger E0401).
+          const bodyStmts: readonly Stmt[] = quoted.body;
+          let inner: Expr;
+          if (bodyStmts.length === 1 && bodyStmts[0]!.kind === "Expr") {
+            inner = bodyStmts[0]!.expr;
+          } else {
+            inner = {
+              kind: "Block",
+              stmts: [...bodyStmts],
+              span: quoted.span,
+            };
+          }
+          const handle = this.ctfe!.allocAst(inner, UNTAGGED_HYGIENE_ID, null);
+          metaArgs.push({ kind: "ExprHandle", id: handle });
+        } else {
+          const handle = this.ctfe!.allocAst(quoted, UNTAGGED_HYGIENE_ID, null);
+          metaArgs.push({ kind: "ExprHandle", id: handle });
+        }
         break;
       }
       if (callArgIdx >= call.args.length) {
@@ -2727,10 +2829,13 @@ export class QueryOrchestrator {
       return;
     }
     const exprs: Expr[] = [];
+    /** Generic params of the enclosing declaration (for ephemeral function capture). */
+    let ownerGenericParams: GenericParams | null = null;
     const funDecl: FunDecl | undefined =
       this.funDeclByDefId.get(defId) ?? this.ephemeralFunDecls.get(defId);
     if (funDecl !== undefined) {
       collectTypePositionUnquotesFromFun(funDecl, exprs);
+      ownerGenericParams = funDecl.generics;
     }
     const constDecl: ConstDecl | undefined = this.constDeclByDefId.get(defId);
     if (constDecl !== undefined) {
@@ -2740,12 +2845,60 @@ export class QueryOrchestrator {
     if (staticDecl !== undefined) {
       collectTypePositionUnquotes(staticDecl.ty, exprs);
     }
+    // Handle struct, enum, union, interface, and type-alias declarations
+    // whose field/member types may contain type-position unquotes (§11.9).
+    const decl: Decl | undefined = this.lookupDeclByDefId(defId);
+    if (decl !== undefined) {
+      switch (decl.kind) {
+        case "Struct":
+          collectTypePositionUnquotesFromStruct(decl, exprs);
+          ownerGenericParams = decl.generics;
+          break;
+        case "Enum":
+          collectTypePositionUnquotesFromEnum(decl, exprs);
+          ownerGenericParams = decl.generics;
+          break;
+        case "Union":
+          collectTypePositionUnquotesFromUnion(decl, exprs);
+          ownerGenericParams = decl.generics;
+          break;
+        case "Interface":
+          collectTypePositionUnquotesFromInterface(decl, exprs);
+          ownerGenericParams = decl.generics;
+          break;
+        case "TypeAlias":
+          collectTypePositionUnquotesFromTypeAlias(decl, exprs);
+          ownerGenericParams = decl.generics;
+          break;
+        case "Const":
+        case "Static":
+        case "Fun":
+        case "Module":
+        case "Import":
+        case "Conform":
+        case "Extend":
+        case "Extern":
+        case "UsingTypeToInterface":
+        case "UsingFromExpression":
+        case "UnquoteDecl":
+        case "ErrorDecl":
+          // Non-type declarations do not have type-position unquotes
+          // to collect (§11.9).
+          break;
+      }
+    }
+    /** Pending entries for unquotes that cannot be evaluated immediately. */
+    const pendingEntries: {
+      unquoteExpr: Expr;
+      ephDefId: DefId;
+      ownerGenericParams: GenericParams | null;
+    }[] = [];
     for (const expr of exprs) {
-      if (this.typeUnquoteResults.has(expr)) {
+      if (this.typeUnquoteResults.has(this.unquoteExprKey(expr))) {
         continue;
       }
       const ephId: DefId = ctx.allocEphemeralDefId();
-      const synthFun: FunDecl = makeEphemeralExprFunDecl(expr, ephId, "Meta");
+      const synthFun: FunDecl = makeEphemeralExprFunDecl(expr, ephId, "Meta", ownerGenericParams);
       this.ephemeralUnquoteExprs.set(ephId, expr);
       this.ephemeralFunDecls.set(ephId, synthFun);
       this.funDeclByDefId.set(ephId, synthFun);
@@ -2761,6 +2914,15 @@ export class QueryOrchestrator {
       this.registerEphemeralWithCheckers(ephId);
       const evalResult = await this.demandCtfeEvalKey(ctx, ephId, [], expr.span);
       if (!evalResult.ok || evalResult.value === null) {
+        // CTFE evaluation failed — the unquote may depend on abstract
+        // const-generic params that are not yet concrete. Record it as
+        // pending for on-demand just-in-time evaluation when concrete
+        // generic arguments become available (§11.9 / §12.4).
+        pendingEntries.push({
+          unquoteExpr: expr,
+          ephDefId: ephId,
+          ownerGenericParams,
+        });
         continue;
       }
       const mv: MetaValue = evalResult.value;
@@ -2778,9 +2940,137 @@ export class QueryOrchestrator {
       }
       const entry = this.ctfe.derefAst(mv.id);
       if (entry?.payload !== undefined && entry.payload !== null) {
-        this.typeUnquoteResults.set(expr, entry.payload as TypeNode);
+        this.typeUnquoteResults.set(this.unquoteExprKey(expr), entry.payload as TypeNode);
       }
     }
+    // Store pending unquotes for on-demand evaluation when concrete
+    // generic arguments become available during monomorphization.
+    if (pendingEntries.length > 0) {
+      this.pendingTypeUnquotes.set(defId, pendingEntries);
+    }
+    // Clear any stale E0402 errors from checker.errorsRef that were
+    // recorded during nested demand-driven resolution before the
+    // unquote was resolved by this function.
+    if (this.checker !== null) {
+      this.checker.clearE0402Deferrals();
+    }
+  }
+
+  /**
+   * Look up a top-level `Decl` by its `DefId` across all resolved surface
+   * results. This is used by `expandTypePositionUnquotes` to find struct,
+   * enum, union, interface, and type-alias declarations that are not stored
+   * in the dedicated `funDeclByDefId` / `constDeclByDefId` /
+   * `staticDeclByDefId` maps.
+   *
+   * @param defId - The DefId to look up.
+   * @returns The `Decl`, or `undefined` when not found.
+   */
+  private lookupDeclByDefId(defId: DefId): Decl | undefined {
+    const moduleId: ModuleId | undefined = this.defIdToModuleId.get(defId);
+    if (moduleId !== undefined) {
+      const surface: SurfaceDefTableResult | undefined = this.surfaceResults.get(moduleId);
+      if (surface !== undefined) {
+        return surface.declByDefId.get(defId);
+      }
+    }
+    const absent: Decl | undefined = undefined;
+    return absent;
+  }
+
+  /**
+   * On-demand just-in-time CTFE evaluation of pending type-position
+   * unquotes for a declaration that now has concrete generic arguments
+   * available (§11.9 / §12.4).
+   *
+   * When `expandTypePositionUnquotes` encounters an unquote in a generic
+   * struct/enum/union that depends on abstract const-generic params, it
+   * records the evaluation as pending. This method is called when concrete
+   * generic arguments become available (e.g., during body type checking of
+   * a struct expression like `OptimizedHeader[8]`) to resolve those
+   * pending unquotes by evaluating the ephemeral meta functions with the
+   * concrete arguments.
+   *
+   * @param ctx       - The query context.
+   * @param structDefId - The DefId of the struct/enum/union with pending unquotes.
+   * @param concreteArgs - The concrete generic argument MetaValues (in order
+   *                       matching the declaration's `GenericParams`).
+   * @returns The number of pending unquotes successfully resolved.
+   */
+  public async resolvePendingTypeUnquotes(
+    ctx: QueryContext,
+    structDefId: DefId,
+    concreteArgs: readonly MetaValue[] = [],
+  ): Promise<number> {
+    const pending:
+      | readonly {
+          unquoteExpr: Expr;
+          ephDefId: DefId;
+          ownerGenericParams: GenericParams | null;
+        }[]
+      | undefined = this.pendingTypeUnquotes.get(structDefId);
+    if (pending === undefined || pending.length === 0) {
+      return 0;
+    }
+    if (this.ctfe === null) {
+      return 0;
+    }
+    let resolved: number = 0;
+    for (const entry of pending) {
+      if (this.typeUnquoteResults.has(this.unquoteExprKey(entry.unquoteExpr))) {
+        resolved += 1;
+        continue;
+      }
+      const evalResult = await this.demandCtfeEvalKey(
+        ctx,
+        entry.ephDefId,
+        concreteArgs,
+        entry.unquoteExpr.span,
+      );
+      if (!evalResult.ok || evalResult.value === null) {
+        continue;
+      }
+      const mv: MetaValue = evalResult.value;
+      if (mv.kind !== "TypeHandle") {
+        this.engine.emit(
+          makeDiagnostic(
+            "error",
+            "E0402",
+            `Type-level unquote #{...} must evaluate to a TypeHandle (got ${mv.kind})`,
+            entry.unquoteExpr.span,
+            this.defIdToModuleId.get(structDefId) ?? makeModuleId(0),
+          ),
+        );
+        continue;
+      }
+      const astEntry = this.ctfe.derefAst(mv.id);
+      if (astEntry?.payload !== undefined && astEntry.payload !== null) {
+        this.typeUnquoteResults.set(
+          this.unquoteExprKey(entry.unquoteExpr),
+          astEntry.payload as TypeNode,
+        );
+        resolved += 1;
+      }
+    }
+    return resolved;
+  }
+
+  /**
+   * Check whether a declaration has pending type-position unquotes that
+   * require on-demand evaluation with concrete generic arguments.
+   *
+   * @param defId - The declaration DefId to check.
+   * @returns `true` when pending unquotes exist for this declaration.
+   */
+  public hasPendingTypeUnquotes(defId: DefId): boolean {
+    const pending:
+      | readonly {
+          unquoteExpr: Expr;
+          ephDefId: DefId;
+          ownerGenericParams: GenericParams | null;
+        }[]
+      | undefined = this.pendingTypeUnquotes.get(defId);
+    return pending !== undefined && pending.length > 0;
   }
 
   /**
@@ -2873,14 +3163,31 @@ export class QueryOrchestrator {
           }
           const defId: DefId | null = this.lookupDefId(resolved, funName);
           if (defId !== null) {
-            this.bodyChecker.registerFunDecl(
-              defId,
-              decl,
-              resolved.moduleScope,
-              resolved.conformanceEnv,
-              resolved.extendStaticMethods,
-              resolved.extendInstanceMethods,
-            );
+            // Prefer the expanded FunDecl from funDeclByDefId when
+            // available (Spec §11.7): expandBodyMacros rewrites
+            // @implicit_unquote calls in function bodies, storing the
+            // expanded body in funDeclByDefId. Re-registering the
+            // original raw decl would overwrite the expanded body and
+            // lose the macro-expanded code (e.g. println→IO calls).
+            const expandedDecl: FunDecl | undefined = this.funDeclByDefId.get(defId);
+            const funDeclToRegister: FunDecl = expandedDecl !== undefined ? expandedDecl : decl;
+            // Validate that the expanded/raw FunDecl actually corresponds to this
+            // DefId to prevent cross-function body contamination when DefIds get
+            // recycled during epoch re-registration (source-free E0619 fix).
+            const declName =
+              funDeclToRegister.name?.kind === "Name" ? funDeclToRegister.name.name : "";
+            const tableEntry = this.defTable.lookup(defId);
+            const isValid = tableEntry !== undefined && tableEntry.name === declName;
+            if (isValid) {
+              this.bodyChecker.registerFunDecl(
+                defId,
+                funDeclToRegister,
+                resolved.moduleScope,
+                resolved.conformanceEnv,
+                resolved.extendStaticMethods,
+                resolved.extendInstanceMethods,
+              );
+            }
           }
         }
       }
@@ -2942,9 +3249,15 @@ export class QueryOrchestrator {
           }
           const defId: DefId | null = this.lookupDefId(resolved, funName);
           if (defId !== null) {
+            // Prefer the expanded FunDecl from funDeclByDefId when
+            // available (Spec §11.7): mirrors the same logic in
+            // registerAnalysisModulesOnBodyChecker so MIR lowering
+            // sees the macro-expanded body instead of the raw original.
+            const expandedDecl: FunDecl | undefined = this.funDeclByDefId.get(defId);
+            const funDeclToRegister: FunDecl = expandedDecl !== undefined ? expandedDecl : decl;
             this.borrowChecker.registerFunDecl(
               defId,
-              decl,
+              funDeclToRegister,
               resolved.moduleScope,
               resolved.extendStaticMethods,
               resolved.extendInstanceMethods,
@@ -3031,7 +3344,10 @@ export class QueryOrchestrator {
       this.crossResolver = crossRes;
       this.checker = new SignatureChecker(this.defTable, this.interner, crossRes);
     }
-    this.registerAnalysisModulesOnSignatureChecker();
+    if (this.lastSigRegEpoch !== this.registrationEpoch) {
+      this.registerAnalysisModulesOnSignatureChecker();
+      this.lastSigRegEpoch = this.registrationEpoch;
+    }
   }
 
   /**
@@ -3060,7 +3376,8 @@ export class QueryOrchestrator {
     this.wireTypeInfoProvider();
     const checker: SignatureChecker = this.checker;
     checker.unquoteEvaluator = (expr: Expr): Result<TypeNode, string> | null => {
-      const precomputed: TypeNode | undefined = this.typeUnquoteResults.get(expr);
+      const key: string = this.unquoteExprKey(expr);
+      const precomputed: TypeNode | undefined = this.typeUnquoteResults.get(key);
       if (precomputed !== undefined) {
         return ok<TypeNode, string>(precomputed);
       }
@@ -3373,8 +3690,19 @@ export class QueryOrchestrator {
       }
     }
     checker.validateConformances();
+    // Clear stale E0402 errors: after all signature_of demands have
+    // completed (including expandTypePositionUnquotes), any type-position
+    // unquotes that were successfully resolved via CTFE should no longer
+    // emit E0402. However, during nested demand chains (ctfe_eval →
+    // mir_of → typecheck_body → signature_of), the unquoteEvaluator
+    // hook may encounter an unquote before its CTFE result is stored
+    // in typeUnquoteResults, recording a stale E0402. Remove those
+    // stale errors now that all resolutions are complete.
+    if (this.typeUnquoteResults.size > 0) {
+      checker.clearE0402Deferrals();
+    }
     // Emit all signature-typechecking errors, including unresolved
-    // type-level unquotes.
+    // type-level unquotes (if any remain after cleanup).
     for (const se of checker.errorsRef) {
       this.engine.emit(makeDiagnostic("error", se.code, se.message, se.span, makeModuleId(0)));
       if (se.code === "E0402") {
@@ -3399,7 +3727,10 @@ export class QueryOrchestrator {
    * Decl maps from {@link analysisModules}.
    */
   private setupCtfeInterpreter(): void {
-    this.registerAnalysisModulesOnCtfeMaps();
+    if (this.lastCtfeRegEpoch !== this.registrationEpoch) {
+      this.registerAnalysisModulesOnCtfeMaps();
+      this.lastCtfeRegEpoch = this.registrationEpoch;
+    }
     if (this.ctfe !== null) {
       return;
     }
@@ -3613,6 +3944,40 @@ export class QueryOrchestrator {
       }
       return mirDemand.value.mir;
     });
+    // Wire the const/static value demander so that CTFE can resolve
+    // `GlobalRef` operands referencing other const/static declarations
+    // (PROJECT_STATUS_REPORT §4.3). Without this, an initializer like
+    // `const T: Usize = S + 2` resolves `S` to Unit and emits `{0}` in C.
+    // The demander demands `ctfe_eval` for the referenced DefId through
+    // the active query context (demand-driven, memoized, cycle-safe).
+    this.ctfe.setAsyncConstValueDemander(async (defId: DefId): Promise<MetaValue | null> => {
+      // Only const/static DefIds have CTFE-evaluable initializers.
+      if (!this.constDeclByDefId.has(defId) && !this.staticDeclByDefId.has(defId)) {
+        const absent: MetaValue | null = null;
+        return absent;
+      }
+      // Fast path: the value was already computed by a prior ctfe_eval
+      // demand. Const/static values are immutable once computed.
+      const cached: MetaValue | undefined = this.constValuesByDefId.get(defId);
+      if (cached !== undefined) {
+        return cached;
+      }
+      // Slow path: demand ctfe_eval for the referenced const/static
+      // through the active query context. The query engine memoizes
+      // the result; a cyclic const dependency fails ctfe_eval and
+      // returns null, which the MetaVm treats as Unit.
+      const qctx: QueryContext | null = this.activeCtfeQueryContext;
+      if (qctx === null) {
+        const absent: MetaValue | null = null;
+        return absent;
+      }
+      const result = await this.demandCtfeEvalKey(qctx, defId);
+      if (!result.ok) {
+        const absent: MetaValue | null = null;
+        return absent;
+      }
+      return result.value;
+    });
     // Phase 4: QuoteExpander emits constructor MIR via CfgBuilder; no
     // process-local quote-body registrar remains.
   }
@@ -3672,7 +4037,10 @@ export class QueryOrchestrator {
         return binding.defId;
       },
     );
-    this.registerAnalysisModulesOnBodyChecker();
+    if (this.lastBodyRegEpoch !== this.registrationEpoch) {
+      this.registerAnalysisModulesOnBodyChecker();
+      this.lastBodyRegEpoch = this.registrationEpoch;
+    }
   }
 
   /**
@@ -3770,8 +4138,35 @@ export class QueryOrchestrator {
         this.bodyChecker!,
         staticMethodResolver,
       );
+      // Phase 6 item 8 / Phase 8: free names in expanded quote AST
+      // resolve against the synthesizing macro's origin module scope
+      // (Spec §11.7 / §12.3.1). The CfgBuilder uses this resolver
+      // to look up quote-synthesized callees (e.g. `stdout` in `std`)
+      // that are not imported in the consuming module.
+      this.borrowChecker.setOriginModuleCalleeResolver(
+        (originModuleId: number, name: string, namespace: "value" | "type"): DefId | null => {
+          const resolved: ResolvedModule | undefined =
+            this.resolvedModules.get(originModuleId) ??
+            this.surfaceResults.get(originModuleId)?.surface;
+          if (resolved === undefined) {
+            const absent: DefId | null = null;
+            return absent;
+          }
+          const binding =
+            resolved.moduleScope.lookupLocal(namespace, name) ??
+            (namespace === "value" ? resolved.moduleScope.lookupLocal("macro", name) : null);
+          if (binding === null) {
+            const absent2: DefId | null = null;
+            return absent2;
+          }
+          return binding.defId;
+        },
+      );
     }
-    this.registerAnalysisModulesOnBorrowChecker();
+    if (this.lastBorrowRegEpoch !== this.registrationEpoch) {
+      this.registerAnalysisModulesOnBorrowChecker();
+      this.lastBorrowRegEpoch = this.registrationEpoch;
+    }
   }
 
   /**
@@ -5556,6 +5951,7 @@ export class QueryOrchestrator {
       };
       this.surfaceResults.set(moduleIdNum, result);
       this.resolvedModules.set(moduleIdNum, surface);
+      this.registrationEpoch++;
       // Hot-bind the AMU reader to this module id for intercepts.
       this.driver.cacheManager.readAmu(moduleId, packageHash);
     }
@@ -5846,6 +6242,7 @@ export class QueryOrchestrator {
       branchCount: 0,
       diagnosticCount: 0,
       typeInfoAccessorCallees: new Set<DefId>(),
+      closureSites: [],
     };
     if (this.borrowChecker !== null) {
       this.borrowChecker.primeMir(result);
@@ -8199,7 +8596,12 @@ function collectDeclsByDefId(
   }
   nameToDefId.set(name, defId);
   if (decl.kind === "Fun") {
-    funDeclByDefId.set(defId, decl);
+    // Do not overwrite an existing expanded FunDecl (Spec §11.7):
+    // expandBodyMacros stores macro-expanded bodies in funDeclByDefId.
+    // Overwriting with the original raw decl would lose the expansion.
+    if (!funDeclByDefId.has(defId)) {
+      funDeclByDefId.set(defId, decl);
+    }
   } else if (decl.kind === "Const") {
     constDeclByDefId.set(defId, decl);
   } else if (decl.kind === "Static") {
@@ -8435,6 +8837,160 @@ function collectTypePositionUnquotesFromFun(decl: FunDecl, out: Expr[]): void {
   }
 }
 
+/**
+ * Collect type-position unquotes from const-generic parameter type bounds.
+ *
+ * @param generics - The generic params to walk.
+ * @param out      - Destination list.
+ */
+function collectTypePositionUnquotesFromGenericParams(generics: GenericParams, out: Expr[]): void {
+  for (const p of generics.params) {
+    if (p.kind === "Const") {
+      collectTypePositionUnquotes(p.ty, out);
+    }
+  }
+}
+
+/**
+ * Collect type-position unquotes from a StructDecl — walks tuple fields
+ * and named field types, plus const-generic parameter type bounds.
+ *
+ * @param decl - The struct declaration.
+ * @param out  - Destination list.
+ */
+function collectTypePositionUnquotesFromStruct(decl: StructDecl, out: Expr[]): void {
+  if (decl.generics !== null) {
+    collectTypePositionUnquotesFromGenericParams(decl.generics, out);
+  }
+  if (decl.tupleFields !== null) {
+    for (const ty of decl.tupleFields) {
+      collectTypePositionUnquotes(ty, out);
+    }
+  }
+  if (decl.fields !== null) {
+    for (const f of decl.fields) {
+      collectTypePositionUnquotes(f.ty, out);
+    }
+  }
+}
+
+/**
+ * Collect type-position unquotes from an EnumDecl — walks variant payload
+ * types (both tuple and struct forms), plus const-generic parameter type
+ * bounds.
+ *
+ * @param decl - The enum declaration.
+ * @param out  - Destination list.
+ */
+function collectTypePositionUnquotesFromEnum(decl: EnumDecl, out: Expr[]): void {
+  if (decl.generics !== null) {
+    collectTypePositionUnquotesFromGenericParams(decl.generics, out);
+  }
+  for (const v of decl.variants) {
+    if (v.payload !== null) {
+      collectTypePositionUnquotesFromVariantPayload(v.payload, out);
+    }
+  }
+}
+
+/**
+ * Collect type-position unquotes from an enum variant payload.
+ *
+ * @param payload - The variant payload.
+ * @param out     - Destination list.
+ */
+function collectTypePositionUnquotesFromVariantPayload(
+  payload: EnumVariantPayload,
+  out: Expr[],
+): void {
+  if (payload.kind === "Tuple") {
+    for (const ty of payload.types) {
+      collectTypePositionUnquotes(ty, out);
+    }
+  } else {
+    for (const f of payload.fields) {
+      collectTypePositionUnquotes(f.ty, out);
+    }
+  }
+}
+
+/**
+ * Collect type-position unquotes from a UnionDecl — walks union field
+ * types, plus const-generic parameter type bounds.
+ *
+ * @param decl - The union declaration.
+ * @param out  - Destination list.
+ */
+function collectTypePositionUnquotesFromUnion(decl: UnionDecl, out: Expr[]): void {
+  if (decl.generics !== null) {
+    collectTypePositionUnquotesFromGenericParams(decl.generics, out);
+  }
+  for (const f of decl.fields) {
+    collectTypePositionUnquotes(f.ty, out);
+  }
+}
+
+/**
+ * Collect type-position unquotes from an InterfaceDecl — walks member
+ * signatures (FunDecl boundaries), associated type bounds, and
+ * interface const types, plus const-generic parameter type bounds.
+ *
+ * @param decl - The interface declaration.
+ * @param out  - Destination list.
+ */
+function collectTypePositionUnquotesFromInterface(decl: InterfaceDecl, out: Expr[]): void {
+  if (decl.generics !== null) {
+    collectTypePositionUnquotesFromGenericParams(decl.generics, out);
+  }
+  for (const m of decl.members) {
+    collectTypePositionUnquotesFromInterfaceMember(m, out);
+  }
+}
+
+/**
+ * Collect type-position unquotes from a single interface member.
+ *
+ * @param m   - The interface member.
+ * @param out - Destination list.
+ */
+function collectTypePositionUnquotesFromInterfaceMember(m: InterfaceMember, out: Expr[]): void {
+  switch (m.kind) {
+    case "Fun":
+      collectTypePositionUnquotesFromFun(m, out);
+      break;
+    case "TypeAlias":
+      if (m.aliased !== null) {
+        collectTypePositionUnquotes(m.aliased, out);
+      }
+      break;
+    case "InterfaceConst":
+      collectTypePositionUnquotes(m.ty, out);
+      break;
+    case "AssociatedType":
+      // Associated types have no type-position unquotes in their
+      // declaration (they are abstract type slots).
+      break;
+    case "ErrorDecl":
+      break;
+  }
+}
+
+/**
+ * Collect type-position unquotes from a TypeAliasDecl — walks the
+ * aliased type, plus const-generic parameter type bounds.
+ *
+ * @param decl - The type-alias declaration.
+ * @param out  - Destination list.
+ */
+function collectTypePositionUnquotesFromTypeAlias(decl: TypeAliasDecl, out: Expr[]): void {
+  if (decl.generics !== null) {
+    collectTypePositionUnquotesFromGenericParams(decl.generics, out);
+  }
+  if (decl.aliased !== null) {
+    collectTypePositionUnquotes(decl.aliased, out);
+  }
+}
+
 function collectDecls(mv: MetaValue, ctfe: CtfeInterpreter): Decl[] {
   if (mv.kind === "DeclHandle") {
     const entry = ctfe.derefAst(mv.id);
@@ -8504,21 +9060,67 @@ function collectExplicitArgFingerprints(
  * @param expr  - The expression body.
  * @param ephId - The ephemeral DefId from {@link QueryContext.allocEphemeralDefId}.
  * @param kind  - `"Meta"` for unquotes; `"Const"` for const/static initializers.
+ * @param ownerGenericParams - Optional generic params from the enclosing
+ *          declaration (e.g., a generic struct's `[const N: Usize]`).
+ *          When provided, the const-generic params are added as value
+ *          parameters to the ephemeral function so that CTFE evaluation
+ *          can reference them (§11.9).
  * @returns A synthetic FunDecl suitable for BodyChecker / BorrowChecker registration.
  */
-function makeEphemeralExprFunDecl(expr: Expr, ephId: DefId, kind: "Meta" | "Const"): FunDecl {
+function makeEphemeralExprFunDecl(
+  expr: Expr,
+  ephId: DefId,
+  kind: "Meta" | "Const",
+  ownerGenericParams: GenericParams | null = null,
+): FunDecl {
   const nameStr: string = `__aster_eph_${kind.toLowerCase()}_${ephId}`;
   const nameIdent: DeclIdent = {
     kind: "Name",
     name: nameStr,
     span: expr.span,
   };
+  // When the enclosing declaration has const-generic params, add them as
+  // value parameters to the ephemeral function so the unquote expression
+  // can reference them during CTFE evaluation (§11.9 / §12.4).
+  const params: Param[] = [];
+  if (ownerGenericParams !== null) {
+    for (const gp of ownerGenericParams.params) {
+      if (gp.kind === "Const") {
+        params.push({
+          kind: "Regular",
+          const: true,
+          name: gp.name,
+          ty: gp.ty,
+          default: null,
+          span: gp.span,
+        });
+      }
+    }
+  }
+  // For type-position unquotes (`kind === "Meta"`), the body expression
+  // returns a `TypeNode` (§11.9). Set the return type annotation so the
+  // body typechecker knows the expected return type. `TypeNode` lives in
+  // `core, core.meta.ast` and is referenced by its unqualified name
+  // within the module scope (the NameBinder imports it automatically
+  // for meta function contexts). For `kind === "Const"`, the return
+  // type is left null (inferred as Void / the const's declared type).
+  const retType: TypeNode | null =
+    kind === "Meta"
+      ? {
+          kind: "Path",
+          path: {
+            segments: [{ name: "TypeNode", generics: [], span: expr.span }],
+            span: expr.span,
+          },
+          span: expr.span,
+        }
+      : null;
   return {
     kind: "Fun",
     name: nameIdent,
-    generics: null,
-    params: { params: [], span: expr.span },
-    retType: null,
+    generics: ownerGenericParams,
+    params: { params, span: expr.span },
+    retType,
     givenParams: null,
     raises: [],
     whereClauses: [],

@@ -309,9 +309,9 @@ export interface ResolvedModule {
    * (because non-view conformance methods can have name collisions
    * across multiple interface conformances — e.g. `Text` conforms to
    * both `Subscript[Range]` and `Subscript[RangeInclusive]`, both
-   * defining `at` — and the C mangling does not yet disambiguate them
-   * by interface name). Extend-block instance methods do NOT have this
-   * collision issue and are all registered.
+   * defining `at` — and the C mangling omits the interface name
+   * qualifier for these symbols). Extend-block instance methods do
+   * NOT have this collision issue and are all registered.
    */
   readonly conformanceMethodDefIds: ReadonlySet<DefId>;
   /**
@@ -324,8 +324,8 @@ export interface ResolvedModule {
    * A set of DefIds for extend-block instance methods whose target
    * type is "emit-capable" — i.e. a concrete user-defined aggregate
    * (Struct/Enum/Union/Opaque) or a builtin intrinsic other than
-   * `Task[T]` (which has vtable function-pointer calls the codegen
-   * cannot yet handle reliably). Used by `main.ts` to register these
+   * `Task[T]` (which has vtable function-pointer calls requiring
+   * async runtime support). Used by `main.ts` to register these
    * methods with the BodyChecker and BorrowChecker and demand
    * `typecheckBody` / `mirOf` for them, so their bodies are emitted
    * to C as real function definitions.
@@ -844,8 +844,8 @@ export class NameBinder {
    * A set of DefIds for NON-view extend-block instance methods whose
    * target type is emit-capable (a concrete user-defined aggregate
    * such as Struct/Enum/Union/Opaque, or a builtin intrinsic other
-   * than `Task[T]` which has vtable function-pointer calls the
-   * codegen cannot yet handle reliably). Populated by
+   * than `Task[T]` which has vtable function-pointer calls
+   * requiring async runtime support). Populated by
    * {@link collectExtendInstanceMethods} and exposed via
    * {@link ResolvedModule.emitCapableExtendInstanceMethodDefIds} for
    * `main.ts` to consume when registering methods with the
@@ -1436,9 +1436,11 @@ export class NameBinder {
    * resolve to the conformance method's signature (Spec §8.4 Tier 1).
    *
    * As with {@link collectExtendInstanceMethods}, conformance method
-   * bodies are NOT typechecked or emitted to C — many have constructs
-   * the codegen cannot yet handle. By not pushing to `topLevelIds`,
-   * the C codegen skips emitting prototypes and bodies, and the
+   * bodies are NOT typechecked or emitted to C. Conformance methods
+   * are provided by conformance implementations rather than
+   * carrying default definitions. By not pushing to
+   * `topLevelIds`, the C codegen skips emitting standalone
+   * prototypes and bodies for these declarations, and the
    * CfgBuilder emits `DefId=null` for calls to these methods.
    *
    * @param decl         - The `conform` declaration.
@@ -1643,8 +1645,8 @@ export class NameBinder {
    *      `Bytes`, `Type[T]`, and `Byte` all have emit-capable
    *      instance methods. `Task[T]` is excluded because its
    *      instance methods (e.g. `Task.poll`) invoke function pointers
-   *      through `(*self.vtable).method(...)` which the codegen
-   *      cannot yet lower correctly.
+   *      through `(*self.vtable).method(...)` requiring async
+   *      runtime lowering.
    *
    * The NON-emit-capable categories are:
    *

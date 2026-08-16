@@ -58,6 +58,9 @@ import {
   type BorrowSite,
   type CrossModuleStaticMethodResolver,
   nullCrossModuleStaticMethodResolver,
+  type OriginModuleCalleeResolver,
+  nullOriginModuleCalleeResolver,
+  type ClosureSiteMetadata,
 } from "./CfgBuilder";
 import { LoanTracker, type LoanDiagnostic, makeOriginId } from "./LoanTracker";
 import { RegionGraph } from "./RegionGraph";
@@ -71,6 +74,15 @@ import { AsyncBorrowCheck, emptyAsyncContext, makeAsyncContext } from "./AsyncBo
  * avoids allocating a fresh `Set` for every such function.
  */
 const emptyDefIdSet: ReadonlySet<DefId> = new Set<DefId>();
+
+/**
+ * Module-private shared empty closure-sites array used as the default
+ * value for {@link MirOfResult.closureSites} when a function's MIR
+ * body is `null` (builtins, extern declarations, abstract methods,
+ * recursive-cycle placeholders). Sharing a single frozen empty array
+ * avoids allocating a fresh array for every such function.
+ */
+const emptyClosureSites: readonly ClosureSiteMetadata[] = [];
 
 /**
  * A borrow-checker diagnostic, wrapping the {@link LoanDiagnostic} with
@@ -123,6 +135,19 @@ export interface MirOfResult {
    * Empty for functions that don't contain any `Type::info()` calls.
    */
   readonly typeInfoAccessorCallees: ReadonlySet<DefId>;
+  /**
+   * Per-function closure sites recorded by the CfgBuilder (Master
+   * Plan §17.7).
+   *
+   * Each entry corresponds to a `Closure` expression in the function
+   * body. The C codegen consults this list to synthesize env-struct
+   * typedefs and exec function definitions for each closure, and to
+   * replace the placeholder `Const Null` Assign with the proper
+   * closure struct literal at each closure-site local.
+   *
+   * Empty for functions that don't contain any `Closure` expressions.
+   */
+  readonly closureSites: readonly ClosureSiteMetadata[];
 }
 
 /**
@@ -193,6 +218,13 @@ export class BorrowChecker {
   private readonly seenWitnessIds: Set<string> = new Set();
   /** The lookup from DefId -> signature type (for the MirFunction record). */
   private readonly signatureTypes: Map<number, TypeId> = new Map();
+  /**
+   * Per-`PathSegment.originModuleId` callee resolver (Spec §11.7 / §12.3.1).
+   * Forwarded to {@link CfgBuilder} during MIR lowering so that
+   * quote-synthesized callees from `@implicit_unquote` expansions resolve
+   * against their origin module's scope.
+   */
+  private originModuleCalleeResolver: OriginModuleCalleeResolver = nullOriginModuleCalleeResolver();
 
   /**
    * Construct a `BorrowChecker`.
@@ -249,6 +281,20 @@ export class BorrowChecker {
   }
 
   /**
+   * Install the origin-module callee resolver (Spec §11.7 / §12.3.1).
+   * When a `PathSegment` carries `originModuleId` (set by
+   * {@link QuoteExpander} during CTFE expansion), and the callee
+   * cannot be resolved in the current module's scope, the resolver
+   * consults the origin module's scope instead. Forwarded to
+   * {@link CfgBuilder} during MIR lowering.
+   *
+   * @param resolver - The resolver callback.
+   */
+  public setOriginModuleCalleeResolver(resolver: OriginModuleCalleeResolver): void {
+    this.originModuleCalleeResolver = resolver;
+  }
+
+  /**
    * Register a function declaration's AST node and enclosing module
    * scope, so the BorrowChecker can find the body when `mir_of` is
    * subsequently demanded.
@@ -274,6 +320,13 @@ export class BorrowChecker {
     extendStaticMethods: ReadonlyMap<string, DefId>,
     extendInstanceMethods: ReadonlyMap<string, DefId> = new Map<string, DefId>(),
   ): void {
+    // When the FunDecl body changed (e.g. after @implicit_unquote
+    // expansion by expandBodyMacros), invalidate the cached MIR so
+    // the next mirOf demand re-lowers with the expanded body.
+    const existingDecl: FunDecl | undefined = this.funDecls.get(defId);
+    if (existingDecl !== undefined && existingDecl !== decl) {
+      this.cache.delete(defId);
+    }
     this.funDecls.set(defId, decl);
     this.moduleScopes.set(defId, moduleScope);
     this.moduleExtendStaticMethods.set(defId, extendStaticMethods);
@@ -408,6 +461,7 @@ export class BorrowChecker {
         branchCount: 0,
         diagnosticCount: 0,
         typeInfoAccessorCallees: emptyDefIdSet,
+        closureSites: emptyClosureSites,
       };
       this.cache.set(key, result);
       return result;
@@ -433,6 +487,7 @@ export class BorrowChecker {
         branchCount: 0,
         diagnosticCount: 0,
         typeInfoAccessorCallees: emptyDefIdSet,
+        closureSites: emptyClosureSites,
       };
       this.cache.set(key, result);
       return result;
@@ -457,6 +512,7 @@ export class BorrowChecker {
         branchCount: 0,
         diagnosticCount: 0,
         typeInfoAccessorCallees: emptyDefIdSet,
+        closureSites: emptyClosureSites,
       };
       this.cache.set(key, result);
       return result;
@@ -481,6 +537,7 @@ export class BorrowChecker {
         branchCount: 0,
         diagnosticCount: 0,
         typeInfoAccessorCallees: emptyDefIdSet,
+        closureSites: emptyClosureSites,
       };
       return result;
     }
@@ -518,6 +575,7 @@ export class BorrowChecker {
         branchCount: 0,
         diagnosticCount: 0,
         typeInfoAccessorCallees: emptyDefIdSet,
+        closureSites: emptyClosureSites,
       };
     }
     // Demand typecheckBody first (Phase 7) and pass TypedBody into
@@ -535,6 +593,7 @@ export class BorrowChecker {
       defId,
       this.globalConformanceWitnesses,
       typedBody,
+      this.originModuleCalleeResolver,
     );
     const body: MirBody = builder.build();
     // Construct the loan tracker.
@@ -619,6 +678,7 @@ export class BorrowChecker {
       branchCount: builder.branchInstrCount,
       diagnosticCount,
       typeInfoAccessorCallees: builder.typeInfoAccessorCallees,
+      closureSites: builder.closureSitesRef,
     };
   }
 

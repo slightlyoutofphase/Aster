@@ -432,6 +432,19 @@ export class SignatureChecker {
   /** Mapping from Array TypeId to the constant's DefId defining its length. */
   public readonly arrayLengthConsts: Map<number, DefId> = new Map();
   /**
+   * Mapping from an Array's (pre-substitution) TypeId to the original
+   * length `Expr` AST node, captured when `resolveArrayLength` could not
+   * fold the expression to a literal at signature-resolution time.
+   *
+   * This occurs for const-generic-dependent array lengths such as
+   * `data: [T; Rows * Cols]` inside a generic struct `Matrix[T, const
+   * Rows, const Cols]`. The expression is stored here so the C codegen
+   * (Phase 10 `CTypeLayout.layoutStruct`) can re-evaluate it with the
+   * concrete const-generic substitutions known at the instantiation
+   * site (Phase 4 acceptance criterion).
+   */
+  public readonly arrayLengthExprs: Map<number, Expr> = new Map();
+  /**
    * The set of DefIds currently being resolved (for recursive cycle
    * detection). When `signatureOf` is re-entered for a DefId already in
    * this set, an `E0403_RECURSIVE_TYPE_CYCLE` is emitted and an
@@ -1475,6 +1488,7 @@ export class SignatureChecker {
   private resolveSignature(defId: DefId): Signature {
     const entry: { readonly decl: Decl; readonly moduleScope: ScopeType } | undefined =
       this.modulesByDefId.get(defId);
+
     if (entry === undefined) {
       // Not a user-level decl; check if it's a generic param.
       const sym: SymbolEntry | undefined = this.defTable.lookup(defId);
@@ -2764,13 +2778,21 @@ export class SignatureChecker {
     if (ty.kind === "Array") {
       const elem: TypeRepr = this.resolveTypeNode(ty.elem);
       // The array length is a const expression; we recognize literal
-      // integer expressions directly and return their value. Non-literal
-      // length expressions (e.g. references to `const N: Usize`) return
-      // `0n`; the actual length is re-resolved when the MetaVM evaluates
-      // the const during body typechecking or reflection.
-      const length: bigint = this.resolveArrayLength(ty.length);
-      const arrayTypeRepr: TypeRepr = { kind: "Array", elem: this.interner.intern(elem), length };
+      // integer expressions and arithmetic over literals directly and
+      // return their value. Non-literal length expressions (e.g.
+      // references to const-generic parameters `Rows * Cols` inside a
+      // generic struct) are recorded in `arrayLengthExprs` keyed by
+      // this array's TypeId so the Phase 10 C codegen can re-evaluate
+      // them with the instantiation's concrete const substitutions
+      // (Master Plan remediation Phase 4).
+      const arrayTypeRepr: TypeRepr = {
+        kind: "Array",
+        elem: this.interner.intern(elem),
+        length: 0n,
+      };
       const arrayTypeId: TypeId = this.interner.intern(arrayTypeRepr);
+      const length: bigint = this.resolveArrayLength(ty.length, arrayTypeId);
+      const resolved: TypeRepr = { kind: "Array", elem: this.interner.intern(elem), length };
       if (typeof ty.length === "object" && ty.length !== null) {
         const e = ty.length as { readonly kind: string };
         if (e.kind === "Path") {
@@ -2785,7 +2807,7 @@ export class SignatureChecker {
           }
         }
       }
-      return arrayTypeRepr;
+      return resolved;
     }
     if (ty.kind === "Fn") {
       const params: TypeId[] = ty.params.map((p) => this.interner.intern(this.resolveTypeNode(p)));
@@ -2955,12 +2977,7 @@ export class SignatureChecker {
         if (targetSig.kind !== "interface" || first.name !== "Self") {
           // The binding is a concrete type (struct/enum/union/etc.) —
           // use it as the Self type.
-          const args: TypeId[] = first.generics.map((g) => {
-            if (g.kind === "Type") {
-              return this.interner.intern(this.resolveTypeNode(g.ty));
-            }
-            return this.interner.intern(errorType());
-          });
+          const args: TypeId[] = first.generics.map((g) => this.resolveGenericArg(g));
           // Bare `Self` on a generic type (no explicit type args) must
           // retain the type's own TypeVar arguments so that
           // `monomorphize(DefId, Substs)` can unify call-site / Drop-site
@@ -2983,12 +3000,7 @@ export class SignatureChecker {
     const localBinding = lookupInScopeChain(scopeForLocal, "type", first.name);
     if (localBinding !== null && !isBuiltinDefId(localBinding.defId)) {
       const targetDefId: DefId = localBinding.defId;
-      const args: TypeId[] = first.generics.map((g) => {
-        if (g.kind === "Type") {
-          return this.interner.intern(this.resolveTypeNode(g.ty));
-        }
-        return this.interner.intern(errorType());
-      });
+      const args: TypeId[] = first.generics.map((g) => this.resolveGenericArg(g));
       const targetSig: Signature = this.signatureOf(targetDefId);
       if (
         targetSig.kind === "enum" &&
@@ -3012,23 +3024,13 @@ export class SignatureChecker {
     // 3) Builtins (prelude names with no concrete aggregate shadow).
     const builtin = BUILTINS_BY_NAME.get(first.name);
     if (builtin !== undefined) {
-      const args: TypeId[] = path.segments[0]!.generics.map((g) => {
-        if (g.kind === "Type") {
-          return this.interner.intern(this.resolveTypeNode(g.ty));
-        }
-        return this.interner.intern(errorType());
-      });
+      const args: TypeId[] = path.segments[0]!.generics.map((g) => this.resolveGenericArg(g));
       return this.builtinTypeRepr(builtin.name, builtin.kind, args, span);
     }
     // 4) Local non-builtin user types.
     if (localBinding !== null) {
       const targetDefId: DefId = localBinding.defId;
-      const args: TypeId[] = first.generics.map((g) => {
-        if (g.kind === "Type") {
-          return this.interner.intern(this.resolveTypeNode(g.ty));
-        }
-        return this.interner.intern(errorType());
-      });
+      const args: TypeId[] = first.generics.map((g) => this.resolveGenericArg(g));
       const targetSig: Signature = this.signatureOf(targetDefId);
       if (
         targetSig.kind === "enum" &&
@@ -3045,12 +3047,7 @@ export class SignatureChecker {
       const secondName: string = path.segments[1]!.name;
       const crossId: DefId | null = this.crossModuleResolver(first.name, secondName, "type");
       if (crossId !== null) {
-        const args: TypeId[] = path.segments[1]!.generics.map((g) => {
-          if (g.kind === "Type") {
-            return this.interner.intern(this.resolveTypeNode(g.ty));
-          }
-          return this.interner.intern(errorType());
-        });
+        const args: TypeId[] = path.segments[1]!.generics.map((g) => this.resolveGenericArg(g));
         const targetSig: Signature = this.signatureOf(crossId);
         return this.typeReprFromSignature(targetSig, args, span);
       }
@@ -3063,6 +3060,44 @@ export class SignatureChecker {
       defId: null,
     });
     return errorType();
+  }
+
+  /**
+   * Resolve a single generic argument to a `TypeId`.
+   *
+   * Per Master Plan remediation Phase 4, `Expr`-kind generic arguments
+   * (const-generic arguments such as the `4` and `4` in `Matrix[F32,
+   * 4, 4]`) must be preserved as concrete values so that:
+   *
+   *  1. Different const values produce distinct instantiated
+   *     `TypeId`s (`Matrix[F32,4,4]` ≠ `Matrix[F32,2,2]`).
+   *  2. The Phase 10 C codegen can recover the concrete value to
+   *     re-evaluate const-generic-dependent array lengths (e.g.
+   *     `data: [T; Rows * Cols]`).
+   *
+   * Type arguments (`g.kind === "Type"`) are resolved directly. Const
+   * arguments (`g.kind === "Expr"`) are folded by the lightweight
+   * const-expression folder and encoded via
+   * {@link encodeConstArgValue}; if the expression cannot be folded
+   * to a literal (e.g. it references a runtime value), an `Error`
+   * type is interned so a downstream diagnostic surfaces the defect.
+   *
+   * @param g - The generic argument AST node.
+   * @returns The argument's `TypeId`.
+   */
+  private resolveGenericArg(g: GenericArg): TypeId {
+    if (g.kind === "Type") {
+      return this.interner.intern(this.resolveTypeNode(g.ty));
+    }
+    // Expr-kind: fold the const expression and encode the value.
+    const folded: bigint | null = this.foldConstIntExpr(g.expr);
+    if (folded !== null) {
+      return this.encodeConstArgValue(folded);
+    }
+    // Could not fold (e.g. references a non-const value). Surface as
+    // an error type so a downstream diagnostic reports the defect
+    // rather than silently producing wrong codegen.
+    return this.interner.intern(errorType());
   }
 
   /**
@@ -3283,7 +3318,31 @@ export class SignatureChecker {
       }
       case "Array": {
         const elemRepr: TypeRepr = this.substRepr(this.interner.resolve(repr.elem), paramIds, args);
-        return { kind: "Array", elem: this.interner.intern(elemRepr), length: repr.length };
+        let length: bigint = repr.length;
+        // Phase 4: re-evaluate const-generic-dependent array lengths
+        // (e.g. `data: [T; Rows * Cols]` inside `Matrix[F32,4,4]`).
+        // When the length is the 0n sentinel recorded by
+        // `resolveArrayLength`, look up the stored expression and
+        // evaluate it with the concrete const args. This runs at
+        // substitution time so both the MIR (CfgBuilder bounds checks)
+        // and the C codegen (struct layout) see the correct length.
+        if (length === 0n) {
+          const origArrayTypeId: TypeId = this.interner.intern(repr);
+          const lengthExpr = this.getArrayLengthExpr(origArrayTypeId);
+          if (lengthExpr !== undefined) {
+            const nameToValue: Map<string, bigint> = this.buildConstNameToValueFromArgs(
+              paramIds,
+              args,
+            );
+            if (nameToValue.size > 0) {
+              const evaluated: bigint | null = this.evalArrayLengthExpr(lengthExpr, nameToValue);
+              if (evaluated !== null) {
+                length = evaluated;
+              }
+            }
+          }
+        }
+        return { kind: "Array", elem: this.interner.intern(elemRepr), length };
       }
       case "Span": {
         const elemRepr: TypeRepr = this.substRepr(this.interner.resolve(repr.elem), paramIds, args);
@@ -3461,24 +3520,247 @@ export class SignatureChecker {
   /**
    * Resolve a `const` expression used as an array length to a `bigint`.
    *
-   * Recognizes literal integer expressions directly and returns their
-   * value. Non-literal length expressions (e.g. references to
-   * `const N: Usize`) return `0n`; the actual length is re-resolved
-   * when the MetaVM (Phase 6) evaluates the const during body
-   * typechecking or reflection.
+   * Per Master Plan remediation Phase 4, const-generic-dependent array
+   * lengths (e.g. `data: [T; Rows * Cols]` inside `struct Matrix[T,
+   * const Rows, const Cols]`) must resolve to concrete values at every
+   * instantiation. At signature-resolution time the const-generic
+   * parameters are unbound `TypeVar`s, so the length cannot always be
+   * folded to a literal here. This function:
    *
-   * @param expr - The length expression (an `Expr` AST node).
-   * @returns The array length as a `bigint`.
+   *  1. Folds literal integer expressions and arithmetic over literals
+   *     (`IntLit`, `BinOp` of foldable subexpressions, `UnaryOp` of a
+   *     foldable operand) to their `bigint` value immediately.
+   *  2. For a single-segment `Path` referencing a `const` binding in
+   *     scope whose CTFE value is already resolved, returns that value.
+   *  3. Otherwise records the original expression in
+   *     {@link arrayLengthExprs} (keyed by the array's TypeId, supplied
+   *     by the caller via `arrayTypeId`) and returns `0n` as a sentinel
+   *     so the MIR / type system can proceed. The Phase 10 C codegen
+   *     re-evaluates the stored expression with the instantiation's
+   *     concrete const-generic substitutions.
+   *
+   * @param expr        - The length expression (an `Expr` AST node).
+   * @param arrayTypeId - The TypeId of the enclosing `Array` TypeRepr,
+   *                      used to key the side-table when the expression
+   *                      cannot be folded. Pass `0` to skip recording.
+   * @returns The array length as a `bigint` (`0n` when deferred).
    */
-  private resolveArrayLength(expr: unknown): bigint {
-    if (typeof expr === "object" && expr !== null) {
-      const e = expr as { readonly kind: string };
-      if (e.kind === "IntLit") {
-        const lit = expr as { readonly value: bigint };
-        return lit.value;
-      }
+  private resolveArrayLength(expr: unknown, arrayTypeId: number = 0): bigint {
+    const folded: bigint | null = this.foldConstIntExpr(expr as Expr);
+    if (folded !== null) {
+      return folded;
+    }
+    // Record the original expression so the C codegen can re-evaluate
+    // it with concrete const-generic substitutions at layout time.
+    if (arrayTypeId !== 0 && typeof expr === "object" && expr !== null) {
+      this.arrayLengthExprs.set(arrayTypeId, expr as Expr);
     }
     return 0n;
+  }
+
+  /**
+   * Attempt to fold a const integer expression to a `bigint` without
+   * full CTFE. Handles literals, arithmetic `BinOp`s over foldable
+   * subexpressions, `UnaryOp` of a foldable operand, and single-segment
+   * `Path` references.
+   *
+   * @param expr        - The expression to fold.
+   * @param nameToValue - When provided (Phase 10 layout-time evaluation),
+   *                      single-segment `Path`s are resolved against this
+   *                      map of `{genericParamName → concrete bigint}`.
+   *                      When not provided (signature-time), `Path`s defer
+   *                      (yielding the sentinel) so the expression is
+   *                      recorded for re-evaluation at layout time.
+   * @returns The folded `bigint`, or the sentinel when the expression
+   *          depends on unresolved const-generic parameters or cannot be
+   *          statically evaluated by this folder.
+   */
+  private foldConstIntExpr(expr: Expr, nameToValue?: ReadonlyMap<string, bigint>): bigint | null {
+    const notFoldable: bigint | null = null;
+    if (expr.kind === "IntLit") {
+      return expr.value;
+    }
+    if (expr.kind === "UnaryOp" && expr.op === "-") {
+      const inner: bigint | null = this.foldConstIntExpr(expr.operand, nameToValue);
+      if (inner === null) {
+        return notFoldable;
+      }
+      return -inner;
+    }
+    if (expr.kind === "BinOp") {
+      const lhs: bigint | null = this.foldConstIntExpr(expr.lhs, nameToValue);
+      const rhs: bigint | null = this.foldConstIntExpr(expr.rhs, nameToValue);
+      if (lhs === null || rhs === null) {
+        return notFoldable;
+      }
+      switch (expr.op) {
+        case "+":
+          return lhs + rhs;
+        case "-":
+          return lhs - rhs;
+        case "*":
+          return lhs * rhs;
+        case "/":
+          if (rhs === 0n) {
+            return notFoldable;
+          }
+          return lhs / rhs;
+        case "%":
+          if (rhs === 0n) {
+            return notFoldable;
+          }
+          return lhs % rhs;
+        case "<<":
+          return lhs << rhs;
+        case ">>":
+          return lhs >> rhs;
+        case "&":
+          return lhs & rhs;
+        case "|":
+          return lhs | rhs;
+        case "^":
+          return lhs ^ rhs;
+        // Checked-arithmetic and comparison / logical operators do not
+        // yield an integer array length; they are not foldable here.
+        case "+%":
+        case "-%":
+        case "*%":
+        case "==":
+        case "!=":
+        case "<":
+        case "<=":
+        case ">":
+        case ">=":
+        case "and":
+        case "or":
+          return notFoldable;
+      }
+    }
+    if (expr.kind === "Path" && expr.path.segments.length === 1) {
+      if (nameToValue === undefined) {
+        // Signature-time: const-generic parameters and top-level consts
+        // are not foldable here; defer to the Phase 10 C codegen.
+        return notFoldable;
+      }
+      const name: string = expr.path.segments[0]!.name;
+      const resolved: bigint | undefined = nameToValue.get(name);
+      if (resolved === undefined) {
+        return notFoldable;
+      }
+      return resolved;
+    }
+    return notFoldable;
+  }
+
+  /**
+   * Encode a compile-time integer const-generic argument as a distinct
+   * `TypeId` so different const values produce different instantiated
+   * aggregate `TypeId`s (Phase 4 acceptance: `Matrix[F32,4,4]` ≠
+   * `Matrix[F32,2,2]`).
+   *
+   * The encoding is `Array { elem: Void, length: value }` — a zero-sized
+   * array whose `length` carries the const value. This reuses an
+   * existing `TypeRepr` variant (no new variant needed), interns
+   * distinctly per value, and is a ZST so it never disturbs struct
+   * layout when it flows through a `TypeVar` substitution.
+   *
+   * @param value - The const integer value.
+   * @returns The `TypeId` encoding this value.
+   */
+  public encodeConstArgValue(value: bigint): TypeId {
+    const voidTypeId: TypeId = this.interner.intern(voidType());
+    return this.interner.intern({ kind: "Array", elem: voidTypeId, length: value });
+  }
+
+  /**
+   * Decode a const-generic argument previously encoded by
+   * {@link encodeConstArgValue} back to its `bigint` value.
+   *
+   * @param typeId - The argument's `TypeId`.
+   * @returns The encoded `bigint`, or `null` if `typeId` is not a
+   *          const-arg encoding (i.e. it is a real type argument).
+   */
+  public decodeConstArg(typeId: TypeId): bigint | null {
+    const notEncoded: bigint | null = null;
+    const repr: TypeRepr = this.interner.resolve(typeId);
+    if (repr.kind !== "Array") {
+      return notEncoded;
+    }
+    const elemRepr: TypeRepr = this.interner.resolve(repr.elem);
+    if (elemRepr.kind !== "Void") {
+      return notEncoded;
+    }
+    return repr.length;
+  }
+
+  /**
+   * Retrieve the stored length expression for a given array `TypeId`,
+   * if one was recorded by {@link resolveArrayLength} (i.e. the length
+   * depended on const-generic parameters and could not be folded at
+   * signature-resolution time).
+   *
+   * @param typeId - The array's pre-substitution `TypeId` (the TypeId of
+   *                 the field type as stored on the `Signature`, before
+   *                 any `TypeVar` substitution is applied).
+   * @returns The stored `Expr`, or `undefined` if none was recorded.
+   */
+  public getArrayLengthExpr(typeId: TypeId): Expr | undefined {
+    const notRecorded: Expr | undefined = undefined;
+    const stored: Expr | undefined = this.arrayLengthExprs.get(typeId);
+    if (stored === undefined) {
+      return notRecorded;
+    }
+    return stored;
+  }
+
+  /**
+   * Evaluate a stored array-length expression with concrete const-generic
+   * substitutions, as required by Master Plan remediation Phase 4.
+   *
+   * @param expr        - The stored length expression (from
+   *                      {@link getArrayLengthExpr}).
+   * @param nameToValue - The concrete `{genericParamName → bigint}`
+   *                      substitution map (built by the caller from the
+   *                      instantiation's const args).
+   * @returns The folded `bigint` length, or `null` if the expression
+   *          could not be evaluated with the supplied substitutions.
+   */
+  public evalArrayLengthExpr(expr: Expr, nameToValue: ReadonlyMap<string, bigint>): bigint | null {
+    return this.foldConstIntExpr(expr, nameToValue);
+  }
+
+  /**
+   * Build a `{genericParamName → const bigint}` map from a generic
+   * signature's parameter DefIds and the concrete argument `TypeId`s
+   * (Phase 4). Used by {@link substRepr} to re-evaluate
+   * const-generic-dependent array lengths at substitution time.
+   *
+   * Each parameter whose corresponding argument was encoded by
+   * {@link encodeConstArgValue} contributes an entry. Type arguments
+   * (non-const generic parameters) are skipped.
+   *
+   * @param paramIds - The generic signature's parameter DefIds.
+   * @param args     - The concrete argument `TypeId`s (parallel to `paramIds`).
+   * @returns The name→value map for const arguments.
+   */
+  public buildConstNameToValueFromArgs(
+    paramIds: readonly DefId[],
+    args: readonly TypeId[],
+  ): Map<string, bigint> {
+    const result: Map<string, bigint> = new Map<string, bigint>();
+    const n: number = Math.min(paramIds.length, args.length);
+    for (let i: number = 0; i < n; i += 1) {
+      const gp: DefId = paramIds[i]!;
+      const entry: SymbolEntry | undefined = this.defTable.lookup(gp);
+      if (entry === undefined) {
+        continue;
+      }
+      const decoded: bigint | null = this.decodeConstArg(args[i]!);
+      if (decoded !== null) {
+        result.set(entry.name, decoded);
+      }
+    }
+    return result;
   }
 
   /**
@@ -3926,6 +4208,26 @@ export class SignatureChecker {
    */
   public get errorsRef(): readonly SignatureError[] {
     return this.errors;
+  }
+
+  /**
+   * Remove all E0402 type-level unquote deferral errors from the
+   * internal error list. Called by the query orchestrator after
+   * `expandTypePositionUnquotes` has successfully resolved
+   * type-position unquotes via CTFE, to clear stale E0402 errors
+   * that were recorded during nested demand-driven resolution
+   * before the CTFE results were available.
+   *
+   * @returns The number of E0402 errors removed.
+   */
+  public clearE0402Deferrals(): number {
+    const before: number = this.errors.length;
+    for (let i: number = this.errors.length - 1; i >= 0; i -= 1) {
+      if (this.errors[i]!.code === E0402_TYPE_LEVEL_UNQUOTE) {
+        this.errors.splice(i, 1);
+      }
+    }
+    return before - this.errors.length;
   }
 
   /**

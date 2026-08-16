@@ -165,6 +165,30 @@ export type CrossModuleStaticMethodResolver = (
 export type ModuleScopeOfDef = (defId: DefId) => Scope | undefined;
 
 /**
+ * Callback that resolves a free name against a specific origin module's
+ * scope (Spec §11.7 / §12.3.1). When a `PathSegment` carries
+ * `originModuleId` (set by {@link QuoteExpander} during CTFE expansion),
+ * and the name cannot be resolved in the current module's scope, this
+ * resolver consults the origin module's scope instead.
+ *
+ * This mirrors the `originModuleNameResolver` in
+ * {@link BodyChecker} (Phase 7) and is the Phase 8 (CfgBuilder) analogue
+ * that ensures MIR lowering resolves quote-synthesized callees (e.g.
+ * `stdout`, `Formatter.new` from `std`) that are not imported in the
+ * consuming module.
+ *
+ * @param originModuleId - The `originModuleId` from the `PathSegment`.
+ * @param name          - The identifier to resolve.
+ * @param namespace     - The namespace to search (`"value"` or `"type"`).
+ * @returns The resolved `DefId`, or `null` if not found.
+ */
+export type OriginModuleCalleeResolver = (
+  originModuleId: number,
+  name: string,
+  namespace: "value" | "type",
+) => DefId | null;
+
+/**
  * The reason a projection-type computation was skipped.
  *
  * Used by {@link CfgBuilder.projectTypeOfPlace} and
@@ -201,6 +225,36 @@ function nullCrossModuleStaticMethodResolverImpl(): DefId | null {
  */
 export function nullCrossModuleStaticMethodResolver(): CrossModuleStaticMethodResolver {
   return nullCrossModuleStaticMethodResolverImpl;
+}
+
+/**
+ * A trivial {@link OriginModuleCalleeResolver} that always returns `null`.
+ * Used as the default when origin-module callee resolution is not
+ * configured (e.g. single-module compilations or tests that bypass the
+ * full driver).
+ *
+ * @returns `null`.
+ */
+function nullOriginModuleCalleeResolverImpl(
+  _originModuleId: number,
+  _name: string,
+  _namespace: "value" | "type",
+): DefId | null {
+  void _originModuleId;
+  void _name;
+  void _namespace;
+  const value: DefId | null = null;
+  return value;
+}
+
+/**
+ * Construct an {@link OriginModuleCalleeResolver} that always returns
+ * `null`.
+ *
+ * @returns A no-op resolver.
+ */
+export function nullOriginModuleCalleeResolver(): OriginModuleCalleeResolver {
+  return nullOriginModuleCalleeResolverImpl;
 }
 
 /**
@@ -286,6 +340,127 @@ export interface BorrowSite {
 }
 
 /**
+ * A single captured variable recorded for a closure site
+ * (Master Plan §17.7).
+ *
+ * Per the spec, `ref`/`mut` captures store a pointer to the captured
+ * value in the env struct (byReference = `true`); `move fun` captures
+ * store the value directly (byReference = `false`).
+ */
+export interface ClosureCaptureMetadata {
+  /** The captured variable's source name. */
+  readonly name: string;
+  /**
+   * The enclosing-function local holding the capture's borrow temp.
+   *
+   * For `ref`/`mut` captures this is a `Ref<T>` local created by an
+   * emitted `Borrow` instruction; for `move fun` captures this is a
+   * `T` local holding the moved value. The C codegen lowers this
+   * local's `Place` to the env-struct field initializer expression
+   * (e.g. `&_l_outer_counter` for a ref capture or `_l_outer_value`
+   * for a move capture).
+   */
+  readonly captureLocalId: LocalId;
+  /** The captured variable's `TypeId`. */
+  readonly typeId: TypeId;
+  /**
+   * Whether the env struct stores a pointer to the captured value
+   * (`true` for `ref`/`mut` captures per §17.7) or the captured
+   * value itself (`true` for `move fun` captures).
+   */
+  readonly byReference: boolean;
+}
+
+/**
+ * A single closure site recorded by the CfgBuilder for downstream C
+ * codegen (Master Plan §17.7).
+ *
+ * The CfgBuilder accumulates one of these per `lowerClosureExpr`
+ * invocation. The C codegen consults the function's closure sites to
+ * synthesize the env struct typedef + exec function definition for
+ * each closure.
+ */
+export interface ClosureSiteMetadata {
+  /** The per-function closure index (unique within the enclosing function). */
+  readonly closureIndex: number;
+  /**
+   * The enclosing-function local that holds the closure value (the
+   * placeholder `Const Null` Assign's destination). The C codegen
+   * replaces the placeholder with the proper closure struct literal
+   * at this local's Assign site.
+   */
+  readonly closureLocalId: LocalId;
+  /** The captured variables, in declaration order. */
+  readonly captures: readonly ClosureCaptureMetadata[];
+  /** The closure's parameter `TypeId`s, in declaration order. */
+  readonly paramTypeIds: readonly TypeId[];
+  /** The closure's declared return `TypeId`. */
+  readonly returnTypeId: TypeId;
+  /**
+   * The closure's declared `raises` `TypeId`s (empty for non-raising
+   * closures). When non-empty, the exec function's effective return
+   * type is the Result struct `Result<T, E>` (not the bare `T`), and
+   * the closure body's `Return` instruction yields the `._ok` field
+   * of the Result.
+   */
+  readonly raisesTypeIds: readonly TypeId[];
+  /** Whether the closure uses `move fun` capture semantics. */
+  readonly moveCapture: boolean;
+  /** The source span of the `Closure` expression. */
+  readonly span: SourceSpan;
+  /**
+   * The lowered MIR body for the closure's exec function.
+   *
+   * The closure body's locals include one synthetic env-mapped local
+   * per capture (typed `T` and bound to `_c->_cap_<name>`) plus one
+   * local per closure parameter (typed as declared, named after the
+   * parameter). The C codegen lowers this MirBody to the body of the
+   * static exec function, prefixed with the env-pointer cast
+   * `_closure_env_<index>_t* _c = (_closure_env_<index>_t*)_env;`.
+   */
+  readonly bodyMir: MirBody;
+}
+
+/**
+ * Sanitize an arbitrary string into a valid C identifier suffix.
+ *
+ * Used to mangle capture names into env-struct field names
+ * (`_cap_<sanitized>`). Mirrors the C codegen's `sanitizeCIdent`
+ * helper; duplicated here to avoid the phase-8 → phase-10
+ * cross-module dependency.
+ *
+ * @param name - The raw name (e.g. a captured variable's source name).
+ * @returns A non-empty string that is a valid C identifier suffix
+ *          (alphanumeric + underscore, leading non-digit).
+ */
+function sanitizeCaptureIdent(name: string): string {
+  if (name.length === 0) {
+    return "_";
+  }
+  let out: string = "";
+  for (let i: number = 0; i < name.length; i += 1) {
+    const c: string = name.charAt(i);
+    if ((c >= "A" && c <= "Z") || (c >= "a" && c <= "z") || (c >= "0" && c <= "9") || c === "_") {
+      out += c;
+    } else {
+      out += "_";
+    }
+  }
+  const first: string = out.charAt(0);
+  if (!((first >= "A" && first <= "Z") || (first >= "a" && first <= "z") || first === "_")) {
+    out = `_${out}`;
+  }
+  return out;
+}
+
+/**
+ * Re-export the {@link sanitizeCaptureIdent} helper so the C codegen
+ * can mangle capture names identically when emitting env-struct field
+ * names.
+ */
+export const ClosureCaptureSanitizer: (name: string) => string = sanitizeCaptureIdent;
+
+/**
  * The CfgBuilder: lowers a typechecked AST function body into MIR.
  *
  * Constructed once per function. The {@link build} method performs the
@@ -350,6 +525,16 @@ export class CfgBuilder {
    */
   private expansionOriginScope: Scope | null;
   /**
+   * Per-`PathSegment.originModuleId` callee resolver (Spec §11.7 / §12.3.1).
+   * When a path segment carries `originModuleId` and the name cannot be
+   * resolved in the current module's scope, this callback resolves the
+   * name against the origin module's scope. This is the Phase 8 analogue
+   * of `BodyChecker.originModuleNameResolver` and ensures MIR lowering
+   * resolves quote-synthesized callees (e.g. `stdout` from `std`) that
+   * are not imported in the consuming module.
+   */
+  private readonly originModuleCalleeResolver: OriginModuleCalleeResolver;
+  /**
    * Side-map recording every `Type::info()` call site resolved by
    * {@link extractCalleeDefId} as a synthesized TypeInfo accessor
    * (Spec §17.3). The key is the MIR Call instruction's callee DefId
@@ -370,7 +555,7 @@ export class CfgBuilder {
   /** The function's DefId. */
   private readonly defId: DefId | null;
   /** The expected return type of the function if resolved. */
-  private readonly expectedReturnTypeId: TypeId | undefined;
+  private expectedReturnTypeId: TypeId | undefined;
   /** The local declarations. */
   private readonly locals: LocalDecl[];
   /** The per-block instruction accumulators (indexed by block id). */
@@ -438,6 +623,36 @@ export class CfgBuilder {
    * to prevent state leakage between calls.
    */
   private pendingEnumVariantReceiverPath: Path | null;
+  /**
+   * Memoized synthetic locals aliasing top-level `var static` globals
+   * (Spec §17.18), keyed by `"__static_alias_${defId}"`. Each entry
+   * maps a `static`'s DefId to the single alias local created for it
+   * in the current function, so repeated assignments to the same
+   * `static` reuse one local (and the C codegen emits one symbol
+   * reference, not one per assignment site). The alias local carries
+   * {@link LocalDecl.globalDefId} so the C codegen lowers it to the
+   * raw mangled global symbol.
+   */
+  private readonly staticAliasCache: Map<string, LocalId> = new Map();
+
+  /**
+   * Per-function closure-site metadata accumulated by
+   * {@link lowerClosureExpr} (Master Plan §17.7).
+   *
+   * Each entry records the closure's enclosing-function local that
+   * holds the placeholder `Const Null` Assign, plus the captures /
+   * parameter types / return type / body AST needed by the C
+   * codegen to synthesize the env struct and exec function.
+   */
+  private readonly closureSites: ClosureSiteMetadata[] = [];
+
+  /**
+   * The next per-function closure index. Incremented for each
+   * `lowerClosureExpr` invocation so that each closure in a function
+   * receives a unique index (used to mangle env struct / exec function
+   * / closure struct names).
+   */
+  private nextClosureIndex: number = 0;
 
   /**
    * Construct a `CfgBuilder`.
@@ -477,6 +692,7 @@ export class CfgBuilder {
     defId: DefId | null = null,
     conformanceWitnesses: readonly import("../phase4_resolve/ConformanceEnv").WitnessEntry[] = [],
     typedBody: TypedBody | null = null,
+    originModuleCalleeResolver: OriginModuleCalleeResolver = nullOriginModuleCalleeResolver(),
   ) {
     this.decl = decl;
     this.interner = interner;
@@ -508,6 +724,7 @@ export class CfgBuilder {
       },
     );
     this.expansionOriginScope = null;
+    this.originModuleCalleeResolver = originModuleCalleeResolver;
     this.expectedReturnTypeId = undefined;
     if (defId !== null) {
       const sig = this.signatureChecker.signatureOf(defId);
@@ -559,6 +776,20 @@ export class CfgBuilder {
         });
         // Bind the parameter's name to its local id.
         if (param.kind === "Regular" && param.name.kind === "Name") {
+          this.currentScope.bindings.set(param.name.name, localId);
+          this.currentScope.declaredLocals.push(localId);
+        }
+        // Spec §11 / §12.3.1: `type T` parameters (TypeParam) are passed
+        // as TypeHandle MetaValues at ctfe_eval call sites. Bind the
+        // parameter's name in the value scope so that quote-body unquotes
+        // like `#{T}` (which lower via `lowerExpr`) can reference the
+        // local holding the TypeHandle. Without this binding,
+        // `lowerExpr(Path("T"))` fails to resolve and `#{T}` in
+        // `conform #{T} to Display` silently produces ErrorType, causing
+        // meta-generated conform declarations (e.g. from
+        // `impl_display_primitive`) to be registered with `targetDefId =
+        // null` and dropped from codegen entirely.
+        if (param.kind === "TypeParam" && param.name.kind === "Name") {
           this.currentScope.bindings.set(param.name.name, localId);
           this.currentScope.declaredLocals.push(localId);
         }
@@ -863,6 +1094,17 @@ export class CfgBuilder {
   }
 
   /**
+   * All closure sites recorded during lowering (Master Plan §17.7).
+   *
+   * The BorrowChecker threads this list into the {@link MirOfResult}
+   * so the C codegen can synthesize env-struct typedefs and exec
+   * functions for each closure encountered in the function body.
+   */
+  public get closureSitesRef(): readonly ClosureSiteMetadata[] {
+    return this.closureSites;
+  }
+
+  /**
    * The total number of `Drop` instructions emitted.
    */
   public get dropInstrCount(): number {
@@ -898,9 +1140,16 @@ export class CfgBuilder {
   }
 
   /**
-   * The total number of `Copy` instructions emitted (currently zero —
-   * `Copy` instructions are not yet emitted by the CfgBuilder; copies
-   * are lowered as `Assign` with `Rvalue::Use`).
+   * The total number of `Copy` instructions emitted.
+   *
+   * A `Copy` instruction is emitted for place-to-place transfers of
+   * Copy types (Phase 3): when a `let`/`var` binding or plain
+   * assignment copies a `Use` operand whose type implements Copy
+   * (`@derive(Copy)`, primitives, Ref, Ptr, Span, or structural
+   * aggregates where every element/field is Copy), a `Copy` MIR
+   * instruction is emitted instead of `Assign { rvalue: Use(...) }`.
+   * Non-Copy types and explicit `move` continue to use `Move` or
+   * `Assign`.
    */
   public get copyInstrCount(): number {
     return this.copyInstrEmittedCount;
@@ -1056,7 +1305,7 @@ export class CfgBuilder {
    * @param span   - Optional source span.
    * @returns The new `LocalId`.
    */
-  private allocLocal(typeId?: TypeId, span?: SourceSpan): LocalId {
+  private allocLocal(typeId?: TypeId, span?: SourceSpan, globalDefId?: DefId): LocalId {
     const id: LocalId = makeLocalId(this.nextLocalId);
     this.nextLocalId += 1;
     this.locals.push({
@@ -1064,8 +1313,44 @@ export class CfgBuilder {
       type: typeId ?? this.interner.intern(voidType()),
       mutable: true,
       ...(span !== undefined ? { span } : {}),
+      ...(globalDefId !== undefined ? { globalDefId } : {}),
     });
     this.currentScope.declaredLocals.push(id);
+    return id;
+  }
+
+  /**
+   * Allocate a fresh local id with a closure-environment field mapping
+   * (Master Plan §17.7). Used by the closure body's nested
+   * {@link CfgBuilder} to bind a captured variable name to a
+   * synthetic local whose `Place` lowers to `_c->_cap_<fieldName>`
+   * rather than a normal `_l{N}` storage location.
+   *
+   * The local's type is the captured variable's type (NOT `Ref<T>`).
+   * When `byReference` is `true`, the env field stores a pointer to
+   * the captured value; access paths emit a `Deref` projection so the
+   * C codegen produces `(*_c->_cap_<name>)`.
+   *
+   * @param typeId     - The captured variable's type.
+   * @param envVarName - The env-pointer variable name (e.g. `_c`).
+   * @param fieldName  - The env struct field name (e.g. `_cap_counter`).
+   * @param byReference - Whether the env field stores a pointer.
+   * @returns The new `LocalId`.
+   */
+  private allocEnvMappedLocal(
+    typeId: TypeId,
+    envVarName: string,
+    fieldName: string,
+    byReference: boolean,
+  ): LocalId {
+    const id: LocalId = makeLocalId(this.nextLocalId);
+    this.nextLocalId += 1;
+    this.locals.push({
+      id,
+      type: typeId,
+      mutable: true,
+      envMapping: { envVarName, fieldName, byReference },
+    });
     return id;
   }
 
@@ -1294,7 +1579,11 @@ export class CfgBuilder {
       // producing garbage values at runtime. Emitting the init assign
       // first ensures the dest local holds the initialized value when
       // the destructuring Field projections read from it.
-      this.emitAssign(place(localId), { kind: "Use", operand: initOperand });
+      //
+      // Phase 3: When the init operand is a `Use` of a Copy type,
+      // emit a `Copy` instruction instead of `Assign { Use }` so the
+      // borrow checker and drop analysis know the source remains live.
+      this.emitCopyOrAssign(place(localId), initOperand);
       // Non-Copy values are moved into the binding (Spec §5.5 —
       // Duplicate is never implicit). Suppress Drop of the init
       // temporary so Finalizer types are not finalized twice.
@@ -1417,7 +1706,8 @@ export class CfgBuilder {
     } else {
       // Emit the init assign BEFORE bindPattern (same rationale as
       // `lowerLetStmt` — see the comment there for details).
-      this.emitAssign(place(localId), { kind: "Use", operand: initOperand });
+      // Phase 3: emit Copy for Copy-typed Use operands.
+      this.emitCopyOrAssign(place(localId), initOperand);
       this.removeLocalFromCurrentScopeDrops(initOperand);
     }
     this.bindPattern(stmt.pattern, localId, effectiveType);
@@ -1633,11 +1923,32 @@ export class CfgBuilder {
     const resumeBlockId: number = this.allocBlockId();
     this.emitGoto(makeBlockId(resumeBlockId));
     this.finishBlock();
+    // Connect the previous block to the resume block so control
+    // flows past the defer registration into subsequent statements.
+    // Without this, the previous block has no terminator, making it
+    // unreachable from the entry in the C codegen's reachability
+    // analysis (which starts at block 0 and follows terminators).
+    //
+    // Two cases for the previous block's pending instructions:
+    // 1. No prior finishBlock() was called — instructions are only in
+    //    prevInstrs (the old currentInstrs). Flush them to blockInstrs.
+    // 2. A prior finishBlock() was called — instructions are already
+    //    in blockInstrs[prevBlockId] and prevInstrs is empty. Just add Goto.
+    if (prevInstrs.length > 0) {
+      const arr: MirInstr[] | undefined = this.blockInstrs[prevBlockId];
+      if (arr !== undefined) {
+        for (const instr of prevInstrs) {
+          arr.push(instr);
+        }
+      }
+    }
+    this.blockInstrs[prevBlockId]!.push({
+      kind: "Goto",
+      target: makeBlockId(resumeBlockId),
+    });
     // Resume lowering in the resume block.
     this.currentBlockId = resumeBlockId;
     this.currentInstrs = [];
-    void prevBlockId;
-    void prevInstrs;
   }
 
   // ---------------------------------------------------------------------
@@ -2389,13 +2700,15 @@ export class CfgBuilder {
    * Per Spec §18 `PathSegment ::= (Identifier | "Self") GenericArgs?`,
    * a path segment may carry explicit generic arguments. When the
    * callee is a `Path` whose last segment has `Type`-kind generic
-   * args, those args are the call's explicit type arguments — they
-   * bind positionally to the callee's generic params and override
-   * positional inference from argument types.
+   * args, those args are resolved to `TypeId`s via
+   * {@link resolveTypeNode}.
    *
-   * The args are resolved to `TypeId`s via {@link resolveTypeNode}.
-   * `Expr`-kind generic args (const generics) are not yet supported
-   * and contribute an `Error` placeholder.
+   * `Expr`-kind generic args (const generics, e.g. the `4` in
+   * `Matrix[F32, 4, 4]`) are resolved by extracting the
+   * expression's type via {@link inferExprType}. The concrete
+   * const value is embedded in the monomorphized TypeRepr (e.g.
+   * `Array { elem: F32, length: 4 }`); the CfgBuilder only needs
+   * the type for its local inference fallback path.
    *
    * @param callee - The Call's callee expression.
    * @returns An array of explicit `TypeId`s (empty when the callee is
@@ -2417,10 +2730,13 @@ export class CfgBuilder {
     for (const g of lastSegment.generics) {
       if (g.kind === "Type") {
         typeArgs.push(this.resolveTypeNode(g.ty));
+      } else if (g.kind === "Expr") {
+        // Const generic argument: extract the expression's type for
+        // the inference fallback path. The concrete value is handled
+        // by the monomorphizer (Phase 9). For side-effect-free
+        // expressions (literals, paths), inferExprType is safe.
+        typeArgs.push(this.inferExprType(g.expr));
       } else {
-        // Expr-kind generic args (const generics) are not yet
-        // supported here. Push an Error placeholder so the count
-        // still matches the explicit-arg count.
         typeArgs.push(this.interner.intern(errorType()));
       }
     }
@@ -2451,6 +2767,10 @@ export class CfgBuilder {
     for (const g of generics.args) {
       if (g.kind === "Type") {
         typeArgs.push(this.resolveTypeNode(g.ty));
+      } else if (g.kind === "Expr") {
+        // Const generic argument: extract the expression's type.
+        // The concrete value is handled by the monomorphizer (Phase 9).
+        typeArgs.push(this.inferExprType(g.expr));
       } else {
         typeArgs.push(this.interner.intern(errorType()));
       }
@@ -2923,7 +3243,7 @@ export class CfgBuilder {
           }
           return { kind: "Use", place: currentPlace };
         }
-        return { kind: "Use", place: place(local) };
+        return { kind: "Use", place: this.placeOfLocal(local) };
       }
       // Not a local: check if it's a top-level const/static. If so,
       // emit a GlobalRef constant so the C codegen can reference the
@@ -2999,17 +3319,70 @@ export class CfgBuilder {
             });
             return { kind: "Use", place: place(dest) };
           }
+          if (baseRepr.kind === "EnumVariant") {
+            // Field access on an enum variant's payload (e.g.
+            // `level.code` where `level: ref LogLevel.error`).
+            // The EnumVariant type carries the parent enum's
+            // DefId and variant name. Look up the enum's
+            // signature to find the variant's payload type,
+            // then resolve the field index within that type.
+            const evRepr: TypeRepr = baseRepr;
+            const enumDefId: DefId = evRepr.enumDefId;
+            const variantName: string = evRepr.variantName;
+            const enumSig: Signature = this.signatureChecker.signatureOf(enumDefId);
+            if (enumSig.kind === "enum") {
+              const variantIdx: number = enumSig.fields.findIndex((fi) => fi.name === variantName);
+              if (variantIdx >= 0) {
+                const variantField = enumSig.fields[variantIdx]!;
+                // The variant's payload type. For struct-like
+                // variants (e.g. `error(code: I32, msg: Text)`),
+                // this is a Struct/StructRecord TypeRepr whose fields
+                // can be resolved via resolveFieldIndex. For unit
+                // variants, this is Void/Never and has no fields.
+                const payloadRepr: TypeRepr = this.interner.resolve(
+                  this.interner.intern(variantField.ty),
+                );
+                if (
+                  payloadRepr.kind === "Struct" ||
+                  payloadRepr.kind === "StructRecord" ||
+                  payloadRepr.kind === "Opaque"
+                ) {
+                  const fieldIdent: import("../phase3_parser/AstNodes").DeclIdent = {
+                    kind: "Name",
+                    name: fieldName,
+                    span: path.segments[1]!.span,
+                  };
+                  const fieldIndex: number = this.resolveFieldIndex(
+                    this.interner.intern(payloadRepr),
+                    fieldIdent,
+                  );
+                  const projections: Projection[] = [];
+                  if (needsDeref) {
+                    projections.push({ kind: "Deref" });
+                  }
+                  projections.push({ kind: "Field", index: fieldIndex });
+                  const projectedPlace: Place = {
+                    local,
+                    projections,
+                  };
+                  return { kind: "Use", place: projectedPlace };
+                }
+              }
+            }
+          }
           if (
             baseRepr.kind === "Struct" ||
             baseRepr.kind === "Enum" ||
             baseRepr.kind === "Union" ||
-            baseRepr.kind === "Opaque"
+            baseRepr.kind === "Opaque" ||
+            baseRepr.kind === "StructRecord"
           ) {
-            // User-defined aggregate field access: emit a Field
-            // projection on the local's place. When the base local
-            // is a `Ref<T>` or `Ptr<T>` to the aggregate, prefix the
-            // projection chain with a Deref projection so the C
-            // codegen emits `(*_lN).field` (or `_lN->field`).
+            // User-defined aggregate field access (including
+            // open/structural records): emit a Field projection on
+            // the local's place. When the base local is a `Ref<T>`
+            // or `Ptr<T>` to the aggregate, prefix the projection
+            // chain with a Deref projection so the C codegen emits
+            // `(*_lN).field` (or `_lN->field`).
             //
             // The field index is resolved via {@link resolveFieldIndex},
             // which consults the signature checker's `fields` array.
@@ -3137,6 +3510,35 @@ export class CfgBuilder {
   }
 
   /**
+   * Build the {@link Place} for a base local, auto-appending a
+   * `Deref` projection when the local is an env-mapped capture
+   * (Master Plan §17.7).
+   *
+   * Env-mapped byReference captures store a pointer to the captured
+   * value in the env struct (`T* _cap_<name>`). The closure body's
+   * AST sees the captured name as type `T`, so every read/write of
+   * the name must auto-dereference the env-field pointer to yield a
+   * `T` lvalue. This helper centralizes that auto-deref so
+   * `lowerPlace` and `lowerPathExpr` produce the correct Place
+   * uniformly.
+   *
+   * Env-mapped byValue captures store the value directly in the env
+   * struct (no pointer), so no Deref projection is added.
+   *
+   * @param localId - The base local id.
+   * @returns A `Place` for the local, with a leading `Deref`
+   *          projection if the local is an env-mapped byReference
+   *          capture.
+   */
+  private placeOfLocal(localId: LocalId): Place {
+    const decl: LocalDecl | undefined = this.locals[localId as unknown as number];
+    if (decl !== undefined && decl.envMapping !== undefined && decl.envMapping.byReference) {
+      return place(localId, [{ kind: "Deref" }]);
+    }
+    return place(localId);
+  }
+
+  /**
    * Lower a `BinOp` expression.
    *
    * @param expr - The expression.
@@ -3170,6 +3572,66 @@ export class CfgBuilder {
       if (overloaded !== null) {
         return overloaded;
       }
+    }
+
+    // Spec §7.7 / Master Plan §17.5: logical `and` / `or` must be
+    // short-circuit. Lowering them as a single MIR `BinOp` would
+    // eagerly evaluate both operands into temporaries before the C
+    // `&&`/`||` is emitted, defeating short-circuit semantics and
+    // allowing RHS side-effects (checked-arithmetic overflow on
+    // `buf[len-1]` at EOF, effectful calls, indexing) to execute even
+    // when the LHS already determines the result. Instead, lower
+    // logical operators to explicit MIR control flow: evaluate LHS in
+    // the fall-through block, branch on it, and only lower/evaluate RHS
+    // in the block where its value is actually needed. The result is
+    // materialized in a Bool local that both control-flow edges write
+    // before joining. This mirrors the canonical `if`-expression
+    // lowering (then/else/join) and is fully understood by the borrow
+    // checker and C code generator.
+    if (isLogical) {
+      const boolType: TypeId = this.interner.intern(primType("Bool"));
+      const resultLocal: LocalId = this.allocLocal(boolType, expr.span);
+      const joinBlockId: number = this.allocBlockId();
+      const rhsBlockId: number = this.allocBlockId();
+      // Lower LHS in the current (fall-through) block and seed the
+      // result with the LHS value (covers the short-circuited edge).
+      const lhsOperand: Operand = this.lowerExpr(expr.lhs, undefined);
+      this.emitAssign(place(resultLocal), { kind: "Use", operand: lhsOperand });
+      this.branchCount += 1;
+      if (mirOp === "And") {
+        // `L && R`: when L is false the result is already false; only
+        // evaluate R when L is true.
+        this.pushInstr({
+          kind: "Branch",
+          cond: lhsOperand,
+          then: makeBlockId(rhsBlockId),
+          else: makeBlockId(joinBlockId),
+        });
+      } else {
+        // `L || R`: when L is true the result is already true; only
+        // evaluate R when L is false.
+        this.pushInstr({
+          kind: "Branch",
+          cond: lhsOperand,
+          then: makeBlockId(joinBlockId),
+          else: makeBlockId(rhsBlockId),
+        });
+      }
+      this.finishBlock();
+      // RHS block: evaluate RHS and store into the result local so the
+      // join sees the final Bool from whichever edge was taken.
+      this.currentBlockId = rhsBlockId;
+      this.currentInstrs = [];
+      const rhsOperand: Operand = this.lowerExpr(expr.rhs, undefined);
+      this.emitAssign(place(resultLocal), { kind: "Use", operand: rhsOperand });
+      if (!this.isTerminated(this.currentInstrs)) {
+        this.emitGoto(makeBlockId(joinBlockId));
+      }
+      this.finishBlock();
+      // Join block: resultLocal holds the short-circuited Bool.
+      this.currentBlockId = joinBlockId;
+      this.currentInstrs = [];
+      return { kind: "Use", place: place(resultLocal) };
     }
 
     let resultType: TypeId =
@@ -3461,6 +3923,29 @@ export class CfgBuilder {
     const typedCallee: DefId | null =
       typedCalleeRaw !== null && isCanonical(typedCalleeRaw) ? typedCalleeRaw : null;
     let calleeDefId: DefId | null = typedCallee ?? this.extractCalleeDefId(expr.callee);
+    // Spec §8.4 Tier 2 concrete-method resolution: when the callee is a
+    // 2-segment `Interface::method(receiver, …)` call, attempt to resolve
+    // the concrete conformance method via the receiver's type (e.g.
+    // `Usize::fmt` for `Display::fmt(ref Usize, …)`). The body checker
+    // may have resolved the callee to the interface method's own DefId
+    // (a stub); without this resolution, the Call emits a GlobalRef to
+    // the stub, which produces no output (Master Plan §15.4 / Spec §11.7).
+    if (
+      calleeDefId !== null &&
+      expr.callee.kind === "Path" &&
+      expr.callee.path.segments.length === 2 &&
+      argOperands.length > 0
+    ) {
+      const methodName: string = expr.callee.path.segments[1]!.name;
+      const recvTypeId: TypeId = this.typeOfOperand(argOperands[0]!);
+      const concreteMethod: DefId | null = this.resolveInherentInstanceMethodByType(
+        recvTypeId,
+        methodName,
+      );
+      if (concreteMethod !== null && concreteMethod !== calleeDefId) {
+        calleeDefId = concreteMethod;
+      }
+    }
     // Spec §8.4 Tier 2 qualified form: `Interface::method(recv, args…)`
     // and `Package.Interface::method(recv, args…)`. Resolve the concrete
     // conformance witness via the first argument's type and the global
@@ -3475,9 +3960,31 @@ export class CfgBuilder {
       const segs = expr.callee.path.segments;
       const methodName: string = segs[segs.length - 1]!.name;
       let isInterfaceMethod: boolean = false;
+      // Track the origin-resolved interface DefId so the fallback below
+      // can use it without re-resolving.
+      let originIfaceDefId: DefId | null = null;
       if (segs.length === 2) {
         const ifaceName: string = segs[0]!.name;
-        const ifaceBinding = this.lookupModuleScope("type", ifaceName);
+        let ifaceBinding = this.lookupModuleScope("type", ifaceName);
+        // Spec §11.7 / §12.3.1: origin-module fallback. When the
+        // interface name is not imported in the caller's module
+        // (e.g. `Display` from `std` in a `Display::fmt(...)` call
+        // produced by `@implicit_unquote` expansion), resolve it via
+        // the path segment's `originModuleId`.
+        if (ifaceBinding === null) {
+          const originId: number | undefined = segs[0]!.originModuleId ?? segs[1]!.originModuleId;
+          if (originId !== undefined) {
+            const originDef: DefId | null = this.originModuleCalleeResolver(
+              originId,
+              ifaceName,
+              "type",
+            );
+            if (originDef !== null) {
+              originIfaceDefId = originDef;
+              ifaceBinding = { defId: originDef, name: ifaceName, span: segs[0]!.span };
+            }
+          }
+        }
         if (ifaceBinding !== null) {
           const ifaceSig: Signature = this.signatureChecker.signatureOf(ifaceBinding.defId);
           isInterfaceMethod = ifaceSig.kind === "interface";
@@ -3497,11 +4004,15 @@ export class CfgBuilder {
         // Phase 9 monomorphization / witness stamping rewrites these to
         // concrete conform methods when substs are known.
         if (calleeDefId === null && segs.length === 2) {
-          const ifaceName: string = segs[0]!.name;
-          const ifaceBinding = this.lookupModuleScope("type", ifaceName);
-          if (ifaceBinding !== null) {
+          // Use origin-resolved interface DefId when available (set by
+          // the origin-module fallback above).
+          const ifaceDefId: DefId | null =
+            originIfaceDefId !== null
+              ? originIfaceDefId
+              : (this.lookupModuleScope("type", segs[0]!.name)?.defId ?? null);
+          if (ifaceDefId !== null) {
             const methodLookup = this.signatureChecker.lookupInterfaceMethod(
-              ifaceBinding.defId,
+              ifaceDefId,
               methodName,
             );
             if (methodLookup.ok) {
@@ -3892,6 +4403,27 @@ export class CfgBuilder {
       // by the local `extendInstanceMethods` map (path (a) above);
       // the cross-module fallback is only for static methods.
       calleeDefId = this.crossModuleStaticMethodResolver("", "", methodName);
+    }
+    // Spec §11.7 / §12.3.1: origin-module fallback for method calls.
+    // When the method identifier carries `originModuleId` (set by
+    // QuoteExpander during CTFE expansion), and the method cannot be
+    // resolved by any of the above strategies, resolve it against the
+    // origin module's scope (e.g. `write_str` from `std` in an
+    // @implicit_unquote expansion site).
+    if (
+      calleeDefId === null &&
+      expr.method.kind === "Name" &&
+      expr.method.originModuleId !== undefined
+    ) {
+      const originId: number = expr.method.originModuleId;
+      const originMethodDefId: DefId | null = this.originModuleCalleeResolver(
+        originId,
+        methodName,
+        "value",
+      );
+      if (originMethodDefId !== null) {
+        calleeDefId = originMethodDefId;
+      }
     }
     // Spec §8.4 Tier 3: method call on a TypeVar receiver with
     // `where T: Iface…` bounds (e.g. `device.log(...)` where
@@ -4569,9 +5101,10 @@ export class CfgBuilder {
       return [];
     }
     if (payloadTy.kind === "StructRecord") {
-      // Named payload: match args by field name when supplied; otherwise
-      // take declaration order from the StructRecord map.
-      const fieldNames: string[] = Array.from(payloadTy.fields.keys());
+      // Named payload: match args by field name when supplied; then
+      // emit Aggregate fields in canonical alphabetical order so the
+      // operand positions agree with the C layout (Phase 1).
+      const fieldNames: string[] = this.sortedStructRecordFieldNames(payloadTy.fields);
       const byName: Map<string, Operand> = new Map();
       for (const arg of args) {
         if (arg.name !== null && arg.name.kind === "Name") {
@@ -4589,8 +5122,27 @@ export class CfgBuilder {
               });
         });
       }
-      // Positional fallback for named payloads.
-      return args.map((arg: Arg): Operand => this.lowerExpr(arg.expr));
+      // Partial named + positional: lower remaining positional args
+      // and merge, then reorder into canonical alphabetical order.
+      const merged: Map<string, Operand> = new Map(byName);
+      let positionalIdx = 0;
+      for (const arg of args) {
+        if (arg.name === null || arg.name.kind !== "Name") {
+          if (positionalIdx < fieldNames.length) {
+            merged.set(fieldNames[positionalIdx]!, this.lowerExpr(arg.expr));
+          }
+          positionalIdx += 1;
+        }
+      }
+      return fieldNames.map((name: string): Operand => {
+        const op: Operand | undefined = merged.get(name);
+        return op !== undefined
+          ? op
+          : this.makeConstOperand({
+              kind: "Null",
+              type: this.interner.intern(errorType()),
+            });
+      });
     }
     if (payloadTy.kind === "Tuple") {
       return args.map((arg: Arg): Operand => this.lowerExpr(arg.expr));
@@ -4628,6 +5180,19 @@ export class CfgBuilder {
       const builtin = BUILTINS_BY_NAME.get(name);
       if (builtin !== undefined) {
         return builtin.defId;
+      }
+      // Spec §11.7 / §12.3.1: origin-module fallback. When the path
+      // segment carries `originModuleId` (set by QuoteExpander during
+      // CTFE expansion), and the name cannot be resolved in the
+      // current module's scope, resolve it against the origin module's
+      // scope (e.g. `stdout` from `std` in an @implicit_unquote
+      // expansion site).
+      const originId: number | undefined = path.segments[0]!.originModuleId;
+      if (originId !== undefined) {
+        const originDefId: DefId | null = this.originModuleCalleeResolver(originId, name, "value");
+        if (originDefId !== null) {
+          return originDefId;
+        }
       }
     }
     // Multi-segment path: try `TypeName.method_name` (static method
@@ -4721,6 +5286,48 @@ export class CfgBuilder {
       );
       if (crossFnDefId !== null) {
         return crossFnDefId;
+      }
+      // Spec §11.7 / §12.3.1: origin-module fallback for 2-segment
+      // paths. When segments carry `originModuleId` (set by
+      // QuoteExpander during CTFE expansion), resolve type names and
+      // method names against their respective origin modules.
+      const seg0Origin: number | undefined = path.segments[0]!.originModuleId;
+      const seg1Origin: number | undefined = path.segments[1]!.originModuleId;
+      // Try resolving the type name via the first segment's origin.
+      if (typeBinding === null && seg0Origin !== undefined) {
+        const originTypeDefId: DefId | null = this.originModuleCalleeResolver(
+          seg0Origin,
+          typeName,
+          "type",
+        );
+        if (originTypeDefId !== null) {
+          const key: string = `${originTypeDefId as number}::${methodName}`;
+          const staticMethodDefId: DefId | undefined = this.extendStaticMethods.get(key);
+          if (staticMethodDefId !== undefined) {
+            return staticMethodDefId;
+          }
+          // Try the origin module for the method name too.
+          const segOrigin: number | undefined = seg1Origin ?? seg0Origin;
+          const originMethodDefId: DefId | null = this.originModuleCalleeResolver(
+            segOrigin,
+            methodName,
+            "value",
+          );
+          if (originMethodDefId !== null) {
+            return originMethodDefId;
+          }
+        }
+      }
+      // Try resolving the method name via the second segment's origin.
+      if (seg1Origin !== undefined) {
+        const originMethodDefId: DefId | null = this.originModuleCalleeResolver(
+          seg1Origin,
+          methodName,
+          "value",
+        );
+        if (originMethodDefId !== null) {
+          return originMethodDefId;
+        }
       }
     }
     // Three-or-more-segment path. Three cases:
@@ -4895,8 +5502,31 @@ export class CfgBuilder {
       }
     }
     const baseOperand: Operand = this.lowerExpr(expr.base);
+    // Phase 2.5: Materialize non-Use operands (e.g. GlobalRef
+    // constants) to a temp local so field projection works. A field
+    // access on a Const value is valid when the typechecker accepted
+    // it (e.g. `MY_CONST.field` where MY_CONST is a const struct).
+    let materializedBase: Operand = baseOperand;
     if (baseOperand.kind !== "Use") {
-      // Field access on a constant: lower to a null placeholder.
+      // Materialize the constant to a temp local so we can project fields.
+      const constType: TypeId = this.typeOfOperand(baseOperand);
+      const tempLocal: LocalId = this.allocLocal(constType);
+      this.emitAssign(place(tempLocal), { kind: "Use", operand: baseOperand });
+      materializedBase = { kind: "Use", place: place(tempLocal) };
+    }
+    // Phase 2.5: If Phase 7 typed this FieldAccess successfully,
+    // the base MUST lower to a place (possibly after materialization).
+    // A non-place base for a typed field access is an ICE.
+    if (materializedBase.kind !== "Use") {
+      const typedTypeId: TypeId | undefined = this.typedBody?.exprTyping.get(expr as Expr)?.typeId;
+      if (typedTypeId !== undefined && this.interner.resolve(typedTypeId).kind !== "Error") {
+        this.diagnostics.push({
+          code: "E0401",
+          message: `internal compiler error: FieldAccess base did not lower to a place (Use operand) for a typechecker-accepted expression; base kind=${materializedBase.kind}`,
+          span: expr.span,
+          trace: `Fatal MIR lowering error: FieldAccess on non-Use base after successful typecheck`,
+        });
+      }
       return this.makeConstOperand({ kind: "Null", type: this.interner.intern(errorType()) });
     }
     // Auto-deref (Spec §6.6): when the base local's type is a `Ref`
@@ -4906,9 +5536,9 @@ export class CfgBuilder {
     // with `is a pointer; did you mean to use '->'?`. The MIR
     // projection chain `Deref → Field` lowers to `(*_l4).len` (or
     // equivalently `_l4->len`) in C, which is the correct form.
-    const baseLocal: LocalId = baseOperand.place.local;
+    const baseLocal: LocalId = materializedBase.place.local;
     const baseDecl: LocalDecl | undefined = this.locals[baseLocal as unknown as number];
-    const projections: Projection[] = [...baseOperand.place.projections];
+    const projections: Projection[] = [...materializedBase.place.projections];
     let currentTypeId: TypeId | undefined = baseDecl?.type;
     if (baseDecl !== undefined) {
       let baseRepr: TypeRepr = this.interner.resolve(baseDecl.type);
@@ -4937,10 +5567,145 @@ export class CfgBuilder {
     const fieldIndex: number =
       currentTypeId !== undefined ? this.resolveFieldIndex(currentTypeId, expr.field) : 0;
     const projectedPlace: Place = {
-      local: baseOperand.place.local,
+      local: materializedBase.place.local,
       projections: [...projections, { kind: "Field", index: fieldIndex }],
     };
     return { kind: "Use", place: projectedPlace };
+  }
+
+  /**
+   * Return the field names of a `StructRecord` in canonical order
+   * (alphabetical by field name, UTF-16 code unit order).
+   *
+   * This is the single authoritative ordering for StructRecord field
+   * indices across MIR construction, C layout, and Aggregate emission.
+   * Every site that needs the canonical field order must use this
+   * helper rather than computing the sort independently.
+   *
+   * @param fields - The StructRecord's field map (name → TypeId).
+   * @returns Field names sorted alphabetically.
+   */
+  private sortedStructRecordFieldNames(fields: ReadonlyMap<string, TypeId>): string[] {
+    return Array.from(fields.keys()).sort();
+  }
+
+  /**
+   * Determine whether a type is Copy (bitwise-copyable without
+   * invoking a Finalizer or invalidating borrows).
+   *
+   * Mirrors the logic in
+   * `MirCleanup.isCopySafeType` (phase10_codegen_c) but without
+   * the CTypeLayout dependency — the CfgBuilder does not have a
+   * layout instance. ZST detection is approximate (Void, empty
+   * StructRecord); non-trivial ZSTs may be reported as non-Copy, but
+   * that is safe — it merely means a Copy instruction is not emitted
+   * where one could be.
+   *
+   * @param typeId - The type to check.
+   * @returns `true` if the type is Copy-safe.
+   */
+  private isCopyType(typeId: TypeId): boolean {
+    const repr: TypeRepr = this.interner.resolve(typeId);
+    switch (repr.kind) {
+      case "Primitive":
+      case "Void":
+      case "Never":
+      case "Ref":
+      case "Ptr":
+        return true;
+      case "Span":
+        // Span is a {ptr, len} fat-pointer pair — bit-copyable.
+        return true;
+      case "Error":
+      case "TypeVar":
+        return false;
+      case "Struct":
+      case "Enum":
+      case "Union":
+      case "Opaque": {
+        const sig: Signature = this.signatureChecker.signatureOf(repr.defId);
+        for (const attr of sig.attributes) {
+          if (attr.name !== "derive") {
+            continue;
+          }
+          for (const arg of attr.args) {
+            if (arg.kind === "Path" && arg.path.segments[0]?.name === "Copy") {
+              return true;
+            }
+          }
+        }
+        return false;
+      }
+      case "EnumVariant": {
+        const sig: Signature = this.signatureChecker.signatureOf(repr.enumDefId);
+        for (const attr of sig.attributes) {
+          if (attr.name !== "derive") {
+            continue;
+          }
+          for (const arg of attr.args) {
+            if (arg.kind === "Path" && arg.path.segments[0]?.name === "Copy") {
+              return true;
+            }
+          }
+        }
+        return false;
+      }
+      case "Tuple":
+        return repr.elems.every((e: TypeId): boolean => this.isCopyType(e));
+      case "Array":
+        return this.isCopyType(repr.elem);
+      case "Maybe":
+        return this.isCopyType(repr.inner);
+      case "StructRecord": {
+        // Structural records are Copy when all field types are Copy.
+        for (const fieldTypeId of repr.fields.values()) {
+          if (!this.isCopyType(fieldTypeId)) {
+            return false;
+          }
+        }
+        return true;
+      }
+      case "Fn":
+      case "Sum":
+      case "Task":
+      case "MutBypass":
+      case "Any":
+        // Fn, Sum, Any, Task, MutBypass — not Copy.
+        return false;
+      default: {
+        const _exhaustive: never = repr;
+        void _exhaustive;
+        return false;
+      }
+    }
+  }
+
+  /**
+   * Emit a `Copy` instruction (Phase 3) when the source operand is
+   * a `Use` of a Copy type, otherwise emit a regular `Assign`.
+   *
+   * A `Copy` MIR instruction semantically duplicates the source
+   * place into the destination without invalidating the source.
+   * The borrow checker and drop analysis treat `Copy` differently
+   * from `Move`: the source remains live and no drop is suppressed.
+   *
+   * @param dest    - The destination place.
+   * @param operand - The source operand.
+   */
+  private emitCopyOrAssign(dest: Place, operand: Operand): void {
+    if (operand.kind === "Use") {
+      const srcType: TypeId = this.typeOfOperand(operand);
+      if (this.isCopyType(srcType)) {
+        this.copyInstrEmittedCount += 1;
+        this.pushInstr({
+          kind: "Copy",
+          dest,
+          src: operand.place,
+        });
+        return;
+      }
+    }
+    this.emitAssign(dest, { kind: "Use", operand });
   }
 
   /**
@@ -4953,6 +5718,9 @@ export class CfgBuilder {
    *    helper (ExprChecker.ts). The C layout (CTypeLayout.layoutSpan)
    *    emits `{ T* data_ptr; size_t len; }`, so `data_ptr` is index 0
    *    and `len` is index 1.
+   *  - For `StructRecord`: uses {@link sortedStructRecordFieldNames}
+   *    to compute the canonical alphabetical field order and returns
+   *    the index within that order.
    *  - For `Struct`/`Enum`/`Union`/`Opaque`: queries the signature
    *    checker for the type's `fields` array and returns the index of
    *    the field whose name matches.
@@ -4978,7 +5746,7 @@ export class CfgBuilder {
       return this.resolveBuiltinSpanFieldIndex(fieldName);
     }
     if (repr.kind === "StructRecord") {
-      const sortedNames: string[] = Array.from(repr.fields.keys()).sort();
+      const sortedNames: string[] = this.sortedStructRecordFieldNames(repr.fields);
       const idx = sortedNames.indexOf(fieldName);
       return idx !== -1 ? idx : 0;
     }
@@ -5185,7 +5953,7 @@ export class CfgBuilder {
     switch (proj.kind) {
       case "Field": {
         if (innerRepr.kind === "StructRecord") {
-          const sortedNames: string[] = Array.from(innerRepr.fields.keys()).sort();
+          const sortedNames: string[] = this.sortedStructRecordFieldNames(innerRepr.fields);
           if (proj.index < 0 || proj.index >= sortedNames.length) {
             return err("IndexOutOfRange");
           }
@@ -5285,6 +6053,11 @@ export class CfgBuilder {
    * fields are stored inline in the TypeRepr, not in the
    * signatureChecker's `Signature.fields` array).
    *
+   * Uses {@link sortedStructRecordFieldNames} for the canonical
+   * alphabetical field order, ensuring consistency with
+   * {@link resolveFieldIndex}, {@link projectOneType}, and
+   * `CTypeLayout.layoutStructRecord`.
+   *
    * Used by {@link lowerMethodCallExpr} to lower the zero-arg
    * method-call sugar `record.field()` as a field access when the
    * receiver's type is a synthesized StructRecord (e.g. the
@@ -5301,11 +6074,7 @@ export class CfgBuilder {
     if (repr.kind !== "StructRecord") {
       return -1;
     }
-    // Field indices follow the sorted order of field names (matching
-    // the CTypeLayout's `layoutStructRecord` which sorts field names
-    // alphabetically). This ensures the MIR projection's field index
-    // matches the C struct's field order.
-    const sortedFieldNames: string[] = Array.from(repr.fields.keys()).sort();
+    const sortedFieldNames: string[] = this.sortedStructRecordFieldNames(repr.fields);
     for (let i: number = 0; i < sortedFieldNames.length; i++) {
       if (sortedFieldNames[i] === fieldName) {
         return i;
@@ -5538,7 +6307,23 @@ export class CfgBuilder {
     readonly value: Expr;
     readonly span: SourceSpan;
   }): Operand {
-    const targetPlace: Place | null = this.lowerPlace(expr.target);
+    let targetPlace: Place | null = this.lowerPlace(expr.target);
+    // Spec §17.18 / §6.6: assignment to a top-level `var static`
+    // global. `lowerPlace` only resolves locals (MIR Places are
+    // local-indexed); a `static` is not a local, so it returns null
+    // and the assignment would be silently dropped — losing the store
+    // (e.g. `RNG_SEEDED = true` in guessing_game). When the target is
+    // a single-segment path bound to a `static` in the module's value
+    // namespace, create a synthetic global-alias local (Master Plan
+    // §17.18) and assign through it. The C codegen lowers such a
+    // local to the raw mangled global symbol, producing a direct
+    // store (`_aster_pkg__NAME = value;`).
+    if (targetPlace === null) {
+      const globalPlace: Place | null = this.tryLowerStaticGlobalPlace(expr.target);
+      if (globalPlace !== null) {
+        targetPlace = globalPlace;
+      }
+    }
     if (targetPlace === null) {
       return this.makeConstOperand({ kind: "Null", type: this.interner.intern(voidType()) });
     }
@@ -5546,7 +6331,8 @@ export class CfgBuilder {
     const targetType: TypeId | undefined = typeRes.ok ? typeRes.value : undefined;
     const valueOperand: Operand = this.lowerExpr(expr.value, targetType);
     if (expr.op === "=") {
-      this.emitAssign(targetPlace, { kind: "Use", operand: valueOperand });
+      // Phase 3: emit Copy for Copy-typed Use operands.
+      this.emitCopyOrAssign(targetPlace, valueOperand);
       return this.makeConstOperand({ kind: "Null", type: this.interner.intern(voidType()) });
     }
     // Compound assignment: desugar to `target = target OP value`.
@@ -5569,6 +6355,56 @@ export class CfgBuilder {
   }
 
   /**
+   * Attempt to lower an assignment target as a top-level `var static`
+   * global place (Spec §17.18 / §6.6).
+   *
+   * The MIR `Place` type is local-indexed; `static` globals are not
+   * locals. Without this path, `StaticGlobal = value` would be
+   * silently dropped by {@link lowerAssignExpr} (the store never
+   * reaches the global, e.g. `RNG_SEEDED = true` in guessing_game).
+   * This helper creates (and memoizes) a synthetic local that aliases
+   * the `static`'s DefId; the C codegen lowers such a local to the
+   * raw mangled global symbol, producing a direct store.
+   *
+   * Only single-segment paths bound to a `static` in the module's
+   * value namespace are recognized. `const` globals are immutable and
+   * cannot be assignment targets (the typechecker rejects this earlier).
+   *
+   * @param target - The assignment-target expression.
+   * @returns A `Place` aliasing the `static` global, or `null` if the
+   *          target is not a `var static`.
+   */
+  private tryLowerStaticGlobalPlace(target: Expr): Place | null {
+    if (target.kind !== "Path" || target.path.segments.length !== 1) {
+      const notPath: Place | null = null;
+      return notPath;
+    }
+    const name: string = target.path.segments[0]!.name;
+    const binding = this.lookupModuleScope("value", name);
+    if (binding === null) {
+      const notFound: Place | null = null;
+      return notFound;
+    }
+    const sig: Signature = this.signatureChecker.signatureOf(binding.defId);
+    if (sig.kind !== "static") {
+      const notStatic: Place | null = null;
+      return notStatic;
+    }
+    // Memoize: reuse the same alias local across all assignments to
+    // this `static` within the function, so the C codegen emits a
+    // single declaration per global (not one per assignment site).
+    const cacheKey: string = `__static_alias_${binding.defId as number}`;
+    const cached: LocalId | undefined = this.staticAliasCache.get(cacheKey);
+    if (cached !== undefined) {
+      return place(cached);
+    }
+    const staticTypeId: TypeId = this.interner.intern(sig.selfType);
+    const aliasLocal: LocalId = this.allocLocal(staticTypeId, target.path.span, binding.defId);
+    this.staticAliasCache.set(cacheKey, aliasLocal);
+    return place(aliasLocal);
+  }
+
+  /**
    * Lower a place-valued expression (Path, FieldAccess, Index, Deref).
    *
    * @param expr - The expression.
@@ -5588,7 +6424,7 @@ export class CfgBuilder {
           return absent;
         }
         const generics: readonly GenericArg[] = expr.path.segments[0]!.generics;
-        let currentPlace: Place = place(local);
+        let currentPlace: Place = this.placeOfLocal(local);
         for (const ga of generics) {
           let indexExpr: Expr;
           if (ga.kind === "Type") {
@@ -6173,10 +7009,8 @@ export class CfgBuilder {
     // The iterable's type is queried via `inferExprType`. When the
     // type is `Array` or `Span`, the primitive lowering is used.
     // For other types (struct/enum conforming to Iterable), the
-    // fallback path uses the synthetic const-true condition (which
-    // is incorrect but preserves the previous behavior for
-    // non-primitive iterables that the CfgBuilder does not yet
-    // support via the Iterable interface).
+    // `lowerForIterableInterface` path desugars via the Iterable
+    // interface (`iterate()`, `next()`, `is_some()`, `unwrap()`).
     // Spec §7.3.2 (Primitive Lowering): structural range objects `a..b`
     // (`Range`) and `a..=b` (`RangeInclusive`) are core primitive
     // contiguous iterables that the compiler **intrinsically intercepts**,
@@ -7505,13 +8339,27 @@ export class CfgBuilder {
   /**
    * Lower a `Closure` expression.
    *
-   * Allocates a local for the closure value (an anonymous struct
-   * containing the captured environment + a function pointer). The
-   * actual closure-body lowering is performed by a separate
-   * `mir_of` query on the synthesized anonymous function.
+   * Per Master Plan §17.7, every `Closure` AST node compiles to a
+   * closure struct typedef instance + an env struct + an exec
+   * function. The CfgBuilder's role is to:
+   *
+   *  1. Resolve the closure's `Fn` type from Phase 7 typed-body facts.
+   *  2. Collect ALL captures (reads AND writes). Writes are captured
+   *     by Unique borrow; reads are captured by Shared borrow.
+   *  3. Emit `Borrow` instructions into per-capture temp locals in
+   *     the enclosing function's MIR.
+   *  4. Allocate the closure local with the resolved Fn type.
+   *  5. Lower the closure body AST to MIR via a nested CfgBuilder
+   *     (the body's locals include one env-mapped local per capture).
+   *  6. Emit a placeholder `Assign Const Null` of the Fn type to the
+   *     closure local. The C codegen replaces this with the proper
+   *     closure struct literal at the placeholder site.
+   *  7. Record a {@link ClosureSiteMetadata} in the per-function
+   *     closure sites accumulator so the C codegen can synthesize the
+   *     env struct typedef + exec function definition.
    *
    * @param expr - The expression.
-   * @returns The resulting `Operand`.
+   * @returns The resulting `Operand` — a `Use` of the closure local.
    */
   private lowerClosureExpr(expr: {
     readonly moveCapture: boolean;
@@ -7520,47 +8368,327 @@ export class CfgBuilder {
     readonly body: import("../phase3_parser/AstNodes").ClosureBody;
     readonly span: SourceSpan;
   }): Operand {
-    // Spec §9.7.6 / audit §2.19: Unique-capture free variables must
-    // issue Unique Borrow loans so simultaneous captures conflict in
-    // the LoanTracker. Collect Assign targets that name outer locals
-    // (not closure parameters), emit Unique borrows into capture
-    // temps, and pack them into an Aggregate held by the closure local
-    // so NLL keeps the loans live for the closure's lifetime.
+    // 1. Build the set of closure parameter names so capture-collection
+    //    can exclude them (parameters are NOT captures).
     const paramNames: Set<string> = new Set();
     for (const p of expr.params.params) {
       if (p.kind === "Regular" && p.name.kind === "Name") {
         paramNames.add(p.name.name);
       }
     }
-    const uniqueCaptures: string[] = this.collectClosureUniqueCaptures(expr.body, paramNames);
-    const captureOperands: Operand[] = [];
-    for (const captureName of uniqueCaptures) {
+
+    // 2. Collect captures. Writes (Assign targets that name outer
+    //    locals) are Unique-captured; reads-only are Shared-captured.
+    const uniqueCaptureNames: string[] = this.collectClosureUniqueCaptures(expr.body, paramNames);
+    const uniqueCaptureSet: Set<string> = new Set(uniqueCaptureNames);
+    const readCaptureNames: string[] = this.collectClosureReadCaptures(
+      expr.body,
+      paramNames,
+      uniqueCaptureSet,
+    );
+
+    // 3. Resolve the closure's Fn type from Phase 7 typed-body facts.
+    //    The Fn type carries the parameter TypeIds and return TypeId
+    //    needed to declare the env struct fields and the exec function
+    //    signature.
+    const closureExprAsExpr = expr as unknown as Expr;
+    const fnTypeId: TypeId = this.inferExprType(closureExprAsExpr);
+    const fnRepr: TypeRepr = this.interner.resolve(fnTypeId);
+    const paramTypeIds: TypeId[] = fnRepr.kind === "Fn" ? [...fnRepr.params] : [];
+    const returnTypeId: TypeId =
+      fnRepr.kind === "Fn" ? fnRepr.ret : this.interner.intern(voidType());
+    const raisesTypeIds: TypeId[] = fnRepr.kind === "Fn" ? [...fnRepr.raises] : [];
+
+    // 4. Emit capture borrows into enclosing-function capture temps.
+    //    Each temp is a Ref<T> (a pointer to the captured variable).
+    const captures: ClosureCaptureMetadata[] = [];
+    for (const captureName of uniqueCaptureNames) {
       const capturedLocal: LocalId | undefined = this.lookupLocal(captureName);
       if (capturedLocal === undefined) {
         continue;
       }
-      const captureRef: LocalId = this.allocLocal(this.interner.intern(errorType()));
-      this.emitBorrow(place(captureRef), place(capturedLocal), "Unique", expr.span);
-      captureOperands.push({ kind: "Use", place: place(captureRef) });
-    }
-    const closureLocal: LocalId = this.allocLocal(this.interner.intern(errorType()));
-    if (captureOperands.length > 0) {
-      this.emitAssign(place(closureLocal), {
-        kind: "Aggregate",
-        ty: this.interner.intern(errorType()),
-        fields: captureOperands,
+      const capturedDecl: LocalDecl | undefined = this.locals[capturedLocal as unknown as number];
+      const capturedType: TypeId =
+        capturedDecl !== undefined ? capturedDecl.type : this.interner.intern(errorType());
+      // Unique-captures emit a Unique borrow so the LoanTracker sees
+      // the simultaneous write capture (Spec §9.7.6).
+      const refTypeId: TypeId = this.interner.intern({
+        kind: "Ref",
+        inner: capturedType,
+        mutable: false,
       });
-    } else {
-      // Emit a synthetic placeholder Assign (the closure body is lowered
-      // by a separate mir_of query).
-      this.emitAssign(place(closureLocal), {
-        kind: "Null",
-        type: this.interner.intern(errorType()),
+      const captureTemp: LocalId = this.allocLocal(refTypeId, expr.span);
+      this.emitBorrow(place(captureTemp), place(capturedLocal), "Unique", expr.span);
+      captures.push({
+        name: captureName,
+        captureLocalId: captureTemp,
+        typeId: capturedType,
+        byReference: true,
       });
     }
-    void expr.moveCapture;
-    void expr.retType;
+    for (const captureName of readCaptureNames) {
+      if (uniqueCaptureSet.has(captureName)) {
+        continue;
+      }
+      const capturedLocal: LocalId | undefined = this.lookupLocal(captureName);
+      if (capturedLocal === undefined) {
+        continue;
+      }
+      const capturedDecl: LocalDecl | undefined = this.locals[capturedLocal as unknown as number];
+      const capturedType: TypeId =
+        capturedDecl !== undefined ? capturedDecl.type : this.interner.intern(errorType());
+      // Shared-captures emit a Shared borrow so multiple closures can
+      // simultaneously read the same outer variable.
+      const refTypeId: TypeId = this.interner.intern({
+        kind: "Ref",
+        inner: capturedType,
+        mutable: false,
+      });
+      const captureTemp: LocalId = this.allocLocal(refTypeId, expr.span);
+      this.emitBorrow(place(captureTemp), place(capturedLocal), "Shared", expr.span);
+      captures.push({
+        name: captureName,
+        captureLocalId: captureTemp,
+        typeId: capturedType,
+        byReference: true,
+      });
+    }
+
+    // 5. Allocate the closure local with the Fn type. The C codegen
+    //    emits this as the closure struct typedef.
+    const closureLocal: LocalId = this.allocLocal(fnTypeId, expr.span);
+
+    // 6. Lower the closure body AST to MIR via a nested CfgBuilder.
+    //    The nested builder sets up env-mapped locals for each
+    //    capture and parameter locals for each declared parameter.
+    const closureIndex: number = this.nextClosureIndex;
+    this.nextClosureIndex += 1;
+    const bodyMir: MirBody = this.lowerClosureBody(expr, captures, paramTypeIds, returnTypeId);
+
+    // 7. Record the closure site metadata for the C codegen.
+    this.closureSites.push({
+      closureIndex,
+      closureLocalId: closureLocal,
+      captures,
+      paramTypeIds,
+      returnTypeId,
+      raisesTypeIds,
+      moveCapture: expr.moveCapture,
+      span: expr.span,
+      bodyMir,
+    });
+
+    // 8. Emit the placeholder Assign of Const Null. The C codegen
+    //    detects this pattern (Fn-typed local assigned Const Null)
+    //    and replaces it with the proper closure struct literal.
+    this.emitAssign(place(closureLocal), {
+      kind: "Null",
+      type: fnTypeId,
+    });
+
     return { kind: "Use", place: place(closureLocal) };
+  }
+
+  /**
+   * Lower the closure body AST to MIR via a nested {@link CfgBuilder}.
+   *
+   * The nested builder:
+   *  - Allocates one env-mapped local per capture (typed `T`, bound
+   *    to `_c->_cap_<name>` via `envMapping`).
+   *  - Allocates one parameter local per declared closure parameter
+   *    (typed as declared, named after the parameter).
+   *  - Lowers the closure body AST as the function body.
+   *
+   * The resulting MirBody is stored in the {@link ClosureSiteMetadata}
+   * so the C codegen can lower it to the body of the static exec
+   * function.
+   *
+   * @param expr           - The closure expression.
+   * @param captures       - The capture metadata (already lowered
+   *                          into enclosing-function temp locals).
+   * @param paramTypeIds   - The closure's parameter TypeIds.
+   * @param returnTypeId    - The closure's return TypeId.
+   * @returns The lowered MirBody for the closure's exec function.
+   */
+  private lowerClosureBody(
+    expr: {
+      readonly moveCapture: boolean;
+      readonly params: import("../phase3_parser/AstNodes").ParamList;
+      readonly retType: TypeNode | null;
+      readonly body: import("../phase3_parser/AstNodes").ClosureBody;
+      readonly span: SourceSpan;
+    },
+    captures: readonly ClosureCaptureMetadata[],
+    paramTypeIds: readonly TypeId[],
+    returnTypeId: TypeId,
+  ): MirBody {
+    // Construct a synthetic FunDecl for the nested CfgBuilder. The
+    // FunDecl carries the closure's parameter list and return type so
+    // the standard `build()` path can lower the body uniformly.
+    const paramList: import("../phase3_parser/AstNodes").ParamList = expr.params;
+    const retTypeNode: TypeNode | null = expr.retType;
+    const syntheticDecl: FunDecl = {
+      kind: "Fun",
+      modifiers: [],
+      name: { kind: "Name", name: `_closure_body`, span: expr.span },
+      generics: null,
+      params: paramList,
+      givenParams: null,
+      raises: [],
+      retType: retTypeNode,
+      whereClauses: [],
+      attributes: [],
+      body: expr.body,
+      span: expr.span,
+    };
+
+    const nestedBuilder: CfgBuilder = new CfgBuilder(
+      syntheticDecl,
+      this.interner,
+      this.signatureChecker,
+      this.moduleScope,
+      this.extendStaticMethods,
+      this.crossModuleStaticMethodResolver,
+      this.extendInstanceMethods,
+      this.defId,
+      this.conformanceWitnesses,
+      this.typedBody,
+      this.originModuleCalleeResolver,
+    );
+
+    // Override the return-slot type with the closure's declared
+    // return type so the closure body's `Return` instruction produces
+    // the correct type. (The synthetic FunDecl's `retType` carries
+    // the AST form; interning it via the signature checker would
+    // duplicate Phase 7's work and might re-resolve generics
+    // incorrectly. We already have the canonical TypeId from the
+    // closure's Fn type.)
+    const returnLocal: LocalDecl = nestedBuilder.locals[0]!;
+    if (returnLocal !== undefined) {
+      // Replace the return slot's type with the closure's return type.
+      // The locals array is `readonly`, so we rebuild the array.
+      const newReturnLocal: LocalDecl = {
+        id: returnLocal.id,
+        type: returnTypeId,
+        mutable: false,
+      };
+      nestedBuilder.locals[0] = newReturnLocal;
+    }
+    // Phase 7 closure isolation: the nested builder inherited the
+    // ENCLOSING function's `expectedReturnTypeId` (and raises/Result
+    // context) because it was constructed with the enclosing
+    // function's `defId`. This caused the closure body's trailing
+    // expression to be lowered with the enclosing function's return
+    // type (e.g. `Result[File, IOError]` for `File.open`), producing a
+    // Result-wrapped return value even when the closure declared a
+    // plain `-> I32`. Override it here with the closure's own return
+    // type so the body's implicit return produces the correct value
+    // (e.g. a bare `int32_t`, not a `Result` struct literal).
+    nestedBuilder.setExpectedReturnTypeForClosure(returnTypeId);
+
+    // Patch the parameter locals' types with the canonical TypeIds
+    // from the closure's Fn type. Phase 7's typed-body facts don't
+    // apply to the synthetic FunDecl, so we patch the locals directly.
+    for (let i = 0; i < paramTypeIds.length; i += 1) {
+      const paramIdx = i + 1; // local 0 is the return slot
+      const paramLocal: LocalDecl | undefined = nestedBuilder.locals[paramIdx];
+      if (paramLocal !== undefined) {
+        nestedBuilder.locals[paramIdx] = {
+          id: paramLocal.id,
+          type: paramTypeIds[i]!,
+          mutable: paramLocal.mutable,
+          ...(paramLocal.span !== undefined ? { span: paramLocal.span } : {}),
+        };
+      }
+    }
+
+    // Inject env-mapped capture locals. These locals don't appear in
+    // the synthetic FunDecl's parameter list; we add them as additional
+    // locals AFTER the parameter locals. They bind the capture name to
+    // `_c->_cap_<name>` so the closure body's references to the
+    // captured variable resolve to env-field accesses.
+    //
+    // To do this, we directly manipulate the nested builder's locals
+    // array and current scope (both are private, but we're inside the
+    // same class so we can access them).
+    for (const cap of captures) {
+      // The env field name is mangled with `sanitizeCIdent`-style
+      // normalization (the C codegen mirrors this on the env-struct
+      // typedef side). We use a stable identifier derived from the
+      // capture name; the same identifier appears in the env struct
+      // field name (`_cap_<sanitized>`) emitted by CClosureLowering.
+      const fieldName: string = `_cap_${sanitizeCaptureIdent(cap.name)}`;
+      // Allocate the env-mapped local inside the nested builder. We
+      // use the builder's own allocEnvMappedLocal via reflection since
+      // the method is private.
+      const envLocalId: LocalId = nestedBuilder.allocEnvMappedLocalInternal(
+        cap.typeId,
+        "_c",
+        fieldName,
+        cap.byReference,
+      );
+      // Bind the capture name to the env-mapped local in the nested
+      // builder's root scope.
+      nestedBuilder.bindCaptureNameInternal(cap.name, envLocalId);
+    }
+
+    // Lower the body using the nested builder.
+    return nestedBuilder.buildInternal();
+  }
+
+  /**
+   * Internal helper exposed for the enclosing-function builder's
+   * `lowerClosureBody` to inject env-mapped locals into the nested
+   * builder's locals array. The method is `private` at the source
+   * level but accessible across CfgBuilder instances (TypeScript
+   * `private` is a type-system check, not a runtime isolation).
+   */
+  private allocEnvMappedLocalInternal(
+    typeId: TypeId,
+    envVarName: string,
+    fieldName: string,
+    byReference: boolean,
+  ): LocalId {
+    return this.allocEnvMappedLocal(typeId, envVarName, fieldName, byReference);
+  }
+
+  /**
+   * Internal helper exposed for the enclosing-function builder's
+   * `lowerClosureBody` to bind a capture name in the nested builder's
+   * current (root) scope.
+   */
+  private bindCaptureNameInternal(name: string, localId: LocalId): void {
+    this.currentScope.bindings.set(name, localId);
+    this.currentScope.declaredLocals.push(localId);
+  }
+
+  /**
+   * Internal helper exposed for `lowerClosureBody` so the nested
+   * builder can drive the standard `build()` path while still being
+   * able to inject env-mapped locals before lowering starts.
+   */
+  private buildInternal(): MirBody {
+    return this.build();
+  }
+
+  /**
+   * Internal helper exposed for `lowerClosureBody` to override the
+   * nested builder's `expectedReturnTypeId` with the closure's own
+   * declared return type (Phase 7 closure isolation).
+   *
+   * The nested builder is constructed with the enclosing function's
+   * `defId`, so its `expectedReturnTypeId` defaults to the enclosing
+   * function's return type (which may carry `raises` / `Result`
+   * wrapping). This override ensures the closure body's trailing
+   * expression is lowered against the closure's own return type, so
+   * the implicit return produces the correct value (e.g. a bare
+   * `int32_t` for `-> I32`, not a `Result[File, IOError]` struct
+   * literal inherited from the enclosing `File.open` function).
+   *
+   * @param returnTypeId - The closure's canonical return `TypeId`.
+   */
+  private setExpectedReturnTypeForClosure(returnTypeId: TypeId): void {
+    this.expectedReturnTypeId = returnTypeId;
   }
 
   /**
@@ -7616,6 +8744,13 @@ export class CfgBuilder {
         }
         return;
       }
+      if (e.kind === "MethodCall") {
+        walkExpr(e.receiver);
+        for (const a of e.args) {
+          walkExpr(a.expr);
+        }
+        return;
+      }
       if (e.kind === "If") {
         if (e.condition.kind === "Expr") {
           walkExpr(e.condition.expr);
@@ -7640,7 +8775,134 @@ export class CfgBuilder {
             walkStmt(s);
           }
         }
+        return;
       }
+      if (e.kind === "Match") {
+        walkExpr(e.scrutinee);
+        for (const c of e.cases) {
+          if (c.guard !== null) {
+            walkExpr(c.guard);
+          }
+          for (const s of c.body) {
+            walkStmt(s);
+          }
+        }
+        return;
+      }
+      if (e.kind === "While") {
+        if (e.condition.kind === "Expr") {
+          walkExpr(e.condition.expr);
+        } else {
+          walkExpr(e.condition.init);
+        }
+        for (const s of e.body) {
+          walkStmt(s);
+        }
+        return;
+      }
+      if (e.kind === "Loop") {
+        for (const s of e.body) {
+          walkStmt(s);
+        }
+        return;
+      }
+      if (e.kind === "For") {
+        walkExpr(e.iterable);
+        for (const s of e.body) {
+          walkStmt(s);
+        }
+        return;
+      }
+      if (e.kind === "Return") {
+        if (e.value !== null) {
+          walkExpr(e.value);
+        }
+        return;
+      }
+      if (e.kind === "Break") {
+        if (e.value !== null) {
+          walkExpr(e.value);
+        }
+        return;
+      }
+      if (e.kind === "FieldAccess") {
+        walkExpr(e.base);
+        return;
+      }
+      if (e.kind === "Index") {
+        walkExpr(e.base);
+        walkExpr(e.index);
+        return;
+      }
+      if (e.kind === "Deref") {
+        walkExpr(e.expr);
+        return;
+      }
+      if (e.kind === "Tuple") {
+        for (const el of e.elems) {
+          walkExpr(el);
+        }
+        return;
+      }
+      if (e.kind === "StructExpr" || e.kind === "AnonStruct") {
+        for (const f of e.fields) {
+          if (f.value !== null) {
+            walkExpr(f.value);
+          }
+        }
+        return;
+      }
+      if (e.kind === "Array") {
+        for (const el of e.elems) {
+          walkExpr(el);
+        }
+        return;
+      }
+      if (e.kind === "Cast") {
+        walkExpr(e.expr);
+        return;
+      }
+      if (e.kind === "Pipeline") {
+        walkExpr(e.lhs);
+        walkExpr(e.rhs);
+        return;
+      }
+      if (e.kind === "Range") {
+        walkExpr(e.start);
+        walkExpr(e.finish);
+        return;
+      }
+      if (e.kind === "Unsafe") {
+        for (const s of e.body) {
+          walkStmt(s);
+        }
+        return;
+      }
+      if (e.kind === "Panic") {
+        if (e.value !== null) {
+          walkExpr(e.value);
+        }
+        return;
+      }
+      if (e.kind === "Closure") {
+        // Nested closures within closures are not currently supported.
+        // Walk the body to collect any reads from outer-outer scope.
+        for (const p of e.params.params) {
+          if (p.kind === "Regular" && p.name.kind === "Name") {
+            localBound.add(p.name.name);
+          }
+        }
+        if (e.body.kind === "Expr") {
+          walkExpr(e.body.expr);
+        } else {
+          for (const s of e.body.stmts) {
+            walkStmt(s);
+          }
+        }
+        return;
+      }
+      // Path, Int, Float, Bool, Char, Str, Bytes, Null, Grouped,
+      // Ctor, MacroInvocation — no recursive walk needed.
     };
     const walkStmt = (s: Stmt): void => {
       if (s.kind === "Let" || s.kind === "Var") {
@@ -7651,6 +8913,254 @@ export class CfgBuilder {
       } else if (s.kind === "Expr" || s.kind === "Defer") {
         walkExpr(s.expr);
       }
+      // While, Loop, For, If, Return, Break, Unsafe, Match are Expr kinds,
+      // reachable via the "Expr" stmt kind above — no Stmt-level handling needed.
+    };
+    if (body.kind === "Expr") {
+      walkExpr(body.expr);
+    } else {
+      for (const s of body.stmts) {
+        walkStmt(s);
+      }
+    }
+    return captures;
+  }
+
+  /**
+   * Collect free variable names that are READ (but not written) by a
+   * closure body — `Path` reads that name outer locals not declared
+   * in the closure body and not closure parameters.
+   *
+   * Read-only captures use `Shared` borrow so multiple closures can
+   * simultaneously read the same outer variable (Master Plan §17.7 /
+   * Spec §9.7.6). Variables already in the `uniqueCaptures` set are
+   * excluded (their writes already issued a Unique borrow that
+   * covers the read as well).
+   *
+   * @param body             - The closure body.
+   * @param paramNames       - Closure parameter names (not captures).
+   * @param uniqueCaptures   - Names already captured by Unique borrow
+   *                            (collected by {@link collectClosureUniqueCaptures}).
+   * @returns Ordered unique read-capture names (excluding uniqueCaptures).
+   */
+  private collectClosureReadCaptures(
+    body: import("../phase3_parser/AstNodes").ClosureBody,
+    paramNames: ReadonlySet<string>,
+    uniqueCaptures: ReadonlySet<string>,
+  ): string[] {
+    const captures: string[] = [];
+    const seen: Set<string> = new Set();
+    const localBound: Set<string> = new Set(paramNames);
+    const considerPath = (e: Expr): void => {
+      if (e.kind === "Path" && e.path.segments.length === 1) {
+        const name: string = e.path.segments[0]!.name;
+        // Skip closure parameters and locals declared inside the body.
+        // Skip variables already captured by Unique borrow (those are
+        // covered by the write capture's loan).
+        if (!localBound.has(name) && !seen.has(name) && !uniqueCaptures.has(name)) {
+          seen.add(name);
+          captures.push(name);
+        }
+      }
+    };
+    const walkExpr = (e: Expr): void => {
+      // Path reads (variables used as values).
+      considerPath(e);
+      if (e.kind === "Assign") {
+        walkExpr(e.value);
+        return;
+      }
+      if (e.kind === "Block") {
+        for (const s of e.stmts) {
+          walkStmt(s);
+        }
+        return;
+      }
+      if (e.kind === "BinOp") {
+        walkExpr(e.lhs);
+        walkExpr(e.rhs);
+        return;
+      }
+      if (e.kind === "UnaryOp") {
+        walkExpr(e.operand);
+        return;
+      }
+      if (e.kind === "Call") {
+        walkExpr(e.callee);
+        for (const a of e.args) {
+          walkExpr(a.expr);
+        }
+        return;
+      }
+      if (e.kind === "MethodCall") {
+        walkExpr(e.receiver);
+        for (const a of e.args) {
+          walkExpr(a.expr);
+        }
+        return;
+      }
+      if (e.kind === "If") {
+        if (e.condition.kind === "Expr") {
+          walkExpr(e.condition.expr);
+        } else {
+          walkExpr(e.condition.init);
+        }
+        for (const s of e.thenBody) {
+          walkStmt(s);
+        }
+        for (const elif of e.elseIfs) {
+          if (elif.condition.kind === "Expr") {
+            walkExpr(elif.condition.expr);
+          } else {
+            walkExpr(elif.condition.init);
+          }
+          for (const s of elif.thenBody) {
+            walkStmt(s);
+          }
+        }
+        if (e.elseBody !== null) {
+          for (const s of e.elseBody) {
+            walkStmt(s);
+          }
+        }
+        return;
+      }
+      if (e.kind === "Match") {
+        walkExpr(e.scrutinee);
+        for (const c of e.cases) {
+          if (c.guard !== null) {
+            walkExpr(c.guard);
+          }
+          for (const s of c.body) {
+            walkStmt(s);
+          }
+        }
+        return;
+      }
+      if (e.kind === "While") {
+        if (e.condition.kind === "Expr") {
+          walkExpr(e.condition.expr);
+        } else {
+          walkExpr(e.condition.init);
+        }
+        for (const s of e.body) {
+          walkStmt(s);
+        }
+        return;
+      }
+      if (e.kind === "Loop") {
+        for (const s of e.body) {
+          walkStmt(s);
+        }
+        return;
+      }
+      if (e.kind === "For") {
+        walkExpr(e.iterable);
+        for (const s of e.body) {
+          walkStmt(s);
+        }
+        return;
+      }
+      if (e.kind === "Return") {
+        if (e.value !== null) {
+          walkExpr(e.value);
+        }
+        return;
+      }
+      if (e.kind === "Break") {
+        if (e.value !== null) {
+          walkExpr(e.value);
+        }
+        return;
+      }
+      if (e.kind === "FieldAccess") {
+        walkExpr(e.base);
+        return;
+      }
+      if (e.kind === "Index") {
+        walkExpr(e.base);
+        walkExpr(e.index);
+        return;
+      }
+      if (e.kind === "Deref") {
+        walkExpr(e.expr);
+        return;
+      }
+      if (e.kind === "Tuple") {
+        for (const el of e.elems) {
+          walkExpr(el);
+        }
+        return;
+      }
+      if (e.kind === "StructExpr" || e.kind === "AnonStruct") {
+        for (const f of e.fields) {
+          if (f.value !== null) {
+            walkExpr(f.value);
+          }
+        }
+        return;
+      }
+      if (e.kind === "Array") {
+        for (const el of e.elems) {
+          walkExpr(el);
+        }
+        return;
+      }
+      if (e.kind === "Cast") {
+        walkExpr(e.expr);
+        return;
+      }
+      if (e.kind === "Pipeline") {
+        walkExpr(e.lhs);
+        walkExpr(e.rhs);
+        return;
+      }
+      if (e.kind === "Range") {
+        walkExpr(e.start);
+        walkExpr(e.finish);
+        return;
+      }
+      if (e.kind === "Unsafe") {
+        for (const s of e.body) {
+          walkStmt(s);
+        }
+        return;
+      }
+      if (e.kind === "Panic") {
+        if (e.value !== null) {
+          walkExpr(e.value);
+        }
+        return;
+      }
+      if (e.kind === "Closure") {
+        for (const p of e.params.params) {
+          if (p.kind === "Regular" && p.name.kind === "Name") {
+            localBound.add(p.name.name);
+          }
+        }
+        if (e.body.kind === "Expr") {
+          walkExpr(e.body.expr);
+        } else {
+          for (const s of e.body.stmts) {
+            walkStmt(s);
+          }
+        }
+        return;
+      }
+      // Path, Int, Float, Bool, Char, Str, Bytes, Null, Grouped,
+      // Ctor, MacroInvocation — no recursive walk needed.
+    };
+    const walkStmt = (s: Stmt): void => {
+      if (s.kind === "Let" || s.kind === "Var") {
+        if (s.pattern.kind === "Ident") {
+          localBound.add(s.pattern.name);
+        }
+        walkExpr(s.init);
+      } else if (s.kind === "Expr" || s.kind === "Defer") {
+        walkExpr(s.expr);
+      }
+      // While, Loop, For, If, Return, Break, Unsafe, Match are Expr kinds,
+      // reachable via the "Expr" stmt kind above — no Stmt-level handling needed.
     };
     if (body.kind === "Expr") {
       walkExpr(body.expr);
@@ -8104,33 +9614,34 @@ export class CfgBuilder {
     }
 
     const fieldsMap = new Map<string, TypeId>();
-    const fieldOperands: Operand[] = expr.fields.map(
-      (f: import("../phase3_parser/AstNodes").FieldInit): Operand => {
-        const name = f.name.kind === "Name" ? f.name.name : "_";
-        const expectedFieldTy = expectedFields?.get(name);
-        let fieldOperand: Operand;
-        if (f.value !== null) {
-          fieldOperand = this.lowerExpr(f.value, expectedFieldTy);
-        } else {
-          fieldOperand = this.lowerPathExpr(
-            {
-              segments: [
-                {
-                  name,
-                  generics: [],
-                  span: f.span,
-                },
-              ],
-              span: f.span,
-            },
-            f.span,
-          );
-        }
-        const actualFieldTy = this.typeOfOperand(fieldOperand);
-        fieldsMap.set(name, actualFieldTy);
-        return fieldOperand;
-      },
-    );
+    const fieldOperandsByName: Map<string, Operand> = new Map();
+    const fieldOperandsSourceOrder: Operand[] = [];
+    for (const f of expr.fields) {
+      const name = f.name.kind === "Name" ? f.name.name : "_";
+      const expectedFieldTy = expectedFields?.get(name);
+      let fieldOperand: Operand;
+      if (f.value !== null) {
+        fieldOperand = this.lowerExpr(f.value, expectedFieldTy);
+      } else {
+        fieldOperand = this.lowerPathExpr(
+          {
+            segments: [
+              {
+                name,
+                generics: [],
+                span: f.span,
+              },
+            ],
+            span: f.span,
+          },
+          f.span,
+        );
+      }
+      const actualFieldTy = this.typeOfOperand(fieldOperand);
+      fieldsMap.set(name, actualFieldTy);
+      fieldOperandsByName.set(name, fieldOperand);
+      fieldOperandsSourceOrder.push(fieldOperand);
+    }
 
     let recordType: TypeId;
     if (expectedType !== undefined) {
@@ -8152,11 +9663,32 @@ export class CfgBuilder {
       });
     }
 
+    // Phase 1: Emit Aggregate fields in canonical alphabetical order
+    // for StructRecord types so operand positions agree with C layout.
+    const recordRepr: TypeRepr = this.interner.resolve(recordType);
+    let aggregateFields: Operand[];
+    if (recordRepr.kind === "StructRecord") {
+      const canonicalNames: string[] = this.sortedStructRecordFieldNames(recordRepr.fields);
+      aggregateFields = canonicalNames.map((canonicalName: string): Operand => {
+        const op: Operand | undefined = fieldOperandsByName.get(canonicalName);
+        if (op !== undefined) {
+          return op;
+        }
+        const fieldType: TypeId | undefined = recordRepr.fields.get(canonicalName);
+        return this.makeConstOperand({
+          kind: "Null",
+          type: fieldType !== undefined ? fieldType : this.interner.intern(errorType()),
+        });
+      });
+    } else {
+      aggregateFields = fieldOperandsSourceOrder;
+    }
+
     const dest: LocalId = this.allocLocal(recordType);
     this.emitAssign(place(dest), {
       kind: "Aggregate",
       ty: recordType,
-      fields: fieldOperands,
+      fields: aggregateFields,
     });
     return { kind: "Use", place: place(dest) };
   }
@@ -8168,35 +9700,56 @@ export class CfgBuilder {
    * @returns The resulting `Operand`.
    */
   private lowerStructExpr(expr: {
+    readonly kind: "StructExpr";
     readonly path: Path;
     readonly fields: readonly import("../phase3_parser/AstNodes").FieldInit[];
     readonly span: SourceSpan;
   }): Operand {
-    const fieldOperands: Operand[] = expr.fields.map(
-      (f: import("../phase3_parser/AstNodes").FieldInit): Operand => {
-        if (f.value !== null) {
-          return this.lowerExpr(f.value);
-        }
-        return this.lowerPathExpr(
-          {
-            segments: [
+    // Lower all field initializers and build a name→Operand map.
+    const fieldOperandsByName: Map<string, Operand> = new Map();
+    const fieldOperandsSourceOrder: Operand[] = [];
+    for (const f of expr.fields) {
+      const op: Operand =
+        f.value !== null
+          ? this.lowerExpr(f.value)
+          : this.lowerPathExpr(
               {
-                name: f.name.kind === "Name" ? f.name.name : "_",
-                generics: [],
+                segments: [
+                  {
+                    name: f.name.kind === "Name" ? f.name.name : "_",
+                    generics: [],
+                    span: f.span,
+                  },
+                ],
                 span: f.span,
               },
-            ],
-            span: f.span,
-          },
-          f.span,
-        );
-      },
-    );
-    // Resolve the struct's TypeId by looking up the path's first
-    // segment in the module scope's TYPE namespace. This gives the
-    // destination local a concrete type instead of `Error`, so the
-    // C codegen emits the struct's C type name instead of `void*`.
-    let structType: TypeId = this.resolvePathTypeId(expr.path);
+              f.span,
+            );
+      const fname: string = f.name.kind === "Name" ? f.name.name : "_";
+      fieldOperandsByName.set(fname, op);
+      fieldOperandsSourceOrder.push(op);
+    }
+    // Prefer Phase 7's resolved type when available. Body-local
+    // structs (e.g. `@repr(C) struct FatPtr` declared inside an
+    // `unsafe do ... end` block within a macro-expanded conform
+    // method body — `std.aster`'s `impl_display_primitive`) are
+    // resolved by the body checker's scope chain
+    // (`lookupInScopeChain(this.bodyContext.currentScope, "type", name)`)
+    // but NOT by `lookupModuleScope("type", ...)` (Phase 4 bypasses
+    // bodies, so body-local structs are never added to the module
+    // TYPE namespace). Without this lookup, the destination local
+    // would be allocated with a structural `StructRecord` (anonymous
+    // record) type that the C codegen then treats as a different
+    // type from the named struct — producing a zero-init `{ 0 }`
+    // assignment instead of propagating the field values. This
+    // breaks `impl_display_primitive`'s FatPtr/Text-view reconstrual
+    // (the `_l22 = (_aster_std__FatPtr_t){ 0 }` FatPtr-zero-init bug
+    // documented in P0 #4's FatPtr struct literal codegen defect).
+    const typedTypeId: TypeId | undefined = this.typedBody?.exprTyping.get(expr)?.typeId;
+    let structType: TypeId =
+      typedTypeId !== undefined && this.interner.resolve(typedTypeId).kind !== "Error"
+        ? typedTypeId
+        : this.resolvePathTypeId(expr.path);
     // Local `@repr(C) struct FatPtr` (and similar body-local structs)
     // are not in the module TYPE namespace (Phase 4 bypasses bodies).
     // Fall back to a structural `StructRecord` so Aggregate lowering
@@ -8213,7 +9766,7 @@ export class CfgBuilder {
       for (let i = 0; i < expr.fields.length; i++) {
         const f = expr.fields[i]!;
         const fname: string = f.name.kind === "Name" ? f.name.name : `_${i}`;
-        fieldsMap.set(fname, this.typeOfOperand(fieldOperands[i]!));
+        fieldsMap.set(fname, this.typeOfOperand(fieldOperandsSourceOrder[i]!));
       }
       structType = this.interner.intern({
         kind: "StructRecord",
@@ -8221,11 +9774,35 @@ export class CfgBuilder {
         open: false,
       });
     }
+    // Phase 1: When the resolved type is a StructRecord, emit Aggregate
+    // fields in canonical alphabetical order so operand positions agree
+    // with the C layout. Source order must not control MIR field positions.
+    let aggregateFields: Operand[];
+    const structRepr: TypeRepr = this.interner.resolve(structType);
+    if (structRepr.kind === "StructRecord") {
+      const canonicalNames: string[] = this.sortedStructRecordFieldNames(structRepr.fields);
+      aggregateFields = canonicalNames.map((name: string): Operand => {
+        const op: Operand | undefined = fieldOperandsByName.get(name);
+        // Missing names (should not occur for well-typed code) receive
+        // a Null operand of the field's type so length and positions
+        // stay aligned with layout.
+        if (op !== undefined) {
+          return op;
+        }
+        const fieldType: TypeId | undefined = structRepr.fields.get(name);
+        return this.makeConstOperand({
+          kind: "Null",
+          type: fieldType !== undefined ? fieldType : this.interner.intern(errorType()),
+        });
+      });
+    } else {
+      aggregateFields = fieldOperandsSourceOrder;
+    }
     const dest: LocalId = this.allocLocal(structType);
     this.emitAssign(place(dest), {
       kind: "Aggregate",
       ty: structType,
-      fields: fieldOperands,
+      fields: aggregateFields,
     });
     return { kind: "Use", place: place(dest) };
   }

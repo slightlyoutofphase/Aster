@@ -32,7 +32,7 @@ import type {
   LayoutInfo,
 } from "../phase5_signature_type/SignatureCheck";
 import {
-  mangleTypeName,
+  mangleTypeNameWithArgs,
   mangleName,
   mangleEnumTagName,
   mangleSpanTypeName,
@@ -226,6 +226,56 @@ export class CTypeLayout {
   }
 
   /**
+   * Compute the **instantiated** field type for a struct/union field,
+   * applying TypeVar substitution AND const-generic-dependent array
+   * length re-evaluation (Phase 4).
+   *
+   * This is the same transformation {@link layoutStruct} applies to each
+   * field before laying it out. Exposing it as a public method lets
+   * {@link CCodegen.emitDependentTypedefs} emit the typedef for the
+   * *instantiated* field type (e.g. `aster_Array_float_16_t`) rather
+   * than the generic field type (e.g. `aster_Array_void__0_t` with the
+   * 0n sentinel length), so the C struct body's field-type reference
+   * resolves to a defined typedef.
+   *
+   * @param defId    - The struct/union's DefId.
+   * @param args     - The concrete generic argument `TypeId`s.
+   * @param fieldTy  - The field's generic (pre-substitution) `TypeRepr`.
+   * @returns The instantiated field `TypeRepr` (with TypeVars substituted
+   *          and const-dependent array lengths folded).
+   */
+  public instantiatedFieldType(defId: DefId, args: readonly TypeId[], fieldTy: TypeRepr): TypeRepr {
+    if (args.length === 0) {
+      return fieldTy;
+    }
+    const sig: Signature = this.checker.signatureOf(defId);
+    const subst: Map<number, TypeId> = new Map(
+      sig.genericParams.map((gp, i) => [gp as number, args[i]!]),
+    );
+    let result: TypeRepr = this.substituteTypeVars(fieldTy, subst);
+    if (result.kind === "Array" && result.length === 0n) {
+      const constNameToValue: Map<string, bigint> = this.buildConstNameToValue(
+        sig.genericParams,
+        args,
+      );
+      if (constNameToValue.size > 0) {
+        const origArrayTypeId: TypeId = this.interner.intern(fieldTy);
+        const lengthExpr = this.checker.getArrayLengthExpr(origArrayTypeId);
+        if (lengthExpr !== undefined) {
+          const evaluated: bigint | null = this.checker.evalArrayLengthExpr(
+            lengthExpr,
+            constNameToValue,
+          );
+          if (evaluated !== null) {
+            result = { kind: "Array", elem: result.elem, length: evaluated };
+          }
+        }
+      }
+    }
+    return result;
+  }
+
+  /**
    * Construct a forward-declaration placeholder for a recursive type
    * cycle.
    *
@@ -244,7 +294,14 @@ export class CTypeLayout {
       const entry: SymbolEntry | undefined = this.defTable.lookup(defId);
       const name: string = entry !== undefined ? entry.name : `anon_${defId as number}`;
       const modulePath: string = this.modulePathOf(defId);
-      const cTypeName: string = mangleTypeName(modulePath, name);
+      // Phase 4: the forward placeholder must use the SAME mangled name
+      // (including type-arg fingerprints) as the eventual definition
+      // emitted by layoutStruct/layoutEnum/layoutUnion, otherwise the
+      // forward `typedef struct X_s X_t;` and the complete definition
+      // would carry different identifiers and C99 would diagnose a
+      // conflicting tag-typedef.
+      const typeArgFingerprints: string[] = this.computeTypeArgFingerprints(repr.args);
+      const cTypeName: string = mangleTypeNameWithArgs(modulePath, name, typeArgFingerprints);
       // Use the `union` tag kind for unions and the `struct` tag kind for
       // all other aggregates (struct/enum/opaque). The actual definition
       // emitted by layoutUnion / layoutStruct / layoutEnum must match the
@@ -354,12 +411,20 @@ export class CTypeLayout {
 
   /**
    * Compute the layout for a struct type (Master Plan §17.3).
+   *
+   * Per Master Plan remediation Phase 4, this method also:
+   *  - Produces a distinct C typedef per generic instantiation by
+   *    including type-argument fingerprints in the mangled name (so
+   *    `Matrix[F32,4,4]` ≠ `Matrix[F32,2,2]`).
+   *  - Re-evaluates const-generic-dependent array lengths (e.g.
+   *    `data: [T; Rows * Cols]`) using the instantiation's concrete
+   *    const arguments, so the emitted C carries the correct element
+   *    count (e.g. `float _data[16]` rather than `void* _data[0]`).
    */
   private layoutStruct(typeId: TypeId, defId: DefId, args: readonly TypeId[]): CTypeRecord {
     const entry: SymbolEntry | undefined = this.defTable.lookup(defId);
     const name: string = entry !== undefined ? entry.name : `anon_${defId as number}`;
     const modulePath: string = this.modulePathOf(defId);
-    const cTypeName: string = mangleTypeName(modulePath, name);
     const sig: Signature = this.checker.signatureOf(defId);
     const fields: readonly FieldInfo[] = sig.fields;
     const layout: LayoutInfo | null = sig.layout;
@@ -369,6 +434,18 @@ export class CTypeLayout {
     // resolve T→F32 instead of falling through to void*.
     const subst: Map<number, TypeId> | null =
       args.length > 0 ? new Map(sig.genericParams.map((gp, i) => [gp as number, args[i]!])) : null;
+    // Phase 4: build a {genericParamName → const bigint} map by
+    // decoding the const-generic arguments encoded in `args`. This lets
+    // us re-evaluate const-dependent array length expressions at layout
+    // time with the instantiation's concrete values.
+    const constNameToValue: Map<string, bigint> =
+      args.length > 0
+        ? this.buildConstNameToValue(sig.genericParams, args)
+        : new Map<string, bigint>();
+    // Phase 4: include type-argument fingerprints in the mangled name so
+    // distinct instantiations produce distinct C typedefs.
+    const typeArgFingerprints: string[] = this.computeTypeArgFingerprints(args);
+    const cTypeName: string = mangleTypeNameWithArgs(modulePath, name, typeArgFingerprints);
     this.defIdsInProgress.add(defId);
     try {
       const fieldDecls: string[] = [];
@@ -376,7 +453,25 @@ export class CTypeLayout {
       let maxAlign: number = 1;
       let hasNonZstField: boolean = false;
       for (const f of fields) {
-        const fieldTy: TypeRepr = subst !== null ? this.substituteTypeVars(f.ty, subst) : f.ty;
+        let fieldTy: TypeRepr = subst !== null ? this.substituteTypeVars(f.ty, subst) : f.ty;
+        // Phase 4: re-evaluate const-generic-dependent array lengths.
+        // When a field's array length is the 0n sentinel (because the
+        // length expression referenced const-generic params that were
+        // unbound at signature-resolution time), look up the stored
+        // expression and evaluate it with the concrete const args.
+        if (fieldTy.kind === "Array" && fieldTy.length === 0n && constNameToValue.size > 0) {
+          const origArrayTypeId: TypeId = this.interner.intern(f.ty);
+          const lengthExpr = this.checker.getArrayLengthExpr(origArrayTypeId);
+          if (lengthExpr !== undefined) {
+            const evaluated: bigint | null = this.checker.evalArrayLengthExpr(
+              lengthExpr,
+              constNameToValue,
+            );
+            if (evaluated !== null) {
+              fieldTy = { kind: "Array", elem: fieldTy.elem, length: evaluated };
+            }
+          }
+        }
         const fieldLayout: CTypeRecord = this.layoutOf(this.interner.intern(fieldTy));
         if (fieldLayout.isZst) {
           // §16.2.1 #2: ZST fields are stripped from composite layouts.
@@ -411,14 +506,237 @@ export class CTypeLayout {
   }
 
   /**
+   * Build a `{genericParamName → const bigint}` map by decoding the
+   * const-generic arguments encoded in `args` (Phase 4).
+   *
+   * Each generic parameter whose corresponding argument was encoded by
+   * {@link SignatureChecker.encodeConstArgValue} contributes an entry.
+   * Type arguments (non-const generic parameters) are skipped.
+   *
+   * @param genericParams - The generic signature's `genericParams` list.
+   * @param args          - The concrete argument `TypeId`s.
+   * @returns The name→value map for const arguments.
+   */
+  private buildConstNameToValue(
+    genericParams: readonly DefId[],
+    args: readonly TypeId[],
+  ): Map<string, bigint> {
+    const result: Map<string, bigint> = new Map<string, bigint>();
+    const n: number = Math.min(genericParams.length, args.length);
+    for (let i: number = 0; i < n; i += 1) {
+      const gp: DefId = genericParams[i]!;
+      const entry: SymbolEntry | undefined = this.defTable.lookup(gp);
+      if (entry === undefined) {
+        continue;
+      }
+      const decoded: bigint | null = this.checker.decodeConstArg(args[i]!);
+      if (decoded !== null) {
+        result.set(entry.name, decoded);
+      }
+    }
+    return result;
+  }
+
+  /**
+   * Compute one sanitized fingerprint string per generic argument
+   * (Phase 4 + Master Plan §19), so distinct instantiations of the
+   * same aggregate type produce distinct mangled C typedef names.
+   *
+   * Per Master Plan §19, the mangled form is
+   * `_aster_<module_path>__<item_name>[__<type_args>][__W<witness>]`,
+   * and the rule for generic arguments is "canonical type name." The
+   * spec illustration `fn add[I32]` → `_aster_mymod__add__I32` shows
+   * that a type argument (`I32`) is folded into the mangled name. The
+   * same rule applies to user-defined aggregate types: `Matrix[F32,4,4]`
+   * must produce a different C typedef name than `Matrix[F64,4,4]`, and
+   * `Heap[TaskA]` must differ from `Heap[TaskB]`. Failing to do so
+   * produces a name collision at C link time (or a `redefinition of
+   * typedef` diagnostic at C compile time when two instantiations land
+   * in the same TU).
+   *
+   * Each argument is fingerprinted as follows:
+   *
+   *   - **Const-generic argument** (encoded by
+   *     {@link SignatureChecker.encodeConstArgValue}): `k<value>`
+   *     (e.g. `k4`, `k16`). The `k` prefix distinguishes the const
+   *     value `4` from a hypothetical type named `4` (which cannot
+   *     exist as a source identifier but is reserved here for
+   *     unambiguous decoding).
+   *   - **Type argument**: the canonical source-level type name as
+   *     produced by {@link typeArgFingerprint} (e.g. `F32`, `Usize`,
+   *     `Vec_F32` for a nested instantiation). This matches the
+   *     Master Plan §19 rule exactly.
+   *
+   * The layout cache is keyed by `TypeId` (see {@link layoutOf}),
+   * not by mangled name, so each distinct instantiation always
+   * produces its own cache entry and its own `cTypeName`. There is
+   * no consistency risk from folding type args into the mangled name;
+   * the previous "intentionally excluded" comment was incorrect and
+   * has been removed.
+   *
+   * @param args - The concrete argument `TypeId`s.
+   * @returns One fingerprint per generic argument (empty for
+   *          non-generic aggregates).
+   */
+  private computeTypeArgFingerprints(args: readonly TypeId[]): string[] {
+    if (args.length === 0) {
+      return [];
+    }
+    const fingerprints: string[] = [];
+    for (const arg of args) {
+      const decoded: bigint | null = this.checker.decodeConstArg(arg);
+      if (decoded !== null) {
+        fingerprints.push(`k${decoded}`);
+      } else {
+        fingerprints.push(this.typeArgFingerprint(arg));
+      }
+    }
+    return fingerprints;
+  }
+
+  /**
+   * Canonical source-level fingerprint for a single generic type
+   * argument (Master Plan §19).
+   *
+   * The fingerprint is a stable ASCII string that uniquely identifies
+   * the type argument's structure. Two structurally identical types
+   * produce the same fingerprint; structurally different types produce
+   * different fingerprints. The fingerprint is folded into the mangled
+   * C name by {@link computeTypeArgFingerprints}, so it MUST be
+   * collision-free across distinct types.
+   *
+   * The fingerprint format mirrors the Aster source-level type name
+   * (per Master Plan §19 spec illustration `fn add[I32]` →
+   * `__add__I32`):
+   *
+   *   - `Primitive`: the primitive name (`I32`, `F32`, `Usize`, …).
+   *   - `Struct`/`Enum`/`Union`/`Opaque`: the source type name, with
+   *     nested generic arguments appended as `_<arg>_<arg>…` (e.g.
+   *     `Vec` becomes `Vec_F32` when instantiated as `Vec[F32]`).
+   *   - `Span[T]`, `Maybe[T]`, `Ref[T]`, `Ptr[T]`, `MutBypass[T]`:
+   *     the wrapper name prefixed (e.g. `Span_U8`, `Ref_I32`).
+   *   - `Array[T, N]`: `Array_<T>_<N>` (e.g. `Array_F32_16`).
+   *   - `Tuple[...]`: `Tuple_<T1>_<T2>_…`.
+   *   - `Fn`: `Fn_<params>_<ret>`.
+   *
+   * The recursion ensures that nested instantiations (e.g.
+   * `HashMap[String, HashA]` vs `HashMap[String, HashB]`) produce
+   * distinct fingerprints even when the outer constructor name is
+   * the same.
+   *
+   * Exposed publicly so {@link CCodegen} can reuse the same fingerprint
+   * algorithm for function-name mangling (§19 mandates that the
+   * fingerprint scheme be identical across type names and function
+   * names; sharing one implementation eliminates drift).
+   *
+   * @param typeId - The concrete type argument's `TypeId`.
+   * @returns The structural fingerprint string.
+   */
+  public typeArgFingerprint(typeId: TypeId): string {
+    let repr: TypeRepr = this.interner.resolve(typeId);
+    // Peel off reference/pointer/mut-bypass wrappers — these do not
+    // contribute to type identity for fingerprinting purposes (a
+    // `ref T` and a `T` are laid out the same when stored as a field
+    // value; the wrapper only affects argument-passing convention).
+    while (repr.kind === "Ref" || repr.kind === "Ptr" || repr.kind === "MutBypass") {
+      repr = this.interner.resolve(repr.inner);
+    }
+    if (repr.kind === "Primitive") {
+      return repr.prim;
+    }
+    if (
+      repr.kind === "Struct" ||
+      repr.kind === "Enum" ||
+      repr.kind === "Union" ||
+      repr.kind === "Opaque"
+    ) {
+      const entry: SymbolEntry | undefined = this.defTable.lookup(repr.defId);
+      const baseName: string = entry !== undefined ? entry.name : `D${repr.defId as number}`;
+      if (repr.args.length === 0) {
+        return baseName;
+      }
+      // Recursively fingerprint nested generic arguments so distinct
+      // instantiations of the same outer constructor produce distinct
+      // fingerprints (e.g. `Vec[F32]` vs `Vec[F64]`).
+      const argFingerprints: string[] = repr.args.map((arg: TypeId) =>
+        this.typeArgFingerprint(arg),
+      );
+      return `${baseName}_${argFingerprints.join("_")}`;
+    }
+    if (repr.kind === "Span") {
+      return `Span_${this.typeArgFingerprint(repr.elem)}`;
+    }
+    if (repr.kind === "Maybe") {
+      return `Maybe_${this.typeArgFingerprint(repr.inner)}`;
+    }
+    if (repr.kind === "Array") {
+      return `Array_${this.typeArgFingerprint(repr.elem)}_${repr.length.toString()}`;
+    }
+    if (repr.kind === "Tuple") {
+      const elems: string = repr.elems.map((e: TypeId) => this.typeArgFingerprint(e)).join("_");
+      return `Tuple_${elems}`;
+    }
+    if (repr.kind === "Sum") {
+      const arms: string = repr.arms.map((a: TypeId) => this.typeArgFingerprint(a)).join("_");
+      return `Sum_${arms}`;
+    }
+    if (repr.kind === "StructRecord") {
+      const fields: string = Array.from(repr.fields.entries())
+        .map(([n, t]: [string, TypeId]) => `${n}_${this.typeArgFingerprint(t)}`)
+        .join("_");
+      return `Record_${fields}${repr.open ? "_open" : ""}`;
+    }
+    if (repr.kind === "Any") {
+      const ifaces: string = repr.interfaces
+        .map((i) => {
+          const argFps: string = i.args.map((a: TypeId) => this.typeArgFingerprint(a)).join("_");
+          return `I${i.defId as number}_${argFps}`;
+        })
+        .join("_");
+      return `Any_${ifaces}`;
+    }
+    if (repr.kind === "Task") {
+      return `Task_${this.typeArgFingerprint(repr.result)}`;
+    }
+    if (repr.kind === "Fn") {
+      const params: string = repr.params.map((p: TypeId) => this.typeArgFingerprint(p)).join("_");
+      const ret: string = this.typeArgFingerprint(repr.ret);
+      return `Fn_${params}_${ret}`;
+    }
+    if (repr.kind === "TypeVar") {
+      return `Tv_${repr.id}`;
+    }
+    if (repr.kind === "Never") {
+      return "Never";
+    }
+    if (repr.kind === "Void") {
+      return "Void";
+    }
+    if (repr.kind === "EnumVariant") {
+      // An isolated enum variant carries its parent enum's DefId and
+      // the variant's source name. Both are folded into the fingerprint
+      // so two variants of the same enum (`Result_Ok` vs `Result_Err`)
+      // produce distinct fingerprints.
+      const argFps: string = repr.args.map((a: TypeId) => this.typeArgFingerprint(a)).join("_");
+      return `Var_${repr.enumDefId as number}_${sanitizeCIdent(repr.variantName)}_${argFps}`;
+    }
+    // `Error` and any future kind: fall back to a stable numeric tag so
+    // the fingerprint is still unique per TypeId (the TypeId is unique
+    // per instantiation, so this never collides with a real type).
+    return `T${typeId as number}`;
+  }
+
+  /**
    * Compute the layout for an enum type (Master Plan §17.4).
    */
   private layoutEnum(typeId: TypeId, defId: DefId, args: readonly TypeId[]): CTypeRecord {
     const entry: SymbolEntry | undefined = this.defTable.lookup(defId);
     const name: string = entry !== undefined ? entry.name : `anon_${defId as number}`;
     const modulePath: string = this.modulePathOf(defId);
-    const cTypeName: string = mangleTypeName(modulePath, name);
-    const tagTypeName: string = mangleEnumTagName(modulePath, name);
+    // Phase 4: distinct instantiations produce distinct C typedefs.
+    const typeArgFingerprints: string[] = this.computeTypeArgFingerprints(args);
+    const cTypeName: string = mangleTypeNameWithArgs(modulePath, name, typeArgFingerprints);
+    const tagTypeName: string = mangleEnumTagName(modulePath, name, typeArgFingerprints);
     const sig: Signature = this.checker.signatureOf(defId);
     const fields: readonly FieldInfo[] = sig.fields;
     const subst: Map<number, TypeId> | null =
@@ -444,7 +762,7 @@ export class CTypeLayout {
         variantDecls.push(`    ${variantTag} = ${i},`);
         // Emit the isolated variant struct (§17.4 #2). Empty-variant
         // structs (ZSTs) emit only the ASTER_ZST_MEMBER.
-        const variantCName: string = `${mangleName({ modulePath, itemName: name, typeArgFingerprints: [], witnessShort: null })}_${sanitizedVariantName}_t`;
+        const variantCName: string = `${mangleName({ modulePath, itemName: name, typeArgFingerprints, witnessShort: null })}_${sanitizedVariantName}_t`;
         const payloadDecls: string[] = [];
         const payloadTy: TypeRepr = subst !== null ? this.substituteTypeVars(f.ty, subst) : f.ty;
         if (payloadTy.kind === "StructRecord") {
@@ -500,7 +818,13 @@ export class CTypeLayout {
       const unionLines: string[] = [];
       for (const f of fields) {
         const sanitizedVariantName: string = sanitizeCIdent(f.name);
-        const vStruct: string = `${mangleName({ modulePath, itemName: name, typeArgFingerprints: [], witnessShort: null })}_${sanitizedVariantName}_t`;
+        // The variant struct reference MUST use the same type-arg
+        // fingerprints as the variant struct typedef emitted above.
+        // Without this, the typedef name and the union member name
+        // diverge for any enum that takes generic args (e.g.
+        // `Result[T, E]` would typedef `Result_T_E_Ok_t` but reference
+        // `Result_Ok_t` in the union — a C compile error).
+        const vStruct: string = `${mangleName({ modulePath, itemName: name, typeArgFingerprints, witnessShort: null })}_${sanitizedVariantName}_t`;
         const layout: CTypeRecord = this.layoutOf(this.interner.intern(f.ty));
         if (layout.isZst) {
           continue;
@@ -541,7 +865,9 @@ export class CTypeLayout {
     const entry: SymbolEntry | undefined = this.defTable.lookup(defId);
     const name: string = entry !== undefined ? entry.name : `anon_${defId as number}`;
     const modulePath: string = this.modulePathOf(defId);
-    const cTypeName: string = mangleTypeName(modulePath, name);
+    // Phase 4: distinct instantiations produce distinct C typedefs.
+    const typeArgFingerprints: string[] = this.computeTypeArgFingerprints(args);
+    const cTypeName: string = mangleTypeNameWithArgs(modulePath, name, typeArgFingerprints);
     const sig: Signature = this.checker.signatureOf(defId);
     const fields: readonly FieldInfo[] = sig.fields;
     const subst: Map<number, TypeId> | null =
@@ -715,7 +1041,10 @@ export class CTypeLayout {
     // `layoutStruct` call).
     if (this.defIdsInProgress.has(defId)) {
       const modulePath: string = this.modulePathOf(defId);
-      const cTypeName: string = mangleTypeName(modulePath, name);
+      // Phase 4: use the instantiation-specific mangled name so the
+      // placeholder matches the eventual complete definition.
+      const typeArgFingerprints: string[] = this.computeTypeArgFingerprints(args);
+      const cTypeName: string = mangleTypeNameWithArgs(modulePath, name, typeArgFingerprints);
       return {
         typeId,
         repr: { kind: "Opaque", defId, args: [...args] },
@@ -955,9 +1284,19 @@ export class CTypeLayout {
   /**
    * Compute the layout for a function type (Master Plan §17.7).
    *
-   * Function types are represented as closure structs: a function
-   * pointer + an environment struct. For non-closure (function item)
-   * types, the environment struct is a ZST.
+   * Per §17.7, every `Fn` type is lowered into a **closure struct**
+   * typedef containing:
+   *
+   *  - `._fn`: a function pointer whose signature begins with
+   *    `void* _env` followed by the closure's declared parameters.
+   *  - `._env`: an opaque `void*` environment pointer (the closure
+   *    instance populates this with a pointer to its concrete
+   *    environment struct; for a global `fun` reference coerced to a
+   *    closure, the env is `NULL`).
+   *
+   * The concrete environment struct typedef is emitted per-closure-site
+   * by {@link CClosureLowering.emitSite}; here we only emit the generic
+   * closure struct typedef that names the type.
    */
   private layoutFn(
     typeId: TypeId,
@@ -971,9 +1310,18 @@ export class CTypeLayout {
     const paramLayouts: CTypeRecord[] = params.map((p: TypeId) => this.layoutOf(p));
     const retLayout: CTypeRecord = this.layoutOf(ret);
     const paramCNames: string[] = paramLayouts.map((l: CTypeRecord) => l.cTypeName);
-    const fnPtrParams: string = paramCNames.length > 0 ? paramCNames.join(", ") : "void";
+    // The _fn pointer takes `void* _env` as the first parameter so the
+    // same closure struct typedef can carry any concrete environment
+    // (Master Plan §17.7).
+    const fnPtrParams: string =
+      paramCNames.length > 0 ? `void* _env, ${paramCNames.join(", ")}` : "void* _env";
     // If the function raises, the actual return type is the result struct.
-    let effectiveRet: string = retLayout.cTypeName;
+    // For Void/Never returns, use C `void` (matching `aster_Void_ret_t`)
+    // so the `_fn` pointer's signature is compatible with exec functions
+    // and trampolines that return `void` (Master Plan §17.7).
+    const retRepr: TypeRepr = this.interner.resolve(ret);
+    let effectiveRet: string =
+      retRepr.kind === "Void" || retRepr.kind === "Never" ? "void" : retLayout.cTypeName;
     if (raises.length > 0) {
       const errLayout: CTypeRecord = this.layoutOf(raises[0]!);
       effectiveRet = mangleResultTypeName(retLayout.cTypeName, errLayout.cTypeName);
@@ -982,7 +1330,11 @@ export class CTypeLayout {
     // return type names.
     const fingerprint: string = `${effectiveRet}_${paramCNames.join("_")}`;
     const cTypeName: string = `aster_fn_${sanitizeCIdent(fingerprint)}_t`;
-    const typedefText: string = `typedef ${effectiveRet} (*${cTypeName})(${fnPtrParams});`;
+    const typedefText: string =
+      `typedef struct ${cTypeName}_s { ` +
+      `${effectiveRet} (*_fn)(${fnPtrParams}); ` +
+      `void* _env; ` +
+      `} ${cTypeName};`;
     const repr: TypeRepr = { kind: "Fn", params: [...params], ret, raises: [...raises] };
     return {
       typeId,
@@ -991,7 +1343,8 @@ export class CTypeLayout {
       isZst: false,
       requiresTypedef: true,
       typedefText,
-      sizeOf: 8, // function pointer only (closure env is separate)
+      // Function pointer (8) + env pointer (8) = 16 bytes per §17.7.
+      sizeOf: 16,
       alignOf: 8,
     };
   }
@@ -1369,8 +1722,32 @@ export class CTypeLayout {
 
   /**
    * Compute the layout for a `Task[T]` type (Master Plan §17.13).
+   *
+   * `Task[T]` has a dual representation in the type system: `spawn`
+   * produces `Task(T)` (TypeRepr kind "Task"), while method signatures
+   * use `Struct(Task, [T])` (kind "Struct"). Both MUST resolve to the
+   * same C type and struct layout to avoid incompatible pointer types.
+   *
+   * The canonical layout is `core.aster`'s `@repr(C) struct Task[T]`,
+   * which has fields `coro_ptr`, `vtable`, `consumed`, `is_spawned`.
+   * We delegate to `layoutStruct()` so that method bodies (cancel,
+   * finalize, poll, etc.) that access these fields compile correctly.
    */
   private layoutTask(typeId: TypeId, result: TypeId): CTypeRecord {
+    // Look up the Task struct DefId from the core module's type namespace.
+    const coreScope = this.defTable.lookupModuleNamespace("core");
+    if (coreScope !== undefined) {
+      const taskBinding = coreScope.lookupLocal("type", "Task");
+      if (taskBinding !== null) {
+        // Delegate to layoutStruct with [result] as the type argument.
+        // This produces the canonical core.aster struct layout with
+        // fields coro_ptr, vtable, consumed, is_spawned — matching
+        // what the Task method bodies expect.
+        return this.layoutStruct(typeId, taskBinding.defId, [result]);
+      }
+    }
+    // Fallback: if the core module is not available (e.g. during
+    // incremental testing), use the standalone async lowering layout.
     const resultLayout: CTypeRecord = this.layoutOf(result);
     const cTypeName: string = mangleTaskTypeName(resultLayout.cTypeName);
     const typedefText: string = `typedef struct ${cTypeName}_s {\n    void* _frame;\n    const aster_task_vtable_t* _vtable;\n    uint8_t _ready;\n    uint8_t _cancelled;\n} ${cTypeName};`;

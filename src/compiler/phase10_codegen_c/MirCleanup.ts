@@ -48,10 +48,18 @@ interface InstrLoc {
  * The input body is never mutated. The returned body is safe to hand to
  * C statement lowering; the original remains suitable for AMU / CTFE.
  *
- * @param body     - Source MIR body (typically from `mir_of` / mono).
- * @param interner - Type interner for inspecting local types.
- * @param layout   - C layout computer (ZST / size queries).
- * @param checker  - Signature checker (`@derive(Copy)` lookup).
+ * @param body                     - Source MIR body (typically from `mir_of` / mono).
+ * @param interner                 - Type interner for inspecting local types.
+ * @param layout                   - C layout computer (ZST / size queries).
+ * @param checker                  - Signature checker (`@derive(Copy)` lookup).
+ * @param closureCaptureLocalIds   - Local IDs that are closure capture
+ *                                    temps (Master Plan §17.7). These
+ *                                    are read by the C codegen's env
+ *                                    population, not by any MIR instruction,
+ *                                    so MirCleanup must preserve them
+ *                                    (and their Borrow sources) or the
+ *                                    closure literal will reference
+ *                                    undeclared variables.
  * @returns A cleaned clone of `body`.
  */
 export function cleanupMirBody(
@@ -59,10 +67,11 @@ export function cleanupMirBody(
   interner: TypeInterner,
   layout: CTypeLayout,
   checker: SignatureChecker,
+  closureCaptureLocalIds: ReadonlySet<number> = new Set<number>(),
 ): MirBody {
   let cleaned: MirBody = cloneMirBody(body);
   cleaned = propagateCopies(cleaned, interner, layout, checker);
-  cleaned = eliminateDeadAndZstLocals(cleaned, interner, layout, checker);
+  cleaned = eliminateDeadAndZstLocals(cleaned, interner, layout, checker, closureCaptureLocalIds);
   return cleaned;
 }
 
@@ -75,11 +84,32 @@ export function cleanupMirBody(
 export function cloneMirBody(body: MirBody): MirBody {
   return {
     argCount: body.argCount,
-    locals: body.locals.map((l: LocalDecl): LocalDecl =>
-      l.span === undefined
-        ? { id: l.id, type: l.type, mutable: l.mutable }
-        : { id: l.id, type: l.type, mutable: l.mutable, span: l.span },
-    ),
+    locals: body.locals.map((l: LocalDecl): LocalDecl => {
+      // Preserve all optional fields (span, globalDefId). The
+      // globalDefId field is critical: without it, MirCleanup would
+      // treat global-alias locals as dead writers and delete their
+      // stores (e.g. `RNG_SEEDED = true`), and the C codegen would
+      // emit a local `_l{N}` instead of the mangled global symbol.
+      const base: { id: LocalId; type: TypeId; mutable: boolean } = {
+        id: l.id,
+        type: l.type,
+        mutable: l.mutable,
+      };
+      // Preserve envMapping (closure capture env-mapped locals, §17.7).
+      const envMapping = l.envMapping;
+      const spanAndGlobal =
+        l.span !== undefined && l.globalDefId !== undefined
+          ? { span: l.span, globalDefId: l.globalDefId }
+          : l.span !== undefined
+            ? { span: l.span }
+            : l.globalDefId !== undefined
+              ? { globalDefId: l.globalDefId }
+              : {};
+      if (envMapping !== undefined) {
+        return { ...base, ...spanAndGlobal, envMapping };
+      }
+      return { ...base, ...spanAndGlobal };
+    }),
     blocks: body.blocks.map((b: BasicBlock): BasicBlock => ({
       id: b.id,
       instructions: b.instructions.map((instr: MirInstr) => cloneInstr(instr)),
@@ -184,6 +214,7 @@ function eliminateDeadAndZstLocals(
   interner: TypeInterner,
   layout: CTypeLayout,
   checker: SignatureChecker,
+  closureCaptureLocalIds: ReadonlySet<number>,
 ): MirBody {
   // First strip no-op ZST Assign/Copy/Move/Drop so those locals become unread.
   for (let bi: number = 0; bi < body.blocks.length; bi += 1) {
@@ -200,6 +231,19 @@ function eliminateDeadAndZstLocals(
 
   const readLocals: Set<number> = collectReadLocals(body, interner, layout, checker);
   const callDests: Set<number> = collectCallDests(body);
+  // Global-alias locals (synthetic aliases for top-level `var static`
+  // globals, Spec §17.18) must NEVER be treated as dead writers:
+  // their writes are stores to file-scope globals, which have runtime
+  // side effects even though the alias local itself is never read
+  // (reads go through the global symbol, not the alias). Without this
+  // protection, MirCleanup would delete `RNG_SEEDED = true` because
+  // the alias local is write-only.
+  const globalAliasLocals: Set<number> = new Set<number>();
+  for (const local of body.locals) {
+    if (local.globalDefId !== undefined) {
+      globalAliasLocals.add(local.id);
+    }
+  }
   const keep: Set<number> = new Set<number>();
   // Return slot + params always survive.
   keep.add(0);
@@ -210,6 +254,19 @@ function eliminateDeadAndZstLocals(
     keep.add(id);
   }
   for (const id of callDests) {
+    keep.add(id);
+  }
+  for (const id of globalAliasLocals) {
+    keep.add(id);
+  }
+  // Closure capture temps (Master Plan §17.7) are read by the C
+  // codegen's env-population statements, NOT by any MIR instruction.
+  // Without this, MirCleanup would delete the Borrow (`_l2 = &_l1`)
+  // and the captured local (`_l1`), and the closure literal would
+  // reference undeclared variables. Also keep their Borrow sources
+  // (the captured variables themselves) by marking the capture temp's
+  // Borrow place as kept.
+  for (const id of closureCaptureLocalIds) {
     keep.add(id);
   }
 
@@ -225,7 +282,16 @@ function eliminateDeadAndZstLocals(
       const block: BasicBlock = body.blocks[bi]!;
       const kept: MirInstr[] = [];
       for (const instr of block.instructions) {
-        if (isDeadWriter(instr, liveReads, liveCalls, body.argCount)) {
+        if (
+          isDeadWriter(
+            instr,
+            liveReads,
+            liveCalls,
+            body.argCount,
+            globalAliasLocals,
+            closureCaptureLocalIds,
+          )
+        ) {
           changed = true;
           continue;
         }
@@ -249,6 +315,9 @@ function eliminateDeadAndZstLocals(
     finalKeep.add(id);
   }
   for (const id of collectBorrowDests(body)) {
+    finalKeep.add(id);
+  }
+  for (const id of globalAliasLocals) {
     finalKeep.add(id);
   }
 
@@ -887,6 +956,16 @@ function isElidableZstNoise(
   const localType: (id: number) => TypeId | undefined = (id: number): TypeId | undefined =>
     body.locals.find((l: LocalDecl) => (l.id as number) === id)?.type;
 
+  // Global-alias locals (synthetic aliases for top-level `var static`
+  // globals, Spec §17.18) represent file-scope global storage. Their
+  // writes are runtime-visible stores that must NEVER be elided as
+  // ZST noise, even if the alias local's type happens to be a ZST
+  // (the global's storage is real regardless of the local's view).
+  const isGlobalAlias: (id: number) => boolean = (id: number): boolean => {
+    const decl: LocalDecl | undefined = body.locals.find((l: LocalDecl) => (l.id as number) === id);
+    return decl !== undefined && decl.globalDefId !== undefined;
+  };
+
   const isZstLocal: (id: number) => boolean = (id: number): boolean => {
     const ty: TypeId | undefined = localType(id);
     if (ty === undefined) {
@@ -902,6 +981,17 @@ function isElidableZstNoise(
       return false;
     }
   };
+
+  // If the instruction's destination is a global-alias local, never
+  // treat it as elidable ZST noise (the store must reach the C codegen).
+  if (
+    (instr.kind === "Assign" && isBareLocal(instr.place) && isGlobalAlias(instr.place.local)) ||
+    ((instr.kind === "Copy" || instr.kind === "Move" || instr.kind === "Borrow") &&
+      isBareLocal(instr.dest) &&
+      isGlobalAlias(instr.dest.local))
+  ) {
+    return false;
+  }
 
   switch (instr.kind) {
     case "Drop":
@@ -950,6 +1040,8 @@ function isDeadWriter(
   readLocals: Set<number>,
   callDests: Set<number>,
   argCount: number,
+  globalAliasLocals: Set<number>,
+  closureCaptureLocalIds: ReadonlySet<number>,
 ): boolean {
   const isUnreadNonEssential: (id: number) => boolean = (id: number): boolean => {
     if (id === 0 || (id >= 1 && id <= argCount)) {
@@ -959,7 +1051,25 @@ function isDeadWriter(
     // C destination, or at least the Call instr must remain). Borrow
     // destinations are NOT protected here — unread Borrow instrs are
     // deleted wholesale below.
-    return !readLocals.has(id) && !callDests.has(id);
+    if (readLocals.has(id) || callDests.has(id)) {
+      return false;
+    }
+    // Global-alias locals (synthetic aliases for top-level `var static`
+    // globals, Spec §17.18) represent file-scope global storage. Their
+    // writes are runtime-visible stores that must never be elided as
+    // dead, even though the alias local itself is never read (reads go
+    // through the global symbol). Without this, `RNG_SEEDED = true`
+    // would be deleted because the alias is write-only.
+    if (globalAliasLocals.has(id)) {
+      return false;
+    }
+    // Closure capture temps (Master Plan §17.7) are read by the C
+    // codegen's env-population statements. MirCleanup must not delete
+    // their Borrow instructions or the captured variables they borrow.
+    if (closureCaptureLocalIds.has(id)) {
+      return false;
+    }
+    return true;
   };
 
   switch (instr.kind) {
