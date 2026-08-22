@@ -263,8 +263,14 @@ export class Driver {
     }
 
     // §18.5.1: record the demand edge for AMU Section 6 serialization.
+    // Issue 3.5: include the query name so invalidateByIrChange can
+    // distinguish signature-only edges from IR-body edges.
     if (callerKey !== null) {
-      this.cache.recordDemandEdge(extractCanonicalId(callerKey), extractCanonicalId(queryKey));
+      this.cache.recordDemandEdge(
+        extractCanonicalId(callerKey),
+        extractCanonicalId(queryKey),
+        queryName,
+      );
     }
 
     // Memoization: return the in-flight / completed Promise if present.

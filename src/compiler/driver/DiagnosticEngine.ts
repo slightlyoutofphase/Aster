@@ -23,12 +23,13 @@
  * that have produced `error`/`fatal` diagnostics. The Taint Barrier (§14.10)
  * consults this registry before serializing any module to `.amu`.
  *
- * The `--max-errors` flag (default 100) caps the number of error-level
+ * The `--max-errors` flag (default 50) caps the number of error-level
  * diagnostics before the engine forces an early intra-phase halt.
  *
- * Per EVEN_NEWER_ISSUES.md Issue 6, the default was raised from 50 to
- * 100 so that the comprehensive bad-code suite can emit its complete
- * diagnostic set (75 distinct diagnostics) without truncation.
+ * Per §6.2 of the master plan, the default is 50. The test harness
+ * for the comprehensive bad-code suite uses an explicit `--max-errors`
+ * override when the full diagnostic set (75 distinct diagnostics) is
+ * needed.
  */
 
 import { ModuleId } from "../common/Symbol";
@@ -142,6 +143,24 @@ const CONTINUE_RESULT: EmitResult = { halted: false, fatal: false };
 export class TaintRegistry {
   /** The set of tainted module IDs. */
   private readonly tainted: Set<number> = new Set();
+  /**
+   * The set of source-file IDs ({@link FileId}) that produced at least one
+   * non-deduplicated error-level diagnostic during this compilation.
+   *
+   * Per TRANSPILER_REMEDIATION_PLAN.md Issue 2, the Taint Barrier for AMU
+   * writes must be scoped strictly to the package being written: a package
+   * whose own source files produced no error diagnostics is "clean" and its
+   * `.amu` must be written even when the root package (or another package
+   * that depends on it) is tainted. The flat `tainted` module set conflates
+   * origin-taint (the module that owns the error's source file) with
+   * propagated taint (modules structurally downstream of a poisoned module)
+   * and, in the presence of cross-module diagnostic attribution drift, can
+   * mark a clean dependency as tainted. Tracking dirty source files gives
+   * the AMU writer a robust, file-anchored notion of "this package's own
+   * source produced errors" that is independent of the `Diagnostic.module`
+   * attribution field.
+   */
+  private readonly dirtyFiles: Set<number> = new Set();
 
   /**
    * Mark a module as tainted, optionally also tainting structural dependents.
@@ -191,10 +210,56 @@ export class TaintRegistry {
   }
 
   /**
+   * Mark a source file as having produced an error-level diagnostic.
+   *
+   * Called by {@link DiagnosticEngine.emit} for every non-deduplicated
+   * error diagnostic. The AMU writer consults {@link isFileDirty} /
+   * {@link anyFileDirty} to scope the Taint Barrier to the package being
+   * written (TRANSPILER_REMEDIATION_PLAN.md Issue 2).
+   *
+   * @param fileId - The {@link FileId} of the offending source file.
+   */
+  public markFileDirty(fileId: number): void {
+    this.dirtyFiles.add(fileId);
+  }
+
+  /**
+   * Whether a source file produced any error-level diagnostic.
+   *
+   * @param fileId - The {@link FileId} to test.
+   * @returns `true` iff at least one error diagnostic was attributed to
+   *          this file's source span.
+   */
+  public isFileDirty(fileId: number): boolean {
+    return this.dirtyFiles.has(fileId);
+  }
+
+  /**
+   * Whether any of the given source files produced an error-level diagnostic.
+   *
+   * Used by the AMU writer to decide whether a package's own source is clean
+   * (no errors) and therefore safe to serialize to `.amu` even when other
+   * packages in the workspace are tainted (TRANSPILER_REMEDIATION_PLAN.md
+   * Issue 2). An empty file list is treated as clean.
+   *
+   * @param fileIds - The {@link FileId}s of a package's modules' source files.
+   * @returns `true` iff none of the files produced an error diagnostic.
+   */
+  public anyFileDirty(fileIds: readonly number[]): boolean {
+    for (const fid of fileIds) {
+      if (this.dirtyFiles.has(fid)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
    * Clear all taint records (used between independent compilations).
    */
   public clear(): void {
     this.tainted.clear();
+    this.dirtyFiles.clear();
   }
 }
 
@@ -231,12 +296,12 @@ export class DiagnosticEngine {
   /**
    * Construct a `DiagnosticEngine`.
    *
-   * @param maxErrors    - The `--max-errors` cap (default 100).
+   * @param maxErrors    - The `--max-errors` cap (default 50).
    * @param fileResolver - A function mapping a {@link FileId} index to its
    *                       display path, used when formatting diagnostics.
    */
   public constructor(
-    maxErrors: number = 100,
+    maxErrors: number = 50,
     fileResolver: (fileId: number) => string = () => "<unknown>",
   ) {
     this.maxErrors = maxErrors;
@@ -326,6 +391,11 @@ export class DiagnosticEngine {
       }
     }
     if (d.severity === "error") {
+      // TRANSPILER_REMEDIATION_PLAN.md Issue 2: record the offending source
+      // file so the AMU writer can scope the Taint Barrier to the package
+      // being written (file-anchored, robust to cross-module attribution
+      // drift in the `Diagnostic.module` field).
+      this.taint.markFileDirty(d.span.file);
       this.errorCount += 1;
       if (this.errorCount >= this.maxErrors) {
         return { halted: true, fatal: false };

@@ -46,6 +46,8 @@ import {
   AMU_CURRENT_VERSION,
   AMU_IR_BLOCK_SENTINEL,
   AMU_MAGIC,
+  type AmuConformanceEntry,
+  type AmuExportEntry,
   type AmuQueryEdge,
 } from "../amu/AmuFormat";
 import type { ModuleId } from "../common/Symbol";
@@ -57,12 +59,24 @@ import { ok, err, type Result } from "../common/Result";
  * Per §18.5.1, when `ctx.demand("signature_of", B)` is called from within the
  * execution of `typecheck_body(A)`, the manager records a directed edge
  * `A -> depends_on -> B`. These edges are serialized into AMU Section 6.
+ *
+ * Per TRANSPILER_AUDIT_REPORT.md Issue 3.5, the edge also records the
+ * `queryKind` so that IR-only changes can limit invalidation to
+ * IR-body dependents (mir_of / ctfe_eval / monomorphize) without
+ * forcing signature-only downstream work to re-run.
  */
 export interface DemandEdge {
   /** The caller canonical ID. */
   readonly caller: number;
   /** The demanded canonical ID. */
   readonly demanded: number;
+  /**
+   * The query kind that created this edge (e.g. "signature_of",
+   * "mir_of", "ctfe_eval", "monomorphize"). Used by Issue 3.5
+   * to distinguish signature-only dependents from IR-body dependents
+   * during incremental invalidation.
+   */
+  readonly queryKind: string;
 }
 
 /**
@@ -126,9 +140,14 @@ export class CacheManager {
   private readonly hotReadersByHash: Map<string, AmuReader> = new Map();
   /**
    * Reverse-dependency DAG reconstructed from AMU Section 6 (§18.5.1):
-   * `demandedCanonicalId -> callerCanonicalId[]`.
+   * `demandedCanonicalId -> Array<{ caller, queryKind }>`.
+   * Per Issue 3.5, edges include the query kind so that
+   * `invalidateByIrChange` can skip signature-only edges.
    */
-  private readonly reverseDepMap: Map<number, number[]> = new Map();
+  private readonly reverseDepMap: Map<
+    number,
+    Array<{ readonly caller: number; readonly queryKind: string }>
+  > = new Map();
   /** Query-interception counters for diagnostics (§18.5). */
   private readonly intercepts: {
     resolve: number;
@@ -161,18 +180,27 @@ export class CacheManager {
   }
 
   /**
-   * Record a demand edge `caller -> demanded` (§18.5.1).
+   * Record a demand edge `caller -> demanded` with a query kind (§18.5.1).
    *
    * Called by the {@link Driver}'s `QueryContext` whenever a query demands
    * another query. The recorded edges are serialized into AMU Section 6 by the
    * `AmuWriter` so that cold-boot incremental invalidation can reconstruct the
    * reverse-dependency DAG.
    *
+   * Per TRANSPILER_AUDIT_REPORT.md Issue 3.5, the `queryKind` enables
+   * `invalidateByIrChange` to restrict invalidation to IR-body dependents
+   * only, leaving signature-only dependents untouched on IR-only changes.
+   *
    * @param caller    - The caller canonical ID.
    * @param demanded  - The demanded canonical ID.
+   * @param queryKind - The name of the demanded query (e.g. "signature_of",
+   *                    "mir_of", "ctfe_eval", "monomorphize").
    */
-  public recordDemandEdge(caller: number, demanded: number): void {
-    this.edges.push({ caller, demanded });
+  public recordDemandEdge(caller: number, demanded: number, queryKind: string = ""): void {
+    this.edges.push({ caller, demanded, queryKind });
+    // Also populate the reverse dep map so invalidateByIrChange
+    // can query both in-session and cold-boot edges uniformly.
+    this.addReverseEdge(demanded, caller, queryKind);
   }
 
   /**
@@ -252,25 +280,70 @@ export class CacheManager {
    * diagnostic), the write is strictly aborted and `false` is returned —
    * poisoned structures are NEVER written to disk.
    *
+   * Per TRANSPILER_REMEDIATION_PLAN.md Issue 2, the Taint Barrier must be
+   * scoped strictly to the package being written: a clean dependency
+   * package (whose own source files produced no error diagnostics) must be
+   * written even when the root package is tainted. Callers that have
+   * already performed the file-anchored cleanliness check (via
+   * {@link TaintRegistry.anyFileDirty} over the package's modules' source
+   * files) pass `opts.verifiedClean = true` to bypass the broader
+   * `isTainted` module check, which conflates origin-taint with
+   * propagated taint and is susceptible to cross-module attribution drift.
+   *
    * On success the reader is registered in both {@link hotReaders} (by module
    * ID) and {@link hotReadersByHash} (by hex package-hash path segment).
+   *
+   * Per TRANSPILER_AUDIT_REPORT.md Issue 3.4, the on-disk `.amu` is
+   * written only when priming actually ran from source (missing/dirty)
+   * or when the newly assembled content differs from the existing file.
+   * Identical bytes are not rewritten, treating the AMU as a stable
+   * cache artifact keyed by package hash.
    *
    * @param moduleId   - The module being written.
    * @param module     - The compiled MIR module.
    * @param packageHash - The package identity hash (determines the cache path).
+   * @param opts       - Optional write options. `verifiedClean` bypasses the
+   *                     `isTainted` Taint Barrier when the caller has
+   *                     already verified the package's own source is clean.
    * @returns `true` iff the `.amu` was written; `false` if the Taint Barrier
-   *          blocked the write.
+   *          blocked the write or the content was unchanged.
    */
-  public writeAmu(moduleId: ModuleId, module: MirModule, packageHash: bigint): boolean {
-    if (this.diagnostics.taintRegistry.isTainted(moduleId)) {
+  public writeAmu(
+    moduleId: ModuleId,
+    module: MirModule,
+    packageHash: bigint,
+    opts: { readonly verifiedClean?: boolean } = {},
+  ): boolean {
+    if (!opts.verifiedClean && this.diagnostics.taintRegistry.isTainted(moduleId)) {
       return false;
     }
     const key: string = this.hashKey(packageHash);
     const dir: string = join(this.cacheRoot, key);
     mkdirSync(dir, { recursive: true });
     const path: string = join(dir, "module.amu");
-    const tmpPath: string = join(dir, `module.amu.tmp.${process.pid}.${Date.now()}`);
     const bytes: Buffer = writeAmuBuffer(module);
+    // Issue 3.4: do not rewrite identical bytes. Compare the newly
+    // assembled content with the existing on-disk AMU. If the bytes
+    // are identical, the AMU is a stable cache artifact and there is
+    // no need to perform temp-write + rename. This avoids unnecessary
+    // disk I/O and ensures the AMU is treated as a stable cache
+    // artifact keyed by package hash (§18.5 / §14.10).
+    if (existsSync(path)) {
+      try {
+        const existingBytes: Buffer = readFileSync(path);
+        if (existingBytes.length === bytes.length && existingBytes.equals(bytes)) {
+          // Content is identical — register the reader but skip the write.
+          const reader: AmuReader = new AmuReader(new Uint8Array(bytes));
+          this.hotReaders.set(moduleId, reader);
+          this.hotReadersByHash.set(key, reader);
+          return false;
+        }
+      } catch (readErr: unknown) {
+        // Read failed (file may be corrupt or locked) — proceed to write.
+        void readErr;
+      }
+    }
+    const tmpPath: string = join(dir, `module.amu.tmp.${process.pid}.${Date.now()}`);
     // §14.10 Successful Emission: write atomically (temp file + rename).
     writeFileSync(tmpPath, bytes);
     try {
@@ -370,18 +443,23 @@ export class CacheManager {
     if (previous === null) {
       return [];
     }
-    const prevExports = previous.readExports();
+    // TRANSPILER_REMEDIATION_PLAN.md Issue 1: zero-allocation production
+    // path. Walk both AMUs' Section 3 export tables via the cursor API
+    // (`forEachExport`) instead of materializing the full export arrays
+    // (`readExports`). The `prevById` map is a per-entry lookup, not a
+    // full-section materialization; it is the minimal allocation required
+    // to compare two sorted sections by Canonical ID.
     const prevById: Map<number, bigint> = new Map();
-    for (const e of prevExports) {
+    previous.forEachExport((_index: number, e: AmuExportEntry): void => {
       prevById.set(e.canonicalId, e.signatureHash);
-    }
+    });
     const changed: number[] = [];
-    for (const e of next.readExports()) {
+    next.forEachExport((_index: number, e: AmuExportEntry): void => {
       const prev: bigint | undefined = prevById.get(e.canonicalId);
       if (prev === undefined || prev !== e.signatureHash) {
         changed.push(e.canonicalId);
       }
-    }
+    });
     return changed;
   }
 
@@ -398,48 +476,96 @@ export class CacheManager {
     if (previous === null) {
       return [];
     }
+    // TRANSPILER_REMEDIATION_PLAN.md Issue 1: zero-allocation production
+    // path. Walk the previous reader's Section 3 via `forEachExport` and
+    // resolve each non-sentinel IR block via `hashIrPayloadAt` (a DataView
+    // helper). Never materialize `readExports()`.
     const prevById: Map<number, bigint> = new Map();
-    for (const e of previous.readExports()) {
+    previous.forEachExport((_index: number, e: AmuExportEntry): void => {
       if (e.irBlockOffset === AMU_IR_BLOCK_SENTINEL) {
-        continue;
+        return;
       }
       const h: bigint | null = previous.hashIrPayloadAt(e.irBlockOffset);
       if (h !== null) {
         prevById.set(e.canonicalId, h);
       }
-    }
+    });
     const changed: number[] = [];
-    for (const e of next.readExports()) {
+    next.forEachExport((_index: number, e: AmuExportEntry): void => {
       if (e.irBlockOffset === AMU_IR_BLOCK_SENTINEL) {
         if (prevById.has(e.canonicalId)) {
           changed.push(e.canonicalId);
         }
-        continue;
+        return;
       }
       const h: bigint | null = next.hashIrPayloadAt(e.irBlockOffset);
       if (h === null) {
-        continue;
+        return;
       }
       const prev: bigint | undefined = prevById.get(e.canonicalId);
       if (prev === undefined || prev !== h) {
         changed.push(e.canonicalId);
       }
-    }
+    });
     return changed;
   }
 
   /**
    * Invalidate only reverse dependents of IR-body Canonical IDs
-   * (Phase 8 item 13). Does not treat the body IDs themselves as signature
-   * roots beyond recording them; callers still clear query keys for the set.
+   * (Phase 8 item 13). Per TRANSPILER_AUDIT_REPORT.md Issue 3.5,
+   * IR-only changes must NOT force downstream modules that only
+   * depend on signatures to re-run AST/MIR. This method restricts
+   * invalidation to callers that demanded the changed canonical ID
+   * via IR-body queries (`mir_of`, `ctfe_eval`, `monomorphize`,
+   * `typecheck_body`), excluding signature-only dependents
+   * (`signature_of` edges).
    *
    * @param changedIrCanonicalIds - Canonical IDs whose Sec5 MIR changed.
-   * @returns Invalidated Canonical IDs (roots + reverse dependents).
+   * @returns Invalidated Canonical IDs (roots + IR-body reverse dependents).
    */
   public invalidateByIrChange(changedIrCanonicalIds: readonly number[]): number[] {
-    // Same reverse-DAG walk as signature invalidation: anyone who demanded
-    // the body (ctfe_eval → mir_of edges) must re-run.
-    return this.invalidateBySignatureChange(changedIrCanonicalIds);
+    // Issue 3.5: IR-only changes must not force downstream modules
+    // that only depend on signatures to re-run AST/MIR (§18.5).
+    // Only follow reverse edges whose queryKind is an IR-body query
+    // (mir_of, ctfe_eval, monomorphize, typecheck_body), NOT
+    // signature-only queries (signature_of).
+    const IR_QUERY_KINDS: ReadonlySet<string> = new Set([
+      "mir_of",
+      "ctfe_eval",
+      "monomorphize",
+      "typecheck_body",
+      "mir_of_module",
+    ]);
+    const invalidated: number[] = [];
+    const seen: Set<number> = new Set();
+    const queue: number[] = [];
+    for (const id of changedIrCanonicalIds) {
+      if (!seen.has(id)) {
+        seen.add(id);
+        queue.push(id);
+      }
+    }
+    while (queue.length > 0) {
+      const shifted: number | undefined = queue.shift();
+      if (shifted === undefined) {
+        break;
+      }
+      const current: number = shifted;
+      invalidated.push(current);
+      // Walk reverse edges from both in-session and cold-boot paths.
+      // When the queryKind is empty (old AMU format), conservatively
+      // include the edge (signature-only status is unknown).
+      for (const revEdge of this.getReverseDependentsWithKind(current)) {
+        if (revEdge.queryKind !== "" && !IR_QUERY_KINDS.has(revEdge.queryKind)) {
+          continue;
+        }
+        if (!seen.has(revEdge.caller)) {
+          seen.add(revEdge.caller);
+          queue.push(revEdge.caller);
+        }
+      }
+    }
+    return invalidated;
   }
 
   /**
@@ -459,18 +585,21 @@ export class CacheManager {
       return { irChanged, uuidChanged };
     }
     const prevMap: Map<string, { irHash: bigint; uuid: string }> = new Map();
-    for (const c of previous.readConformances()) {
+    // TRANSPILER_REMEDIATION_PLAN.md Issue 1: zero-allocation production
+    // path. Walk the previous reader's Section 4 via `forEachConformance`
+    // instead of materializing `readConformances()`.
+    previous.forEachConformance((_index: number, c: AmuConformanceEntry): void => {
       const key: string = `${c.targetTypeId}:${c.interfaceId}`;
       prevMap.set(key, {
         irHash: c.irHash,
         uuid: Buffer.from(c.witnessUuid).toString("hex"),
       });
-    }
-    for (const c of next.readConformances()) {
+    });
+    next.forEachConformance((_index: number, c: AmuConformanceEntry): void => {
       const key: string = `${c.targetTypeId}:${c.interfaceId}`;
       const prev = prevMap.get(key);
       if (prev === undefined) {
-        continue;
+        return;
       }
       if (prev.irHash !== c.irHash) {
         irChanged.push(key);
@@ -478,7 +607,7 @@ export class CacheManager {
       if (prev.uuid !== Buffer.from(c.witnessUuid).toString("hex")) {
         uuidChanged.push(c.witnessUuid);
       }
-    }
+    });
     return { irChanged, uuidChanged };
   }
 
@@ -633,10 +762,12 @@ export class CacheManager {
         continue;
       }
       this.hotReadersByHash.set(entry, reader);
-      const queryEdges: AmuQueryEdge[] = reader.readQueryEdges();
-      for (const edge of queryEdges) {
+      // TRANSPILER_REMEDIATION_PLAN.md Issue 1: zero-allocation production
+      // path. Walk Section 6 via `forEachQueryEdge` instead of
+      // materializing `readQueryEdges()`.
+      reader.forEachQueryEdge((_index: number, edge: AmuQueryEdge): void => {
         this.addReverseEdge(edge.demandedCanonicalId, edge.callerCanonicalId);
-      }
+      });
     }
   }
 
@@ -648,8 +779,31 @@ export class CacheManager {
    *          array if none are recorded.
    */
   public getReverseDependents(canonicalId: number): readonly number[] {
-    const deps: number[] | undefined = this.reverseDepMap.get(canonicalId);
-    return deps !== undefined ? deps : [];
+    const deps: Array<{ readonly caller: number; readonly queryKind: string }> | undefined =
+      this.reverseDepMap.get(canonicalId);
+    if (deps === undefined) {
+      return [];
+    }
+    return deps.map((d) => d.caller);
+  }
+
+  /**
+   * Return the reverse dependents of a canonical ID with their query kinds.
+   *
+   * Used by {@link invalidateByIrChange} to skip signature-only edges.
+   *
+   * @param canonicalId - The demanded canonical ID.
+   * @returns The caller edges with query kinds, or an empty array.
+   */
+  public getReverseDependentsWithKind(
+    canonicalId: number,
+  ): ReadonlyArray<{ readonly caller: number; readonly queryKind: string }> {
+    const deps: Array<{ readonly caller: number; readonly queryKind: string }> | undefined =
+      this.reverseDepMap.get(canonicalId);
+    if (deps === undefined) {
+      return [];
+    }
+    return deps;
   }
 
   /**
@@ -778,20 +932,22 @@ export class CacheManager {
   }
 
   /**
-   * Append a reverse edge `demanded -> caller` into {@link reverseDepMap},
-   * deduplicating callers for the same demanded ID.
+   * Append a reverse edge `demanded -> caller` with query kind into
+   * {@link reverseDepMap}, deduplicating callers for the same demanded ID.
    *
    * @param demanded - The demanded canonical ID.
    * @param caller   - The caller canonical ID.
+   * @param queryKind - The query kind that created this edge.
    */
-  private addReverseEdge(demanded: number, caller: number): void {
-    let callers: number[] | undefined = this.reverseDepMap.get(demanded);
+  private addReverseEdge(demanded: number, caller: number, queryKind: string = ""): void {
+    let callers: Array<{ readonly caller: number; readonly queryKind: string }> | undefined =
+      this.reverseDepMap.get(demanded);
     if (callers === undefined) {
       callers = [];
       this.reverseDepMap.set(demanded, callers);
     }
-    if (!callers.includes(caller)) {
-      callers.push(caller);
+    if (!callers.some((c) => c.caller === caller && c.queryKind === queryKind)) {
+      callers.push({ caller, queryKind });
     }
   }
 }

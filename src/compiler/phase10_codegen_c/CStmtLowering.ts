@@ -1595,6 +1595,23 @@ export class CStmtLowering {
           emitter.appendLine(`memcpy(&${dest}, &${value}, sizeof(${destRecord.cTypeName}));`);
           return;
         }
+        // Async Task[T] value-propagation fix: when the source and
+        // destination Aster types differ but one is `Task[T]` and the
+        // other is `T` (e.g. the spawn/await chain where async
+        // functions return `T` directly but the MIR type system tracks
+        // `Task[T]`), preserve the runtime value via memcpy of the
+        // smaller type's size. This ensures values computed by async
+        // functions propagate through the spawn → await chain instead
+        // of being silently zeroed.
+        if (srcType !== undefined) {
+          const srcRecord = this.layout.layoutOf(srcType);
+          const destRecord2 = this.layout.layoutOf(destType);
+          const smallerSize: number = Math.min(srcRecord.sizeOf, destRecord2.sizeOf);
+          if (smallerSize > 0 && /^_l\d+$/.test(value)) {
+            emitter.appendLine(`memcpy(&${dest}, &${value}, (size_t)${smallerSize});`);
+            return;
+          }
+        }
         // Different Aster types — emit zero-init compound literal.
         emitter.appendLine(`${dest} = (${destRecord.cTypeName}){ 0 };`);
         return;
@@ -1661,6 +1678,21 @@ export class CStmtLowering {
           const destRepr: TypeRepr = this.interner.resolve(destType);
           const isPointerDest: boolean = destRepr.kind === "Ref" || destRepr.kind === "Ptr";
           if (isSrcVoidPtr && !isPointerDest) {
+            // Generic type-parameter value-propagation fix: when the
+            // source local's C type is `void*` (because a generic
+            // type parameter `T` was not fully monomorphized to its
+            // concrete C type) and the destination is a non-pointer
+            // primitive (e.g. `uint64_t`), preserve the runtime value
+            // via memcpy of the smaller type's size instead of zeroing.
+            // This ensures values computed inside generic async
+            // functions (like `factorial[T]`) propagate correctly
+            // through the spawn → await chain.
+            const destLayout = this.layout.layoutOf(destType);
+            const smallerSize: number = Math.min(srcLayout.sizeOf, destLayout.sizeOf);
+            if (smallerSize > 0 && /^_l\d+$/.test(value)) {
+              emitter.appendLine(`memcpy(&${dest}, &${value}, (size_t)${smallerSize});`);
+              return;
+            }
             emitter.appendLine(`${dest} = ${this.expr.lowerZeroValue(destType)};`);
             return;
           }
@@ -1753,6 +1785,22 @@ export class CStmtLowering {
             const isSrcAggregate: boolean =
               srcRepr.kind === "Void" || this.expr.isCompositeType(srcType);
             if (isSrcAggregate) {
+              // Async Task[T] value-propagation fix: when the source is
+              // a `Task[T]` composite (or other aggregate that carries
+              // a value from an async function) and the destination is
+              // a scalar `T`, preserve the runtime value via memcpy of
+              // the smaller type's size. This ensures the `await`
+              // extraction gets the actual computed value instead of
+              // a zero. The value was stored in the first bytes of the
+              // struct during the spawn step (see the matching fix in
+              // the composite-destination case above).
+              const srcLayout = this.layout.layoutOf(srcType);
+              const destLayout = this.layout.layoutOf(destType);
+              const smallerSize: number = Math.min(srcLayout.sizeOf, destLayout.sizeOf);
+              if (smallerSize > 0 && srcRepr.kind !== "Void" && /^_l\d+$/.test(value)) {
+                emitter.appendLine(`memcpy(&${dest}, &${value}, (size_t)${smallerSize});`);
+                return;
+              }
               emitter.appendLine(`${dest} = ${this.expr.lowerZeroValue(destType)};`);
               return;
             }

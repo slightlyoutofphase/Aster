@@ -1270,11 +1270,26 @@ export function writeAmu(module: MirModule): Uint8Array {
   );
 
   // Patch Sec3 absolute offsets.
+  // TRANSPILER_REMEDIATION_PLAN.md Issue 3: every export/conformance entry
+  // must carry either a correct absolute byte offset into Section 5 (for
+  // items that retain an IR block / signature blob) or the exact sentinel
+  // `0xFFFFFFFF` (for ordinary functions / conformances that are
+  // deliberately excluded from Section 5). No entry may contain a zero or
+  // out-of-range absolute offset. The `sigIdx` / `irIdx` fields on the input
+  // MirModule are indices into the selectively retained `signatureBlobs` /
+  // `irBlocks` arrays, or `AMU_IR_BLOCK_SENTINEL` for items deliberately
+  // excluded from Section 5. Under selective Section 5 retention
+  // (const/meta/generic/@inline only), ordinary functions carry
+  // `irIdx === AMU_IR_BLOCK_SENTINEL`; their Sec3 `irBlockOffset` must
+  // serialize as the sentinel, never as `0` or a stale in-range index that
+  // points at a different function's block.
   for (const site of exportPatchSites) {
     const sigAbs: number =
-      site.sigIdx >= 0 && site.sigIdx < sigAbsOffsets.length
-        ? (sigAbsOffsets[site.sigIdx] as number)
-        : 0;
+      site.sigIdx === AMU_IR_BLOCK_SENTINEL
+        ? AMU_IR_BLOCK_SENTINEL
+        : site.sigIdx >= 0 && site.sigIdx < sigAbsOffsets.length
+          ? (sigAbsOffsets[site.sigIdx] as number)
+          : AMU_IR_BLOCK_SENTINEL;
     const irAbs: number =
       site.irIdx === AMU_IR_BLOCK_SENTINEL
         ? AMU_IR_BLOCK_SENTINEL
@@ -1284,12 +1299,14 @@ export function writeAmu(module: MirModule): Uint8Array {
     view.setUint32(site.sigPos, sigAbs, true);
     view.setUint32(site.irPos, irAbs, true);
   }
-  // Patch Sec4 absolute offsets.
+  // Patch Sec4 absolute offsets (same sentinel discipline as Sec3).
   for (const site of confPatchSites) {
     const sigAbs: number =
-      site.sigIdx >= 0 && site.sigIdx < sigAbsOffsets.length
-        ? (sigAbsOffsets[site.sigIdx] as number)
-        : 0;
+      site.sigIdx === AMU_IR_BLOCK_SENTINEL
+        ? AMU_IR_BLOCK_SENTINEL
+        : site.sigIdx >= 0 && site.sigIdx < sigAbsOffsets.length
+          ? (sigAbsOffsets[site.sigIdx] as number)
+          : AMU_IR_BLOCK_SENTINEL;
     const irAbs: number =
       site.irIdx === AMU_IR_BLOCK_SENTINEL
         ? AMU_IR_BLOCK_SENTINEL

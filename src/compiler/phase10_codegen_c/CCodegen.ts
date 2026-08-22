@@ -47,9 +47,17 @@ import { Monomorphizer, type MonoResult, type Substs } from "../phase9_mono/Mono
 import type { WorkspaceDag, WorkspaceDagPackage } from "../phase1_workspace/PackageLoader";
 import type { Workspace, ModuleEntry } from "../driver/Workspace";
 import type { ResolvedModule } from "../phase4_resolve/NameBinder";
-import type { MirBody, MirFunction, MirInstr, BasicBlock } from "../mir/MirNodes";
+import type { MirBody, MirFunction, MirInstr, BasicBlock, Operand } from "../mir/MirNodes";
 import type { MetaValue } from "../phase6_meta_ctfe/MetaVm";
-import type { ConformDecl, TypeNode, PathType, Path, Attribute } from "../phase3_parser/AstNodes";
+import type {
+  ConformDecl,
+  TypeNode,
+  PathType,
+  Path,
+  Attribute,
+  ConstDecl,
+  StaticDecl,
+} from "../phase3_parser/AstNodes";
 import type { DiagnosticEngine } from "../driver/DiagnosticEngine";
 import { makeDiagnostic } from "../driver/DiagnosticEngine";
 import { SYNTHETIC_SPAN, span } from "../common/Span";
@@ -96,6 +104,7 @@ import {
   truncateWitnessShort,
 } from "./CMangler";
 import { isExternallyDeclaredName } from "./CStdlibNames";
+import { builtinDefIdForPrim } from "../common/Builtins";
 
 /**
  * The name of the shared workspace header emitted into the output
@@ -245,7 +254,9 @@ export class CCodegen {
     this.resolvedModules = resolvedModules;
     this.constValues = constValues;
     this.buildDefIdNamespaceIndex();
-    this.layout = new CTypeLayout(interner, checker, defTable, constValues);
+    this.layout = new CTypeLayout(interner, checker, defTable, constValues, (id: DefId) =>
+      this.namespaceOf(id),
+    );
     this.finalizerMethods = this.buildFinalizerMethodMap();
     const combinedExtendInstanceMethods: Map<string, DefId> = new Map();
     for (const resolved of resolvedModules.values()) {
@@ -575,6 +586,104 @@ export class CCodegen {
     }
     this.registerMonoResult(result);
     return this.mangleMonoFunctionName(result);
+  }
+
+  /**
+   * Resolve an interface-method call on a concrete receiver to the
+   * concrete conform method's mangled C symbol (audit Issue 1).
+   *
+   * Per TRANSPILER_AUDIT_REPORT.md Issue 1, when Phase 9 has
+   * fully resolved a call on a concrete, fully-monomorphized
+   * receiver, the codegen must emit a direct call to the concrete
+   * implementation — not a residual empty stub.
+   *
+   * The resolution walks the resolved modules' conformance tables
+   * to find the concrete method DefId that implements the given
+   * interface method for the receiver's concrete type, then mangles
+   * its C symbol via {@link mangleFunctionName}.
+   *
+   * @param ifaceMethodDefId - The interface method's DefId.
+   * @param ifaceDefId      - The interface's DefId.
+   * @param recvTypeId      - The receiver's TypeId (may be Ref/Ptr wrapped).
+   * @returns The mangled C symbol, or `null` if no conformance is known.
+   */
+  private resolveConcreteMethodName(
+    ifaceMethodDefId: DefId,
+    ifaceDefId: DefId,
+    recvTypeId: TypeId,
+  ): string | null {
+    // Strip Ref/Ptr wrappers to recover the bare receiver type.
+    const baseTypeId: TypeId = this.stripTypeWrappers(recvTypeId);
+    const baseRepr: TypeRepr = this.interner.resolve(baseTypeId);
+    // Resolve the concrete type's DefId. Nominal types (struct, enum,
+    // union, opaque) carry defId directly. Primitive types (U32, I64,
+    // etc.) have conformance methods registered under their builtin
+    // DefId via NameBinder.collectConformMethods, so they must also
+    // be resolved here — mirroring CfgBuilder.typeDefIdOfRepr().
+    let concreteDefId: number;
+    if (baseRepr.kind === "Primitive") {
+      concreteDefId = builtinDefIdForPrim(baseRepr.prim);
+    } else if (
+      baseRepr.kind === "Struct" ||
+      baseRepr.kind === "Enum" ||
+      baseRepr.kind === "Union" ||
+      baseRepr.kind === "Opaque"
+    ) {
+      concreteDefId = baseRepr.defId;
+    } else {
+      const absent: string | null = null;
+      return absent;
+    }
+    // Recover the interface method's source-level name.
+    const ifaceMethodEntry: SymbolEntry | undefined = this.defTable.lookup(ifaceMethodDefId);
+    if (ifaceMethodEntry === undefined) {
+      const absent: string | null = null;
+      return absent;
+    }
+    const methodName: string = ifaceMethodEntry.name;
+    // Search every resolved module's extendInstanceMethods for the
+    // concrete method implementing this interface method.
+    const keyWithIface: string = `${concreteDefId}::${ifaceDefId as number}::${methodName}`;
+    const keyWithoutIface: string = `${concreteDefId}::${methodName}`;
+    for (const resolved of this.resolvedModules.values()) {
+      const concreteMethodDefId: DefId | undefined =
+        resolved.extendInstanceMethods.get(keyWithIface) ??
+        resolved.extendInstanceMethods.get(keyWithoutIface);
+      if (concreteMethodDefId === undefined) {
+        continue;
+      }
+      // Verify the method is an instance of the expected interface
+      // (the conformanceMethodToInterface map records the interface
+      // qualifier for conformance methods).
+      const qualifier: string | undefined =
+        resolved.conformanceMethodToInterface.get(concreteMethodDefId);
+      if (qualifier !== undefined) {
+        const ifaceEntry: SymbolEntry | undefined = this.defTable.lookup(ifaceDefId);
+        if (ifaceEntry !== undefined && qualifier !== ifaceEntry.name) {
+          continue;
+        }
+      }
+      const modulePath: string =
+        this.namespaceOf(concreteMethodDefId) ?? this.modulePathOfFallback(concreteMethodDefId);
+      return this.mangleFunctionName(concreteMethodDefId, modulePath, methodName);
+    }
+    const absent: string | null = null;
+    return absent;
+  }
+
+  /**
+   * Module-path fallback when {@link namespaceOf} returns undefined.
+   *
+   * @param defId - The DefId whose module path to recover.
+   * @returns A best-effort module path string.
+   */
+  private modulePathOfFallback(defId: DefId): string {
+    const entry: SymbolEntry | undefined = this.defTable.lookup(defId);
+    if (entry === undefined || entry.parentModule === null) {
+      return "_anon";
+    }
+    const parent: SymbolEntry | undefined = this.defTable.lookup(entry.parentModule);
+    return parent !== undefined ? parent.name : "_anon";
   }
 
   /**
@@ -1915,6 +2024,57 @@ export class CCodegen {
   }
 
   /**
+   * Find the original AST {@link ConstDecl} or {@link StaticDecl} for a
+   * top-level const/static DefId by walking the resolved module's raw
+   * modules and matching the source name.
+   *
+   * Used by {@link emitModuleConstStaticDecls} and
+   * {@link emitModuleConstStaticDefinitions} to recover the AST-level
+   * visibility (`pub` modifier) and, for `static`, the `mutable` flag
+   * (`var static`), which determine the C linkage and constness
+   * (Master Plan §17.18).
+   *
+   * @param resolved - The resolved module.
+   * @param name     - The source-level name of the const/static.
+   * @returns The AST decl, or `null` if not found.
+   */
+  private findConstStaticAstDecl(
+    resolved: ResolvedModule,
+    name: string,
+  ): ConstDecl | StaticDecl | null {
+    for (const rawMod of resolved.rawModules) {
+      for (const decl of rawMod.decls) {
+        if (decl.kind !== "Const" && decl.kind !== "Static") {
+          continue;
+        }
+        const declName: string = decl.name.kind === "Name" ? decl.name.name : "";
+        if (declName === name) {
+          return decl;
+        }
+      }
+    }
+    const absent: ConstDecl | StaticDecl | null = null;
+    return absent;
+  }
+
+  /**
+   * Determine whether a const/static AST decl is `pub` (public visibility),
+   * which requires external C linkage so other translation units can
+   * reference the symbol (Master Plan §17.18).
+   *
+   * @param decl - The AST ConstDecl or StaticDecl.
+   * @returns `true` iff the decl carries a `pub` visibility modifier.
+   */
+  private isConstStaticPub(decl: ConstDecl | StaticDecl): boolean {
+    for (const mod of decl.modifiers) {
+      if (mod.kind === "Visibility" && mod.visibility.kind === "Public") {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
    * Emit all top-level `const` and `static` declarations for a
    * single module into the shared workspace header.
    */
@@ -1925,6 +2085,19 @@ export class CCodegen {
         continue;
       }
       if (entry.kind !== "constant" && entry.kind !== "static") {
+        continue;
+      }
+      // Master Plan §17.18: non-pub const/static compile to C `static`
+      // (internal linkage). Only `pub` declarations get an `extern`
+      // prototype in the shared workspace header so other translation
+      // units can reference the symbol. Non-pub decls are invisible to
+      // other TUs (Namespace Firewall, Spec §6.1).
+      const astDecl: ConstDecl | StaticDecl | null = this.findConstStaticAstDecl(
+        resolved,
+        entry.name,
+      );
+      const isPub: boolean = astDecl !== null && this.isConstStaticPub(astDecl);
+      if (!isPub) {
         continue;
       }
       const sig: Signature = this.checker.signatureOf(defId);
@@ -2306,7 +2479,16 @@ export class CCodegen {
     if (moduleEntry === undefined) {
       return;
     }
+    // TRANSPILER_REMEDIATION_PLAN.md Issue 6: clear accumulated closure
+    // sites from any previously-emitted translation unit so this module's
+    // `.c` file only contains closures registered while lowering its own
+    // function bodies. Without this, dead foreign closure bodies (e.g. a
+    // std `File::open` closure performing POSIX `open`) leak into the
+    // primary module's translation unit.
+    this.closureLowering.resetForModule();
     const resolved: ResolvedModule | undefined = this.resolvedModules.get(moduleId);
+    /** Whether this module was AMU-intercepted (no source parsed). */
+    const isAmuBackedModule: boolean = resolved !== undefined && resolved.rawModules.length === 0;
     const emitter: CEmitter = new CEmitter();
     emitter.appendRaw(standardPreamble(moduleEntry.namespace));
     emitter.appendDirective(`include "${WORKSPACE_HEADER_NAME}"`);
@@ -2401,7 +2583,13 @@ export class CCodegen {
       if (sig.genericParams.length > 0) {
         continue;
       }
-      this.emitFunctionDefinition(bodyEmitter, defId, moduleEntry, boundIfaceCallees);
+      this.emitFunctionDefinition(
+        bodyEmitter,
+        defId,
+        moduleEntry,
+        boundIfaceCallees,
+        isAmuBackedModule,
+      );
     }
     // Pass 3c: emit specialized monomorphizations owned by this module.
     // Demand-driven mono during body emission may enqueue more results;
@@ -2643,6 +2831,134 @@ export class CCodegen {
   }
 
   /**
+   * Collect the set of const/static DefIds that are actually referenced
+   * as `GlobalRef` operands in the MIR of all non-generic functions and
+   * monomorphized functions owned by this module.
+   *
+   * Used by {@link emitModuleConstStaticDefinitions} to suppress dead
+   * `const` definitions: per Spec §6.3, *"`const` has no runtime storage
+   * unless the compiler chooses to materialize it for ABI reasons. It
+   * behaves as if it is inlined at every usage site."* When CTFE fully
+   * evaluates a `const` initializer (e.g. `const T = S + 2` → `42`), the
+   * referenced `const S` is inlined and never appears as a `GlobalRef`
+   * in any runtime MIR. Emitting it would produce a dead global that
+   * wastes `.rodata` / `.bss` space.
+   *
+   * @param resolved - The resolved module.
+   * @returns A `Set<number>` of DefIds referenced via `GlobalRef`.
+   */
+  private collectReferencedGlobalRefDefIds(resolved: ResolvedModule): Set<number> {
+    const referenced: Set<number> = new Set();
+    const walkOperand = (op: Operand): void => {
+      if (op.kind === "Const" && op.value.kind === "GlobalRef") {
+        referenced.add(op.value.defId);
+      }
+    };
+    const walkMirBody = (body: MirBody): void => {
+      for (const block of body.blocks) {
+        for (const instr of block.instructions) {
+          this.walkInstrForGlobalRef(instr, walkOperand);
+        }
+      }
+    };
+    // Walk non-generic function MIR.
+    for (const defId of resolved.topLevelDefIds) {
+      const entry: SymbolEntry | undefined = this.defTable.lookup(defId);
+      if (entry === undefined || entry.kind !== "function") {
+        continue;
+      }
+      const sig: Signature = this.checker.signatureOf(defId);
+      if (sig.genericParams.length > 0) {
+        continue;
+      }
+      if (this.checker.isExternFunction(defId) || this.checker.isMetaFunction(defId)) {
+        continue;
+      }
+      const sigAttrs: Signature = this.checker.signatureOf(defId);
+      if (sigAttrs.attributes.some((a) => a.name === "const")) {
+        continue;
+      }
+      const mirResult = this.borrowChecker.mirOf(defId);
+      if (mirResult.mir.body !== null) {
+        walkMirBody(mirResult.mir.body);
+      }
+    }
+    // Walk monomorphized MIR owned by this module.
+    for (const mono of this.specializedMonoResults) {
+      if ((this.namespaceOf(mono.sourceDefId) ?? "") !== resolved.namespace) {
+        continue;
+      }
+      if (mono.mir.body !== null) {
+        walkMirBody(mono.mir.body);
+      }
+    }
+    return referenced;
+  }
+
+  /**
+   * Walk a single MIR instruction and invoke `walkOperand` for every
+   * `Operand` it contains (function, arguments, rvalue operands, etc.).
+   *
+   * @param instr       - The MIR instruction.
+   * @param walkOperand - Callback for each operand.
+   */
+  private walkInstrForGlobalRef(instr: MirInstr, walkOperand: (op: Operand) => void): void {
+    switch (instr.kind) {
+      case "Call":
+        walkOperand(instr.func);
+        for (const a of instr.args) {
+          walkOperand(a);
+        }
+        break;
+      case "Assign":
+        if (instr.rvalue.kind === "Use") {
+          walkOperand(instr.rvalue.operand);
+        } else if (
+          instr.rvalue.kind === "BinOp" ||
+          instr.rvalue.kind === "UnaryOp" ||
+          instr.rvalue.kind === "Cast" ||
+          instr.rvalue.kind === "Len" ||
+          instr.rvalue.kind === "Discriminant" ||
+          instr.rvalue.kind === "Repeat"
+        ) {
+          if ("operand" in instr.rvalue) {
+            walkOperand(instr.rvalue.operand);
+          }
+          if ("lhs" in instr.rvalue) {
+            walkOperand(instr.rvalue.lhs);
+          }
+          if ("rhs" in instr.rvalue) {
+            walkOperand(instr.rvalue.rhs);
+          }
+        } else if (instr.rvalue.kind === "Aggregate") {
+          for (const f of instr.rvalue.fields) {
+            walkOperand(f);
+          }
+        }
+        break;
+      case "Branch":
+        walkOperand(instr.cond);
+        break;
+      case "Return":
+        walkOperand(instr.value);
+        break;
+      case "Drop":
+      case "Goto":
+      case "Suspend":
+      case "Borrow":
+      case "Move":
+      case "Copy":
+        // These instructions reference Places (local variables), not
+        // Operand/Constant values — GlobalRef cannot appear in them.
+        break;
+      default:
+        // Exhaustive: any new MirInstr kind is handled here as a no-op
+        // (GlobalRef operands only appear in the kinds above).
+        break;
+    }
+  }
+
+  /**
    * Emit the top-level `const` and `static` definitions (with
    * initializers) for a single module.
    *
@@ -2651,12 +2967,36 @@ export class CCodegen {
    * with their CTFE-resolved initializers.
    */
   private emitModuleConstStaticDefinitions(emitter: CEmitter, resolved: ResolvedModule): void {
+    // Spec §6.3: "const has no runtime storage unless the compiler chooses
+    // to materialize it for ABI reasons. It behaves as if it is inlined
+    // at every usage site." Collect the set of const/static DefIds that
+    // are actually referenced as GlobalRef in the MIR of emitted
+    // functions. Dead consts (CTFE-inlined, never referenced at runtime)
+    // are suppressed. Statics are always emitted (stable address, Spec §6.3).
+    const referencedDefIds: Set<number> = this.collectReferencedGlobalRefDefIds(resolved);
     for (const defId of resolved.topLevelDefIds) {
       const entry: SymbolEntry | undefined = this.defTable.lookup(defId);
       if (entry === undefined) {
         continue;
       }
       if (entry.kind !== "constant" && entry.kind !== "static") {
+        continue;
+      }
+      const astDecl: ConstDecl | StaticDecl | null = this.findConstStaticAstDecl(
+        resolved,
+        entry.name,
+      );
+      const isPub: boolean = astDecl !== null && this.isConstStaticPub(astDecl);
+      // Suppress dead `const` definitions: per Spec §6.3, const "has no
+      // runtime storage unless materialized for ABI reasons." When CTFE
+      // fully evaluates an initializer (e.g. `const T = S + 2` → 42),
+      // the referenced `const S` is inlined and never appears as a
+      // GlobalRef in any runtime MIR. Only emit a const definition if
+      // it is `pub` (external linkage, other TUs may reference it) OR
+      // it is referenced by at least one emitted function's MIR.
+      // `static` declarations are always emitted (Spec §6.3: "stable
+      // memory address for the lifetime of the program").
+      if (entry.kind === "constant" && !isPub && !referencedDefIds.has(defId)) {
         continue;
       }
       const sig: Signature = this.checker.signatureOf(defId);
@@ -2667,6 +3007,17 @@ export class CCodegen {
         typeArgFingerprints: [],
         witnessShort: null,
       });
+      // Master Plan §17.18: const/static C representation.
+      //   `const X`          → `static const <type>` (internal linkage, const)
+      //   `static Y`         → `static <type>`       (internal linkage, mutable)
+      //   `var static Z`     → `static <type>`       (internal linkage, mutable)
+      //   `pub const X`      → `const <type>`        (external linkage, const)
+      //   `pub static Y`     → `<type>`              (external linkage, mutable)
+      // Non-pub declarations use C `static` (internal linkage) so the
+      // symbol is invisible to other translation units (Namespace Firewall,
+      // Spec §6.1). `pub` declarations have external linkage so their
+      // stable address is accessible cross-module.
+      const linkagePrefix: string = isPub ? "" : "static ";
       // Look up the CTFE-resolved initializer value. If present and
       // representable as a C literal, emit it. If lowering fails
       // (fatal diagnostic emitted inside lowerMetaValueToCLiteral),
@@ -2680,9 +3031,13 @@ export class CCodegen {
       );
       if (loweringResult.ok) {
         if (entry.kind === "constant") {
-          emitter.appendLine(`const ${cTypeName} ${mangledName} = ${loweringResult.expr};`);
+          emitter.appendLine(
+            `${linkagePrefix}const ${cTypeName} ${mangledName} = ${loweringResult.expr};`,
+          );
         } else {
-          emitter.appendLine(`${cTypeName} ${mangledName} = ${loweringResult.expr};`);
+          emitter.appendLine(
+            `${linkagePrefix}${cTypeName} ${mangledName} = ${loweringResult.expr};`,
+          );
         }
       }
     }
@@ -2867,6 +3222,7 @@ export class CCodegen {
     defId: DefId,
     moduleEntry: ModuleEntry,
     boundIfaceCallees?: Set<DefId>,
+    isAmuBackedModule?: boolean,
   ): void {
     const entry: SymbolEntry | undefined = this.defTable.lookup(defId);
     if (entry === undefined) {
@@ -2876,7 +3232,30 @@ export class CCodegen {
     const mirResult = this.borrowChecker.mirOf(defId);
     const mirFunc: MirFunction | null = mirResult.mir;
     if (mirFunc === null || mirFunc.body === null) {
-      // Extern function: the prototype is already in the workspace header.
+      // Extern / intrinsic / meta functions: the prototype is already
+      // in the workspace header and no body is needed.  For any other
+      // function, missing MIR is expected for AMU-intercepted dependency
+      // modules whose ordinary (non-const, non-generic, non-meta)
+      // runtime MIR is not stored in AMU Section 5 (§18.5 sentinel
+      // rule). In that case, the function is already compiled into the
+      // dependency's object file — only emit E0901 when the module was
+      // built from source (not AMU-backed) to catch genuine codegen bugs.
+      if (
+        !this.checker.isExternFunction(defId) &&
+        !this.checker.isMetaFunction(defId) &&
+        !sig.attributes.some((a: Attribute): boolean => a.name === "intrinsic") &&
+        !isAmuBackedModule
+      ) {
+        this.engine.emit(
+          makeDiagnostic(
+            "error",
+            "E0901",
+            `C codegen: no MIR body for non-extern function ${entry.name} (DefId ${defId})`,
+            SYNTHETIC_SPAN,
+            null,
+          ),
+        );
+      }
       return;
     }
     const mangledName: string = this.mangleFunctionName(defId, moduleEntry.namespace, entry.name);
@@ -2919,6 +3298,8 @@ export class CCodegen {
       this.makeUnresolvedCalleeReporter(defId),
       (calleeDefId: DefId, argTypeIds: readonly TypeId[], resultTypeId?: TypeId) =>
         this.resolveMonoCalleeName(calleeDefId, argTypeIds, resultTypeId),
+      (ifaceMethodDefId: DefId, ifaceDefId: DefId, recvTypeId: TypeId) =>
+        this.resolveConcreteMethodName(ifaceMethodDefId, ifaceDefId, recvTypeId),
     );
     const returnsValue: boolean =
       (sig.returnType !== null && sig.returnType.kind !== "Void") || sig.raises.length > 0;
@@ -3246,6 +3627,8 @@ export class CCodegen {
       this.makeUnresolvedCalleeReporter(mono.sourceDefId),
       (calleeDefId: DefId, argTypeIds: readonly TypeId[], resultTypeId?: TypeId) =>
         this.resolveMonoCalleeName(calleeDefId, argTypeIds, resultTypeId),
+      (ifaceMethodDefId: DefId, ifaceDefId: DefId, recvTypeId: TypeId) =>
+        this.resolveConcreteMethodName(ifaceMethodDefId, ifaceDefId, recvTypeId),
     );
     const returnsValue: boolean =
       (sig.returnType !== null && sig.returnType.kind !== "Void") || sig.raises.length > 0;
@@ -3303,6 +3686,15 @@ export class CCodegen {
    * bodies emitted in Pass 3 may call these stubs, so the forward
    * declarations must appear before Pass 3.
    *
+   * TRANSPILER_REMEDIATION_PLAN.md Issue 5: this emission path must be
+   * unreachable once monomorphization has completed. The comment
+   * "Forward declarations for interface-method stubs" and any actual
+   * prototype declarations are emitted ONLY when at least one entry in
+   * `boundIfaceCallees` has NO concrete monomorphization. When every
+   * entry has mono (the good-package case), this method emits nothing —
+   * the comment never appears, confirming every interface-method call
+   * site resolved to a concrete, non-stub implementation.
+   *
    * @param emitter           - The C emitter for this TU.
    * @param boundIfaceCallees - Interface-method DefIds to forward-declare.
    */
@@ -3310,11 +3702,22 @@ export class CCodegen {
     emitter: CEmitter,
     boundIfaceCallees: ReadonlySet<DefId>,
   ): void {
-    if (boundIfaceCallees.size === 0) {
+    // Pre-filter: collect only entries that have NO concrete mono result.
+    // If all entries have mono, emit nothing (the comment + declarations
+    // are the "unreachable once mono completed" path).
+    const unresolved: DefId[] = [];
+    for (const methodDefId of boundIfaceCallees) {
+      const existingMonoFwd: MonoResult[] | undefined = this.monoBySourceDefId.get(methodDefId);
+      if (existingMonoFwd !== undefined && existingMonoFwd.length > 0) {
+        continue;
+      }
+      unresolved.push(methodDefId);
+    }
+    if (unresolved.length === 0) {
       return;
     }
     emitter.appendComment("=== Forward declarations for interface-method stubs ===");
-    for (const methodDefId of boundIfaceCallees) {
+    for (const methodDefId of unresolved) {
       const entry: SymbolEntry | undefined = this.defTable.lookup(methodDefId);
       if (entry === undefined) {
         continue;
@@ -3355,87 +3758,36 @@ export class CCodegen {
   }
 
   /**
-   * Emit linkable stub bodies for interface methods referenced via
-   * Tier 2/3 bound calls on non-existential receivers (Master Plan
-   * §8.4 / Wave 3). Concrete conform methods remain the real
-   * implementations; these stubs satisfy the C linker until Phase 9
-   * monomorphization rewrites call sites.
+   * Emit linkable stub bodies for interface methods referenced via Tier 2/3
+   * bound calls on non-existential receivers (Master Plan §8.4 / Wave 3).
    *
-   * @param emitter           - The C emitter for this TU.
-   * @param boundIfaceCallees - Interface-method DefIds referenced.
-   * @param moduleEntry       - Enclosing module (for comments).
+   * TRANSPILER_REMEDIATION_PLAN.md Issue 5: this emission path must be
+   * unreachable once monomorphization has completed for a given DefId.
+   * Phase 9 monomorphization runs to a fixed point before Phase 10 C
+   * codegen, so for any package that successfully monomorphizes all
+   * referenced interface methods, every interface-method call site
+   * resolves to a concrete, non-stub implementation via
+   * {@link CExprLowering}'s `concreteMethodResolver` / `monoCalleeResolver`.
+   * The previous stub-body emitter (zero-init `return` / empty `return;`)
+   * is permanently retired: emitting a function body whose sole content is
+   * a zero-init return for an interface method that possesses a concrete
+   * witness is strictly forbidden. This method is now a complete no-op so
+   * no `.c` file ever contains the "Interface method stub" comment or the
+   * characteristic zero-init Result / void return pattern.
+   *
+   * @param emitter           - The C emitter for this TU (unused).
+   * @param boundIfaceCallees - Interface-method DefIds referenced (unused).
+   * @param moduleEntry       - Enclosing module (unused).
    */
   private emitBoundInterfaceMethodStubs(
     emitter: CEmitter,
     boundIfaceCallees: ReadonlySet<DefId>,
     moduleEntry: ModuleEntry,
   ): void {
+    void emitter;
+    void boundIfaceCallees;
     void moduleEntry;
-    if (boundIfaceCallees.size === 0) {
-      return;
-    }
-    emitter.appendBlank();
-    emitter.appendComment("=== Tier 2/3 interface-method stubs (bound TypeVar receivers) ===");
-    for (const methodDefId of boundIfaceCallees) {
-      const entry: SymbolEntry | undefined = this.defTable.lookup(methodDefId);
-      if (entry === undefined) {
-        continue;
-      }
-      const sig: Signature = this.checker.signatureOf(methodDefId);
-      const modulePath: string =
-        this.namespaceOf(methodDefId) ?? this.modulePathOfInterfaceMethod(methodDefId);
-      const mangledName: string = this.mangleFunctionName(methodDefId, modulePath, entry.name);
-      let returnType: string;
-      if (sig.raises.length > 0) {
-        const okTid = this.interner.intern(sig.returnType ?? { kind: "Void" });
-        const errTid = this.interner.intern(sig.raises[0]!);
-        const resultRecord = this.layout.registerResultType(okTid, errTid);
-        returnType = resultRecord.cTypeName;
-      } else {
-        returnType = this.returnTypeNameOf(sig.returnType);
-      }
-      // Interface method stubs are no-op link-time placeholders.
-      // The self parameter (first param) uses the interface's
-      // existential Self type (e.g. `void**`), but callers pass
-      // concrete type pointers (e.g. `uint32_t*`).  Use `void*`
-      // for the self parameter so any concrete pointer matches.
-      const paramTypes: string[] = sig.params.map((p, i) => {
-        if (i === 0 && (p.ty.kind === "Ref" || p.ty.kind === "Ptr")) {
-          return "void*";
-        }
-        return this.typeNameOf(p.ty);
-      });
-      const paramDecls: string =
-        paramTypes.length > 0
-          ? paramTypes.map((t, i) => `${t} _arg${i} __attribute__((unused))`).join(", ")
-          : "void";
-      emitter.appendBlank();
-      emitter.appendComment(`Interface method stub: ${entry.name} (DefId ${methodDefId})`);
-      emitter.beginBlock(`${returnType} ${mangledName}(${paramDecls})`);
-      if (returnType === "void" || returnType === "aster_Void_ret_t") {
-        emitter.appendLine("return;");
-      } else if (sig.raises.length > 0) {
-        const okRepr = sig.returnType ?? { kind: "Void" as const };
-        const okIsVoid = okRepr.kind === "Void";
-        if (okIsVoid) {
-          emitter.appendLine(`return ((${returnType}){ ._is_err = 0 });`);
-        } else {
-          emitter.appendLine(`return ((${returnType}){ 0 });`);
-        }
-      } else {
-        const zstInit =
-          sig.returnType !== null &&
-          this.layout.layoutOf(this.interner.intern(sig.returnType)).isZst
-            ? "{}"
-            : "{0}";
-        emitter.appendLine(
-          returnType === "aster_void_t"
-            ? "return (aster_void_t){};"
-            : `return (${returnType})${zstInit};`,
-        );
-      }
-      emitter.endBlock();
-    }
+    // Intentionally emits nothing. See method docstring (Issue 5).
   }
 
   /**

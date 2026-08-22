@@ -809,6 +809,19 @@ export class AmuReader {
   private readonly headerInfo: AmuHeader;
   /** A cache of the fully-decoded module (populated by {@link readAll}). */
   private cachedModule: MirModule | null;
+  /**
+   * Process-global counter of bulk-materializer invocations
+   * (TRANSPILER_REMEDIATION_PLAN.md Issue 1).
+   *
+   * Every call to {@link readStringPool} / {@link readDependencies} /
+   * {@link readForeignSymbols} / {@link readExports} / {@link readConformances}
+   * / {@link readIrBlocks} / {@link readSignatureBlobs} / {@link readQueryEdges}
+   * / {@link readAll} increments this counter. Production paths
+   * (`CacheManager` / `QueryOrchestrator`) must never invoke these methods;
+   * the `amu_zero_allocation_prod_path` test resets this counter, runs a
+   * cold-boot dependency load, and asserts it remains zero.
+   */
+  private static bulkMaterializerCallCount: number = 0;
 
   /**
    * Construct an `AmuReader` from a buffer of `.amu` bytes.
@@ -843,6 +856,326 @@ export class AmuReader {
   }
 
   /**
+   * Reset the process-global bulk-materializer call counter
+   * (TRANSPILER_REMEDIATION_PLAN.md Issue 1).
+   *
+   * Test harnesses call this before exercising a production code path
+   * (cold-boot dependency load via `--deny-dependency-source`) and then
+   * read {@link bulkMaterializerCalls} to assert no bulk materializer was
+   * invoked by `CacheManager` / `QueryOrchestrator`.
+   */
+  public static resetBulkMaterializerCallCount(): void {
+    AmuReader.bulkMaterializerCallCount = 0;
+  }
+
+  /**
+   * The number of bulk-materializer calls recorded since the last
+   * {@link resetBulkMaterializerCallCount} (TRANSPILER_REMEDIATION_PLAN.md
+   * Issue 1). Production paths must keep this at zero.
+   */
+  public static get bulkMaterializerCalls(): number {
+    return AmuReader.bulkMaterializerCallCount;
+  }
+
+  /**
+   * Record a bulk-materializer invocation (called by every bulk reader).
+   *
+   * @param name - The bulk method name (for diagnostics).
+   */
+  private static noteBulkCall(name: string): void {
+    void name;
+    AmuReader.bulkMaterializerCallCount += 1;
+  }
+
+  // ── Zero-allocation production accessors (TRANSPILER_REMEDIATION_PLAN.md
+  //    Issue 1). These count / cursor APIs walk each section directly via
+  //    the underlying DataView and never construct an intermediate JS array
+  //    or object graph for an entire section. Production callers
+  //    (`CacheManager` / `QueryOrchestrator`) must use these instead of the
+  //    bulk materializers below, which remain only for `AmuDumper` /
+  //    `AmuSelfTest` non-production paths.
+
+  /**
+   * The number of Section 3 (Export) entries (Spec §14.3.1).
+   *
+   * Computed from the Sec3/Sec4 byte span; never materializes the array.
+   */
+  public get exportCount(): number {
+    return Math.floor(
+      (this.headerInfo.sec4Offset - this.headerInfo.sec3Offset) / AMU_EXPORT_ENTRY_SIZE,
+    );
+  }
+
+  /**
+   * The number of Section 4 (Conformance) entries.
+   */
+  public get conformanceCount(): number {
+    return Math.floor(
+      (this.headerInfo.sec5Offset - this.headerInfo.sec4Offset) / AMU_CONFORMANCE_ENTRY_SIZE,
+    );
+  }
+
+  /**
+   * The number of Section 2 (Dependency) entries.
+   */
+  public get dependencyCount(): number {
+    return Math.floor(
+      (this.headerInfo.sec2bOffset - this.headerInfo.sec2Offset) / AMU_DEPENDENCY_ENTRY_SIZE,
+    );
+  }
+
+  /**
+   * The number of Foreign Symbol Table entries (adjacent to Section 2).
+   */
+  public get foreignSymbolCount(): number {
+    return Math.floor(
+      (this.headerInfo.sec3Offset - this.headerInfo.sec2bOffset) / AMU_FOREIGN_SYMBOL_ENTRY_SIZE,
+    );
+  }
+
+  /**
+   * The number of Section 6 (Query Edge) entries.
+   */
+  public get queryEdgeCount(): number {
+    return Math.floor((this.view.byteLength - this.headerInfo.sec6Offset) / AMU_QUERY_EDGE_SIZE);
+  }
+
+  /**
+   * Read a single Section 3 (Export) entry by index without materializing
+   * the full array (zero-allocation production path, Spec §14.3.1 Sec3).
+   *
+   * @param index - Zero-based Section 3 index.
+   * @returns The export entry, or `null` if `index` is out of range.
+   */
+  public readExportAt(index: number): AmuExportEntry | null {
+    if (index < 0 || index >= this.exportCount) {
+      const absent: AmuExportEntry | null = null;
+      return absent;
+    }
+    const offset: number = this.headerInfo.sec3Offset + index * AMU_EXPORT_ENTRY_SIZE;
+    return this.decodeExportAt(offset);
+  }
+
+  /**
+   * Read a single Section 4 (Conformance) entry by index.
+   *
+   * @param index - Zero-based Section 4 index.
+   * @returns The conformance entry, or `null` if out of range.
+   */
+  public readConformanceAt(index: number): AmuConformanceEntry | null {
+    if (index < 0 || index >= this.conformanceCount) {
+      const absent: AmuConformanceEntry | null = null;
+      return absent;
+    }
+    const offset: number = this.headerInfo.sec4Offset + index * AMU_CONFORMANCE_ENTRY_SIZE;
+    return this.decodeConformanceAt(offset);
+  }
+
+  /**
+   * Read a single Section 2 (Dependency) entry by index.
+   *
+   * @param index - Zero-based Section 2 index.
+   * @returns The dependency entry, or `null` if out of range.
+   */
+  public readDependencyAt(index: number): AmuDependencyEntry | null {
+    if (index < 0 || index >= this.dependencyCount) {
+      const absent: AmuDependencyEntry | null = null;
+      return absent;
+    }
+    const offset: number = this.headerInfo.sec2Offset + index * AMU_DEPENDENCY_ENTRY_SIZE;
+    return {
+      hash: this.view.getBigUint64(offset, true),
+      pathStringIndex: this.view.getUint32(offset + 8, true),
+    };
+  }
+
+  /**
+   * Read a single Foreign Symbol Table entry by index.
+   *
+   * @param index - Zero-based foreign-symbol index.
+   * @returns The foreign symbol entry, or `null` if out of range.
+   */
+  public readForeignSymbolAt(index: number): AmuForeignSymbolEntry | null {
+    if (index < 0 || index >= this.foreignSymbolCount) {
+      const absent: AmuForeignSymbolEntry | null = null;
+      return absent;
+    }
+    const offset: number = this.headerInfo.sec2bOffset + index * AMU_FOREIGN_SYMBOL_ENTRY_SIZE;
+    return {
+      dependencyIndex: this.view.getUint32(offset, true),
+      remoteCanonicalId: this.view.getUint32(offset + 4, true),
+    };
+  }
+
+  /**
+   * Read a single Section 6 (Query Edge) entry by index.
+   *
+   * @param index - Zero-based Section 6 index.
+   * @returns The query edge, or `null` if out of range.
+   */
+  public readQueryEdgeAt(index: number): AmuQueryEdge | null {
+    if (index < 0 || index >= this.queryEdgeCount) {
+      const absent: AmuQueryEdge | null = null;
+      return absent;
+    }
+    const offset: number = this.headerInfo.sec6Offset + index * AMU_QUERY_EDGE_SIZE;
+    return {
+      callerCanonicalId: this.view.getUint32(offset, true),
+      demandedCanonicalId: this.view.getUint32(offset + 4, true),
+    };
+  }
+
+  /**
+   * Iterate every Section 3 (Export) entry via DataView byte math, invoking
+   * `cb` for each entry without materializing an intermediate array
+   * (TRANSPILER_REMEDIATION_PLAN.md Issue 1).
+   *
+   * The callback receives the zero-based index and the decoded entry. The
+   * entry object is freshly allocated per call (single entry, not a section
+   * graph), satisfying the zero-allocation-for-an-entire-section rule.
+   *
+   * @param cb - Visitor callback.
+   */
+  public forEachExport(cb: (index: number, entry: AmuExportEntry) => void): void {
+    const count: number = this.exportCount;
+    for (let i: number = 0; i < count; i++) {
+      const offset: number = this.headerInfo.sec3Offset + i * AMU_EXPORT_ENTRY_SIZE;
+      const entry: AmuExportEntry = this.decodeExportAt(offset);
+      cb(i, entry);
+    }
+  }
+
+  /**
+   * Iterate every Section 4 (Conformance) entry via DataView byte math.
+   *
+   * @param cb - Visitor callback.
+   */
+  public forEachConformance(cb: (index: number, entry: AmuConformanceEntry) => void): void {
+    const count: number = this.conformanceCount;
+    for (let i: number = 0; i < count; i++) {
+      const offset: number = this.headerInfo.sec4Offset + i * AMU_CONFORMANCE_ENTRY_SIZE;
+      const entry: AmuConformanceEntry = this.decodeConformanceAt(offset);
+      cb(i, entry);
+    }
+  }
+
+  /**
+   * Iterate every Section 2 (Dependency) entry via DataView byte math.
+   *
+   * @param cb - Visitor callback.
+   */
+  public forEachDependency(cb: (index: number, entry: AmuDependencyEntry) => void): void {
+    const count: number = this.dependencyCount;
+    for (let i: number = 0; i < count; i++) {
+      const offset: number = this.headerInfo.sec2Offset + i * AMU_DEPENDENCY_ENTRY_SIZE;
+      cb(i, {
+        hash: this.view.getBigUint64(offset, true),
+        pathStringIndex: this.view.getUint32(offset + 8, true),
+      });
+    }
+  }
+
+  /**
+   * Iterate every Foreign Symbol Table entry via DataView byte math.
+   *
+   * @param cb - Visitor callback.
+   */
+  public forEachForeignSymbol(cb: (index: number, entry: AmuForeignSymbolEntry) => void): void {
+    const count: number = this.foreignSymbolCount;
+    for (let i: number = 0; i < count; i++) {
+      const offset: number = this.headerInfo.sec2bOffset + i * AMU_FOREIGN_SYMBOL_ENTRY_SIZE;
+      cb(i, {
+        dependencyIndex: this.view.getUint32(offset, true),
+        remoteCanonicalId: this.view.getUint32(offset + 4, true),
+      });
+    }
+  }
+
+  /**
+   * Iterate every Section 6 (Query Edge) entry via DataView byte math.
+   *
+   * @param cb - Visitor callback.
+   */
+  public forEachQueryEdge(cb: (index: number, edge: AmuQueryEdge) => void): void {
+    const count: number = this.queryEdgeCount;
+    for (let i: number = 0; i < count; i++) {
+      const offset: number = this.headerInfo.sec6Offset + i * AMU_QUERY_EDGE_SIZE;
+      cb(i, {
+        callerCanonicalId: this.view.getUint32(offset, true),
+        demandedCanonicalId: this.view.getUint32(offset + 4, true),
+      });
+    }
+  }
+
+  /**
+   * Find the first Section 3 export whose Section 1 name slice equals the
+   * given UTF-8 `needle` (Spec §14.3.1 Sec1 Usage / §14.3 Zero-Allocation
+   * Query). Returns the entry and its index, or `null`.
+   *
+   * This replaces the production pattern of `readExports()` + linear
+   * `findIndex` by name with a zero-allocation scan that decodes one entry
+   * at a time and compares names via {@link stringSliceEquals}.
+   *
+   * @param needle - UTF-8 bytes of the name to match.
+   * @returns The matching entry + index, or `null`.
+   */
+  public findExportByName(needle: Uint8Array): { index: number; entry: AmuExportEntry } | null {
+    const count: number = this.exportCount;
+    for (let i: number = 0; i < count; i++) {
+      const offset: number = this.headerInfo.sec3Offset + i * AMU_EXPORT_ENTRY_SIZE;
+      const entry: AmuExportEntry = this.decodeExportAt(offset);
+      const nameOffset: number = entry.nameStringIndex >= 0 ? entry.nameStringIndex : 0;
+      if (this.stringSliceEquals(nameOffset, needle)) {
+        return { index: i, entry };
+      }
+    }
+    const absent: { index: number; entry: AmuExportEntry } | null = null;
+    return absent;
+  }
+
+  /**
+   * Decode a Section 3 export entry at an absolute file offset.
+   *
+   * @param offset - Absolute file offset of the entry start.
+   * @returns The decoded entry.
+   */
+  private decodeExportAt(offset: number): AmuExportEntry {
+    const canonicalId: number = this.view.getUint32(offset, true);
+    const itemKindByte: number = this.view.getUint8(offset + 4);
+    const itemKind: AmuItemKind | undefined = AMU_ITEM_KIND_FROM_BYTE.get(itemKindByte);
+    return {
+      canonicalId,
+      itemKind: itemKind === undefined ? "function" : itemKind,
+      nameStringIndex: this.view.getUint32(offset + 5, true),
+      signatureHash: this.view.getBigUint64(offset + 9, true),
+      signatureOffset: this.view.getUint32(offset + 17, true),
+      irBlockOffset: this.view.getUint32(offset + 21, true),
+    };
+  }
+
+  /**
+   * Decode a Section 4 conformance entry at an absolute file offset.
+   *
+   * The witness UUID is returned as a `subarray` view into the mmap buffer
+   * (zero-copy), mirroring {@link findConformance}.
+   *
+   * @param offset - Absolute file offset of the entry start.
+   * @returns The decoded entry.
+   */
+  private decodeConformanceAt(offset: number): AmuConformanceEntry {
+    const targetTypeId: number = this.view.getUint32(offset, true);
+    const interfaceId: number = this.view.getUint32(offset + 4, true);
+    return {
+      targetTypeId,
+      interfaceId,
+      witnessUuid: this.bytes.subarray(offset + 8, offset + 24),
+      irHash: this.view.getBigUint64(offset + 24, true),
+      signatureOffset: this.view.getUint32(offset + 32, true),
+      irBlockOffset: this.view.getUint32(offset + 36, true),
+    };
+  }
+
+  /**
    * Package identity hash from Section 0 (`moduleHash` / Merkle root lock).
    *
    * Phase 7 items 4 / 7 and Phase 8 item 3: dependency and defining-package
@@ -863,6 +1196,7 @@ export class AmuReader {
    * @returns The string pool.
    */
   public readStringPool(): string[] {
+    AmuReader.noteBulkCall("readStringPool");
     const start: number = this.headerInfo.sec1Offset;
     const end: number = this.headerInfo.sec2Offset;
     const src: ByteSource = new ByteSource(this.bytes, start);
@@ -885,11 +1219,52 @@ export class AmuReader {
   }
 
   /**
+   * Read the Nth null-terminated UTF-8 string from Section 1 by sorted-pool
+   * index, without materializing the entire string pool
+   * (TRANSPILER_REMEDIATION_PLAN.md Issue 1).
+   *
+   * The Section 1 string pool is a concatenation of null-terminated UTF-8
+   * strings in canonical (alphabetical) sort order. Str MIR operands encode
+   * `#sN` where `N` is the index into this sorted pool. This accessor walks
+   * Section 1 from its start, counting null terminators, until it reaches
+   * the `index`-th string, then decodes only that one — never constructing
+   * the full string array. Production callers use this in place of
+   * `readStringPool()[index]`.
+   *
+   * @param index - Zero-based index into the sorted Section 1 pool.
+   * @returns The decoded string, or `null` if `index` is out of range.
+   */
+  public readStringByIndex(index: number): string | null {
+    if (index < 0) {
+      const absent: string | null = null;
+      return absent;
+    }
+    const start: number = this.headerInfo.sec1Offset;
+    const end: number = this.headerInfo.sec2Offset;
+    let pos: number = start;
+    let curIdx: number = 0;
+    while (pos < end) {
+      if (curIdx === index) {
+        const src: ByteSource = new ByteSource(this.bytes, pos);
+        return src.readCString();
+      }
+      while (pos < end && this.bytes[pos] !== 0) {
+        pos += 1;
+      }
+      pos += 1;
+      curIdx += 1;
+    }
+    const absent: string | null = null;
+    return absent;
+  }
+
+  /**
    * Read the dependency manifest (Section 2).
    *
    * @returns The dependency entries.
    */
   public readDependencies(): AmuDependencyEntry[] {
+    AmuReader.noteBulkCall("readDependencies");
     const start: number = this.headerInfo.sec2Offset;
     const end: number = this.headerInfo.sec2bOffset;
     const count: number = Math.floor((end - start) / AMU_DEPENDENCY_ENTRY_SIZE);
@@ -909,6 +1284,7 @@ export class AmuReader {
    * @returns The foreign symbol entries.
    */
   public readForeignSymbols(): AmuForeignSymbolEntry[] {
+    AmuReader.noteBulkCall("readForeignSymbols");
     const start: number = this.headerInfo.sec2bOffset;
     const end: number = this.headerInfo.sec3Offset;
     const count: number = Math.floor((end - start) / AMU_FOREIGN_SYMBOL_ENTRY_SIZE);
@@ -928,6 +1304,7 @@ export class AmuReader {
    * @returns The export entries, sorted by Canonical ID.
    */
   public readExports(): AmuExportEntry[] {
+    AmuReader.noteBulkCall("readExports");
     const start: number = this.headerInfo.sec3Offset;
     const end: number = this.headerInfo.sec4Offset;
     const count: number = Math.floor((end - start) / AMU_EXPORT_ENTRY_SIZE);
@@ -959,6 +1336,7 @@ export class AmuReader {
    * @returns The conformance entries, sorted by Target Type ID.
    */
   public readConformances(): AmuConformanceEntry[] {
+    AmuReader.noteBulkCall("readConformances");
     const start: number = this.headerInfo.sec4Offset;
     const end: number = this.headerInfo.sec5Offset;
     const count: number = Math.floor((end - start) / AMU_CONFORMANCE_ENTRY_SIZE);
@@ -1205,6 +1583,7 @@ export class AmuReader {
    * @returns Decoded MIR functions paired with their portable type tables.
    */
   public readIrBlocks(): { mir: MirFunction; types: AmuTypeNode[] }[] {
+    AmuReader.noteBulkCall("readIrBlocks");
     const blocks: { mir: MirFunction; types: AmuTypeNode[] }[] = [];
     const src: ByteSource = new ByteSource(this.bytes, this.headerInfo.sec5Offset);
     while (src.position < this.headerInfo.sec6Offset) {
@@ -1239,6 +1618,7 @@ export class AmuReader {
    * @returns Signature blobs with absolute-offset Canonical IDs from Sec3.
    */
   public readSignatureBlobs(): AmuSignatureBlob[] {
+    AmuReader.noteBulkCall("readSignatureBlobs");
     const blobs: AmuSignatureBlob[] = [];
     const exports: AmuExportEntry[] = this.readExports();
     for (const ex of exports) {
@@ -1265,6 +1645,7 @@ export class AmuReader {
    * @returns The query edges.
    */
   public readQueryEdges(): AmuQueryEdge[] {
+    AmuReader.noteBulkCall("readQueryEdges");
     const start: number = this.headerInfo.sec6Offset;
     const end: number = this.view.byteLength;
     const count: number = Math.floor((end - start) / AMU_QUERY_EDGE_SIZE);
@@ -1288,6 +1669,7 @@ export class AmuReader {
    * @returns The decoded module.
    */
   public readAll(): MirModule {
+    AmuReader.noteBulkCall("readAll");
     if (this.cachedModule !== null) {
       return this.cachedModule;
     }

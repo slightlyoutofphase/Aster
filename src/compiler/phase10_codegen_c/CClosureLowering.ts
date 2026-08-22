@@ -165,6 +165,31 @@ export class CClosureLowering {
   }
 
   /**
+   * Clear all accumulated closure sites (and trampolines) so the next
+   * translation unit starts with an empty closure set
+   * (TRANSPILER_REMEDIATION_PLAN.md Issue 6).
+   *
+   * The {@link CClosureLowering} instance is shared across every module
+   * translation unit in a compilation. Without a per-module reset, closure
+   * sites registered while lowering module A's function bodies would be
+   * emitted into module B's `.c` file via {@link emitAll}, leaking dead
+   * foreign closure bodies (e.g. a std `File::open` closure performing
+   * POSIX `open` with captured capability flags) into unrelated primary
+   * module translation units. Each module must emit only the closures
+   * registered while lowering its own function bodies; calling this at
+   * the start of every `emitModuleTranslationUnit` guarantees that.
+   *
+   * The `closureIndexCounter` is intentionally NOT reset so closure
+   * env/exec names remain compilation-unique (no cross-module name
+   * collisions even though each module's index range starts where the
+   * previous one left off).
+   */
+  public resetForModule(): void {
+    this.sites.length = 0;
+    this.trampolines.clear();
+  }
+
+  /**
    * Register a trampoline for a global `fun` reference (Master Plan
    * §17.7 "Function item types"). Idempotent — registering the same
    * target function multiple times returns the same trampoline name.

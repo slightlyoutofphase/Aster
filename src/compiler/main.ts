@@ -96,11 +96,12 @@ export interface CompilerConfig {
   /** The `--ctfe-step-limit` (default 10,000,000). */
   readonly ctfeStepLimit: number;
   /**
-   * The `--max-errors` cap (default 100).
+   * The `--max-errors` cap (default 50).
    *
-   * Per EVEN_NEWER_ISSUES.md Issue 6, the default was raised from 50 to
-   * 100 so the comprehensive bad-code suite (75 diagnostics) is fully
-   * collected under the ordinary CLI flags used by the test harness.
+   * Per §6.2 of the master plan, the default is 50. The test harness
+   * for the comprehensive bad-code suite (75 diagnostics) uses an
+   * explicit `--max-errors` override; the CLI default itself matches
+   * the plan.
    */
   readonly maxErrors: number;
   /** The `-Werror` flag. */
@@ -130,16 +131,14 @@ export interface CompilerConfig {
 export const DEFAULT_CTFE_STEP_LIMIT: number = 10_000_000;
 
 /**
- * The default max-errors cap (§6.2): one hundred.
+ * The default max-errors cap (§6.2): fifty.
  *
- * Per EVEN_NEWER_ISSUES.md Issue 6, the comprehensive bad-code suite
- * produces 75 distinct diagnostics. The previous default of 50
- * truncated the report. Raising to 100 ensures the complete
- * diagnostic set is collected under the ordinary CLI flags used by
- * the test harness without requiring an explicit `--max-errors`
- * override.
+ * Per §6.2 of the AsterToCTranspilerImplementationMasterPlan, the
+ * default is 50. The test harness for the comprehensive bad-code
+ * suite (75 distinct diagnostics) uses an explicit `--max-errors`
+ * override when needed; the CLI default itself must match the plan.
  */
-export const DEFAULT_MAX_ERRORS: number = 100;
+export const DEFAULT_MAX_ERRORS: number = 50;
 
 /**
  * The default {@link CompilerConfig}.
@@ -1100,7 +1099,7 @@ function printHelp(): void {
     "                            (Phase 8 source-free dependency gate)",
     "  --amu-cache-root <dir>  AMU cache root (default: .aster-cache)",
     "  --ctfe-step-limit <n>   CTFE operation cap (default: 10000000)",
-    "  --max-errors <n>        Abort after N errors (default: 100)",
+    "  --max-errors <n>        Abort after N errors (default: 50)",
     "  -Werror                 Treat warnings as errors",
     "  -Wno-<code>             Suppress a warning code",
     "  --format human|json     Diagnostic format (default: human)",

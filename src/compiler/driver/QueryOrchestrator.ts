@@ -47,7 +47,7 @@ import { internKey } from "./Driver";
 import { makeCtfeEvalKey, type CtfeEvalKey } from "./CtfeEvalKey";
 import type { DiagnosticEngine, Diagnostic } from "./DiagnosticEngine";
 import { makeDiagnostic } from "./DiagnosticEngine";
-import type { Workspace } from "./Workspace";
+import type { Workspace, ModuleEntry } from "./Workspace";
 import { serializeAstJson, serializeMirJson } from "./JsonEmitter";
 import { SYNTHETIC_SPAN, span, type SourceSpan } from "../common/Span";
 import {
@@ -700,6 +700,27 @@ export class QueryOrchestrator {
       this.surfaceResults.set(moduleId, synthetic);
       return ok<SurfaceDefTableResult, readonly Diagnostic[]>(synthetic);
     }
+    // Issue 3.1 + 3.3: for dependencies with a validated AMU, serve
+    // surface_def_table from the AMU-primed surface and do not parse
+    // source. This ensures that when signatureOfProvider or mirOfProvider
+    // demands surface_def_table for a dependency with a valid AMU, the
+    // surface is served from AMU without lexing/parsing the source.
+    if (this.isDependencyWithValidAmu(moduleId)) {
+      const primed: SurfaceDefTableResult | undefined = this.surfaceResults.get(moduleId);
+      if (primed !== undefined) {
+        return ok<SurfaceDefTableResult, readonly Diagnostic[]>(primed);
+      }
+      // Prime the package from AMU so surfaceResults gets populated.
+      const pkg: WorkspaceDagPackage | null = this.packageForModuleId(moduleId);
+      if (pkg !== null) {
+        this.primeAmuOnlyPackage(pkg);
+      }
+      const afterPrime: SurfaceDefTableResult | undefined = this.surfaceResults.get(moduleId);
+      if (afterPrime !== undefined) {
+        return ok<SurfaceDefTableResult, readonly Diagnostic[]>(afterPrime);
+      }
+      // Prime did not populate surfaceResults — fall through to source.
+    }
     // Collect every parsed RawModule for this module (lex + parse).
     const moduleRawModules: RawModule[] = [];
     for (const fileId of modEntry.fileIds) {
@@ -822,6 +843,15 @@ export class QueryOrchestrator {
     await Promise.resolve();
     // Phase 8: AMU-only modules have no top-level macros to expand from source.
     if (!this.isModuleSourceAvailable(moduleId)) {
+      return ok<ExpandTopLevelMacrosResult, readonly Diagnostic[]>({
+        moduleId,
+        synthesizedDecls: [],
+      });
+    }
+    // Issue 3.1 + 3.3: dependencies with a validated AMU are primed from
+    // AMU Sections 0-2, so no top-level macro expansion from source is
+    // needed. Their synthesized decls are empty (all exports come from AMU).
+    if (this.isDependencyWithValidAmu(moduleId)) {
       return ok<ExpandTopLevelMacrosResult, readonly Diagnostic[]>({
         moduleId,
         synthesizedDecls: [],
@@ -1047,6 +1077,25 @@ export class QueryOrchestrator {
       this.tryResolveModuleAmuIntercept(moduleId);
       return ok<ResolvedModule, readonly Diagnostic[]>(resolved);
     }
+    // Issue 3.1 + 3.3: per TRANSPILER_AUDIT_REPORT.md, for every dependency
+    // with a validated AMU, serve resolve_module from AMU Sections 0-2 and
+    // do not re-parse, re-bind, or re-typecheck that dependency from source.
+    // Fall back to source only when the AMU is missing or dirty (§18.5
+    // Cache Priming). The root package is never intercepted (scope note).
+    if (this.isDependencyWithValidAmu(moduleId)) {
+      const amuExisting: ResolvedModule | undefined = this.resolvedModules.get(moduleId);
+      if (amuExisting !== undefined) {
+        this.driver.cacheManager.recordIntercept("resolve");
+        return ok<ResolvedModule, readonly Diagnostic[]>(amuExisting);
+      }
+      // Module not yet primed — prime the entire package from AMU.
+      const primedResult: Result<ResolvedModule, readonly Diagnostic[]> =
+        this.primeDependencyResolveFromAmu(moduleId);
+      if (primedResult.ok) {
+        return primedResult;
+      }
+      // AMU prime failed — fall through to source (missing/dirty per §18.5).
+    }
     // Demand surface_def_table (tier 1).
     const surfaceResult = await ctx.demand<number, SurfaceDefTableResult>(
       "surface_def_table",
@@ -1207,6 +1256,13 @@ export class QueryOrchestrator {
     // Phase 8 gate: try Section 3/5 signature intercept BEFORE demanding
     // surface_def_table so dependency AMU hits never invoke source providers
     // for that function (verification matrix stage 6).
+    //
+    // Issue 3.2 (TRANSPILER_AUDIT_REPORT.md): when a dependency has a
+    // validated AMU, signature_of must be served from Sections 3–4 without
+    // recomputing signatures from source. With the Issue 3.1 resolve_module
+    // intercept in place, dependency DefIds are AMU-backed (populated via
+    // primeAmuOnlyPackage / primeDependencyResolveFromAmu), so this early
+    // intercept will succeed and the source path below is never reached.
     this.registerEphemeralWithCheckers(defId as DefId);
     this.checker.prepareDelegationExpansion();
     const amuSigEarly: Signature | null = this.trySignatureOfAmuIntercept(defId as DefId);
@@ -1219,6 +1275,13 @@ export class QueryOrchestrator {
     {
       const ownerForGuard: ModuleId | undefined = this.defIdToModuleId.get(defId);
       if (ownerForGuard !== undefined && !this.isModuleSourceAvailable(ownerForGuard)) {
+        this.sourceFreeGuards.signatureSourcePath += 1;
+      }
+      // Issue 3.2 + 3.3: count source-path signature resolution for
+      // dependencies with valid AMU (these should be intercepted; if
+      // we reach here the intercept missed, which is a bug, but we
+      // track it for diagnostics).
+      if (ownerForGuard !== undefined && this.isDependencyWithValidAmu(ownerForGuard)) {
         this.sourceFreeGuards.signatureSourcePath += 1;
       }
     }
@@ -1536,6 +1599,14 @@ export class QueryOrchestrator {
     }
     this.registerEphemeralWithCheckers(defId as DefId);
     // §18.5 mir_of AMU intercept: Sec5 IR block (non-sentinel only).
+    //
+    // Issue 3.2 (TRANSPILER_AUDIT_REPORT.md): when a dependency has a
+    // validated AMU and Section 5 contains an IR block for the demanded
+    // DefId, mir_of must be served from that block without source
+    // lowering. With the Issue 3.1 resolve_module intercept in place,
+    // dependency DefIds are AMU-backed (populated via primeAmuOnlyPackage
+    // / primeDependencyResolveFromAmu), so this intercept will succeed
+    // for DefIds with a real (non-sentinel) IR block offset.
     const amuMir: MirOfResult | null = this.tryMirOfAmuIntercept(defId as DefId);
     if (amuMir !== null) {
       return ok<MirOfResult, readonly Diagnostic[]>(amuMir);
@@ -1556,6 +1627,13 @@ export class QueryOrchestrator {
         );
         this.engine.emit(diag);
         return err<readonly Diagnostic[], MirOfResult>([diag]);
+      }
+      // Issue 3.2 + 3.3: for dependencies with a valid AMU, reaching
+      // the source-lowering path after a Sec5 intercept miss is expected
+      // only for functions without a serialized IR block (non-const,
+      // non-meta, non-generic, non-@inline). Track it for diagnostics.
+      if (ownerMir !== undefined && this.isDependencyWithValidAmu(ownerMir)) {
+        this.sourceFreeGuards.mirSourceLower += 1;
       }
     }
     // Demand typecheck_body first so Phase 7 results are available.
@@ -1692,6 +1770,25 @@ export class QueryOrchestrator {
     }
     const pkg: WorkspaceDagPackage | null = this.packageForModuleId(moduleId);
     if (pkg === null) {
+      return ok<MirOfModuleResult, readonly Diagnostic[]>({
+        moduleId,
+        written: false,
+        exportCount: 0,
+        irBlockCount: 0,
+      });
+    }
+    // §18.5 AMU corruption guard: when this package was fully intercepted
+    // from AMU (rawModules is empty — source was never parsed), do NOT
+    // rewrite its AMU.  The on-disk AMU is valid (SRI-verified) and
+    // rewriting from an empty rawModules set would produce a degraded
+    // AMU with exports but no IR blocks, overwriting the good one.
+    // This guard is essential when the build target is --emit amu and
+    // the dependency has a valid AMU (warm-cache scenario).
+    const isAmuPrimedPkg: boolean =
+      pkg.name !== this.workspaceDag.rootPackage &&
+      resolved.rawModules.length === 0 &&
+      this.isDependencyPackageWithValidAmu(pkg);
+    if (isAmuPrimedPkg) {
       return ok<MirOfModuleResult, readonly Diagnostic[]>({
         moduleId,
         written: false,
@@ -3149,6 +3246,14 @@ export class QueryOrchestrator {
     }
     for (const resolved of this.analysisModules()) {
       this.bodyChecker.mergeExtendInstanceMethods(resolved.extendInstanceMethods);
+      // Merge extendStaticMethods so that cross-package static method
+      // calls (e.g. `Ident::new` from AMU-backed core.meta.ast) are
+      // visible to the body typechecker's Tier 1 method resolution.
+      // Source-based modules contribute their extend methods via
+      // registerFunDecl; AMU-intercepted dependency modules only have
+      // their extend methods in the ResolvedModule (populated during
+      // primeAmuOnlyPackage from Section 3 exports).
+      this.bodyChecker.mergeExtendStaticMethods(resolved.extendStaticMethods);
       // Merge defining-package conformances so expansion-site existential
       // coercion can witness `Stdout: Writer` and similar (Spec §6.9.1).
       this.bodyChecker.mergeConformanceEnv(resolved.conformanceEnv);
@@ -4359,14 +4464,26 @@ export class QueryOrchestrator {
       return { written: false, exportCount: 0, irBlockCount: 0 };
     }
     this.propagateTaint();
-    let packageTainted: boolean = false;
+    // TRANSPILER_REMEDIATION_PLAN.md Issue 2: the Taint Barrier must be
+    // scoped strictly to the package being written. A package is "clean"
+    // iff none of its own modules' source files produced an error-level
+    // diagnostic. This file-anchored check is robust to cross-module
+    // attribution drift in the `Diagnostic.module` field (which can mark
+    // a clean dependency as tainted when a downstream caller's body-check
+    // errors are attributed to an upstream module id). A tainted root must
+    // not suppress writes for any package whose own source is clean.
+    const packageSourceFileIds: number[] = [];
     for (const mid of pkg.moduleIds) {
-      if (this.engine.taintRegistry.isTainted(mid)) {
-        packageTainted = true;
-        break;
+      const modEntry: ModuleEntry | undefined = this.workspace.getModule(mid);
+      if (modEntry !== undefined) {
+        for (const fid of modEntry.fileIds) {
+          packageSourceFileIds.push(fid);
+        }
       }
     }
-    if (packageTainted) {
+    const packageOwnSourceDirty: boolean =
+      this.engine.taintRegistry.anyFileDirty(packageSourceFileIds);
+    if (packageOwnSourceDirty) {
       return { written: false, exportCount: 0, irBlockCount: 0 };
     }
     const packageHash: bigint = this.parsePackageHash(pkg);
@@ -4434,7 +4551,13 @@ export class QueryOrchestrator {
       return { written: false, exportCount: 0, irBlockCount: 0 };
     }
     const moduleIdForCache = pkg.moduleIds[0] ?? (0 as ModuleId);
-    const written: boolean = cache.writeAmu(moduleIdForCache, module, packageHash);
+    // Issue 2: the caller has verified the package's own source is clean
+    // (file-anchored check above), so bypass the broader isTainted module
+    // check in CacheManager.writeAmu which conflates origin-taint with
+    // propagated taint and is susceptible to attribution drift.
+    const written: boolean = cache.writeAmu(moduleIdForCache, module, packageHash, {
+      verifiedClean: true,
+    });
     if (written) {
       const nextReaderResult: Result<AmuReader, AmuReaderLookupError> =
         cache.getReaderForPackage(packageHash);
@@ -4597,20 +4720,27 @@ export class QueryOrchestrator {
               ? (this.amuExportNameForDef(remoteDefId as DefId) ?? symEntry.name)
               : "";
           if (wantName.length > 0) {
-            const depExports = depReader.readExports();
-            for (const exp of depExports) {
+            // TRANSPILER_REMEDIATION_PLAN.md Issue 1: zero-allocation
+            // production path. Walk the dependency AMU's Section 3 via
+            // `forEachExport` instead of materializing `readExports()`.
+            const wantNameBare: string = wantName.includes(".")
+              ? (wantName.split(".").pop() ?? wantName)
+              : wantName;
+            depReader.forEachExport((_index: number, exp: AmuExportEntry): void => {
+              if (remoteLocalCanon !== undefined) {
+                return;
+              }
               const expName: string = depReader.readStringAt(exp.nameStringIndex);
               const bare: string = expName.includes(".")
                 ? (expName.split(".").pop() ?? expName)
                 : expName;
-              if (expName === wantName || bare === wantName) {
+              if (expName === wantName || bare === wantNameBare) {
                 remoteLocalCanon = exp.canonicalId >>> 0;
                 remotePkgHash = depHash;
                 this.amuBackedDefIdLocalCanon.set(remoteDefId, remoteLocalCanon);
                 this.amuBackedDefIdPackageHash.set(remoteDefId, remotePkgHash);
-                break;
               }
-            }
+            });
           }
         }
       }
@@ -4934,13 +5064,56 @@ export class QueryOrchestrator {
         interfaceId: this.defIdToAmuLocalCanon(inst.iface),
         witnessUuid: witnessStampToUuidBytes(inst.stamp),
         irHash: 0n,
-        signatureOffset: 0,
+        // TRANSPILER_REMEDIATION_PLAN.md Issue 3: conformances carry no
+        // dedicated Section 5 signature blob in the current writer layout;
+        // the `signatureOffset` field must serialize as the
+        // `AMU_IR_BLOCK_SENTINEL` sentinel (never `0`, which the AmuWriter
+        // would otherwise treat as a valid index into `signatureBlobs` and
+        // patch to the first export's signature offset).
+        signatureOffset: AMU_IR_BLOCK_SENTINEL,
         irBlockOffset: AMU_IR_BLOCK_SENTINEL,
       }),
     );
-    const queryEdges: readonly AmuQueryEdge[] = this.driver.cacheManager
-      .toAmuQueryEdges()
-      .filter((e) => e.callerCanonicalId > 0 && e.demandedCanonicalId > 0);
+    // TRANSPILER_REMEDIATION_PLAN.md Issue 4: every query-dependency edge
+    // serialized into Section 6 must contain two positive, space-partitioned
+    // Canonical IDs that resolve via this AMU's own Section-3 export table
+    // (Local Space) or Foreign Symbol Table (Section 2b). The raw edges
+    // recorded by the Driver carry session DefIds, which are remapped to
+    // partitioned Canonical IDs via `mapSessionToCanonical`. Edges whose
+    // endpoints are unresolved (DefId 0), ephemeral (negative), intrinsic
+    // (not in Sec3/Sec2b), or out-of-bounds Local/Foreign indices are
+    // dropped so the on-disk reverse-dependency DAG never contains a
+    // zero/negative/unmapped ID.
+    const rawEdges: readonly AmuQueryEdge[] = this.driver.cacheManager.toAmuQueryEdges();
+    const sec3Count: number = exportCandidates.length;
+    const foreignCount: number = foreignSymbols.length;
+    const edgeResolvesViaSec3OrSec2b = (canonId: number): boolean => {
+      if (isLocalCanonicalId(canonId)) {
+        return canonicalPayload(canonId) < sec3Count;
+      }
+      if (isForeignCanonicalId(canonId)) {
+        return canonicalPayload(canonId) < foreignCount;
+      }
+      // Intrinsic / unmapped IDs are forbidden (Issue 4).
+      return false;
+    };
+    const queryEdges: AmuQueryEdge[] = [];
+    for (const e of rawEdges) {
+      const callerCanon: DefId = mapSessionToCanonical(makeDefId(e.callerCanonicalId));
+      const demandedCanon: DefId = mapSessionToCanonical(makeDefId(e.demandedCanonicalId));
+      const callerUint: number = callerCanon >>> 0;
+      const demandedUint: number = demandedCanon >>> 0;
+      if (callerUint === 0 || demandedUint === 0) {
+        continue;
+      }
+      if (!edgeResolvesViaSec3OrSec2b(callerUint) || !edgeResolvesViaSec3OrSec2b(demandedUint)) {
+        continue;
+      }
+      queryEdges.push({
+        callerCanonicalId: callerUint,
+        demandedCanonicalId: demandedUint,
+      });
+    }
     return {
       moduleHash,
       version: AMU_CURRENT_VERSION,
@@ -5382,7 +5555,7 @@ export class QueryOrchestrator {
   ): DefId | null {
     const localCanon: number = isLocalCanonicalId(exportEntry.canonicalId)
       ? exportEntry.canonicalId >>> 0
-      : encodeLocalCanonicalId(reader.readExports().findIndex((e) => e === exportEntry));
+      : encodeLocalCanonicalId(canonicalPayload(exportEntry.canonicalId));
     if (((localCanon >>> 0) & 0xc000_0000) !== 0x4000_0000 && localCanon === 0) {
       // Not a Local-space ID and not a usable index.
       const bad: DefId | null = null;
@@ -5503,29 +5676,38 @@ export class QueryOrchestrator {
       return true;
     }
     const reader = readerResult.value;
-    const amuDeps = reader.readDependencies();
-    for (const amuDep of amuDeps) {
+    // TRANSPILER_REMEDIATION_PLAN.md Issue 1: zero-allocation production
+    // path. Walk Section 2 via `forEachDependency` and validate each entry
+    // in-callback without materializing the dependency array.
+    const mismatch: { name: string | null } = { name: null };
+    reader.forEachDependency((_index: number, amuDep: AmuDependencyEntry): void => {
+      if (mismatch.name !== null) {
+        return;
+      }
       const depName: string = reader.readStringAt(amuDep.pathStringIndex);
       const workspaceDep = pkg.dependencies.find((d) => d.name === depName);
       if (workspaceDep === undefined) {
-        continue;
+        return;
       }
       const expectedStr: string = workspaceDep.hash.startsWith("0x")
         ? workspaceDep.hash.slice(2)
         : workspaceDep.hash;
       const expected: bigint = BigInt(`0x${expectedStr}`);
       if ((amuDep.hash & 0xffff_ffff_ffff_ffffn) !== (expected & 0xffff_ffff_ffff_ffffn)) {
-        this.engine.emit(
-          makeDiagnostic(
-            "fatal",
-            "E0305",
-            `Fatal Dependency Integrity Hash Mismatch for dependency "${depName}" before meta MIR execution`,
-            SYNTHETIC_SPAN,
-            null,
-          ),
-        );
-        return false;
+        mismatch.name = depName;
       }
+    });
+    if (mismatch.name !== null) {
+      this.engine.emit(
+        makeDiagnostic(
+          "fatal",
+          "E0305",
+          `Fatal Dependency Integrity Hash Mismatch for dependency "${mismatch.name}" before meta MIR execution`,
+          SYNTHETIC_SPAN,
+          null,
+        ),
+      );
+      return false;
     }
     return true;
   }
@@ -5642,7 +5824,9 @@ export class QueryOrchestrator {
       return;
     }
     const reader = readerResult.value;
-    const exports = reader.readExports();
+    // TRANSPILER_REMEDIATION_PLAN.md Issue 1: zero-allocation production
+    // path. Walk Section 3 via `forEachExport` instead of materializing
+    // `readExports()`. The export entries are processed in-callback.
     const scope: Scope = new Scope(null);
     const topLevelDefIds: DefId[] = [];
     // Ensure SignatureChecker exists so sessionDefIdForAmuLocalExport can prime.
@@ -5660,7 +5844,7 @@ export class QueryOrchestrator {
     const extendInstanceMethods: Map<string, DefId> = new Map();
     const extendInstanceMethodToType: Map<DefId, DefId> = new Map();
     const conformanceMethodDefIds: Set<DefId> = new Set();
-    for (const exportEntry of exports) {
+    reader.forEachExport((_index: number, exportEntry: AmuExportEntry): void => {
       // Compute the export's bare name BEFORE allocating liveSelf so that
       // the defTable entry carries the real name (not "_amu_prime"). This
       // is critical for `remapNominalDefId` which searches defTable by name
@@ -5687,7 +5871,7 @@ export class QueryOrchestrator {
         isLocalCanonicalId(exportEntry.canonicalId) ? exportEntry.canonicalId >>> 0 : null,
       );
       if (handle === null) {
-        continue;
+        return;
       }
       topLevelDefIds.push(handle);
       // Record in amuBackedDefIdPackageHash so that mirOfModuleProvider
@@ -5774,13 +5958,15 @@ export class QueryOrchestrator {
       if (ns === "macro") {
         scope.overwrite("value", bareName, handle, SYNTHETIC_SPAN);
       }
-    }
+    });
     // Load AMU Section 4 conformances and register in conformanceEnv
     // so that Tier 1.5 conformance-based method resolution works in
     // source-free mode (Spec §6.10, §8.4).
     const conformanceEnv: ConformanceEnv = new ConformanceEnv();
-    const conformances: AmuConformanceEntry[] = reader.readConformances();
-    for (const conf of conformances) {
+    // TRANSPILER_REMEDIATION_PLAN.md Issue 1: zero-allocation production
+    // path. Walk Section 4 via `forEachConformance` instead of
+    // materializing `readConformances()`.
+    reader.forEachConformance((_index: number, conf: AmuConformanceEntry): void => {
       // Map canonical IDs to session DefIds.
       const targetSessionDefId: DefId | undefined = this.amuLocalToSessionDefId.get(
         this.amuLocalSessionKey(packageHash, conf.targetTypeId >>> 0),
@@ -5789,7 +5975,7 @@ export class QueryOrchestrator {
         this.amuLocalSessionKey(packageHash, conf.interfaceId >>> 0),
       );
       if (targetSessionDefId === undefined || interfaceSessionDefId === undefined) {
-        continue;
+        return;
       }
       // Create a synthetic witness with a deterministic witness ID based on
       // the canonical IDs (mirrors computeWitnessId for determinism).
@@ -5831,7 +6017,7 @@ export class QueryOrchestrator {
           span: SYNTHETIC_SPAN,
         },
       });
-    }
+    });
     // Synthesize interface-method bindings from AMU signature contracts.
     // Interface methods (e.g. `Display.fmt`) are NOT separate Section 3
     // exports — they live in the interface's `fields[]` as Fn-typed
@@ -5842,15 +6028,21 @@ export class QueryOrchestrator {
     // `crossModuleStaticMethodResolver` to find them via the
     // extendStaticMethods lookup (QueryOrchestrator.ts:6702–6714).
     if (this.checker !== null) {
-      for (const exportEntry of exports) {
+      // TRANSPILER_REMEDIATION_PLAN.md Issue 1: zero-allocation production
+      // path. Walk Section 3 via `forEachExport` instead of the materialized
+      // `exports` array. Capture `checker` so the closure retains the
+      // narrowed non-null type (TypeScript widens `this.checker` inside
+      // nested closures).
+      const checker: SignatureChecker = this.checker;
+      reader.forEachExport((_index: number, exportEntry: AmuExportEntry): void => {
         if (exportEntry.signatureOffset <= 0) {
-          continue;
+          return;
         }
         const ifaceContract: AmuSignatureContract | null = reader.readSignaturePayloadAt(
           exportEntry.signatureOffset,
         );
         if (ifaceContract === null || ifaceContract.signatureKind !== "interface") {
-          continue;
+          return;
         }
         // Find the session DefId for this interface export.
         const ifaceDefId: DefId | undefined = this.amuLocalToSessionDefId.get(
@@ -5860,7 +6052,7 @@ export class QueryOrchestrator {
           ),
         );
         if (ifaceDefId === undefined) {
-          continue;
+          return;
         }
         for (const field of ifaceContract.fields) {
           if (field.ty.kind !== "Fn") {
@@ -5914,9 +6106,9 @@ export class QueryOrchestrator {
             attributes: [],
             layout: null,
           };
-          this.checker.primeSignature(methodSig, false, "ordinary");
+          checker.primeSignature(methodSig, false, "ordinary");
         }
-      }
+      });
     }
     this.registerPackageScope(pkg.name, scope);
     // Also register under each module namespace first segment.
@@ -6076,31 +6268,212 @@ export class QueryOrchestrator {
       return;
     }
     const reader: AmuReader = readerResult.value;
-    const amuDeps = reader.readDependencies();
-    for (const amuDep of amuDeps) {
+    // TRANSPILER_REMEDIATION_PLAN.md Issue 1: zero-allocation production
+    // path. Walk Section 2 via `forEachDependency` instead of
+    // materializing `readDependencies()`.
+    const mismatch: { name: string | null } = { name: null };
+    reader.forEachDependency((_index: number, amuDep: AmuDependencyEntry): void => {
+      if (mismatch.name !== null) {
+        return;
+      }
       const depName: string = reader.readStringAt(amuDep.pathStringIndex);
       const workspaceDep = pkg.dependencies.find((d) => d.name === depName);
       if (workspaceDep === undefined) {
-        continue;
+        return;
       }
       const expectedStr: string = workspaceDep.hash.startsWith("0x")
         ? workspaceDep.hash.slice(2)
         : workspaceDep.hash;
       const expected: bigint = BigInt(`0x${expectedStr}`);
       if ((amuDep.hash & 0xffff_ffff_ffff_ffffn) !== (expected & 0xffff_ffff_ffff_ffffn)) {
-        this.engine.emit(
-          makeDiagnostic(
-            "fatal",
-            "E0305",
-            `Fatal Dependency Integrity Hash Mismatch for dependency "${depName}"`,
-            SYNTHETIC_SPAN,
-            makeModuleId(moduleId),
-          ),
-        );
-        return;
+        mismatch.name = depName;
       }
+    });
+    if (mismatch.name !== null) {
+      this.engine.emit(
+        makeDiagnostic(
+          "fatal",
+          "E0305",
+          `Fatal Dependency Integrity Hash Mismatch for dependency "${mismatch.name}"`,
+          SYNTHETIC_SPAN,
+          makeModuleId(moduleId),
+        ),
+      );
+      return;
     }
     this.driver.cacheManager.recordIntercept("resolve");
+  }
+
+  /**
+   * Whether a non-root dependency package has a validated AMU on disk
+   * (§18.5 query interception / TRANSPILER_AUDIT_REPORT issues 3.1–3.3).
+   *
+   * Checks:
+   *  1. A valid AMU reader exists for the package identity hash.
+   *  2. Section 2 dependency SRI hashes all match the workspace DAG.
+   *
+   * This method does **not** check whether the package is the root or
+   * whether source is available — those checks belong to the caller
+   * ({@link isDependencyWithValidAmu}) so that this predicate can be
+   * reused by both the module-level and package-level gates.
+   *
+   * @param pkg - The workspace DAG package to check.
+   * @returns `true` when the package has a validated AMU on disk.
+   */
+  private isDependencyPackageWithValidAmu(pkg: WorkspaceDagPackage): boolean {
+    const packageHash: bigint = this.parsePackageHash(pkg);
+    const readerResult: Result<AmuReader, AmuReaderLookupError> =
+      this.driver.cacheManager.getReaderForPackage(packageHash);
+    if (!readerResult.ok) {
+      // No AMU on disk → missing → source path.
+      return false;
+    }
+    // Validate Section 2 dependency SRI hashes against the workspace DAG.
+    const reader: AmuReader = readerResult.value;
+    // TRANSPILER_REMEDIATION_PLAN.md Issue 1: zero-allocation production
+    // path. Walk Section 2 via `forEachDependency` instead of
+    // materializing `readDependencies()`.
+    let sriMismatch: boolean = false;
+    reader.forEachDependency((_index: number, amuDep: AmuDependencyEntry): void => {
+      if (sriMismatch) {
+        return;
+      }
+      const depName: string = reader.readStringAt(amuDep.pathStringIndex);
+      const workspaceDep: { name: string; version: string; hash: string } | undefined =
+        pkg.dependencies.find((d) => d.name === depName);
+      if (workspaceDep === undefined) {
+        return;
+      }
+      const expectedStr: string = workspaceDep.hash.startsWith("0x")
+        ? workspaceDep.hash.slice(2)
+        : workspaceDep.hash;
+      const expected: bigint = BigInt(`0x${expectedStr}`);
+      if ((amuDep.hash & 0xffff_ffff_ffff_ffffn) !== (expected & 0xffff_ffff_ffff_ffffn)) {
+        sriMismatch = true;
+      }
+    });
+    if (sriMismatch) {
+      // SRI mismatch → dirty → source path.
+      return false;
+    }
+    return true;
+  }
+
+  /**
+   * Whether a module belongs to a non-root dependency that has a validated
+   * AMU on disk (§18.5 query interception / TRANSPILER_AUDIT_REPORT
+   * issues 3.1–3.3).
+   *
+   * Returns `true` only when all of the following hold:
+   *  1. The workspace DAG is loaded.
+   *  2. The module belongs to a non-root package (the root package is
+   *     never intercepted per the scope note in the audit report:
+   *     "Interception that bypasses parse/bind/typecheck is specified
+   *     for cached dependencies, not as a requirement that the root
+   *     package skip its own parse/bind by reading its own AMU.").
+   *  3. The package has source available (source-denied packages are
+   *     already handled by {@link primeAmuOnlyPackages}).
+   *  4. A valid AMU reader exists for the package hash.
+   *  5. The AMU's Section 2 dependency SRI hashes all match the
+   *     workspace DAG.
+   *
+   * When this returns `true`, the caller must serve the query from AMU
+   * Sections 0–5 (intercept) and not fall through to source. When
+   * `false`, the AMU is missing or dirty and the source path must run
+   * per §18.5 Cache Priming.
+   *
+   * @param moduleId - The module ID to check.
+   * @returns `true` when the module should be intercepted from AMU.
+   */
+  private isDependencyWithValidAmu(moduleId: number): boolean {
+    const dag: WorkspaceDag | null = this.workspaceDag;
+    if (dag === null) {
+      return false;
+    }
+    const pkg: WorkspaceDagPackage | null = this.packageForModuleId(moduleId);
+    if (pkg === null) {
+      return false;
+    }
+    // Scope note: the root package is never intercepted from AMU.
+    if (pkg.name === dag.rootPackage) {
+      return false;
+    }
+    // Source-denied packages are already handled by primeAmuOnlyPackages.
+    // Only intercept dependencies that have source available — the new
+    // case introduced by issues 3.1–3.3.
+    if (pkg.sourceAvailable !== true) {
+      return false;
+    }
+    // §18.5 / Issue 3 regression guard: when the build target requires
+    // C codegen (--emit c / obj / bin), do NOT intercept dependency
+    // resolve_module from AMU.  AMU Section 5 only stores MIR for
+    // const/meta/generic/@inline functions; ordinary runtime functions
+    // have no IR block in the AMU.  If resolve is intercepted, the
+    // source AST is never parsed, so BorrowChecker.mirOf(defId) returns
+    // null for those functions, and CCodegen.emitFunctionDefinition
+    // silently skips them — producing nearly-empty C files for
+    // dependency modules.  By forcing source compilation when C
+    // codegen is needed, all function MIR is available and C emission
+    // is complete.  The AMU intercept still fires for --emit amu
+    // builds, which is the primary use case per the master plan.
+    // Signature/mir intercepts (trySignatureOfAmuIntercept /
+    // tryMirOfAmuIntercept) are NOT affected — they fire inside the
+    // per-query providers regardless of whether resolve was
+    // intercepted.
+    if (this.config.emit === "c" || this.config.emit === "obj" || this.config.emit === "bin") {
+      return false;
+    }
+    return this.isDependencyPackageWithValidAmu(pkg);
+  }
+
+  /**
+   * Prime a dependency module from its validated AMU, bypassing source
+   * parse/bind/typecheck (§18.5 / TRANSPILER_AUDIT_REPORT issues 3.1–3.3).
+   *
+   * Delegates to {@link primeAmuOnlyPackage} which populates session
+   * DefIds, scopes, and memoized resolved results from AMU Sections 0–5.
+   * After priming, the module is retrieved from {@link resolvedModules}.
+   *
+   * This method is called only when {@link isDependencyWithValidAmu}
+   * returned `true`, meaning the AMU is present and SRI-validated.
+   *
+   * @param moduleId - The module ID to prime from AMU.
+   * @returns `ok(ResolvedModule)` if priming succeeded,
+   *   `err(Diagnostic[])` on failure (caller should fall through to source).
+   */
+  private primeDependencyResolveFromAmu(
+    moduleId: number,
+  ): Result<ResolvedModule, readonly Diagnostic[]> {
+    const pkg: WorkspaceDagPackage | null = this.packageForModuleId(moduleId);
+    if (pkg === null) {
+      const diag: Diagnostic = makeDiagnostic(
+        "fatal",
+        "F0004",
+        `module ${moduleId} not found in workspace for AMU dependency prime`,
+        SYNTHETIC_SPAN,
+        makeModuleId(moduleId),
+      );
+      this.engine.emit(diag);
+      return err<readonly Diagnostic[], ResolvedModule>([diag]);
+    }
+    // Prime all modules of the package from the validated AMU.
+    // primeAmuOnlyPackage populates resolvedModules, surfaceResults,
+    // amuBackedDefIdPackageHash, amuBackedDefIdLocalCanon, etc.
+    this.primeAmuOnlyPackage(pkg);
+    const resolved: ResolvedModule | undefined = this.resolvedModules.get(moduleId);
+    if (resolved === undefined) {
+      const diag: Diagnostic = makeDiagnostic(
+        "fatal",
+        "E0304",
+        `AMU dependency prime for package "${pkg.name}" did not populate module ${moduleId}`,
+        SYNTHETIC_SPAN,
+        makeModuleId(moduleId),
+      );
+      this.engine.emit(diag);
+      return err<readonly Diagnostic[], ResolvedModule>([diag]);
+    }
+    this.driver.cacheManager.recordIntercept("resolve");
+    return ok<ResolvedModule, readonly Diagnostic[]>(resolved);
   }
 
   /**
@@ -6196,7 +6569,7 @@ export class QueryOrchestrator {
       this.amuBackedDefIdLocalCanon.get(liveDefId) ??
       (isLocalCanonicalId(exportEntry.canonicalId)
         ? exportEntry.canonicalId >>> 0
-        : encodeLocalCanonicalId(readerResult.value.readExports().indexOf(exportEntry)));
+        : encodeLocalCanonicalId(canonicalPayload(exportEntry.canonicalId)));
     // Phase 7 items 4–5 / rule 8: resolve Canonical IDs through AMU readers only.
     const mir: MirFunction = this.remapPortableMir(
       decoded.mir,
@@ -6332,20 +6705,23 @@ export class QueryOrchestrator {
    * @returns The matching export, or `null` on miss.
    */
   private findAmuExportForDef(reader: AmuReader, defId: DefId): AmuExportEntry | null {
-    const exports = reader.readExports();
+    // TRANSPILER_REMEDIATION_PLAN.md Issue 1: zero-allocation production
+    // path. Resolve via single-entry accessor `readExportAt` (index lookup)
+    // and binary-search `findExportByCanonicalId` (canonical-id lookup)
+    // instead of materializing `readExports()`.
     const localCanon: number | undefined = this.amuBackedDefIdLocalCanon.get(defId);
     if (localCanon === undefined) {
       const absent: AmuExportEntry | null = null;
       return absent;
     }
     const idx: number = canonicalPayload(localCanon);
-    if (idx >= 0 && idx < exports.length) {
-      return exports[idx]!;
+    const byIndex: AmuExportEntry | null = reader.readExportAt(idx);
+    if (byIndex !== null && byIndex.canonicalId >>> 0 === localCanon >>> 0) {
+      return byIndex;
     }
-    for (const entry of exports) {
-      if (entry.canonicalId >>> 0 === localCanon >>> 0) {
-        return entry;
-      }
+    const byCanon: AmuExportEntry | null = reader.findExportByCanonicalId(localCanon >>> 0);
+    if (byCanon !== null) {
+      return byCanon;
     }
     const absentLocal: AmuExportEntry | null = null;
     return absentLocal;
@@ -7333,7 +7709,15 @@ export class QueryOrchestrator {
     const body: MirBody | null =
       fn.body === null
         ? null
-        : this.remapMirBodyTypesPortable(fn.body, internPortable, mapDefAndStr, stringPool, false);
+        : this.remapMirBodyTypesPortable(
+            fn.body,
+            internPortable,
+            mapDefAndStr,
+            (idx: number): string | null =>
+              idx >= 0 && idx < stringPool.length ? (stringPool[idx] as string) : null,
+            false,
+            stringPool,
+          );
     return {
       fn: { defId: portableDefId, signatureType, body },
       types: table,
@@ -7392,11 +7776,22 @@ export class QueryOrchestrator {
       return mapped === undefined ? tid : mapped;
     };
     const mapDef = (id: DefId): DefId => resolveCanon(id);
-    const stringPool: readonly string[] = reader !== null ? reader.readStringPool() : [];
+    // TRANSPILER_REMEDIATION_PLAN.md Issue 1: zero-allocation production
+    // path. Decode Str constants via `AmuReader.readStringByIndex` (a
+    // cursor walk of Section 1) instead of materializing the full string
+    // pool via `readStringPool()`.
+    const readStrByIndex = (idx: number): string | null =>
+      reader !== null ? reader.readStringByIndex(idx) : null;
     const body: MirBody | null =
       mir.body === null
         ? null
-        : this.remapMirBodyTypesPortable(mir.body, mapId, mapDef, stringPool, /*decodeStr*/ true);
+        : this.remapMirBodyTypesPortable(
+            mir.body,
+            mapId,
+            mapDef,
+            readStrByIndex,
+            /*decodeStr*/ true,
+          );
     return {
       defId: liveDefId,
       signatureType: mapId(mir.signatureType),
@@ -7443,11 +7838,13 @@ export class QueryOrchestrator {
         return canon;
       }
       const idx: number = canonicalPayload(raw);
-      const exports = reader.readExports();
-      if (idx < 0 || idx >= exports.length) {
+      // TRANSPILER_REMEDIATION_PLAN.md Issue 1: zero-allocation production
+      // path. Read the single Section 3 entry by index instead of
+      // materializing `readExports()`.
+      const exportEntry: AmuExportEntry | null = reader.readExportAt(idx);
+      if (exportEntry === null) {
         return canon;
       }
-      const exportEntry = exports[idx]!;
       const resolved: DefId | null = this.sessionDefIdForAmuLocalExport(
         reader,
         packageHash,
@@ -7466,15 +7863,15 @@ export class QueryOrchestrator {
       if (reader === null || idx === 0x3fff_ffff) {
         return canon;
       }
-      const foreign = reader.readForeignSymbols();
-      if (idx < 0 || idx >= foreign.length) {
+      // TRANSPILER_REMEDIATION_PLAN.md Issue 1: zero-allocation production
+      // path. Read single Section 2b / Section 2 entries by index.
+      const foreignEntry: AmuForeignSymbolEntry | null = reader.readForeignSymbolAt(idx);
+      if (foreignEntry === null) {
         return canon;
       }
-      const entry = foreign[idx]!;
       // Sec2b → dependency AMU + remote Local Canonical ID (items 3 / 4 / 7).
-      const deps = reader.readDependencies();
-      const dep = deps[entry.dependencyIndex];
-      if (dep === undefined) {
+      const dep: AmuDependencyEntry | null = reader.readDependencyAt(foreignEntry.dependencyIndex);
+      if (dep === null) {
         return canon;
       }
       const depHash: bigint = dep.hash;
@@ -7482,7 +7879,7 @@ export class QueryOrchestrator {
       if (!depReaderResult.ok) {
         return canon;
       }
-      const remote: number = entry.remoteCanonicalId >>> 0;
+      const remote: number = foreignEntry.remoteCanonicalId >>> 0;
       if (isLocalCanonicalId(remote) || isIntrinsicCanonicalId(remote)) {
         return this.resolveCanonicalIdToSession(
           makeDefId(remote),
@@ -7622,23 +8019,33 @@ export class QueryOrchestrator {
   }
 
   /**
-   * Remap TypeIds / DefIds inside a MIR body for portable Canonical-ID encode
+   * Remap TypeIds / DefIds inside a MIR body for portable Canonical-id encode
    * or session decode (Phase 7). Optionally rewrites `Str` constants to/from
    * Section 1 StringIndex tokens (`#sN`).
+   *
+   * TRANSPILER_REMEDIATION_PLAN.md Issue 1: the decode (read) path uses the
+   * `readStrByIndex` callback (backed by {@link AmuReader.readStringByIndex})
+   * instead of materializing the full Section 1 string pool via
+   * {@link AmuReader.readStringPool}. The encode (write) path uses the
+   * in-memory `stringsFinal` array (not read from an AMU) for both forward
+   * (`[idx]`) and reverse (`indexOf`) lookups, so it passes a `readStrByIndex`
+   * closure over that array and the `stringPool` for `indexOf`.
    *
    * @param body - Source body.
    * @param mapId - TypeId remapper.
    * @param mapDef - DefId / Canonical ID remapper.
-   * @param stringPool - Section 1 string pool.
+   * @param readStrByIndex - Decode callback: Section 1 string by sorted index.
    * @param decodeStr - When true, expand `#sN` tokens; when false, encode.
+   * @param stringPool - Section 1 string pool (write-path reverse lookup only).
    * @returns Remapped body.
    */
   private remapMirBodyTypesPortable(
     body: MirBody,
     mapId: (tid: TypeId) => TypeId,
     mapDef: (id: DefId) => DefId,
-    stringPool: readonly string[],
+    readStrByIndex: (index: number) => string | null,
     decodeStr: boolean = false,
+    stringPool: readonly string[] = [],
   ): MirBody {
     const mapConst = (c: Constant): Constant => {
       const base = this.remapConstantTypes(c, mapId, mapDef);
@@ -7648,8 +8055,11 @@ export class QueryOrchestrator {
       if (decodeStr) {
         if (base.value.startsWith("#s")) {
           const idx: number = Number(base.value.slice(2));
-          if (Number.isInteger(idx) && idx >= 0 && idx < stringPool.length) {
-            return { kind: "Str", value: stringPool[idx]! };
+          if (Number.isInteger(idx) && idx >= 0) {
+            const decoded: string | null = readStrByIndex(idx);
+            if (decoded !== null) {
+              return { kind: "Str", value: decoded };
+            }
           }
         }
         return base;

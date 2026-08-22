@@ -96,6 +96,30 @@ export type MonoCalleeResolver = (
 ) => string | null;
 
 /**
+ * Resolves an interface-method call on a concrete, fully-monomorphized
+ * receiver to the mangled C symbol of the concrete conform method
+ * (Master Plan §15, §17.20).
+ *
+ * Per the audit report Issue 1, when Phase 9 has fully resolved a
+ * call on a concrete receiver, the codegen must emit a direct call
+ * (or a correctly-stamped vtable call) to the concrete implementation
+ * rather than emitting a residual empty stub. This callback is
+ * invoked by {@link CExprLowering.lowerCall} for interface-method
+ * callees whose receiver is NOT an existential (`any I`).
+ *
+ * @param ifaceMethodDefId - The interface method's DefId.
+ * @param ifaceDefId      - The interface's DefId (parent module).
+ * @param recvTypeId      - The receiver's TypeId (may be Ref/Ptr wrapped).
+ * @returns The mangled C symbol of the concrete implementation, or
+ *          `null` if no concrete conformance is known.
+ */
+export type ConcreteMethodResolver = (
+  ifaceMethodDefId: DefId,
+  ifaceDefId: DefId,
+  recvTypeId: TypeId,
+) => string | null;
+
+/**
  * Reports an unrecoverable call-resolution failure to the codegen driver.
  *
  * C expression lowering has no ownership of the compilation diagnostic
@@ -224,6 +248,13 @@ export class CExprLowering {
    */
   private readonly monoCalleeResolver: MonoCalleeResolver | null;
   /**
+   * Resolves interface-method calls on concrete receivers to the
+   * concrete conform method's mangled C symbol (audit Issue 1 / §15 / §17.20).
+   * When `null`, non-existential interface-method calls fall through
+   * to the residual stub path.
+   */
+  private readonly concreteMethodResolver: ConcreteMethodResolver | null;
+  /**
    * Interface-method DefIds invoked on non-existential receivers (Tier
    * 2/3 TypeVar / bound calls). CCodegen emits linkable stubs for these
    * symbols so translation units compile before monomorphization
@@ -287,6 +318,8 @@ export class CExprLowering {
    *                             TypeInfo accessor calls).
    * @param reportUnresolvedCallee - Receives unresolved direct-call failures.
    * @param monoCalleeResolver - Optional MonoIr specialized-callee resolver.
+   * @param concreteMethodResolver - Optional resolver for interface-method
+   *                             calls on concrete receivers (audit Issue 1).
    */
   public constructor(
     interner: TypeInterner,
@@ -299,6 +332,7 @@ export class CExprLowering {
     typeInfoAccessorCallees: ReadonlySet<DefId> = new Set<DefId>(),
     reportUnresolvedCallee: UnresolvedCalleeReporter | null = null,
     monoCalleeResolver: MonoCalleeResolver | null = null,
+    concreteMethodResolver: ConcreteMethodResolver | null = null,
   ) {
     this.interner = interner;
     this.layout = layout;
@@ -311,6 +345,7 @@ export class CExprLowering {
     this.typeInfoAccessorCallees = typeInfoAccessorCallees;
     this.reportUnresolvedCallee = reportUnresolvedCallee;
     this.monoCalleeResolver = monoCalleeResolver;
+    this.concreteMethodResolver = concreteMethodResolver;
   }
 
   /**
@@ -2941,10 +2976,49 @@ export class CExprLowering {
             const callArgs: string = [dataExpr, ...args.slice(1)].join(", ");
             return `${vtableExpr}->${methodName}(${callArgs})`;
           }
-          // Non-existential interface-method call: emit the mangled
-          // interface-method symbol. CCodegen emits matching stubs so
-          // generic Tier 2/3 sites link before monomorphization rewrites
-          // them to concrete conform methods.
+          // Non-existential interface-method call (Issue 1: per
+          // TRANSPILER_AUDIT_REPORT.md, every interface-method call
+          // on a concrete, fully-monomorphized receiver must be
+          // lowered to a direct call or a correctly-stamped vtable
+          // call to the concrete implementation; residual empty stubs
+          // must not be emitted for types whose conformances have
+          // already been resolved by Phase 9).
+          //
+          // Primary path: use the concrete method resolver to
+          // dispatch directly to the concrete conform method's
+          // mangled C symbol.
+          if (
+            this.concreteMethodResolver !== null &&
+            recvTypeId !== undefined &&
+            entry.parentModule !== null
+          ) {
+            const concreteName: string | null = this.concreteMethodResolver(
+              calleeDefId,
+              entry.parentModule,
+              recvTypeId,
+            );
+            if (concreteName !== null) {
+              return `${concreteName}(${args.join(", ")})`;
+            }
+          }
+          // Fallback: try the mono callee resolver. If Phase 9
+          // produced a concrete monomorphization for this pair,
+          // emit a direct call and skip the stub.
+          if (this.monoCalleeResolver !== null) {
+            const monoName: string | null = this.monoCalleeResolver(
+              calleeDefId,
+              argTypeIds ?? (recvTypeId !== undefined ? [recvTypeId] : []),
+              resultTypeId,
+            );
+            if (monoName !== null) {
+              return `${monoName}(${args.join(", ")})`;
+            }
+          }
+          // Neither resolver produced a concrete symbol. This can
+          // happen for truly generic (unresolved) receivers where no
+          // conformance is yet known. Emit the mangled interface-
+          // method symbol; CCodegen emits matching stubs so Tier
+          // 2/3 sites link before monomorphization rewrites them.
           this.boundInterfaceCallees.add(calleeDefId);
         }
       }

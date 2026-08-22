@@ -114,6 +114,14 @@ export class CTypeLayout {
   private readonly defTable: DefTable;
   /** The map of CTFE-resolved constant values, keyed by DefId. */
   private readonly constValues: Map<number, MetaValue> | undefined;
+  /**
+   * Optional namespace resolver (DefId → module path), provided by
+   * CCodegen.buildDefIdNamespaceIndex(). Used by modulePathOf() to
+   * produce the same namespace-qualified names as CCodegen for vtable
+   * and existential typedefs. Falls back to the DefTable parentModule
+   * chain when undefined or when the lookup misses.
+   */
+  private readonly namespaceResolver: ((defId: DefId) => string | undefined) | undefined;
   /** The cache of computed CTypeRecords, keyed by TypeId numeric value. */
   private readonly cache: Map<number, CTypeRecord> = new Map();
   /**
@@ -159,21 +167,29 @@ export class CTypeLayout {
   /**
    * Construct a `CTypeLayout`.
    *
-   * @param interner - The type interner.
-   * @param checker  - The signature checker.
-   * @param defTable - The DefTable.
-   * @param constValues - Optional map of CTFE-resolved constant values.
+   * @param interner          - The type interner.
+   * @param checker           - The signature checker.
+   * @param defTable          - The DefTable.
+   * @param constValues       - Optional map of CTFE-resolved constant values.
+   * @param namespaceResolver - Optional function resolving a DefId to its
+   *                            module namespace path (e.g. `"core"`),
+   *                            mirroring CCodegen.namespaceOf(). When
+   *                            provided, modulePathOf() consults it first
+   *                            so that vtable and existential typedef
+   *                            names match CCodegen's emission.
    */
   public constructor(
     interner: TypeInterner,
     checker: SignatureChecker,
     defTable: DefTable,
     constValues?: Map<number, MetaValue>,
+    namespaceResolver?: (defId: DefId) => string | undefined,
   ) {
     this.interner = interner;
     this.checker = checker;
     this.defTable = defTable;
     this.constValues = constValues;
+    this.namespaceResolver = namespaceResolver;
   }
 
   /**
@@ -1851,6 +1867,19 @@ export class CTypeLayout {
    * @returns The module namespace path, or `"_anon"` if unknown.
    */
   private modulePathOf(defId: DefId): string {
+    // Consult the namespace resolver first (CCodegen.namespaceOf)
+    // so that vtable and existential typedef names match the names
+    // emitted by CCodegen.emitInterfaceVtableTypedefs(). This fixes
+    // the mismatch where the vtable typedef uses `namespaceOf` →
+    // `_aster_core__Equatable_vtable_t` but the existential struct
+    // reference fell back to `entry.name` →
+    // `_aster_Equatable__Equatable_vtable_t`.
+    if (this.namespaceResolver !== undefined) {
+      const ns: string | undefined = this.namespaceResolver(defId);
+      if (ns !== undefined) {
+        return ns;
+      }
+    }
     const entry: SymbolEntry | undefined = this.defTable.lookup(defId);
     if (entry === null || entry === undefined) {
       return "_anon";
