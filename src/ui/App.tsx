@@ -4,33 +4,20 @@
  *
  * The root component for the Aster Transpiler Studio React UI.
  *
- * Layout:
+ * ## Layout Architecture
  *
- * ```
- * ┌─────────────────────────────────────────────────────────────┐
- * │ Header: title + Load Package dropdown + Emit mode + Compile │
- * ├──────────────────────┬──────────────────────────────────────┤
- * │                      │ Output panel (right):                 │
- * │ Source editor (left) │ ┌─ Tabs ──────────────────────────┐  │
- * │                      │ │ Diagnostics | C | AST | MIR     │  │
- * │                      │ ├─────────────────────────────────┤  │
- * │                      │ │ Tab content (scrollable)        │  │
- * │                      │ └─────────────────────────────────┘  │
- * └──────────────────────┴──────────────────────────────────────┘
- * ```
- *
- * The user enters Aster source in the left editor (or loads a
- * prewritten package from the dropdown), selects an emit mode
- * (`c`, `ast-json`, or `ir-json`), and clicks "Compile". The compile
- * request is sent to the Studio Express server
- * (`src/server/StudioServer.ts`), which spawns the `asterc` CLI as an
- * external process (§21.3) and returns the structured response. The
- * right panel switches between Diagnostics, C output, AST tree, and
- * MIR tree based on the response's `emit` mode.
+ * - **Top Bar:** 3-zone layout (Brand, View Mode Navigation, Quick Actions).
+ * - **Workspace Toolbar:** Contextual package selection, emit target mode,
+ *   compilation trigger, and responsive mobile tab switcher.
+ * - **Workspace Panels:**
+ *   - Desktop (>= 1024px): Split-pane layout (Source Editor on left,
+ *     Tabbed Output Panel on right).
+ *   - Mobile (< 1024px): Seamless single-pane switcher between Source Editor
+ *     and Output Inspector, with auto-flip to output on compilation.
  *
  * The UI is fully airgapped from the compiler (§21.1): it never
- * imports anything from `src/compiler/`. It only knows the JSON
- * response shape declared in {@link api}.
+ * imports anything from `src/compiler/`. It interacts solely through
+ * the structured JSON API defined in {@link api}.
  */
 
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
@@ -51,46 +38,38 @@ import { IrInspector } from "./components/IrInspector";
 import { StatsDashboard } from "./components/StatsDashboard";
 
 /**
- * The top-level view mode: the compiler workspace (source editor +
- * output panel), the AMU binary format inspector (dump viewer for
- * library packages), or the project statistics dashboard.
+ * The top-level view mode: compiler workspace, AMU binary format
+ * inspector, or project statistics dashboard.
  */
 type ViewMode = "compiler" | "amu-inspector" | "stats";
 
 /**
- * The tab identifiers for the right-hand output panel.
+ * The tab identifiers for the output panel.
  */
 type OutputTab = "diagnostics" | "c" | "ast" | "mir" | "ir-inspector";
 
 /**
- * The default source code shown when the Studio UI first loads. A
- * minimal "hello world" Aster program that exercises the `println`
- * builtin.
+ * The active panel in mobile viewport mode.
  */
-const DEFAULT_SOURCE: string = `fun main(): Void
-  do
-    println("Hello from Aster!")
-  end
+type MobileWorkspaceTab = "editor" | "output";
+
+/**
+ * The default source code shown when the Studio UI first loads. A
+ * valid "Hello World" Aster program that imports and exercises `println`.
+ */
+const DEFAULT_SOURCE: string = `module main
+
+use std.{println}
+
+pub fun main() -> Void do
+  println("Hello from Aster Transpiler Studio!")
+end
 `;
 
 /**
  * The props for the {@link Header} sub-component.
  */
 interface HeaderProps {
-  /** The list of prewritten packages. */
-  readonly packages: readonly PackageEntry[];
-  /** The currently-selected package name (or `""` for none). */
-  readonly selectedPackage: string;
-  /** Callback when the user selects a package. */
-  readonly onSelectPackage: (name: string) => void;
-  /** The currently-selected emit mode. */
-  readonly emit: StudioEmitMode;
-  /** Callback when the user changes the emit mode. */
-  readonly onChangeEmit: (mode: StudioEmitMode) => void;
-  /** Whether a compile is currently in progress. */
-  readonly compiling: boolean;
-  /** Callback when the user clicks "Compile". */
-  readonly onCompile: () => void;
   /** The current view mode. */
   readonly viewMode: ViewMode;
   /** Callback when the user changes the view mode. */
@@ -98,29 +77,34 @@ interface HeaderProps {
 }
 
 /**
- * The {@link Header} sub-component: the top bar with the package
- * selector, emit-mode selector, compile button, and view-mode toggle.
+ * The {@link Header} component: Top navigation bar.
  *
  * @param props - The component props.
  * @returns The rendered header.
  */
 function Header(props: HeaderProps): ReactNode {
   return (
-    <header className="flex shrink-0 items-center gap-3 border-b border-zinc-800 bg-zinc-950 px-4 py-2">
-      <div className="flex items-center gap-2">
-        <span className="text-base font-semibold text-zinc-100">Aster Transpiler Studio</span>
-        <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] font-mono uppercase tracking-wider text-zinc-400">
+    <header className="flex shrink-0 items-center justify-between border-b border-zinc-800 bg-zinc-950 px-3 py-2 sm:px-4">
+      {/* Zone 1: Brand title */}
+      <div className="flex items-center gap-2 overflow-hidden">
+        <span className="truncate text-sm font-semibold text-zinc-100 sm:text-base">
+          Aster Transpiler Studio
+        </span>
+        <span className="hidden shrink-0 rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-[10px] uppercase tracking-wider text-zinc-400 sm:inline-block">
           v0.0.0
         </span>
       </div>
-      {/* View mode toggle */}
-      <div className="flex items-center gap-0.5 rounded-lg border border-zinc-800 bg-zinc-900 p-0.5">
+
+      {/* Zone 2: Navigation */}
+      <nav
+        aria-label="View Mode"
+        className="flex items-center gap-0.5 rounded-lg border border-zinc-800 bg-zinc-900 p-0.5">
         <button
           type="button"
           onClick={() => props.onChangeViewMode("compiler")}
-          className={`rounded-md px-3 py-1 text-xs font-medium transition-colors ${
+          className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors sm:px-3 ${
             props.viewMode === "compiler"
-              ? "bg-zinc-700 text-zinc-100"
+              ? "bg-zinc-700 text-zinc-100 shadow-sm"
               : "text-zinc-400 hover:text-zinc-200"
           }`}>
           Compiler
@@ -128,9 +112,9 @@ function Header(props: HeaderProps): ReactNode {
         <button
           type="button"
           onClick={() => props.onChangeViewMode("amu-inspector")}
-          className={`rounded-md px-3 py-1 text-xs font-medium transition-colors ${
+          className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors sm:px-3 ${
             props.viewMode === "amu-inspector"
-              ? "bg-zinc-700 text-zinc-100"
+              ? "bg-zinc-700 text-zinc-100 shadow-sm"
               : "text-zinc-400 hover:text-zinc-200"
           }`}>
           AMU Inspector
@@ -138,57 +122,117 @@ function Header(props: HeaderProps): ReactNode {
         <button
           type="button"
           onClick={() => props.onChangeViewMode("stats")}
-          className={`rounded-md px-3 py-1 text-xs font-medium transition-colors ${
+          className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors sm:px-3 ${
             props.viewMode === "stats"
-              ? "bg-zinc-700 text-zinc-100"
+              ? "bg-zinc-700 text-zinc-100 shadow-sm"
               : "text-zinc-400 hover:text-zinc-200"
           }`}>
           Stats
         </button>
-      </div>
-      {props.viewMode === "compiler" && (
-        <>
-          <div className="ml-2 flex items-center gap-2">
-            <label htmlFor="pkg-select" className="text-xs font-medium text-zinc-400">
-              Load Package:
-            </label>
-            <select
-              id="pkg-select"
-              value={props.selectedPackage}
-              onChange={(e) => props.onSelectPackage(e.target.value)}
-              className="rounded border border-zinc-700 bg-zinc-900 px-2 py-1 text-xs text-zinc-200">
-              <option value="">— none —</option>
-              {props.packages.map((p) => (
-                <option key={p.name} value={p.name}>
-                  {p.name} {p.isGoodCode ? "" : "(bad code)"}
-                </option>
-              ))}
-            </select>
-          </div>
-          <div className="ml-auto flex items-center gap-2">
-            <label htmlFor="emit-select" className="text-xs font-medium text-zinc-400">
-              Emit:
-            </label>
-            <select
-              id="emit-select"
-              value={props.emit}
-              onChange={(e) => props.onChangeEmit(e.target.value as StudioEmitMode)}
-              className="rounded border border-zinc-700 bg-zinc-900 px-2 py-1 text-xs text-zinc-200">
-              <option value="c">C source</option>
-              <option value="ast-json">AST (JSON)</option>
-              <option value="ir-json">MIR (JSON)</option>
-            </select>
-            <button
-              type="button"
-              onClick={props.onCompile}
-              disabled={props.compiling}
-              className="rounded bg-emerald-600 px-4 py-1 text-xs font-semibold text-white transition-colors hover:bg-emerald-500 disabled:cursor-not-allowed disabled:bg-zinc-700 disabled:text-zinc-500">
-              {props.compiling ? "Compiling..." : "Compile"}
-            </button>
-          </div>
-        </>
-      )}
+      </nav>
     </header>
+  );
+}
+
+/**
+ * The props for the {@link CompilerToolbar} sub-component.
+ */
+interface CompilerToolbarProps {
+  readonly packages: readonly PackageEntry[];
+  readonly selectedPackage: string;
+  readonly onSelectPackage: (name: string) => void;
+  readonly emit: StudioEmitMode;
+  readonly onChangeEmit: (mode: StudioEmitMode) => void;
+  readonly compiling: boolean;
+  readonly onCompile: () => void;
+  readonly mobileTab: MobileWorkspaceTab;
+  readonly onChangeMobileTab: (tab: MobileWorkspaceTab) => void;
+  readonly diagnosticCount: number;
+}
+
+/**
+ * The {@link CompilerToolbar} sub-component: handles package loading,
+ * emit target mode, compile actions, and mobile panel toggling.
+ */
+function CompilerToolbar(props: CompilerToolbarProps): ReactNode {
+  return (
+    <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-zinc-800 bg-zinc-900/70 px-3 py-1.5 sm:px-4">
+      {/* Mobile view switcher (visible on small/medium screens) */}
+      <div className="flex items-center gap-1 rounded-md border border-zinc-700/60 bg-zinc-800/80 p-0.5 lg:hidden">
+        <button
+          type="button"
+          onClick={() => props.onChangeMobileTab("editor")}
+          className={`rounded px-2.5 py-1 text-xs font-medium transition-colors ${
+            props.mobileTab === "editor"
+              ? "bg-zinc-700 text-zinc-100 shadow-xs"
+              : "text-zinc-400 hover:text-zinc-200"
+          }`}>
+          Code Editor
+        </button>
+        <button
+          type="button"
+          onClick={() => props.onChangeMobileTab("output")}
+          className={`flex items-center gap-1 rounded px-2.5 py-1 text-xs font-medium transition-colors ${
+            props.mobileTab === "output"
+              ? "bg-zinc-700 text-zinc-100 shadow-xs"
+              : "text-zinc-400 hover:text-zinc-200"
+          }`}>
+          <span>Output</span>
+          {props.diagnosticCount > 0 && (
+            <span className="rounded-full bg-red-500/20 px-1 py-0.2 font-mono text-[10px] text-red-300">
+              {props.diagnosticCount}
+            </span>
+          )}
+        </button>
+      </div>
+
+      {/* Package selector */}
+      <div className="flex min-w-0 items-center gap-1.5">
+        <label htmlFor="pkg-select" className="shrink-0 text-xs font-medium text-zinc-400">
+          Package:
+        </label>
+        <select
+          id="pkg-select"
+          value={props.selectedPackage}
+          onChange={(e) => props.onSelectPackage(e.target.value)}
+          className="max-w-[140px] truncate rounded border border-zinc-700 bg-zinc-900 px-2 py-1 font-mono text-xs text-zinc-200 focus:border-sky-500 focus:outline-none sm:max-w-none">
+          <option value="">— Custom Source —</option>
+          {props.packages.map((p) => (
+            <option key={p.name} value={p.name}>
+              {p.name} {p.isGoodCode ? "" : "(bad)"}
+            </option>
+          ))}
+        </select>
+      </div>
+
+      {/* Emit target & Compile trigger */}
+      <div className="flex items-center gap-2">
+        <div className="flex items-center gap-1.5">
+          <label
+            htmlFor="emit-select"
+            className="hidden text-xs font-medium text-zinc-400 sm:inline">
+            Emit:
+          </label>
+          <select
+            id="emit-select"
+            value={props.emit}
+            onChange={(e) => props.onChangeEmit(e.target.value as StudioEmitMode)}
+            className="rounded border border-zinc-700 bg-zinc-900 px-2 py-1 font-mono text-xs text-zinc-200 focus:border-sky-500 focus:outline-none">
+            <option value="c">C Source</option>
+            <option value="ast-json">AST (JSON)</option>
+            <option value="ir-json">MIR (JSON)</option>
+          </select>
+        </div>
+
+        <button
+          type="button"
+          onClick={props.onCompile}
+          disabled={props.compiling}
+          className="inline-flex min-h-[32px] min-w-[76px] items-center justify-center rounded bg-emerald-600 px-3.5 py-1 text-xs font-semibold text-white shadow-sm transition-colors hover:bg-emerald-500 active:bg-emerald-700 disabled:cursor-not-allowed disabled:bg-zinc-700 disabled:text-zinc-500">
+          {props.compiling ? "Compiling…" : "Compile"}
+        </button>
+      </div>
+    </div>
   );
 }
 
@@ -209,8 +253,8 @@ interface OutputPanelProps {
 }
 
 /**
- * The {@link OutputPanel} sub-component: the right-hand output panel
- * with tabs for Diagnostics, C, AST, and MIR.
+ * The {@link OutputPanel} sub-component: the tabbed output viewer for
+ * Diagnostics, C source code, AST JSON, MIR JSON, and the MIR IR Inspector.
  *
  * @param props - The component props.
  * @returns The rendered output panel.
@@ -234,8 +278,9 @@ function OutputPanel(props: OutputPanelProps): ReactNode {
     : 0;
 
   return (
-    <div className="flex h-full flex-col">
-      <div className="flex shrink-0 items-center gap-1 border-b border-zinc-800 bg-zinc-950 px-2 py-1">
+    <div className="flex h-full flex-col overflow-hidden bg-zinc-950">
+      {/* Horizontally scrollable tab bar for mobile */}
+      <div className="flex shrink-0 items-center gap-1 overflow-x-auto border-b border-zinc-800 bg-zinc-950 px-2 py-1">
         {tabs.map((tab) => {
           const active: boolean = tab.id === props.activeTab;
           let badge: string = "";
@@ -251,9 +296,9 @@ function OutputPanel(props: OutputPanelProps): ReactNode {
               key={tab.id}
               type="button"
               onClick={() => props.onChangeTab(tab.id)}
-              className={`rounded px-3 py-1 text-xs font-medium transition-colors ${
+              className={`shrink-0 rounded px-2.5 py-1 text-xs font-medium whitespace-nowrap transition-colors sm:px-3 ${
                 active
-                  ? "bg-zinc-800 text-zinc-100"
+                  ? "bg-zinc-800 text-zinc-100 shadow-xs"
                   : "text-zinc-400 hover:bg-zinc-900 hover:text-zinc-200"
               }`}>
               {tab.label}
@@ -262,15 +307,41 @@ function OutputPanel(props: OutputPanelProps): ReactNode {
           );
         })}
       </div>
+
+      {/* Output content area */}
       <div
-        className={`flex-1 ${props.activeTab === "ir-inspector" ? "overflow-hidden" : "overflow-auto"} bg-zinc-950`}>
-        {props.compiling && <div className="px-3 py-4 text-sm text-zinc-400">Compiling...</div>}
+        className={`flex-1 ${
+          props.activeTab === "ir-inspector" ? "overflow-hidden" : "overflow-auto"
+        } bg-zinc-950`}>
+        {props.compiling && (
+          <div className="flex items-center gap-2 px-4 py-6 text-sm text-zinc-400">
+            <svg className="h-4 w-4 animate-spin text-emerald-500" viewBox="0 0 24 24" fill="none">
+              <circle
+                className="opacity-25"
+                cx="12"
+                cy="12"
+                r="10"
+                stroke="currentColor"
+                strokeWidth="4"
+              />
+              <path
+                className="opacity-75"
+                fill="currentColor"
+                d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"
+              />
+            </svg>
+            Compiling Aster source…
+          </div>
+        )}
         {!props.compiling && props.error !== null && (
-          <div className="px-3 py-4 text-sm text-red-400">Error: {props.error}</div>
+          <div className="p-4 text-sm text-red-400">
+            <div className="font-semibold">Compilation Error</div>
+            <div className="mt-1 font-mono text-xs">{props.error}</div>
+          </div>
         )}
         {!props.compiling && props.error === null && props.response === null && (
-          <div className="px-3 py-4 text-sm text-zinc-500">
-            Click "Compile" to run the transpiler.
+          <div className="p-4 text-sm text-zinc-500">
+            Click &quot;Compile&quot; or select a test package to run the Aster transpiler.
           </div>
         )}
         {!props.compiling && props.error === null && props.response !== null && (
@@ -283,7 +354,8 @@ function OutputPanel(props: OutputPanelProps): ReactNode {
               <div className="p-3">
                 {props.response.astJson === null ? (
                   <div className="text-sm text-zinc-500">
-                    No AST JSON available. Set "Emit" to "AST (JSON)" and recompile.
+                    No AST JSON available. Set &quot;Emit&quot; to &quot;AST (JSON)&quot; and
+                    recompile.
                   </div>
                 ) : (
                   <JsonTree value={props.response.astJson} label="ast" defaultExpanded />
@@ -294,7 +366,8 @@ function OutputPanel(props: OutputPanelProps): ReactNode {
               <div className="p-3">
                 {props.response.irJson === null ? (
                   <div className="text-sm text-zinc-500">
-                    No MIR JSON available. Set "Emit" to "MIR (JSON)" and recompile.
+                    No MIR JSON available. Set &quot;Emit&quot; to &quot;MIR (JSON)&quot; and
+                    recompile.
                   </div>
                 ) : (
                   <JsonTree value={props.response.irJson} label="mir" defaultExpanded />
@@ -305,11 +378,21 @@ function OutputPanel(props: OutputPanelProps): ReactNode {
           </>
         )}
       </div>
+
+      {/* Status Bar */}
       {props.response !== null && (
-        <div className="shrink-0 border-t border-zinc-800 bg-zinc-950 px-3 py-1 text-[10px] font-mono text-zinc-500">
-          exit={props.response.exitCode} · {props.response.durationMs}ms · emit=
-          {props.response.emit} · {props.response.ok ? "OK" : "FAILED"} · ws=
-          {props.response.workspaceDir}
+        <div className="flex shrink-0 flex-wrap items-center gap-x-2.5 gap-y-0.5 border-t border-zinc-800 bg-zinc-950 px-3 py-1 font-mono text-[10px] text-zinc-500">
+          <span className={props.response.ok ? "text-emerald-400" : "text-red-400"}>
+            exit={props.response.exitCode} ({props.response.ok ? "OK" : "FAILED"})
+          </span>
+          <span>·</span>
+          <span>{props.response.durationMs}ms</span>
+          <span>·</span>
+          <span>emit={props.response.emit}</span>
+          <span>·</span>
+          <span className="truncate max-w-[200px] sm:max-w-none">
+            ws={props.response.workspaceDir}
+          </span>
         </div>
       )}
     </div>
@@ -331,6 +414,7 @@ export function App(): ReactNode {
   const [error, setError] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<OutputTab>("diagnostics");
   const [viewMode, setViewMode] = useState<ViewMode>("compiler");
+  const [mobileTab, setMobileTab] = useState<MobileWorkspaceTab>("editor");
 
   // On mount, fetch the prewritten packages list.
   useEffect(() => {
@@ -383,12 +467,13 @@ export function App(): ReactNode {
   const onCompile = useCallback(() => {
     setCompiling(true);
     setError(null);
-    void compileSource(source, emit)
+    const targetPkg: string | undefined = selectedPackage.length > 0 ? selectedPackage : undefined;
+    void compileSource(source, emit, targetPkg)
       .then((result) => {
         if (result.ok) {
           const resp: CompileResponse = result.value;
           setResponse(resp);
-          // Auto-switch to the diagnostics tab if there are any.
+          // Auto-switch to the diagnostics tab if there are any errors/warnings.
           if (resp.diagnostics.length > 0) {
             setActiveTab("diagnostics");
           } else if (resp.emit === "c") {
@@ -398,50 +483,71 @@ export function App(): ReactNode {
           } else if (resp.emit === "ir-json") {
             setActiveTab("mir");
           }
+          // On mobile viewports, automatically switch to output tab
+          // so user immediately sees results.
+          setMobileTab("output");
         } else {
           setError(result.message);
+          setMobileTab("output");
         }
       })
       .finally(() => {
         setCompiling(false);
       });
-  }, [source, emit]);
+  }, [source, emit, selectedPackage]);
+
+  const diagnosticCount: number = response?.diagnostics.length ?? 0;
 
   // Memoize the layout to avoid unnecessary re-renders.
   const layout = useMemo<ReactNode>(
     () => (
-      <div className="flex h-screen w-screen flex-col">
-        <Header
-          packages={packages}
-          selectedPackage={selectedPackage}
-          onSelectPackage={onSelectPackage}
-          emit={emit}
-          onChangeEmit={onChangeEmit}
-          compiling={compiling}
-          onCompile={onCompile}
-          viewMode={viewMode}
-          onChangeViewMode={setViewMode}
-        />
+      <div className="flex h-screen w-screen flex-col overflow-hidden bg-zinc-950 text-zinc-100">
+        <Header viewMode={viewMode} onChangeViewMode={setViewMode} />
+
         {viewMode === "compiler" ? (
-          <main className="flex flex-1 overflow-hidden">
-            <section className="flex w-1/2 flex-col border-r border-zinc-800">
-              <div className="shrink-0 border-b border-zinc-800 bg-zinc-900/50 px-3 py-1 text-[10px] font-mono uppercase tracking-wider text-zinc-500">
-                Source
-              </div>
-              <div className="flex-1 overflow-hidden">
-                <SourceEditor value={source} onChange={setSource} />
-              </div>
-            </section>
-            <section className="flex w-1/2 flex-col">
-              <OutputPanel
-                activeTab={activeTab}
-                onChangeTab={setActiveTab}
-                response={response}
-                compiling={compiling}
-                error={error}
-              />
-            </section>
-          </main>
+          <div className="flex flex-1 flex-col overflow-hidden">
+            <CompilerToolbar
+              packages={packages}
+              selectedPackage={selectedPackage}
+              onSelectPackage={onSelectPackage}
+              emit={emit}
+              onChangeEmit={onChangeEmit}
+              compiling={compiling}
+              onCompile={onCompile}
+              mobileTab={mobileTab}
+              onChangeMobileTab={setMobileTab}
+              diagnosticCount={diagnosticCount}
+            />
+
+            <main className="flex flex-1 overflow-hidden">
+              {/* Left pane: Source Editor (responsive: toggle on mobile, split on lg) */}
+              <section
+                className={`${
+                  mobileTab === "editor" ? "flex" : "hidden"
+                } w-full flex-col border-zinc-800 lg:flex lg:w-1/2 lg:border-r`}>
+                <div className="shrink-0 border-b border-zinc-800 bg-zinc-900/50 px-3 py-1 font-mono text-[10px] uppercase tracking-wider text-zinc-500">
+                  Source: {selectedPackage ? `${selectedPackage}.aster` : "main.aster"}
+                </div>
+                <div className="flex-1 overflow-hidden">
+                  <SourceEditor value={source} onChange={setSource} />
+                </div>
+              </section>
+
+              {/* Right pane: Output Panel (responsive: toggle on mobile, split on lg) */}
+              <section
+                className={`${
+                  mobileTab === "output" ? "flex" : "hidden"
+                } w-full flex-col lg:flex lg:w-1/2`}>
+                <OutputPanel
+                  activeTab={activeTab}
+                  onChangeTab={setActiveTab}
+                  response={response}
+                  compiling={compiling}
+                  error={error}
+                />
+              </section>
+            </main>
+          </div>
         ) : viewMode === "amu-inspector" ? (
           <main className="flex flex-1 overflow-hidden">
             <AmuDumpViewer className="w-full" />
@@ -466,6 +572,8 @@ export function App(): ReactNode {
       response,
       error,
       viewMode,
+      mobileTab,
+      diagnosticCount,
     ],
   );
 

@@ -112,11 +112,7 @@ import { BodyChecker, type CrossModuleTypeResolver } from "../phase7_body_type/B
 import { BorrowChecker, type MirOfResult } from "../phase8_borrow/BorrowChecker";
 import type { MirFunction, MirModule } from "../mir/MirNodes";
 import { LswrResolver, makeProactiveLswrQuery } from "../phase9_mono/LswrResolver";
-import {
-  WitnessStamper,
-  type StampedInstance,
-  type WitnessStamp,
-} from "../phase9_mono/WitnessStamper";
+import { WitnessStamper, type StampedInstance } from "../phase9_mono/WitnessStamper";
 import { Monomorphizer, emptySubsts } from "../phase9_mono/Monomorphizer";
 import {
   ConformanceEnv,
@@ -4464,14 +4460,8 @@ export class QueryOrchestrator {
       return { written: false, exportCount: 0, irBlockCount: 0 };
     }
     this.propagateTaint();
-    // TRANSPILER_REMEDIATION_PLAN.md Issue 2: the Taint Barrier must be
-    // scoped strictly to the package being written. A package is "clean"
-    // iff none of its own modules' source files produced an error-level
-    // diagnostic. This file-anchored check is robust to cross-module
-    // attribution drift in the `Diagnostic.module` field (which can mark
-    // a clean dependency as tainted when a downstream caller's body-check
-    // errors are attributed to an upstream module id). A tainted root must
-    // not suppress writes for any package whose own source is clean.
+    // Collect the package's source file IDs for the single cohesive
+    // Taint Barrier check inside CacheManager.writeAmu (§14.2 / §14.10).
     const packageSourceFileIds: number[] = [];
     for (const mid of pkg.moduleIds) {
       const modEntry: ModuleEntry | undefined = this.workspace.getModule(mid);
@@ -4480,11 +4470,6 @@ export class QueryOrchestrator {
           packageSourceFileIds.push(fid);
         }
       }
-    }
-    const packageOwnSourceDirty: boolean =
-      this.engine.taintRegistry.anyFileDirty(packageSourceFileIds);
-    if (packageOwnSourceDirty) {
-      return { written: false, exportCount: 0, irBlockCount: 0 };
     }
     const packageHash: bigint = this.parsePackageHash(pkg);
     const cache = this.driver.cacheManager;
@@ -4551,13 +4536,17 @@ export class QueryOrchestrator {
       return { written: false, exportCount: 0, irBlockCount: 0 };
     }
     const moduleIdForCache = pkg.moduleIds[0] ?? (0 as ModuleId);
-    // Issue 2: the caller has verified the package's own source is clean
-    // (file-anchored check above), so bypass the broader isTainted module
-    // check in CacheManager.writeAmu which conflates origin-taint with
-    // propagated taint and is susceptible to attribution drift.
-    const written: boolean = cache.writeAmu(moduleIdForCache, module, packageHash, {
-      verifiedClean: true,
-    });
+    // Pass the package's source file IDs to CacheManager.writeAmu so the
+    // single cohesive Taint Barrier can perform the file-level check
+    // (§14.2 / §14.10). This replaces the former dual-system approach
+    // (verifiedClean bypass + module-level isTainted check) with a
+    // unified gate inside CacheManager.writeAmu itself.
+    const written: boolean = cache.writeAmu(
+      moduleIdForCache,
+      module,
+      packageHash,
+      packageSourceFileIds,
+    );
     if (written) {
       const nextReaderResult: Result<AmuReader, AmuReaderLookupError> =
         cache.getReaderForPackage(packageHash);
@@ -5062,7 +5051,18 @@ export class QueryOrchestrator {
         // `Stdout` → `any Writer`) in source-free mode.
         targetTypeId: this.defIdToAmuLocalCanon(inst.baseType),
         interfaceId: this.defIdToAmuLocalCanon(inst.iface),
-        witnessUuid: witnessStampToUuidBytes(inst.stamp),
+        // Spec §11.4.5: "Every conform block parsed by the compiler is
+        // assigned a deterministic UUID derived from a cryptographic hash
+        // of its AST, its module path, and its constraints." The
+        // WitnessId (from `computeWitnessId` in ConformanceEnv.ts) is
+        // derived from `moduleNamespace + targetType + interfaceType +
+        // whereClauses + typeNodes` — exactly the conformance block's
+        // identity. Use it as the AMU witnessUuid instead of the
+        // instantiation stamp (which is derived from the 4-tuple
+        // `(baseType, args, iface, witness)` and would not change when
+        // the conform block's body is modified without changing its
+        // type signature).
+        witnessUuid: witnessIdToUuidBytes(inst.witness),
         irHash: 0n,
         // TRANSPILER_REMEDIATION_PLAN.md Issue 3: conformances carry no
         // dedicated Section 5 signature blob in the current writer layout;
@@ -8709,14 +8709,20 @@ export class QueryOrchestrator {
  * @returns A single merged `RawModule`.
  */
 /**
- * Convert a {@link WitnessStamp} (`0x` + 32 hex chars) into the 16-byte
- * Witness UUID stored in AMU Section 4 (Master Plan §18.2).
+ * Convert a {@link WitnessId} (the conformance-block UUID from
+ * `computeWitnessId` per Spec §11.4.5) into the 16-byte Witness UUID
+ * stored in AMU Section 4 (Master Plan §18.2).
  *
- * @param stamp - The deterministic witness stamp.
+ * The WitnessId is a branded string like `0x<32 hex chars>` (128 bits),
+ * derived from `SHA-256(moduleNamespace + targetType + interfaceType +
+ * whereClauses + typeNodes)`. This function parses the hex into 16 raw
+ * bytes for the `witnessUuid` field of {@link AmuConformanceEntry}.
+ *
+ * @param id - The branded WitnessId hex string.
  * @returns A 16-byte UUID buffer.
  */
-function witnessStampToUuidBytes(stamp: WitnessStamp): Uint8Array {
-  const hex: string = stamp.startsWith("0x") ? stamp.slice(2) : stamp;
+function witnessIdToUuidBytes(id: WitnessId): Uint8Array {
+  const hex: string = id.startsWith("0x") ? id.slice(2) : id;
   const bytes: Uint8Array = new Uint8Array(16);
   for (let i: number = 0; i < 16; i++) {
     bytes[i] = Number.parseInt(hex.slice(i * 2, i * 2 + 2), 16);

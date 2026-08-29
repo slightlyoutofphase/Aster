@@ -141,26 +141,38 @@ const CONTINUE_RESULT: EmitResult = { halted: false, fatal: false };
  * to guarantee that in-memory poison is never written to disk.
  */
 export class TaintRegistry {
-  /** The set of tainted module IDs. */
-  private readonly tainted: Set<number> = new Set();
   /**
    * The set of source-file IDs ({@link FileId}) that produced at least one
    * non-deduplicated error-level diagnostic during this compilation.
    *
-   * Per TRANSPILER_REMEDIATION_PLAN.md Issue 2, the Taint Barrier for AMU
-   * writes must be scoped strictly to the package being written: a package
-   * whose own source files produced no error diagnostics is "clean" and its
-   * `.amu` must be written even when the root package (or another package
-   * that depends on it) is tainted. The flat `tainted` module set conflates
-   * origin-taint (the module that owns the error's source file) with
-   * propagated taint (modules structurally downstream of a poisoned module)
-   * and, in the presence of cross-module diagnostic attribution drift, can
-   * mark a clean dependency as tainted. Tracking dirty source files gives
-   * the AMU writer a robust, file-anchored notion of "this package's own
-   * source produced errors" that is independent of the `Diagnostic.module`
-   * attribution field.
+   * This is the **single source of truth** for the Taint Barrier (§14.2 /
+   * §14.10). The spec mandates: "If a module generates compilation errors,
+   * the query engine flags the module as 'Tainted'. Tainted modules (and
+   * their dependents) are strictly prohibited from serializing their
+   * poisoned in-memory AST/MIR structures to disk."
+   *
+   * Per Spec §14.10, the Taint Barrier checks this registry before writing
+   * `.amu` files. A package is "clean" iff none of its own modules' source
+   * files produced error diagnostics. This file-anchored approach is robust
+   * to cross-module diagnostic attribution drift in the `Diagnostic.module`
+   * field (which can mark a clean dependency as tainted when a downstream
+   * caller's body-check errors are attributed to an upstream module id).
+   *
+   * The module-level taint set (`taintedModules`) is derived from
+   * `dirtyFiles` via `propagateTaint()` — it is NOT an independent tracking
+   * system. It exists solely to support the `propagateTaint()` cascade
+   * that marks dependent modules as structurally poisoned.
    */
   private readonly dirtyFiles: Set<number> = new Set();
+  /**
+   * The set of tainted module IDs, derived from {@link dirtyFiles} via
+   * {@link taint} / {@link taintDependents} calls. This set is used by
+   * {@link isTainted} for the module-level taint check in
+   * `CacheManager.writeAmu` (the secondary gate). The primary gate is
+   * the file-level check via {@link anyFileDirty} in
+   * `writeAmuCacheForPackage`.
+   */
+  private readonly taintedModules: Set<number> = new Set();
 
   /**
    * Mark a module as tainted, optionally also tainting structural dependents.
@@ -176,10 +188,10 @@ export class TaintRegistry {
    *                             `moduleId` and must also be tainted.
    */
   public taint(moduleId: ModuleId, dependentModuleIds?: readonly ModuleId[]): void {
-    this.tainted.add(moduleId);
+    this.taintedModules.add(moduleId);
     if (dependentModuleIds !== undefined) {
       for (const dependent of dependentModuleIds) {
-        this.tainted.add(dependent);
+        this.taintedModules.add(dependent);
       }
     }
   }
@@ -206,7 +218,7 @@ export class TaintRegistry {
    *          error-level diagnostic.
    */
   public isTainted(moduleId: ModuleId): boolean {
-    return this.tainted.has(moduleId);
+    return this.taintedModules.has(moduleId);
   }
 
   /**
@@ -258,7 +270,7 @@ export class TaintRegistry {
    * Clear all taint records (used between independent compilations).
    */
   public clear(): void {
-    this.tainted.clear();
+    this.taintedModules.clear();
     this.dirtyFiles.clear();
   }
 }

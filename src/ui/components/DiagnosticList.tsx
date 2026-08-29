@@ -52,15 +52,18 @@ function severityChipBg(severity: string): string {
 }
 
 /**
- * Format a diagnostic location as `file:line:column`, omitting the file
- * when it is `null`.
+ * Format a diagnostic location as `file:line:column`, omitting directory
+ * prefixes for concise display while preserving line/column.
  *
  * @param d - The diagnostic.
  * @returns The formatted location string.
  */
 function formatLocation(d: StudioDiagnostic): string {
-  const file: string = d.file === null ? "<synthetic>" : d.file;
-  return `${file}:${d.line}:${d.column}`;
+  if (d.file === null) {
+    return `<synthetic>:${d.line}:${d.column}`;
+  }
+  const base: string = d.file.split("/").pop() ?? d.file;
+  return `${base}:${d.line}:${d.column}`;
 }
 
 /**
@@ -73,21 +76,28 @@ function formatLocation(d: StudioDiagnostic): string {
 function renderDiagnostic(d: StudioDiagnostic, index: number): React.ReactNode {
   return (
     <li key={`diag-${index}`} className="border-b border-zinc-800 px-3 py-2 last:border-b-0">
-      <div className="flex items-start gap-2">
-        <span
-          className={`inline-flex shrink-0 items-center rounded border px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wider ${severityChipBg(d.severity)}`}>
-          {d.severity}
-        </span>
-        <span className={`shrink-0 font-mono text-xs ${severityColor(d.severity)}`}>{d.code}</span>
-        <span className="shrink-0 font-mono text-xs text-zinc-500">{formatLocation(d)}</span>
-        <span className="flex-1 text-sm text-zinc-200">{d.message}</span>
+      <div className="flex flex-col gap-1 sm:flex-row sm:items-start sm:gap-2">
+        <div className="flex shrink-0 items-center gap-1.5">
+          <span
+            className={`inline-flex shrink-0 items-center rounded border px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wider ${severityChipBg(d.severity)}`}>
+            {d.severity}
+          </span>
+          <span className={`shrink-0 font-mono text-xs font-semibold ${severityColor(d.severity)}`}>
+            {d.code}
+          </span>
+          <span className="shrink-0 font-mono text-xs text-zinc-500" title={d.file ?? undefined}>
+            {formatLocation(d)}
+          </span>
+        </div>
+        <span className="flex-1 break-words text-xs text-zinc-200 sm:text-sm">{d.message}</span>
       </div>
       {d.related.length > 0 && (
-        <ul className="ml-8 mt-1 space-y-0.5 border-l border-zinc-700 pl-3">
+        <ul className="ml-2 mt-1 space-y-0.5 border-l border-zinc-700 pl-3 sm:ml-8">
           {d.related.map((r, ri) => (
-            <li key={`rel-${index}-${ri}`} className="text-xs text-zinc-400">
-              <span className="font-mono text-zinc-500">
-                {r.file === null ? "<synthetic>" : r.file}:{r.line}:{r.column}
+            <li key={`rel-${index}-${ri}`} className="break-words text-xs text-zinc-400">
+              <span className="font-mono text-zinc-500" title={r.file ?? undefined}>
+                {r.file === null ? "<synthetic>" : (r.file.split("/").pop() ?? r.file)}:{r.line}:
+                {r.column}
               </span>
               {" — "}
               {r.message}

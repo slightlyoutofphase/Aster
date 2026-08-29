@@ -29,7 +29,9 @@ export interface CompileRequest {
   /** The Aster source code to compile. */
   readonly source: string;
   /** The emit mode; defaults to `"c"`. */
-  readonly emit?: StudioEmitMode;
+  readonly emit?: StudioEmitMode | undefined;
+  /** Optional package name if compiling within a known prewritten package boundary. */
+  readonly packageName?: string | undefined;
 }
 
 /**
@@ -139,15 +141,17 @@ function formatHttpError(status: number, body: string): string {
  * Compile a single Aster source file by invoking the `POST /api/compile`
  * endpoint on the Studio server.
  *
- * @param source - The Aster source code to compile.
- * @param emit   - The emit mode.
+ * @param source      - The Aster source code to compile.
+ * @param emit        - The emit mode.
+ * @param packageName - Optional prewritten package name boundary.
  * @returns The {@link ApiResult} of {@link CompileResponse}.
  */
 export async function compileSource(
   source: string,
   emit: StudioEmitMode,
+  packageName?: string,
 ): Promise<ApiResult<CompileResponse>> {
-  const req: CompileRequest = { source, emit };
+  const req: CompileRequest = { source, emit, packageName };
   let resp: Response;
   try {
     resp = await fetch("/api/compile", {

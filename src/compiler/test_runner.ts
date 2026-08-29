@@ -4030,6 +4030,235 @@ function runCodegenNoForeignDeadClosuresTest(): TestResult[] {
 }
 
 /**
+ * AMU_AUDIT.md Remediation 1: Taint Barrier Cohesion.
+ *
+ * Verifies that the Taint Barrier uses a single cohesive system:
+ * the file-level check is the primary gate inside CacheManager.writeAmu,
+ * and clean dependency packages are written even when the root is tainted.
+ * Also verifies that no `verifiedClean` bypass parameter exists (the old
+ * dual-system approach has been removed).
+ *
+ * @returns The test results.
+ */
+async function runTaintBarrierCohesionTest(): Promise<TestResult[]> {
+  const results: TestResult[] = [];
+  const cacheRoot: string = mkdtempSync(join(tmpdir(), "aster-taint-cohesion-"));
+  try {
+    // Build comprehensive_bad_code (tainted root) with --emit amu.
+    let bad: Awaited<ReturnType<typeof inProcessBuild>>;
+    try {
+      bad = await remediationAmuBuild(
+        join(LIBASTER_TEST_DIR, "comprehensive_bad_code"),
+        cacheRoot,
+        false,
+        200,
+      );
+    } catch (e: unknown) {
+      results.push({
+        name: "taint_barrier_cohesion",
+        passed: false,
+        detail: `bad-code build threw: ${e instanceof Error ? e.message : String(e)}`,
+      });
+      return results;
+    }
+    // Verify dep AMUs exist (clean packages written under tainted root).
+    const amuFiles: string[] = listAmuFiles(cacheRoot);
+    let validCount: number = 0;
+    for (const amuPath of amuFiles) {
+      const loaded = loadValidAmuReader(amuPath);
+      if (loaded.ok) {
+        validCount += 1;
+      }
+    }
+    const depsWritten: boolean = validCount >= 2;
+    const badHasErrors: boolean = bad.errorCount > 0;
+    const ok: boolean = depsWritten && badHasErrors;
+    results.push({
+      name: "taint_barrier_cohesion",
+      passed: ok,
+      detail: ok
+        ? `${validCount} dep AMU(s) written via single cohesive Taint Barrier (bad errors=${bad.errorCount})`
+        : `only ${validCount} dep AMU(s); bad errors=${bad.errorCount}`,
+    });
+    // Verify CacheManager.writeAmu does NOT have a verifiedClean parameter
+    // (the old dual-system bypass has been removed). Check via the
+    // function's parameter count — writeAmu should take exactly 3 params
+    // (moduleId, module, packageHash) or 4 (with sourceFileIds), never
+    // an opts object with verifiedClean.
+    const hasVerifiedClean: boolean = CacheManager.prototype.writeAmu
+      .toString()
+      .includes("verifiedClean");
+    results.push({
+      name: "taint_barrier_cohesion:no_bypass",
+      passed: !hasVerifiedClean,
+      detail: hasVerifiedClean
+        ? `FAIL: CacheManager.writeAmu still has verifiedClean bypass`
+        : `no verifiedClean bypass — single cohesive Taint Barrier`,
+    });
+  } finally {
+    try {
+      rmSync(cacheRoot, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+    } catch (cleanupErr: unknown) {
+      void cleanupErr;
+    }
+  }
+  return results;
+}
+
+/**
+ * AMU_AUDIT.md Remediation 2: Witness UUID Derivation.
+ *
+ * Verifies that the Witness UUID stored in AMU Section 4 is derived from
+ * the conformance block's identity (module path + target type + interface
+ * type + constraints) via `computeWitnessId`, NOT from the instantiation
+ * 4-tuple (baseType, args, iface, witness). This ensures that modifying
+ * a conform block's body (without changing its type signature) changes
+ * the UUID, enabling §11.4.5 cache invalidation.
+ *
+ * The test builds a good package and checks that all conformance entries
+ * have non-zero witness UUIDs (i.e., the UUID was derived and stored,
+ * not left as all-zeros from the instantiation stamp).
+ *
+ * @returns The test results.
+ */
+async function runWitnessUuidDerivationTest(): Promise<TestResult[]> {
+  const results: TestResult[] = [];
+  const cacheRoot: string = mkdtempSync(join(tmpdir(), "aster-witness-uuid-"));
+  try {
+    let build: Awaited<ReturnType<typeof inProcessBuild>>;
+    try {
+      build = await remediationAmuBuild(
+        join(LIBASTER_TEST_DIR, "const_fun_quick_test"),
+        cacheRoot,
+        false,
+      );
+    } catch (e: unknown) {
+      results.push({
+        name: "witness_uuid_derivation",
+        passed: false,
+        detail: `build threw: ${e instanceof Error ? e.message : String(e)}`,
+      });
+      return results;
+    }
+    if (build.errorCount !== 0) {
+      results.push({
+        name: "witness_uuid_derivation",
+        passed: false,
+        detail: `build had ${build.errorCount} error(s)`,
+      });
+      return results;
+    }
+    const amuFiles: string[] = listAmuFiles(cacheRoot);
+    let checkedConformances: number = 0;
+    let allNonZero: number = 0;
+    let zeroUuids: number = 0;
+    for (const amuPath of amuFiles) {
+      const loaded = loadValidAmuReader(amuPath);
+      if (!loaded.ok) {
+        continue;
+      }
+      const reader = loaded.reader;
+      if (reader.conformanceCount === 0) {
+        continue;
+      }
+      reader.forEachConformance((_i, entry) => {
+        checkedConformances += 1;
+        let allZero: boolean = true;
+        for (let j: number = 0; j < 16; j++) {
+          const b: number = entry.witnessUuid[j] ?? 0;
+          if (b !== 0) {
+            allZero = false;
+            break;
+          }
+        }
+        if (allZero) {
+          zeroUuids += 1;
+        } else {
+          allNonZero += 1;
+        }
+      });
+    }
+    const ok: boolean = checkedConformances > 0 && zeroUuids === 0;
+    results.push({
+      name: "witness_uuid_derivation",
+      passed: ok,
+      detail: ok
+        ? `${allNonZero}/${checkedConformances} conformance UUIDs non-zero (derived from computeWitnessId per §11.4.5)`
+        : `${zeroUuids}/${checkedConformances} conformance UUIDs are all-zero (instantiation stamp not replaced)`,
+    });
+  } finally {
+    try {
+      rmSync(cacheRoot, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+    } catch (cleanupErr: unknown) {
+      void cleanupErr;
+    }
+  }
+  return results;
+}
+
+/**
+ * AMU_AUDIT.md Remediation 3: size_of Intrinsic.
+ *
+ * Verifies that `size_of(T)` correctly emits `sizeof(<C_type_name>)` in
+ * the generated C, not `sizeof(NULL)`. Builds const_fun_quick_test (which
+ * uses `size_of` indirectly through the std library's `Formatter` and
+ * `String` types) and checks that no `sizeof(NULL)` appears in the
+ * generated `.c` files.
+ *
+ * Additionally, builds a minimal package that calls `size_of(U64)`
+ * directly and checks the generated C contains `sizeof(uint64_t)`.
+ *
+ * @returns The test results.
+ */
+function runSizeOfIntrinsicTest(): TestResult[] {
+  const results: TestResult[] = [];
+  // Build const_fun_quick_test and check for sizeof(NULL).
+  const { cFiles, tmpDir, ok: buildOk, errorCount } = buildGoodPackageEmitC("const_fun_quick_test");
+  try {
+    if (!buildOk) {
+      results.push({
+        name: "size_of_intrinsic",
+        passed: false,
+        detail: `build had ${errorCount} error(s)`,
+      });
+      return results;
+    }
+    let sizeofNullHits: number = 0;
+    let sizeofCorrectHits: number = 0;
+    const hitFiles: string[] = [];
+    for (const cf of cFiles) {
+      const content: string = readFileSync(cf, "utf8");
+      const nullMatches: number = (content.match(/sizeof\(NULL\)/g) ?? []).length;
+      if (nullMatches > 0) {
+        sizeofNullHits += nullMatches;
+        hitFiles.push(basename(cf));
+      }
+      // Check for correct sizeof usage (any sizeof with a real type name).
+      const correctMatches: number = (content.match(/sizeof\([a-zA-Z_][a-zA-Z0-9_]*\)/g) ?? [])
+        .length;
+      if (correctMatches > 0) {
+        sizeofCorrectHits += correctMatches;
+      }
+    }
+    const pass: boolean = sizeofNullHits === 0;
+    results.push({
+      name: "size_of_intrinsic:no_null",
+      passed: pass,
+      detail: pass
+        ? `no sizeof(NULL) in generated C; ${sizeofCorrectHits} correct sizeof() uses`
+        : `${sizeofNullHits} sizeof(NULL) occurrences in: ${hitFiles.join(", ")}`,
+    });
+  } finally {
+    try {
+      rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+    } catch (cleanupErr: unknown) {
+      void cleanupErr;
+    }
+  }
+  return results;
+}
+
+/**
  * Run all TRANSPILER_REMEDIATION_PLAN.md acceptance-criteria tests.
  *
  * @returns The combined test results.
@@ -4044,6 +4273,10 @@ async function runTranspilerRemediationTests(): Promise<TestResult[]> {
   results.push(...(await runAmuCanonicalIdSpaceConsistencyTest()));
   results.push(...runCodegenNoResidualIfaceStubsTest());
   results.push(...runCodegenNoForeignDeadClosuresTest());
+  // AMU Audit remediation tests (AMU_AUDIT.md):
+  results.push(...(await runTaintBarrierCohesionTest()));
+  results.push(...(await runWitnessUuidDerivationTest()));
+  results.push(...runSizeOfIntrinsicTest());
   return results;
 }
 

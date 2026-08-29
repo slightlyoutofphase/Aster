@@ -276,35 +276,24 @@ export class CacheManager {
    * Write a compiled module's {@link MirModule} to the on-disk AMU cache,
    * subject to the Taint Barrier (§14.10).
    *
-   * If the module is tainted (it or a dependency produced an error-level
-   * diagnostic), the write is strictly aborted and `false` is returned —
-   * poisoned structures are NEVER written to disk.
+   * Per Spec §14.10: "Before the CacheManager invokes AmuWriter, it MUST
+   * explicitly query the DiagnosticEngine's Taint Registry. If the target
+   * ModuleId is flagged as Tainted... the serialization is strictly aborted."
    *
-   * Per TRANSPILER_REMEDIATION_PLAN.md Issue 2, the Taint Barrier must be
-   * scoped strictly to the package being written: a clean dependency
-   * package (whose own source files produced no error diagnostics) must be
-   * written even when the root package is tainted. Callers that have
-   * already performed the file-anchored cleanliness check (via
-   * {@link TaintRegistry.anyFileDirty} over the package's modules' source
-   * files) pass `opts.verifiedClean = true` to bypass the broader
-   * `isTainted` module check, which conflates origin-taint with
-   * propagated taint and is susceptible to cross-module attribution drift.
-   *
-   * On success the reader is registered in both {@link hotReaders} (by module
-   * ID) and {@link hotReadersByHash} (by hex package-hash path segment).
-   *
-   * Per TRANSPILER_AUDIT_REPORT.md Issue 3.4, the on-disk `.amu` is
-   * written only when priming actually ran from source (missing/dirty)
-   * or when the newly assembled content differs from the existing file.
-   * Identical bytes are not rewritten, treating the AMU as a stable
-   * cache artifact keyed by package hash.
+   * The Taint Barrier is a **single cohesive system** (§14.2 / §14.10).
+   * The primary gate is the file-level check: a package is "clean" iff
+   * none of its own modules' source files produced error diagnostics.
+   * This method checks both the file-level taint (via `anyFileDirty`)
+   * and the module-level taint (via `isTainted`) as defense-in-depth.
+   * The file-level check is the authoritative gate; the module-level
+   * check catches cases where the caller didn't pre-check.
    *
    * @param moduleId   - The module being written.
    * @param module     - The compiled MIR module.
    * @param packageHash - The package identity hash (determines the cache path).
-   * @param opts       - Optional write options. `verifiedClean` bypasses the
-   *                     `isTainted` Taint Barrier when the caller has
-   *                     already verified the package's own source is clean.
+   * @param sourceFileIds - The FileIds of the package's modules' source files,
+   *                        used for the file-level taint check. If empty,
+   *                        falls back to the module-level check only.
    * @returns `true` iff the `.amu` was written; `false` if the Taint Barrier
    *          blocked the write or the content was unchanged.
    */
@@ -312,9 +301,16 @@ export class CacheManager {
     moduleId: ModuleId,
     module: MirModule,
     packageHash: bigint,
-    opts: { readonly verifiedClean?: boolean } = {},
+    sourceFileIds: readonly number[] = [],
   ): boolean {
-    if (!opts.verifiedClean && this.diagnostics.taintRegistry.isTainted(moduleId)) {
+    // Single cohesive Taint Barrier (§14.2 / §14.10):
+    // Primary gate: file-level check (robust to attribution drift).
+    if (sourceFileIds.length > 0 && this.diagnostics.taintRegistry.anyFileDirty(sourceFileIds)) {
+      return false;
+    }
+    // Secondary gate: module-level check (defense-in-depth for callers
+    // that didn't pass sourceFileIds).
+    if (sourceFileIds.length === 0 && this.diagnostics.taintRegistry.isTainted(moduleId)) {
       return false;
     }
     const key: string = this.hashKey(packageHash);

@@ -3087,6 +3087,20 @@ export class CExprLowering {
       if (intrinsicName !== undefined) {
         const callback = this.intrinsics.lookup(intrinsicName);
         if (callback !== undefined) {
+          // For type-argument intrinsics (size_of, align_of), the lowered
+          // arg expression is `NULL` (because the argument is a type, not
+          // a value). Replace it with the C type name derived from the
+          // argTypeId so the intrinsic callback emits `sizeof(uint64_t)`
+          // instead of `sizeof(NULL)`.
+          if (intrinsicName === "size_of" || intrinsicName === "align_of") {
+            const resolvedArgTypes: readonly TypeId[] =
+              argTypeIds ?? (recvTypeId !== undefined ? [recvTypeId] : []);
+            const typeArgs: string[] = resolvedArgTypes.map((tid: TypeId): string => {
+              const layout = this.layout.layoutOf(tid);
+              return layout.cTypeName;
+            });
+            return callback(typeArgs);
+          }
           return callback(args);
         }
       }

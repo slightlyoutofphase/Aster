@@ -10,19 +10,19 @@ export default defineConfig({
     emptyOutDir: true,
   },
   server: {
-    port: 5173,
+    port: 3000,
     proxy: {
       "/api": {
-        target: "http://127.0.0.1:3000",
+        target: "http://127.0.0.1:3001",
         changeOrigin: true,
       },
     },
   },
   preview: {
-    port: 4173,
+    port: 3000,
     proxy: {
       "/api": {
-        target: "http://127.0.0.1:3000",
+        target: "http://127.0.0.1:3001",
         changeOrigin: true,
       },
     },

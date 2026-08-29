@@ -66,7 +66,7 @@
 
 import express, { type Request, type Response } from "express";
 import { spawn } from "node:child_process";
-import { mkdtemp, writeFile, rm, readdir, readFile } from "node:fs/promises";
+import { mkdtemp, writeFile, rm, readdir, readFile, copyFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -90,7 +90,9 @@ export interface CompileRequest {
   /** The Aster source code to compile. */
   readonly source: string;
   /** The emit mode; defaults to `"c"`. */
-  readonly emit?: StudioEmitMode;
+  readonly emit?: StudioEmitMode | undefined;
+  /** Optional package name if compiling within a known prewritten package boundary. */
+  readonly packageName?: string | undefined;
 }
 
 /**
@@ -197,9 +199,55 @@ const KNOWN_PACKAGES: readonly string[] = [
   "comprehensive_good_code",
   "comprehensive_good_code_part_two",
   "comprehensive_bad_code",
-  "guessing_game",
   "const_fun_quick_test",
+  "guessing_game",
+  "task_smoke_test",
 ];
+
+/**
+ * Locate the primary `.aster` source file for a package directory.
+ *
+ * Checks `package.manifest` module list first, then falls back to
+ * direct name matching and directory traversal.
+ *
+ * @param pkgDir  - The package directory path.
+ * @param pkgName - The package name.
+ * @returns The absolute path to the main `.aster` file, or null if not found.
+ */
+function getPackageMainFile(pkgDir: string, pkgName: string): string | null {
+  const manifestPath: string = join(pkgDir, "package.manifest");
+  if (existsSync(manifestPath)) {
+    const manifestText: string = readFileSync(manifestPath, "utf8");
+    const match: RegExpMatchArray | null = manifestText.match(/modules\s*:\s*\[\s*"([^"]+)"/);
+    if (match !== null && typeof match[1] === "string") {
+      const modName: string = match[1];
+      const directFile: string = join(pkgDir, `${modName}.aster`);
+      if (existsSync(directFile)) {
+        return directFile;
+      }
+      const lastPart: string | undefined = modName.split(".").pop();
+      if (lastPart !== undefined) {
+        const lastFile: string = join(pkgDir, `${lastPart}.aster`);
+        if (existsSync(lastFile)) {
+          return lastFile;
+        }
+      }
+    }
+  }
+  const defaultFile: string = join(pkgDir, `${pkgName}.aster`);
+  if (existsSync(defaultFile)) {
+    return defaultFile;
+  }
+  if (existsSync(pkgDir)) {
+    const files: string[] = readdirSync(pkgDir);
+    const asterFile: string | undefined = files.find((f: string) => f.endsWith(".aster"));
+    if (asterFile !== undefined) {
+      return join(pkgDir, asterFile);
+    }
+  }
+  const absent: string | null = null;
+  return absent;
+}
 
 /**
  * Coerce an `unknown` JSON value to a `string`, defaulting to `fallback`
@@ -497,10 +545,72 @@ async function handleCompile(req: Request, res: Response): Promise<void> {
     join(tmpdir(), `aster-studio-${requestId.slice(0, 8)}-`),
   );
   try {
-    const mainFile: string = join(workspaceDir, "main.aster");
-    await writeFile(mainFile, body.source, { encoding: "utf8" });
     const buildDir: string = join(workspaceDir, "build");
-    const result = await spawnCli(mainFile, emit, buildDir);
+    let targetManifestOrAster: string;
+
+    const pkgName: string | undefined =
+      typeof body.packageName === "string" && body.packageName.length > 0
+        ? body.packageName
+        : undefined;
+
+    if (pkgName !== undefined && KNOWN_PACKAGES.includes(pkgName)) {
+      const srcPkgDir: string = join(LIBASTER_TEST_DIR, pkgName);
+      const entries: string[] = await readdir(srcPkgDir);
+      for (const entry of entries) {
+        const srcPath: string = join(srcPkgDir, entry);
+        const destPath: string = join(workspaceDir, entry);
+        const st: ReturnType<typeof statSync> = statSync(srcPath);
+        if (st.isFile()) {
+          await copyFile(srcPath, destPath);
+        }
+      }
+      const mainFile: string =
+        getPackageMainFile(workspaceDir, pkgName) ?? join(workspaceDir, `${pkgName}.aster`);
+      await writeFile(mainFile, body.source, { encoding: "utf8" });
+      targetManifestOrAster = join(workspaceDir, "package.manifest");
+    } else {
+      // Determine declared module name from source, defaulting to "main".
+      const modMatch: RegExpMatchArray | null = body.source.match(/^\s*module\s+([a-zA-Z0-9_.]+)/m);
+      const modName: string =
+        modMatch !== null && typeof modMatch[1] === "string" ? modMatch[1] : "main";
+      const modBaseName: string = modName.split(".").pop() ?? "main";
+      const sourceFileName: string = `${modBaseName}.aster`;
+      const sourceFilePath: string = join(workspaceDir, sourceFileName);
+      await writeFile(sourceFilePath, body.source, { encoding: "utf8" });
+
+      // Generate package manifest with core and std dependencies
+      const manifestContent: string = JSON.stringify(
+        {
+          name: "studio_app",
+          version: "1.0.0",
+          target: "executable",
+          modules: [modName],
+          dependencies: {
+            core: {
+              version: "^1.0.0",
+              hash: "0xfcd8db8fbd4b02ce858c17c699e4727bb8bf983750a18de5bd786fc75e5477cf",
+            },
+            std: {
+              version: "^1.0.0",
+              hash: "0x7b5e3babd1ef3edc0d4880ba23461e4935fac14ecbf9c51ff3a8964acd3c6bf7",
+            },
+          },
+          meta_capabilities: {
+            read_env: false,
+            filesystem: false,
+            network: false,
+          },
+        },
+        null,
+        2,
+      );
+      await writeFile(join(workspaceDir, "package.manifest"), manifestContent, {
+        encoding: "utf8",
+      });
+      targetManifestOrAster = join(workspaceDir, "package.manifest");
+    }
+
+    const result = await spawnCli(targetManifestOrAster, emit, buildDir);
     const diagnostics: readonly StudioDiagnostic[] = parseDiagnostics(result.stderr);
     const cFiles: ReadonlyRecord<string, string> = emit === "c" ? await readCFiles(buildDir) : {};
     const astResult: ParseJsonResult | null =
@@ -558,8 +668,8 @@ function handlePackages(_req: Request, res: Response): void {
     if (!existsSync(pkgDir)) {
       continue;
     }
-    const mainFile: string = join(pkgDir, `${name}.aster`);
-    if (!existsSync(mainFile)) {
+    const mainFile: string | null = getPackageMainFile(pkgDir, name);
+    if (mainFile === null) {
       continue;
     }
     entries.push({
@@ -588,11 +698,12 @@ function handlePackageSource(req: Request, res: Response): void {
     });
     return;
   }
-  const mainFile: string = join(LIBASTER_TEST_DIR, pkg, `${pkg}.aster`);
-  if (!existsSync(mainFile)) {
+  const pkgDir: string = join(LIBASTER_TEST_DIR, pkg);
+  const mainFile: string | null = getPackageMainFile(pkgDir, pkg);
+  if (mainFile === null || !existsSync(mainFile)) {
     res.status(404).json({
       ok: false,
-      error: `Package main file not found: ${mainFile}`,
+      error: `Package main file not found in: ${pkgDir}`,
     });
     return;
   }
@@ -947,6 +1058,11 @@ function handleStats(_req: Request, res: Response): void {
 }
 
 /**
+ * The path to the built UI static assets directory (`dist/ui`).
+ */
+const UI_DIST_DIR: string = join(PROJECT_ROOT, "dist", "ui");
+
+/**
  * Construct and configure the Express application.
  *
  * @returns The configured Express `app`.
@@ -963,14 +1079,27 @@ export function createStudioApp(): express.Express {
   app.get("/api/library-packages", handleLibraryPackages);
   app.get("/api/amu-dump/:pkg", handleAmuDump);
   app.get("/api/stats", handleStats);
+
+  // Serve static UI bundle if present (production / post-build mode).
+  if (existsSync(UI_DIST_DIR)) {
+    app.use(express.static(UI_DIST_DIR));
+    app.get("*", (req: Request, res: Response, next) => {
+      if (req.path.startsWith("/api/")) {
+        next();
+        return;
+      }
+      res.sendFile(join(UI_DIST_DIR, "index.html"));
+    });
+  }
+
   return app;
 }
 
 /**
  * The default port the Studio server listens on. Matches the Vite
- * proxy target in `vite.config.ts` (`127.0.0.1:3000`).
+ * proxy target in `vite.config.ts` (`127.0.0.1:3001`).
  */
-const DEFAULT_PORT: number = 3000;
+const DEFAULT_PORT: number = 3001;
 
 /**
  * The Studio server entry point. Constructs the Express app and
