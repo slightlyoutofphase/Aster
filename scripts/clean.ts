@@ -9,6 +9,11 @@
  * - `build/` — the per-package C-codegen output produced by `asterc build`.
  * - `.aster-cache/` — the AMU / SRI cache directory.
  * - `node_modules/.cache/` — the Vite / esbuild cache.
+ * - `src/libaster/test/<package>/build/` — C-codegen output produced
+ *   when an Aster test package under `src/libaster/test` is built in
+ *   place. Only the `build` subdirectory of an *immediate* child of
+ *   `src/libaster/test` is removed; nested paths and source files are
+ *   left untouched.
  *
  * Usage: `npm run clean`
  *
@@ -18,7 +23,8 @@
  * file.
  */
 
-import { rm, stat } from "node:fs/promises";
+import type { Dirent } from "node:fs";
+import { readdir, rm, stat } from "node:fs/promises";
 import { resolve } from "node:path";
 
 /**
@@ -31,6 +37,13 @@ const PROJECT_ROOT: string = resolve(import.meta.dirname ?? ".", "..");
  * project root.
  */
 const TARGETS: readonly string[] = ["dist", "build", ".aster-cache", "node_modules/.cache", "tmp"];
+
+/**
+ * Project-relative directory that holds first-party Aster test packages.
+ * Each immediate subdirectory may contain a `build/` folder produced by
+ * `asterc build`.
+ */
+const LIBASTER_TEST_DIR: string = "src/libaster/test";
 
 /**
  * Check whether a path exists on disk.
@@ -68,6 +81,39 @@ async function cleanTarget(rel: string): Promise<void> {
 }
 
 /**
+ * Remove `build/` directories that sit immediately under a first-level
+ * subdirectory of `src/libaster/test`.
+ *
+ * Only `src/libaster/test/<package>/build` is considered. Nested
+ * `build/` folders deeper in the tree, and a `build/` folder directly
+ * under `src/libaster/test` itself, are left untouched.
+ */
+async function cleanLibasterTestBuildFolders(): Promise<void> {
+  const testRootAbs: string = resolve(PROJECT_ROOT, LIBASTER_TEST_DIR);
+  if (!(await pathExists(testRootAbs))) {
+    process.stdout.write(`[clean] skip (not present): ${LIBASTER_TEST_DIR}\n`);
+    return;
+  }
+
+  let entries: Dirent[];
+  try {
+    entries = await readdir(testRootAbs, { withFileTypes: true });
+  } catch (e) {
+    const msg: string = e instanceof Error ? e.message : String(e);
+    process.stderr.write(`[clean] failed to list ${LIBASTER_TEST_DIR}: ${msg}\n`);
+    return;
+  }
+
+  for (const entry of entries) {
+    if (!entry.isDirectory()) {
+      continue;
+    }
+    const rel: string = `${LIBASTER_TEST_DIR}/${entry.name}/build`;
+    await cleanTarget(rel);
+  }
+}
+
+/**
  * The script entry point.
  */
 async function main(): Promise<void> {
@@ -75,6 +121,7 @@ async function main(): Promise<void> {
   for (const target of TARGETS) {
     await cleanTarget(target);
   }
+  await cleanLibasterTestBuildFolders();
   process.stdout.write("[clean] done.\n");
 }
 
