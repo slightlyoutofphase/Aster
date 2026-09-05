@@ -87,9 +87,10 @@ import { SYNTHETIC_SPAN } from "../common/Span";
 import type { DefId } from "../common/Symbol";
 import type { SymbolEntry } from "../common/Symbol";
 import { isCanonical } from "../common/Symbol";
+import { builtinDefIdByName } from "../common/Builtins";
 import type { TypeId, TypeRepr } from "../common/Types";
 import { TypeInterner, errorType, voidType, neverType, primType } from "../common/Types";
-import { ok, err, type Result } from "../common/Result";
+import { ok, err, type Result, type NotFound, type LookupResult, notFound } from "../common/Result";
 import { signatureHasDeriveRuntimeInfo } from "../phase5_signature_type/SignatureCheck";
 import type {
   SignatureChecker,
@@ -473,6 +474,10 @@ export class CfgBuilder {
   private readonly interner: TypeInterner;
   /** The signature checker (for resolving callee types). */
   private readonly signatureChecker: SignatureChecker;
+  /** The reserved DefId of the `await` intrinsic (resolved once at construction). */
+  private readonly awaitIntrinsicDefId: DefId | null;
+  /** The reserved DefId of the `spawn` intrinsic (resolved once at construction). */
+  private readonly spawnIntrinsicDefId: DefId | null;
   /** The enclosing module scope (for resolving paths to DefIds). */
   private readonly moduleScope: Scope;
   /**
@@ -697,6 +702,8 @@ export class CfgBuilder {
     this.decl = decl;
     this.interner = interner;
     this.signatureChecker = signatureChecker;
+    this.awaitIntrinsicDefId = builtinDefIdByName("await");
+    this.spawnIntrinsicDefId = builtinDefIdByName("spawn");
     this.moduleScope = moduleScope;
     this.extendStaticMethods = extendStaticMethods;
     this.crossModuleStaticMethodResolver = crossModuleStaticMethodResolver;
@@ -719,8 +726,7 @@ export class CfgBuilder {
       },
       (_id: AstHandleId) => {
         void _id;
-        const absent: { readonly payload: unknown } | null = null;
-        return absent;
+        return notFound<{ readonly payload: unknown }>();
       },
     );
     this.expansionOriginScope = null;
@@ -894,9 +900,9 @@ export class CfgBuilder {
           this.decl !== null && this.decl.name.kind === "Name" ? this.decl.name.name : null;
         if (declName !== null) {
           const nameBinding = this.lookupModuleScope("value", declName);
-          if (nameBinding !== null) {
+          if (nameBinding.ok) {
             const targetDefId: DefId | undefined = this.signatureChecker.extendMethodToTypeMap.get(
-              nameBinding.defId,
+              nameBinding.value.defId,
             );
             if (targetDefId !== undefined) {
               const sig: Signature = this.signatureChecker.signatureOf(targetDefId);
@@ -939,8 +945,8 @@ export class CfgBuilder {
         return this.interner.intern({ kind: "MutBypass", inner });
       }
       const binding = this.lookupModuleScope("type", name);
-      if (binding !== null) {
-        const sig: Signature = this.signatureChecker.signatureOf(binding.defId);
+      if (binding.ok) {
+        const sig: Signature = this.signatureChecker.signatureOf(binding.value.defId);
         if (typeArgs.length > 0 && sig.genericParams.length > 0) {
           const substSelf: TypeRepr = this.signatureChecker.substituteTypeVars(
             sig.selfType,
@@ -1545,7 +1551,7 @@ export class CfgBuilder {
     const effectiveType: TypeId = this.refineLocalType(initOperand, initType);
     const localId: LocalId = this.allocLocal(effectiveType, stmt.init.span);
     // Mark the local as immutable for `let`.
-    const localDecl: LocalDecl | undefined = this.locals[localId as unknown as number];
+    const localDecl: LocalDecl | undefined = this.locals[localId];
     if (localDecl !== undefined) {
       (localDecl as { mutable: boolean }).mutable = false;
     }
@@ -2422,7 +2428,7 @@ export class CfgBuilder {
       const name: string = path.segments[0]!.name;
       const local: LocalId | undefined = this.lookupLocal(name);
       if (local !== undefined) {
-        const decl: LocalDecl | undefined = this.locals[local as unknown as number];
+        const decl: LocalDecl | undefined = this.locals[local];
         if (decl !== undefined) {
           let currentType: TypeId = decl.type;
           const generics: readonly GenericArg[] = path.segments[0]!.generics;
@@ -2479,8 +2485,8 @@ export class CfgBuilder {
       // `const T: Usize` infers `Ref(Error)`, so Tier-2 `Display::fmt`
       // cannot resolve `Usize::fmt` after `@implicit_unquote` expansion.
       const valueBinding = this.lookupModuleScope("value", name);
-      if (valueBinding !== null) {
-        const sig: Signature = this.signatureChecker.signatureOf(valueBinding.defId);
+      if (valueBinding.ok) {
+        const sig: Signature = this.signatureChecker.signatureOf(valueBinding.value.defId);
         if (sig.kind === "const" || sig.kind === "static") {
           return this.interner.intern(sig.selfType);
         }
@@ -2501,7 +2507,7 @@ export class CfgBuilder {
       const fieldName: string = path.segments[1]!.name;
       const local: LocalId | undefined = this.lookupLocal(firstName);
       if (local !== undefined) {
-        const decl: LocalDecl | undefined = this.locals[local as unknown as number];
+        const decl: LocalDecl | undefined = this.locals[local];
         if (decl !== undefined) {
           let baseRepr: TypeRepr = this.interner.resolve(decl.type);
           // Strip Ref / Ptr / MutBypass to access the underlying
@@ -2572,8 +2578,8 @@ export class CfgBuilder {
       const typeName: string = path.segments[0]!.name;
       const valueName: string = path.segments[1]!.name;
       const typeBinding = this.lookupModuleScope("type", typeName);
-      if (typeBinding !== null) {
-        const sig: Signature = this.signatureChecker.signatureOf(typeBinding.defId);
+      if (typeBinding.ok) {
+        const sig: Signature = this.signatureChecker.signatureOf(typeBinding.value.defId);
         if (sig.kind === "enum") {
           // Enum variant constructor: variant injection applies, so
           // the value's type is the parent enum type.
@@ -2582,7 +2588,7 @@ export class CfgBuilder {
         }
         // Static method / associated constant on a struct / union.
         // Look up via the `extendStaticMethods` map.
-        const key: string = `${typeBinding.defId as number}::${valueName}`;
+        const key: string = `${typeBinding.value.defId as number}::${valueName}`;
         const staticMethodDefId: DefId | undefined = this.extendStaticMethods.get(key);
         if (staticMethodDefId !== undefined) {
           const methodSig: Signature = this.signatureChecker.signatureOf(staticMethodDefId);
@@ -2855,12 +2861,13 @@ export class CfgBuilder {
     const savedEnumPath: Path | null = this.pendingEnumVariantReceiverPath;
     this.pendingInstanceReceiver = null;
     this.pendingEnumVariantReceiverPath = null;
-    const calleeDefId: DefId | null = this.extractCalleeDefId(expr.callee);
+    const calleeDefIdRes = this.extractCalleeDefId(expr.callee);
     this.pendingInstanceReceiver = savedPending;
     this.pendingEnumVariantReceiverPath = savedEnumPath;
-    if (calleeDefId === null) {
+    if (!calleeDefIdRes.ok) {
       return this.interner.intern(errorType());
     }
+    const calleeDefId: DefId = calleeDefIdRes.value;
     if (this.typeInfoAccessorCalls.has(calleeDefId)) {
       const u8Type: TypeRepr = primType("U8");
       const spanOfU8: TypeRepr = { kind: "Span", elem: this.interner.intern(u8Type) };
@@ -2912,7 +2919,8 @@ export class CfgBuilder {
   private inferMethodCallType(expr: Extract<Expr, { kind: "MethodCall" }>): TypeId {
     const methodName: string = expr.method.kind === "Name" ? expr.method.name : "_";
     // (a) Inherent instance method (Spec §8.4 Tier 1, §8.5).
-    const calleeDefId: DefId | null = this.resolveInherentInstanceMethod(expr.receiver, methodName);
+    const calleeDefIdRes = this.resolveInherentInstanceMethod(expr.receiver, methodName);
+    const calleeDefId: DefId | null = calleeDefIdRes.ok ? calleeDefIdRes.value : null;
     // (b) Local value-namespace binding (top-level function or
     // extend-block static method).
     const localBinding: DefId | null =
@@ -2920,7 +2928,7 @@ export class CfgBuilder {
         ? calleeDefId
         : (() => {
             const binding = this.lookupModuleScope("value", methodName);
-            return binding !== null ? binding.defId : null;
+            return binding.ok ? binding.value.defId : null;
           })();
     // (c) Cross-module static-method resolver.
     const resolvedDefId: DefId | null =
@@ -3251,13 +3259,13 @@ export class CfgBuilder {
       // the runtime value of const references in expressions like
       // `use_value(T)` or `let x = S + 2`.
       const valueBinding = this.lookupModuleScope("value", name);
-      if (valueBinding !== null) {
-        const sig: Signature = this.signatureChecker.signatureOf(valueBinding.defId);
+      if (valueBinding.ok) {
+        const sig: Signature = this.signatureChecker.signatureOf(valueBinding.value.defId);
         if (sig.kind === "const" || sig.kind === "static") {
           const constTypeId: TypeId = this.interner.intern(sig.selfType);
           return this.makeConstOperand({
             kind: "GlobalRef",
-            defId: valueBinding.defId,
+            defId: valueBinding.value.defId,
             type: constTypeId,
           });
         }
@@ -3281,7 +3289,7 @@ export class CfgBuilder {
       const fieldName: string = path.segments[1]!.name;
       const local: LocalId | undefined = this.lookupLocal(firstName);
       if (local !== undefined) {
-        const decl: LocalDecl | undefined = this.locals[local as unknown as number];
+        const decl: LocalDecl | undefined = this.locals[local];
         if (decl !== undefined) {
           let baseRepr: TypeRepr = this.interner.resolve(decl.type);
           // Strip Ref/Ptr to access the underlying type's fields.
@@ -3415,8 +3423,8 @@ export class CfgBuilder {
       // Emit an Aggregate typed as EnumVariant so C codegen can stamp
       // the parent enum's `_tag` (Master Plan §17.4).
       const typeBinding = this.lookupModuleScope("type", firstName);
-      if (typeBinding !== null) {
-        const typeSig: Signature = this.signatureChecker.signatureOf(typeBinding.defId);
+      if (typeBinding.ok) {
+        const typeSig: Signature = this.signatureChecker.signatureOf(typeBinding.value.defId);
         if (typeSig.kind === "enum") {
           const variantIdx: number = typeSig.fields.findIndex((fi) => fi.name === fieldName);
           if (variantIdx >= 0) {
@@ -3425,7 +3433,7 @@ export class CfgBuilder {
               typeSig.selfType.kind === "Enum" ? [...typeSig.selfType.args] : [];
             const variantTypeId: TypeId = this.interner.intern({
               kind: "EnumVariant",
-              enumDefId: typeBinding.defId,
+              enumDefId: typeBinding.value.defId,
               variantName: fieldName,
               args: enumArgs,
             });
@@ -3531,7 +3539,7 @@ export class CfgBuilder {
    *          capture.
    */
   private placeOfLocal(localId: LocalId): Place {
-    const decl: LocalDecl | undefined = this.locals[localId as unknown as number];
+    const decl: LocalDecl | undefined = this.locals[localId];
     if (decl !== undefined && decl.envMapping !== undefined && decl.envMapping.byReference) {
       return place(localId, [{ kind: "Deref" }]);
     }
@@ -3568,9 +3576,9 @@ export class CfgBuilder {
     // MIR Call so codegen invokes the conformance method instead of
     // inventing invalid C pointer/struct arithmetic.
     if (!isComparison && !isLogical) {
-      const overloaded: Operand | null = this.tryLowerOverloadedBinOp(expr, mirOp);
-      if (overloaded !== null) {
-        return overloaded;
+      const overloaded = this.tryLowerOverloadedBinOp(expr, mirOp);
+      if (overloaded.ok) {
+        return overloaded.value;
       }
     }
 
@@ -3703,12 +3711,12 @@ export class CfgBuilder {
       readonly span: SourceSpan;
     },
     mirOp: BinaryOp,
-  ): Operand | null {
-    const methodName: string | null = mirBinOpMethodName(mirOp);
-    if (methodName === null) {
-      const absent: Operand | null = null;
-      return absent;
+  ): LookupResult<Operand> {
+    const methodNameRes = mirBinOpMethodName(mirOp);
+    if (!methodNameRes.ok) {
+      return notFound<Operand>();
     }
+    const methodName: string = methodNameRes.value;
     const lhsType: TypeId = this.inferExprType(expr.lhs);
     let lhsRepr: TypeRepr = this.interner.resolve(lhsType);
     // Strip Ref / MutBypass for the numeric-primitive check only;
@@ -3718,14 +3726,13 @@ export class CfgBuilder {
       lhsRepr = this.interner.resolve(lhsRepr.inner);
     }
     if (lhsRepr.kind === "Primitive") {
-      const absent: Operand | null = null;
-      return absent;
+      return notFound<Operand>();
     }
-    const calleeDefId: DefId | null = this.resolveInherentInstanceMethod(expr.lhs, methodName);
-    if (calleeDefId === null) {
-      const absent: Operand | null = null;
-      return absent;
+    const calleeDefIdRes = this.resolveInherentInstanceMethod(expr.lhs, methodName);
+    if (!calleeDefIdRes.ok) {
+      return notFound<Operand>();
     }
+    const calleeDefId: DefId = calleeDefIdRes.value;
     const lhsOperand: Operand = this.lowerExpr(expr.lhs);
     const rhsOperand: Operand = this.lowerExpr(expr.rhs);
     const funcOperand: Operand = this.makeGlobalRefOperand(
@@ -3752,7 +3759,7 @@ export class CfgBuilder {
     this.finishBlock();
     this.currentBlockId = nextBlock;
     this.currentInstrs = [];
-    return { kind: "Use", place: place(dest) };
+    return ok<Operand, NotFound>({ kind: "Use", place: place(dest) });
   }
 
   /**
@@ -3893,9 +3900,9 @@ export class CfgBuilder {
     // `Maybe.some(x)`, `Enum.Variant(payload)`, `TupleStruct(args)` —
     // are Aggregates, not function Calls. Lower them before DefId
     // extraction so they cannot become poison `Const(Null)` callees.
-    const constructorOperand: Operand | null = this.tryLowerConstructorCall(expr);
-    if (constructorOperand !== null) {
-      return constructorOperand;
+    const constructorOperandRes = this.tryLowerConstructorCall(expr);
+    if (constructorOperandRes.ok) {
+      return constructorOperandRes.value;
     }
     // 2-segment path callees like `msg.as_slice()` are parsed as
     // `Call(Path("msg.as_slice"), args)`. When the first segment is a
@@ -3922,7 +3929,11 @@ export class CfgBuilder {
       this.typedBody?.exprTyping.get(expr as Expr)?.resolvedCalleeDefId ?? null;
     const typedCallee: DefId | null =
       typedCalleeRaw !== null && isCanonical(typedCalleeRaw) ? typedCalleeRaw : null;
-    let calleeDefId: DefId | null = typedCallee ?? this.extractCalleeDefId(expr.callee);
+    let calleeDefId: DefId | null = typedCallee;
+    if (calleeDefId === null) {
+      const r = this.extractCalleeDefId(expr.callee);
+      calleeDefId = r.ok ? r.value : null;
+    }
     // Spec §8.4 Tier 2 concrete-method resolution: when the callee is a
     // 2-segment `Interface::method(receiver, …)` call, attempt to resolve
     // the concrete conformance method via the receiver's type (e.g.
@@ -3938,12 +3949,9 @@ export class CfgBuilder {
     ) {
       const methodName: string = expr.callee.path.segments[1]!.name;
       const recvTypeId: TypeId = this.typeOfOperand(argOperands[0]!);
-      const concreteMethod: DefId | null = this.resolveInherentInstanceMethodByType(
-        recvTypeId,
-        methodName,
-      );
-      if (concreteMethod !== null && concreteMethod !== calleeDefId) {
-        calleeDefId = concreteMethod;
+      const concreteMethodRes = this.resolveInherentInstanceMethodByType(recvTypeId, methodName);
+      if (concreteMethodRes.ok && concreteMethodRes.value !== calleeDefId) {
+        calleeDefId = concreteMethodRes.value;
       }
     }
     // Spec §8.4 Tier 2 qualified form: `Interface::method(recv, args…)`
@@ -3971,7 +3979,7 @@ export class CfgBuilder {
         // (e.g. `Display` from `std` in a `Display::fmt(...)` call
         // produced by `@implicit_unquote` expansion), resolve it via
         // the path segment's `originModuleId`.
-        if (ifaceBinding === null) {
+        if (!ifaceBinding.ok) {
           const originId: number | undefined = segs[0]!.originModuleId ?? segs[1]!.originModuleId;
           if (originId !== undefined) {
             const originDef: DefId | null = this.originModuleCalleeResolver(
@@ -3981,12 +3989,16 @@ export class CfgBuilder {
             );
             if (originDef !== null) {
               originIfaceDefId = originDef;
-              ifaceBinding = { defId: originDef, name: ifaceName, span: segs[0]!.span };
+              ifaceBinding = ok<ScopeBinding, NotFound>({
+                defId: originDef,
+                name: ifaceName,
+                span: segs[0]!.span,
+              });
             }
           }
         }
-        if (ifaceBinding !== null) {
-          const ifaceSig: Signature = this.signatureChecker.signatureOf(ifaceBinding.defId);
+        if (ifaceBinding.ok) {
+          const ifaceSig: Signature = this.signatureChecker.signatureOf(ifaceBinding.value.defId);
           isInterfaceMethod = ifaceSig.kind === "interface";
         }
       } else {
@@ -3997,7 +4009,8 @@ export class CfgBuilder {
       }
       if (isInterfaceMethod) {
         const recvTypeId: TypeId = this.typeOfOperand(argOperands[0]!);
-        calleeDefId = this.resolveInherentInstanceMethodByType(recvTypeId, methodName);
+        const methodRes = this.resolveInherentInstanceMethodByType(recvTypeId, methodName);
+        calleeDefId = methodRes.ok ? methodRes.value : null;
         // Spec §8.4 Tier 2/3: when the receiver is a TypeVar (or otherwise
         // has no concrete conformance body yet), bind the interface
         // method's own DefId so MIR does not emit a Const(Null) callee.
@@ -4006,10 +4019,11 @@ export class CfgBuilder {
         if (calleeDefId === null && segs.length === 2) {
           // Use origin-resolved interface DefId when available (set by
           // the origin-module fallback above).
-          const ifaceDefId: DefId | null =
-            originIfaceDefId !== null
-              ? originIfaceDefId
-              : (this.lookupModuleScope("type", segs[0]!.name)?.defId ?? null);
+          let ifaceDefId: DefId | null = originIfaceDefId;
+          if (ifaceDefId === null) {
+            const tempBinding = this.lookupModuleScope("type", segs[0]!.name);
+            ifaceDefId = tempBinding.ok ? tempBinding.value.defId : null;
+          }
           if (ifaceDefId !== null) {
             const methodLookup = this.signatureChecker.lookupInterfaceMethod(
               ifaceDefId,
@@ -4027,9 +4041,9 @@ export class CfgBuilder {
           const pkgName: string = segs[0]!.name;
           const ifaceName: string = segs[1]!.name;
           const ifaceBinding = this.lookupModuleScope("type", ifaceName);
-          if (ifaceBinding !== null) {
+          if (ifaceBinding.ok) {
             const methodLookup = this.signatureChecker.lookupInterfaceMethod(
-              ifaceBinding.defId,
+              ifaceBinding.value.defId,
               methodName,
             );
             if (methodLookup.ok) {
@@ -4138,7 +4152,7 @@ export class CfgBuilder {
       const localName: string = expr.callee.path.segments[0]!.name;
       const localId: LocalId | undefined = this.lookupLocal(localName);
       if (localId !== undefined) {
-        const localDecl: LocalDecl | undefined = this.locals[localId as unknown as number];
+        const localDecl: LocalDecl | undefined = this.locals[localId];
         let isFnLocal: boolean = false;
         if (localDecl !== undefined) {
           let localRepr: TypeRepr = this.interner.resolve(localDecl.type);
@@ -4329,7 +4343,7 @@ export class CfgBuilder {
       receiverOperand.place.projections.length === 0
     ) {
       const receiverLocalId: LocalId = receiverOperand.place.local;
-      const receiverDecl: LocalDecl | undefined = this.locals[receiverLocalId as unknown as number];
+      const receiverDecl: LocalDecl | undefined = this.locals[receiverLocalId];
       if (receiverDecl !== undefined) {
         const receiverRepr: TypeRepr = this.interner.resolve(receiverDecl.type);
         if (receiverRepr.kind === "StructRecord" && receiverRepr.fields.has(expr.method.name)) {
@@ -4377,10 +4391,13 @@ export class CfgBuilder {
     // If none of (a)/(b)/(c) match, `calleeDefId` remains `null`
     // and the codegen emits `/* unknown callee */ 0`.
     const methodName: string = expr.method.kind === "Name" ? expr.method.name : "_";
-    let calleeDefId: DefId | null = this.resolveInherentInstanceMethod(expr.receiver, methodName);
+    let calleeDefId: DefId | null = ((): DefId | null => {
+      const r = this.resolveInherentInstanceMethod(expr.receiver, methodName);
+      return r.ok ? r.value : null;
+    })();
     if (calleeDefId === null) {
       const binding = this.lookupModuleScope("value", methodName);
-      calleeDefId = binding !== null ? binding.defId : null;
+      calleeDefId = binding.ok ? binding.value.defId : null;
     }
     if (calleeDefId === null) {
       // Cross-module static-method resolution. Per Spec §6.6 / §6.10,
@@ -4430,7 +4447,8 @@ export class CfgBuilder {
     // `device: mut T` and `T: Logger & Flusher`).
     if (calleeDefId === null) {
       const recvTypeId: TypeId = this.typeOfOperand(receiverOperand);
-      calleeDefId = this.resolveInherentInstanceMethodByType(recvTypeId, methodName);
+      const methodRes = this.resolveInherentInstanceMethodByType(recvTypeId, methodName);
+      calleeDefId = methodRes.ok ? methodRes.value : null;
     }
     const funcOperand: Operand =
       calleeDefId !== null
@@ -4487,7 +4505,10 @@ export class CfgBuilder {
    * @returns The method's DefId, or `null` if no inherent instance
    *          method matches.
    */
-  private resolveInherentInstanceMethod(receiverExpr: Expr, methodName: string): DefId | null {
+  private resolveInherentInstanceMethod(
+    receiverExpr: Expr,
+    methodName: string,
+  ): LookupResult<DefId> {
     const recvTypeId: TypeId = this.inferExprType(receiverExpr);
     return this.resolveInherentInstanceMethodByType(recvTypeId, methodName);
   }
@@ -4508,7 +4529,7 @@ export class CfgBuilder {
   private resolveInherentInstanceMethodByType(
     recvTypeId: TypeId,
     methodName: string,
-  ): DefId | null {
+  ): LookupResult<DefId> {
     let recvRepr: TypeRepr = this.interner.resolve(recvTypeId);
     // Strip Ref / Ptr / MutBypass wrappers to access the underlying
     // aggregate's DefId (Spec §6.6: method resolution auto-dereferences
@@ -4523,7 +4544,7 @@ export class CfgBuilder {
           methodName,
         );
         if (methodSigResult.ok) {
-          return methodSigResult.value.defId;
+          return ok<DefId, NotFound>(methodSigResult.value.defId);
         }
       }
     }
@@ -4532,12 +4553,15 @@ export class CfgBuilder {
     // type's same-named method (which would incorrectly recurse for
     // `Display::fmt(self.get())` inside `Counted.fmt`).
     if (recvRepr.kind === "TypeVar") {
-      const tier3: DefId | null = this.resolveTier3BoundMethod(recvRepr.id, methodName);
-      if (tier3 !== null) {
+      const tier3 = this.resolveTier3BoundMethod(recvRepr.id, methodName);
+      if (tier3.ok) {
         return tier3;
       }
     }
-    let targetTypeDefId: DefId | null = this.typeDefIdOfRepr(recvRepr);
+    let targetTypeDefId: DefId | null = ((): DefId | null => {
+      const r = this.typeDefIdOfRepr(recvRepr);
+      return r.ok ? r.value : null;
+    })();
     // When a user/core `struct Task[T]` (or similar) shadows a builtin
     // intrinsic, `extend Task` methods are keyed under the struct's
     // DefId while spawn/await may still produce the intrinsic TypeRepr.
@@ -4546,9 +4570,9 @@ export class CfgBuilder {
     if (recvRepr.kind === "Task" || recvRepr.kind === "Maybe" || recvRepr.kind === "Span") {
       const shadowName: string =
         recvRepr.kind === "Task" ? "Task" : recvRepr.kind === "Maybe" ? "Maybe" : "Span";
-      const concreteDefId: DefId | null = this.resolveConcreteShadowTypeDefId(shadowName);
-      if (concreteDefId !== null) {
-        targetTypeDefId = concreteDefId;
+      const concreteDefIdRes = this.resolveConcreteShadowTypeDefId(shadowName);
+      if (concreteDefIdRes.ok) {
+        targetTypeDefId = concreteDefIdRes.value;
       }
     }
     if (targetTypeDefId === null && recvRepr.kind === "TypeVar") {
@@ -4559,9 +4583,9 @@ export class CfgBuilder {
         const declName: string | null = this.decl.name.kind === "Name" ? this.decl.name.name : null;
         if (declName !== null) {
           const nameBinding = this.lookupModuleScope("value", declName);
-          if (nameBinding !== null) {
+          if (nameBinding.ok) {
             targetTypeDefId =
-              this.signatureChecker.extendMethodToTypeMap.get(nameBinding.defId) ?? null;
+              this.signatureChecker.extendMethodToTypeMap.get(nameBinding.value.defId) ?? null;
           }
         }
       }
@@ -4570,18 +4594,17 @@ export class CfgBuilder {
       // Erased generic receiver (Error/Void) or TypeVar whose exact id
       // failed to match a Bound LHS: still resolve via where-bounds.
       if (recvRepr.kind === "Error" || recvRepr.kind === "Void" || recvRepr.kind === "TypeVar") {
-        const tier3Erased: DefId | null = this.resolveTier3BoundMethod(-1, methodName);
-        if (tier3Erased !== null) {
+        const tier3Erased = this.resolveTier3BoundMethod(-1, methodName);
+        if (tier3Erased.ok) {
           return tier3Erased;
         }
       }
-      const absent: DefId | null = null;
-      return absent;
+      return notFound<DefId>();
     }
     const key: string = `${targetTypeDefId as number}::${methodName}`;
     const methodDefId: DefId | undefined = this.extendInstanceMethods.get(key);
     if (methodDefId !== undefined) {
-      return methodDefId;
+      return ok<DefId, NotFound>(methodDefId);
     }
     // Inside `extend Iface` template MIR (Self may still be the
     // interface Opaque before/without TypeVar binding), resolve
@@ -4592,7 +4615,7 @@ export class CfgBuilder {
     if (targetSig.kind === "interface") {
       const ifaceMethod = this.signatureChecker.lookupInterfaceMethod(targetTypeDefId, methodName);
       if (ifaceMethod.ok) {
-        return ifaceMethod.value.defId;
+        return ok<DefId, NotFound>(ifaceMethod.value.defId);
       }
     }
     // Spec §8.4 Tier 1.5: inherent via conformance — walk Σ for every
@@ -4608,7 +4631,7 @@ export class CfgBuilder {
       const ifaceKey: string = `${witness.interfaceType as number}::${methodName}`;
       const ifaceInstanceDefId: DefId | undefined = this.extendInstanceMethods.get(ifaceKey);
       if (ifaceInstanceDefId !== undefined) {
-        return ifaceInstanceDefId;
+        return ok<DefId, NotFound>(ifaceInstanceDefId);
       }
     }
     // Structural-alias fallback (Spec §4.1, §8.5): the receiver's
@@ -4639,13 +4662,12 @@ export class CfgBuilder {
           const textKey: string = `${textEntry.defId as number}::${methodName}`;
           const textMethodDefId: DefId | undefined = this.extendInstanceMethods.get(textKey);
           if (textMethodDefId !== undefined) {
-            return textMethodDefId;
+            return ok<DefId, NotFound>(textMethodDefId);
           }
         }
       }
     }
-    const absent: DefId | null = null;
-    return absent;
+    return notFound<DefId>();
   }
 
   /**
@@ -4656,7 +4678,7 @@ export class CfgBuilder {
    * @param methodName - Method to resolve.
    * @returns Interface-method DefId, or `null`.
    */
-  private resolveTier3BoundMethod(tvId: number, methodName: string): DefId | null {
+  private resolveTier3BoundMethod(tvId: number, methodName: string): LookupResult<DefId> {
     const clauses: readonly WhereClause[] = this.collectEnclosingWhereClauses();
     for (const clause of clauses) {
       if (clause.kind !== "Bound") {
@@ -4670,13 +4692,12 @@ export class CfgBuilder {
       if (!this.whereLhsMatchesTypeVar(lhsName, tvId)) {
         continue;
       }
-      const found: DefId | null = this.lookupMethodOnBoundRhs(clause.rhs, methodName);
-      if (found !== null) {
+      const found = this.lookupMethodOnBoundRhs(clause.rhs, methodName);
+      if (found.ok) {
         return found;
       }
     }
-    const absent: DefId | null = null;
-    return absent;
+    return notFound<DefId>();
   }
 
   /**
@@ -4690,8 +4711,8 @@ export class CfgBuilder {
    */
   private whereLhsMatchesTypeVar(lhsName: string, tvId: number): boolean {
     const lhsBinding = this.lookupModuleScope("type", lhsName);
-    if (lhsBinding !== null) {
-      if (tvId < 0 || (lhsBinding.defId as number) === tvId) {
+    if (lhsBinding.ok) {
+      if (tvId < 0 || (lhsBinding.value.defId as number) === tvId) {
         return true;
       }
     }
@@ -4719,7 +4740,7 @@ export class CfgBuilder {
    * @param methodName - Method to find.
    * @returns Interface-method DefId, or `null`.
    */
-  private lookupMethodOnBoundRhs(rhs: TypeNode, methodName: string): DefId | null {
+  private lookupMethodOnBoundRhs(rhs: TypeNode, methodName: string): LookupResult<DefId> {
     const rhsCandidates: TypeNode[] = [];
     if (rhs.kind === "Path") {
       rhsCandidates.push(rhs);
@@ -4728,8 +4749,7 @@ export class CfgBuilder {
         rhsCandidates.push(arm);
       }
     } else {
-      const absent: DefId | null = null;
-      return absent;
+      return notFound<DefId>();
     }
     for (const candidate of rhsCandidates) {
       if (candidate.kind !== "Path" || candidate.path.segments.length !== 1) {
@@ -4737,23 +4757,22 @@ export class CfgBuilder {
       }
       const ifaceName: string = candidate.path.segments[0]!.name;
       const ifaceBinding = this.lookupModuleScope("type", ifaceName);
-      if (ifaceBinding === null) {
+      if (!ifaceBinding.ok) {
         continue;
       }
-      const ifaceSig: Signature = this.signatureChecker.signatureOf(ifaceBinding.defId);
+      const ifaceSig: Signature = this.signatureChecker.signatureOf(ifaceBinding.value.defId);
       if (ifaceSig.kind !== "interface") {
         continue;
       }
       const methodLookup = this.signatureChecker.lookupInterfaceMethod(
-        ifaceBinding.defId,
+        ifaceBinding.value.defId,
         methodName,
       );
       if (methodLookup.ok) {
-        return methodLookup.value.defId;
+        return ok<DefId, NotFound>(methodLookup.value.defId);
       }
     }
-    const absent: DefId | null = null;
-    return absent;
+    return notFound<DefId>();
   }
 
   /**
@@ -4798,39 +4817,38 @@ export class CfgBuilder {
    * @returns The type's DefId, or `null` if the TypeRepr has no
    *          associated DefId (e.g. primitives, tuples, arrays, Fn).
    */
-  private typeDefIdOfRepr(repr: TypeRepr): DefId | null {
+  private typeDefIdOfRepr(repr: TypeRepr): LookupResult<DefId> {
     if (
       repr.kind === "Struct" ||
       repr.kind === "Enum" ||
       repr.kind === "Union" ||
       repr.kind === "Opaque"
     ) {
-      return repr.defId;
+      return ok<DefId, NotFound>(repr.defId);
     }
     if (repr.kind === "Maybe") {
       const entry: BuiltinEntry | undefined = BUILTINS_BY_NAME.get("Maybe");
-      return entry !== undefined ? entry.defId : null;
+      return entry !== undefined ? ok<DefId, NotFound>(entry.defId) : notFound<DefId>();
     }
     if (repr.kind === "Span") {
       const entry: BuiltinEntry | undefined = BUILTINS_BY_NAME.get("Span");
-      return entry !== undefined ? entry.defId : null;
+      return entry !== undefined ? ok<DefId, NotFound>(entry.defId) : notFound<DefId>();
     }
     if (repr.kind === "Task") {
       const entry: BuiltinEntry | undefined = BUILTINS_BY_NAME.get("Task");
-      return entry !== undefined ? entry.defId : null;
+      return entry !== undefined ? ok<DefId, NotFound>(entry.defId) : notFound<DefId>();
     }
     if (repr.kind === "MutBypass") {
       const entry: BuiltinEntry | undefined = BUILTINS_BY_NAME.get("MutBypass");
-      return entry !== undefined ? entry.defId : null;
+      return entry !== undefined ? ok<DefId, NotFound>(entry.defId) : notFound<DefId>();
     }
     // Primitive builtins (Usize, Bool, …) use reserved DefIds so
     // `conform Usize to Display` / `Display::fmt(ref Usize, …)` resolve
     // via `extendInstanceMethods` keys `${builtinDefId}::fmt`.
     if (repr.kind === "Primitive") {
-      return builtinDefIdForPrim(repr.prim);
+      return ok<DefId, NotFound>(builtinDefIdForPrim(repr.prim));
     }
-    const absent: DefId | null = null;
-    return absent;
+    return notFound<DefId>();
   }
 
   /**
@@ -4843,16 +4861,22 @@ export class CfgBuilder {
    * @param name - Identifier to look up.
    * @returns The binding, or `null`.
    */
-  private lookupModuleScope(ns: Namespace, name: string): ScopeBinding | null {
+  private lookupModuleScope(ns: Namespace, name: string): LookupResult<ScopeBinding> {
     const primary: ScopeBinding | null = lookupInScopeChain(this.moduleScope, ns, name);
     if (primary !== null) {
-      return primary;
+      return ok<ScopeBinding, NotFound>(primary);
     }
     if (this.expansionOriginScope !== null) {
-      return lookupInScopeChain(this.expansionOriginScope, ns, name);
+      const expansion: ScopeBinding | null = lookupInScopeChain(
+        this.expansionOriginScope,
+        ns,
+        name,
+      );
+      if (expansion !== null) {
+        return ok<ScopeBinding, NotFound>(expansion);
+      }
     }
-    const absent: ScopeBinding | null = null;
-    return absent;
+    return notFound<ScopeBinding>();
   }
 
   /**
@@ -4874,17 +4898,18 @@ export class CfgBuilder {
     readonly callee: Expr;
     readonly args: readonly Arg[];
     readonly span: SourceSpan;
-  }): Operand | null {
+  }): LookupResult<Operand> {
     if (expr.callee.kind !== "Path") {
-      const absent: Operand | null = null;
-      return absent;
+      return notFound<Operand>();
     }
     const path: Path = expr.callee.path;
     // Builtin `Maybe` sum-type constructors (Spec §4.1 / §6.5).
     if (path.segments.length === 2 && path.segments[0]!.name === "Maybe") {
       const variantName: string = path.segments[1]!.name;
       if (variantName === "some" || variantName === "none") {
-        return this.lowerMaybeConstructorCall(path, variantName, expr.args, expr.span);
+        return ok<Operand, NotFound>(
+          this.lowerMaybeConstructorCall(path, variantName, expr.args, expr.span),
+        );
       }
     }
     // User enum variant constructor: `Enum.Variant(args…)`.
@@ -4892,22 +4917,24 @@ export class CfgBuilder {
       const enumName: string = path.segments[0]!.name;
       const variantName: string = path.segments[1]!.name;
       const typeBinding = this.lookupModuleScope("type", enumName);
-      if (typeBinding !== null) {
-        const typeSig: Signature = this.signatureChecker.signatureOf(typeBinding.defId);
+      if (typeBinding.ok) {
+        const typeSig: Signature = this.signatureChecker.signatureOf(typeBinding.value.defId);
         if (typeSig.kind === "enum") {
           const variantIdx: number = typeSig.fields.findIndex((fi) => fi.name === variantName);
           if (variantIdx >= 0) {
             // Prefer a static method of the same name when one exists
             // (e.g. synthesized `Type::info()` is never a variant).
-            const staticKey: string = `${typeBinding.defId as number}::${variantName}`;
+            const staticKey: string = `${typeBinding.value.defId as number}::${variantName}`;
             if (!this.extendStaticMethods.has(staticKey)) {
-              return this.lowerEnumVariantConstructorCall(
-                typeBinding.defId,
-                typeSig,
-                variantName,
-                variantIdx,
-                expr.args,
-                expr.span,
+              return ok<Operand, NotFound>(
+                this.lowerEnumVariantConstructorCall(
+                  typeBinding.value.defId,
+                  typeSig,
+                  variantName,
+                  variantIdx,
+                  expr.args,
+                  expr.span,
+                ),
               );
             }
           }
@@ -4922,20 +4949,19 @@ export class CfgBuilder {
       // A value-namespace function of the same name wins over type
       // construction (call the function, do not build the type).
       const valueBinding = this.lookupModuleScope("value", typeName);
-      if (valueBinding !== null) {
-        const valueSig: Signature = this.signatureChecker.signatureOf(valueBinding.defId);
+      if (valueBinding.ok) {
+        const valueSig: Signature = this.signatureChecker.signatureOf(valueBinding.value.defId);
         if (
           valueSig.kind === "function" ||
           valueSig.kind === "const" ||
           valueSig.kind === "static"
         ) {
-          const absent: Operand | null = null;
-          return absent;
+          return notFound<Operand>();
         }
       }
       const typeBinding = this.lookupModuleScope("type", typeName);
-      if (typeBinding !== null) {
-        const typeSig: Signature = this.signatureChecker.signatureOf(typeBinding.defId);
+      if (typeBinding.ok) {
+        const typeSig: Signature = this.signatureChecker.signatureOf(typeBinding.value.defId);
         if (typeSig.kind === "struct" && typeSig.fields.length > 0) {
           // Tuple structs use `_0`, `_1`, … field names. Named-field
           // structs are constructed via StructExpr, not Call — reject
@@ -4944,18 +4970,19 @@ export class CfgBuilder {
             (fi, i: number) => fi.name === `_${i}`,
           );
           if (isTupleStruct && expr.args.length === typeSig.fields.length) {
-            return this.lowerTupleStructConstructorCall(
-              typeBinding.defId,
-              typeSig,
-              expr.args,
-              expr.span,
+            return ok<Operand, NotFound>(
+              this.lowerTupleStructConstructorCall(
+                typeBinding.value.defId,
+                typeSig,
+                expr.args,
+                expr.span,
+              ),
             );
           }
         }
       }
     }
-    const absent: Operand | null = null;
-    return absent;
+    return notFound<Operand>();
   }
 
   /**
@@ -5157,10 +5184,9 @@ export class CfgBuilder {
    * @param callee - The callee expression.
    * @returns The DefId, or `null` if the callee is not a statically-resolvable path.
    */
-  private extractCalleeDefId(callee: Expr): DefId | null {
+  private extractCalleeDefId(callee: Expr): LookupResult<DefId> {
     if (callee.kind !== "Path") {
-      const absent: DefId | null = null;
-      return absent;
+      return notFound<DefId>();
     }
     const path: Path = callee.path;
     if (path.segments.length === 1) {
@@ -5168,18 +5194,17 @@ export class CfgBuilder {
       // Check the local scope first (closures capture by name).
       const local: LocalId | undefined = this.lookupLocal(name);
       if (local !== undefined) {
-        const absent: DefId | null = null;
-        return absent;
+        return notFound<DefId>();
       }
       // Check the module scope.
       const binding = this.lookupModuleScope("value", name);
-      if (binding !== null) {
-        return binding.defId;
+      if (binding.ok) {
+        return ok<DefId, NotFound>(binding.value.defId);
       }
       // Check the builtins table.
       const builtin = BUILTINS_BY_NAME.get(name);
       if (builtin !== undefined) {
-        return builtin.defId;
+        return ok<DefId, NotFound>(builtin.defId);
       }
       // Spec §11.7 / §12.3.1: origin-module fallback. When the path
       // segment carries `originModuleId` (set by QuoteExpander during
@@ -5191,7 +5216,7 @@ export class CfgBuilder {
       if (originId !== undefined) {
         const originDefId: DefId | null = this.originModuleCalleeResolver(originId, name, "value");
         if (originDefId !== null) {
-          return originDefId;
+          return ok<DefId, NotFound>(originDefId);
         }
       }
     }
@@ -5220,23 +5245,23 @@ export class CfgBuilder {
       // `t.as_slice()` call inside `MyText.as_slice`'s body.
       const localRecv: LocalId | undefined = this.lookupLocal(typeName);
       if (localRecv !== undefined) {
-        const localDecl: LocalDecl | undefined = this.locals[localRecv as unknown as number];
+        const localDecl: LocalDecl | undefined = this.locals[localRecv];
         if (localDecl !== undefined) {
-          const instanceDefId: DefId | null = this.resolveInherentInstanceMethodByType(
+          const instanceDefIdRes = this.resolveInherentInstanceMethodByType(
             localDecl.type,
             methodName,
           );
-          if (instanceDefId !== null) {
+          if (instanceDefIdRes.ok) {
             // Record the receiver LocalId so {@link lowerCallExpr}
             // can prepend the receiver operand to the argument
             // list (Aster's `self` parameter convention).
             this.pendingInstanceReceiver = place(localRecv);
-            return instanceDefId;
+            return instanceDefIdRes;
           }
         }
       }
       const typeBinding = this.lookupModuleScope("type", typeName);
-      if (typeBinding !== null) {
+      if (typeBinding.ok) {
         // @derive(RuntimeInfo) synthesis (Spec §17.3): when a struct /
         // enum / union is annotated `@derive(RuntimeInfo)`, the
         // compiler synthesizes a `Type::info()` static method that
@@ -5250,26 +5275,26 @@ export class CfgBuilder {
         // function-symbol name (which doesn't exist for the type's
         // DefId).
         if (methodName === "info") {
-          const typeSig: Signature = this.signatureChecker.signatureOf(typeBinding.defId);
+          const typeSig: Signature = this.signatureChecker.signatureOf(typeBinding.value.defId);
           if (
             (typeSig.kind === "struct" || typeSig.kind === "enum" || typeSig.kind === "union") &&
             signatureHasDeriveRuntimeInfo(typeSig)
           ) {
-            this.typeInfoAccessorCalls.add(typeBinding.defId);
-            return typeBinding.defId;
+            this.typeInfoAccessorCalls.add(typeBinding.value.defId);
+            return ok<DefId, NotFound>(typeBinding.value.defId);
           }
         }
-        const key: string = `${typeBinding.defId as number}::${methodName}`;
+        const key: string = `${typeBinding.value.defId as number}::${methodName}`;
         const staticMethodDefId: DefId | undefined = this.extendStaticMethods.get(key);
         if (staticMethodDefId !== undefined) {
-          return staticMethodDefId;
+          return ok<DefId, NotFound>(staticMethodDefId);
         }
       }
       // Fallback: try the value namespace (top-level functions /
       // constants / statics).
       const valueBinding = this.lookupModuleScope("value", methodName);
-      if (valueBinding !== null) {
-        return valueBinding.defId;
+      if (valueBinding.ok) {
+        return ok<DefId, NotFound>(valueBinding.value.defId);
       }
       // Cross-module function call: `pkg.function(...)` where the
       // first segment is a package name (e.g. `std.stdout()`,
@@ -5285,7 +5310,7 @@ export class CfgBuilder {
         methodName,
       );
       if (crossFnDefId !== null) {
-        return crossFnDefId;
+        return ok<DefId, NotFound>(crossFnDefId);
       }
       // Spec §11.7 / §12.3.1: origin-module fallback for 2-segment
       // paths. When segments carry `originModuleId` (set by
@@ -5294,7 +5319,7 @@ export class CfgBuilder {
       const seg0Origin: number | undefined = path.segments[0]!.originModuleId;
       const seg1Origin: number | undefined = path.segments[1]!.originModuleId;
       // Try resolving the type name via the first segment's origin.
-      if (typeBinding === null && seg0Origin !== undefined) {
+      if (!typeBinding.ok && seg0Origin !== undefined) {
         const originTypeDefId: DefId | null = this.originModuleCalleeResolver(
           seg0Origin,
           typeName,
@@ -5304,7 +5329,7 @@ export class CfgBuilder {
           const key: string = `${originTypeDefId as number}::${methodName}`;
           const staticMethodDefId: DefId | undefined = this.extendStaticMethods.get(key);
           if (staticMethodDefId !== undefined) {
-            return staticMethodDefId;
+            return ok<DefId, NotFound>(staticMethodDefId);
           }
           // Try the origin module for the method name too.
           const segOrigin: number | undefined = seg1Origin ?? seg0Origin;
@@ -5314,7 +5339,7 @@ export class CfgBuilder {
             "value",
           );
           if (originMethodDefId !== null) {
-            return originMethodDefId;
+            return ok<DefId, NotFound>(originMethodDefId);
           }
         }
       }
@@ -5326,7 +5351,7 @@ export class CfgBuilder {
           "value",
         );
         if (originMethodDefId !== null) {
-          return originMethodDefId;
+          return ok<DefId, NotFound>(originMethodDefId);
         }
       }
     }
@@ -5351,7 +5376,7 @@ export class CfgBuilder {
       const firstSegName: string = path.segments[0]!.name;
       const localRecv: LocalId | undefined = this.lookupLocal(firstSegName);
       if (localRecv !== undefined) {
-        const localDecl: LocalDecl | undefined = this.locals[localRecv as unknown as number];
+        const localDecl: LocalDecl | undefined = this.locals[localRecv];
         if (localDecl !== undefined) {
           const methodName: string = path.segments[path.segments.length - 1]!.name;
           // Walk middle segments as field projections to recover the
@@ -5409,13 +5434,13 @@ export class CfgBuilder {
             currentTypeId = stepped.value;
           }
           if (walkOk) {
-            const instanceDefId: DefId | null = this.resolveInherentInstanceMethodByType(
+            const instanceDefIdRes = this.resolveInherentInstanceMethodByType(
               currentTypeId,
               methodName,
             );
-            if (instanceDefId !== null) {
+            if (instanceDefIdRes.ok) {
               this.pendingInstanceReceiver = { local: localRecv, projections };
-              return instanceDefId;
+              return instanceDefIdRes;
             }
           }
         }
@@ -5425,8 +5450,8 @@ export class CfgBuilder {
       const enumName: string = path.segments[0]!.name;
       const methodName: string = path.segments[path.segments.length - 1]!.name;
       const typeBinding = this.lookupModuleScope("type", enumName);
-      if (typeBinding !== null) {
-        const typeSig: Signature = this.signatureChecker.signatureOf(typeBinding.defId);
+      if (typeBinding.ok) {
+        const typeSig: Signature = this.signatureChecker.signatureOf(typeBinding.value.defId);
         if (typeSig.kind === "enum") {
           // Variant injection: the receiver's type is the parent
           // enum. Resolve the method via the Tier 1 inherent-method
@@ -5434,11 +5459,8 @@ export class CfgBuilder {
           // for the first two segments; we resolve the method by
           // the enum type's DefId directly.
           const enumTypeId: TypeId = this.interner.intern(typeSig.selfType);
-          const instanceDefId: DefId | null = this.resolveInherentInstanceMethodByType(
-            enumTypeId,
-            methodName,
-          );
-          if (instanceDefId !== null) {
+          const instanceDefIdRes = this.resolveInherentInstanceMethodByType(enumTypeId, methodName);
+          if (instanceDefIdRes.ok) {
             // Record the receiver path (the first two segments) so
             // `lowerCallExpr` can synthesize a receiver operand by
             // lowering the enum variant constructor expression and
@@ -5450,7 +5472,7 @@ export class CfgBuilder {
               segments: [path.segments[0]!, path.segments[1]!],
               span: path.span,
             };
-            return instanceDefId;
+            return instanceDefIdRes;
           }
         }
       }
@@ -5463,11 +5485,10 @@ export class CfgBuilder {
         methodName,
       );
       if (crossId !== null) {
-        return crossId;
+        return ok<DefId, NotFound>(crossId);
       }
     }
-    const absent: DefId | null = null;
-    return absent;
+    return notFound<DefId>();
   }
 
   /**
@@ -5487,8 +5508,8 @@ export class CfgBuilder {
     if (expr.base.kind === "Path" && expr.field.kind === "Name") {
       const typeName: string = expr.base.path.segments[expr.base.path.segments.length - 1]!.name;
       const typeBinding = this.lookupModuleScope("type", typeName);
-      if (typeBinding !== null) {
-        const typeSig: Signature = this.signatureChecker.signatureOf(typeBinding.defId);
+      if (typeBinding.ok) {
+        const typeSig: Signature = this.signatureChecker.signatureOf(typeBinding.value.defId);
         if (typeSig.kind === "enum") {
           const variantPath: Path = {
             segments: [
@@ -5537,7 +5558,7 @@ export class CfgBuilder {
     // projection chain `Deref → Field` lowers to `(*_l4).len` (or
     // equivalently `_l4->len`) in C, which is the correct form.
     const baseLocal: LocalId = materializedBase.place.local;
-    const baseDecl: LocalDecl | undefined = this.locals[baseLocal as unknown as number];
+    const baseDecl: LocalDecl | undefined = this.locals[baseLocal];
     const projections: Projection[] = [...materializedBase.place.projections];
     let currentTypeId: TypeId | undefined = baseDecl?.type;
     if (baseDecl !== undefined) {
@@ -5843,8 +5864,7 @@ export class CfgBuilder {
     // and downstream `bytes.len` would fail to project the Span's `len`
     // field.
     if (operand.place.projections.length === 0) {
-      const operandLocal: LocalDecl | undefined =
-        this.locals[operand.place.local as unknown as number];
+      const operandLocal: LocalDecl | undefined = this.locals[operand.place.local];
       if (operandLocal !== undefined) {
         const localRepr: TypeRepr = this.interner.resolve(operandLocal.type);
         if (localRepr.kind !== "Error") {
@@ -5879,7 +5899,7 @@ export class CfgBuilder {
    *          projection-skip reason.
    */
   private projectTypeOfPlace(p: Place): Result<TypeId, ProjectionReason> {
-    const baseDecl: LocalDecl | undefined = this.locals[p.local as unknown as number];
+    const baseDecl: LocalDecl | undefined = this.locals[p.local];
     if (baseDecl === undefined) {
       return err("BaseLocalMissing");
     }
@@ -6272,7 +6292,7 @@ export class CfgBuilder {
    */
   private withAutoDeref(p: Place): Projection[] {
     const projections: Projection[] = [...p.projections];
-    const baseDecl: LocalDecl | undefined = this.locals[p.local as unknown as number];
+    const baseDecl: LocalDecl | undefined = this.locals[p.local];
     if (baseDecl === undefined) {
       return projections;
     }
@@ -6307,7 +6327,10 @@ export class CfgBuilder {
     readonly value: Expr;
     readonly span: SourceSpan;
   }): Operand {
-    let targetPlace: Place | null = this.lowerPlace(expr.target);
+    let targetPlace: Place | null = ((): Place | null => {
+      const r = this.lowerPlace(expr.target);
+      return r.ok ? r.value : null;
+    })();
     // Spec §17.18 / §6.6: assignment to a top-level `var static`
     // global. `lowerPlace` only resolves locals (MIR Places are
     // local-indexed); a `static` is not a local, so it returns null
@@ -6336,10 +6359,11 @@ export class CfgBuilder {
       return this.makeConstOperand({ kind: "Null", type: this.interner.intern(voidType()) });
     }
     // Compound assignment: desugar to `target = target OP value`.
-    const op: AstBinOp | null = compoundAssignOpToBinOp(expr.op);
-    if (op === null) {
+    const opRes: LookupResult<AstBinOp> = compoundAssignOpToBinOp(expr.op);
+    if (!opRes.ok) {
       return this.makeConstOperand({ kind: "Null", type: this.interner.intern(voidType()) });
     }
+    const op: AstBinOp = opRes.value;
     const mirOp: BinaryOp = astBinOpToMir(op);
     const targetOperand: Operand = { kind: "Use", place: targetPlace };
     const resultType: TypeId = this.inferExprType(expr.target);
@@ -6381,11 +6405,11 @@ export class CfgBuilder {
     }
     const name: string = target.path.segments[0]!.name;
     const binding = this.lookupModuleScope("value", name);
-    if (binding === null) {
+    if (!binding.ok) {
       const notFound: Place | null = null;
       return notFound;
     }
-    const sig: Signature = this.signatureChecker.signatureOf(binding.defId);
+    const sig: Signature = this.signatureChecker.signatureOf(binding.value.defId);
     if (sig.kind !== "static") {
       const notStatic: Place | null = null;
       return notStatic;
@@ -6393,13 +6417,17 @@ export class CfgBuilder {
     // Memoize: reuse the same alias local across all assignments to
     // this `static` within the function, so the C codegen emits a
     // single declaration per global (not one per assignment site).
-    const cacheKey: string = `__static_alias_${binding.defId as number}`;
+    const cacheKey: string = `__static_alias_${binding.value.defId as number}`;
     const cached: LocalId | undefined = this.staticAliasCache.get(cacheKey);
     if (cached !== undefined) {
       return place(cached);
     }
     const staticTypeId: TypeId = this.interner.intern(sig.selfType);
-    const aliasLocal: LocalId = this.allocLocal(staticTypeId, target.path.span, binding.defId);
+    const aliasLocal: LocalId = this.allocLocal(
+      staticTypeId,
+      target.path.span,
+      binding.value.defId,
+    );
     this.staticAliasCache.set(cacheKey, aliasLocal);
     return place(aliasLocal);
   }
@@ -6410,21 +6438,21 @@ export class CfgBuilder {
    * @param expr - The expression.
    * @returns The `Place`, or `null` if the expression is not a place.
    */
-  private lowerPlace(expr: Expr): Place | null {
+  private lowerPlace(expr: Expr): LookupResult<Place> {
     switch (expr.kind) {
       case "Path": {
-        if (expr.path.segments.length !== 1) {
-          const absent: Place | null = null;
-          return absent;
+        const segments: readonly PathSegment[] = expr.path.segments;
+        if (segments.length === 0) {
+          return notFound<Place>();
         }
-        const name: string = expr.path.segments[0]!.name;
+        const name: string = segments[0]!.name;
         const local: LocalId | undefined = this.lookupLocal(name);
         if (local === undefined) {
-          const absent: Place | null = null;
-          return absent;
+          return notFound<Place>();
         }
-        const generics: readonly GenericArg[] = expr.path.segments[0]!.generics;
+        const generics: readonly GenericArg[] = segments[0]!.generics;
         let currentPlace: Place = this.placeOfLocal(local);
+        // Handle generic args on the first segment (indexing / subslicing).
         for (const ga of generics) {
           let indexExpr: Expr;
           if (ga.kind === "Type") {
@@ -6461,67 +6489,133 @@ export class CfgBuilder {
             };
           }
         }
-        return currentPlace;
+        // Handle subsequent path segments as field accesses. A
+        // multi-segment path like `self.value` is parsed as a Path (not a
+        // FieldAccess), so without this loop `lowerPlace` would return
+        // null for any path with more than one segment — silently
+        // dropping assignments like `self.value += 1`. Each segment after
+        // the first adds a Field projection, with auto-deref when the
+        // current base type is a `Ref` or `Ptr` (e.g. `self: mut Counter`
+        // is a reference parameter, so `self.value` needs a Deref before
+        // the Field projection).
+        for (let segIdx: number = 1; segIdx < segments.length; segIdx += 1) {
+          const seg: PathSegment = segments[segIdx]!;
+          // Auto-deref: if the current type is a Ref/Ptr, add a Deref
+          // projection and step through it before resolving the field.
+          const autoDerefProjs: Projection[] = this.withAutoDeref(currentPlace);
+          if (autoDerefProjs.length > currentPlace.projections.length) {
+            currentPlace = {
+              local: currentPlace.local,
+              projections: autoDerefProjs,
+            };
+          }
+          // Resolve the current base type for field-index lookup.
+          const baseDecl: LocalDecl | undefined = this.locals[currentPlace.local];
+          let baseTypeId: TypeId | undefined = baseDecl?.type;
+          if (baseTypeId !== undefined) {
+            let baseRepr: TypeRepr = this.interner.resolve(baseTypeId);
+            for (const proj of currentPlace.projections) {
+              const stepped = this.projectOneType(this.interner.intern(baseRepr), proj);
+              if (!stepped.ok) {
+                baseTypeId = undefined;
+                break;
+              }
+              baseRepr = this.interner.resolve(stepped.value);
+              baseTypeId = stepped.value;
+            }
+          }
+          const fieldIndex: number =
+            baseTypeId !== undefined
+              ? this.resolveFieldIndex(baseTypeId, { kind: "Name", name: seg.name, span: seg.span })
+              : 0;
+          currentPlace = {
+            local: currentPlace.local,
+            projections: [...currentPlace.projections, { kind: "Field", index: fieldIndex }],
+          };
+        }
+        return ok<Place, NotFound>(currentPlace);
       }
       case "FieldAccess": {
-        const base: Place | null = this.lowerPlace(expr.base);
-        if (base === null) {
-          const absent: Place | null = null;
-          return absent;
+        const baseRes = this.lowerPlace(expr.base);
+        if (!baseRes.ok) {
+          return notFound<Place>();
         }
-        let baseTypeId: TypeId | undefined = this.locals[base.local as unknown as number]?.type;
+        const base: Place = baseRes.value;
+        let baseTypeId: TypeId | undefined = this.locals[base.local]?.type;
+        let baseRepr: TypeRepr | undefined;
         if (baseTypeId !== undefined) {
-          let baseRepr: TypeRepr = this.interner.resolve(baseTypeId);
+          baseRepr = this.interner.resolve(baseTypeId);
           for (const proj of base.projections) {
             const stepped = this.projectOneType(this.interner.intern(baseRepr), proj);
-            if (!stepped.ok) break;
+            if (!stepped.ok) {
+              baseRepr = undefined;
+              break;
+            }
             baseRepr = this.interner.resolve(stepped.value);
             baseTypeId = stepped.value;
           }
         }
+        // Auto-deref: when the base (after existing projections) is a
+        // `Ref` or `Ptr`, insert a `Deref` projection before the field
+        // access. Without this, `self.field` on a `mut self: ref T`
+        // parameter produces `Place { local, projections: [Field(i)] }`
+        // (missing Deref), and the C codegen cannot store through the
+        // pointer — silently dropping `self.field += 1` and similar
+        // compound assignments. This mirrors the `withAutoDeref` logic
+        // already used by the `Index` and `Path`-with-generics cases.
+        const projections: Projection[] = [...base.projections];
+        if (baseRepr !== undefined && (baseRepr.kind === "Ref" || baseRepr.kind === "Ptr")) {
+          projections.push({ kind: "Deref" });
+          const derefStepped = this.projectOneType(this.interner.intern(baseRepr), {
+            kind: "Deref",
+          });
+          if (derefStepped.ok) {
+            baseTypeId = derefStepped.value;
+          }
+        }
         const fieldIndex: number =
           baseTypeId !== undefined ? this.resolveFieldIndex(baseTypeId, expr.field) : 0;
-        return {
+        return ok<Place, NotFound>({
           local: base.local,
-          projections: [...base.projections, { kind: "Field", index: fieldIndex }],
-        };
+          projections: [...projections, { kind: "Field", index: fieldIndex }],
+        });
       }
       case "Index": {
-        const base: Place | null = this.lowerPlace(expr.base);
-        if (base === null) {
-          const absent: Place | null = null;
-          return absent;
+        const baseRes = this.lowerPlace(expr.base);
+        if (!baseRes.ok) {
+          return notFound<Place>();
         }
+        const base: Place = baseRes.value;
         if (expr.index.kind === "Range") {
           const fromOperand: Operand = this.lowerExpr(expr.index.start);
           const toOperand: Operand = this.lowerRangeExclusiveEnd(
             expr.index.finish,
             expr.index.inclusive,
           );
-          return {
+          return ok<Place, NotFound>({
             local: base.local,
             projections: [
               ...this.withAutoDeref(base),
               { kind: "Subslice", from: fromOperand, to: toOperand },
             ],
-          };
+          });
         }
         const indexOperand: Operand = this.lowerExpr(expr.index);
-        return {
+        return ok<Place, NotFound>({
           local: base.local,
           projections: [...this.withAutoDeref(base), { kind: "Index", offset: indexOperand }],
-        };
+        });
       }
       case "Deref": {
-        const base: Place | null = this.lowerPlace(expr.expr);
-        if (base === null) {
-          const absent: Place | null = null;
-          return absent;
+        const baseRes = this.lowerPlace(expr.expr);
+        if (!baseRes.ok) {
+          return notFound<Place>();
         }
-        return {
+        const base: Place = baseRes.value;
+        return ok<Place, NotFound>({
           local: base.local,
           projections: [...base.projections, { kind: "Deref" }],
-        };
+        });
       }
       case "IntLit":
       case "FloatLit":
@@ -6567,8 +6661,7 @@ export class CfgBuilder {
       case "Quote":
       case "Unquote":
       case "ErrorExpr": {
-        const absent: Place | null = null;
-        return absent;
+        return notFound<Place>();
       }
     }
   }
@@ -6798,7 +6891,7 @@ export class CfgBuilder {
         );
         const effectiveType: TypeId = this.refineLocalType(initOperand, initType);
         const scrutLocal: LocalId = this.allocLocal(effectiveType, cond.init.span);
-        const localDecl: LocalDecl | undefined = this.locals[scrutLocal as unknown as number];
+        const localDecl: LocalDecl | undefined = this.locals[scrutLocal];
         if (localDecl !== undefined) {
           (localDecl as { mutable: boolean }).mutable = false;
         }
@@ -7411,7 +7504,7 @@ export class CfgBuilder {
   private isRangeStructDefId(defId: DefId): boolean {
     for (const name of ["Range", "RangeInclusive"] as const) {
       const binding = this.lookupModuleScope("type", name);
-      if (binding !== null && binding.defId === defId) {
+      if (binding.ok && binding.value.defId === defId) {
         return true;
       }
     }
@@ -7469,7 +7562,7 @@ export class CfgBuilder {
       },
     });
     const inclBinding = this.lookupModuleScope("type", "RangeInclusive");
-    const isInclusive: boolean = inclBinding !== null && inclBinding.defId === rangeDefId;
+    const isInclusive: boolean = inclBinding.ok && inclBinding.value.defId === rangeDefId;
     if (isInclusive) {
       const oneOperand: Operand = this.makeConstOperand({
         kind: "Int",
@@ -7492,8 +7585,8 @@ export class CfgBuilder {
     // Reuse the same CFG shape as lowerForRangeExpr via a synthetic
     // AST Range whose endpoints are Paths to the locals we just filled.
     // Binding names are ephemeral and unique per loop.
-    const startName: string = `__range_start_${startLocal as unknown as number}`;
-    const finishName: string = `__range_end_${finishLocal as unknown as number}`;
+    const startName: string = `__range_start_${startLocal}`;
+    const finishName: string = `__range_end_${finishLocal}`;
     this.currentScope.bindings.set(startName, startLocal);
     this.currentScope.bindings.set(finishName, finishLocal);
     const synSpan: SourceSpan = expr.span;
@@ -7576,12 +7669,11 @@ export class CfgBuilder {
     });
     const iterType: TypeId =
       iterateOperand.kind === "Use"
-        ? (this.locals[iterateOperand.place.local as unknown as number]?.type ??
-          this.interner.intern(errorType()))
+        ? (this.locals[iterateOperand.place.local]?.type ?? this.interner.intern(errorType()))
         : this.interner.intern(errorType());
     const iterLocal: LocalId = this.allocLocal(iterType);
     this.emitAssign(place(iterLocal), { kind: "Use", operand: iterateOperand });
-    const iterName: string = `__iter_${iterLocal as unknown as number}`;
+    const iterName: string = `__iter_${iterLocal}`;
     this.currentScope.bindings.set(iterName, iterLocal);
 
     if (!this.isTerminated(this.currentInstrs)) {
@@ -7609,8 +7701,7 @@ export class CfgBuilder {
     });
     const maybeType: TypeId =
       nextOperand.kind === "Use"
-        ? (this.locals[nextOperand.place.local as unknown as number]?.type ??
-          this.interner.intern(errorType()))
+        ? (this.locals[nextOperand.place.local]?.type ?? this.interner.intern(errorType()))
         : this.interner.intern(errorType());
     const maybeLocal: LocalId = this.allocLocal(maybeType);
     this.emitAssign(place(maybeLocal), { kind: "Use", operand: nextOperand });
@@ -7618,7 +7709,7 @@ export class CfgBuilder {
     const boolType: TypeId = this.interner.intern(primType("Bool"));
     // Prefer `is_some()` (works for both tagged and niche Maybe layouts)
     // over a raw Discriminant read.
-    const maybeName: string = `__maybe_${maybeLocal as unknown as number}`;
+    const maybeName: string = `__maybe_${maybeLocal}`;
     this.currentScope.bindings.set(maybeName, maybeLocal);
     const isSomeOperand: Operand = this.lowerMethodCallExpr({
       receiver: {
@@ -7938,11 +8029,11 @@ export class CfgBuilder {
     readonly value: Expr | null;
     readonly span: SourceSpan;
   }): Operand {
-    const loopScope: CfgScope | null = this.findScopeWithBreakTarget(expr.label);
-    if (loopScope !== null && loopScope.breakTarget !== null) {
+    const loopScopeRes = this.findScopeWithBreakTarget(expr.label);
+    if (loopScopeRes.ok && loopScopeRes.value.breakTarget !== null) {
       // Finalize loop-body locals before leaving the loop (Spec §5.5).
-      this.emitCleanupDropsThroughScope(loopScope, null);
-      this.emitGoto(loopScope.breakTarget);
+      this.emitCleanupDropsThroughScope(loopScopeRes.value, null);
+      this.emitGoto(loopScopeRes.value.breakTarget);
       this.finishBlock();
     }
     this.currentBlockId = this.allocBlockId();
@@ -7960,11 +8051,11 @@ export class CfgBuilder {
     readonly label: string | null;
     readonly span: SourceSpan;
   }): Operand {
-    const loopScope: CfgScope | null = this.findScopeWithContinueTarget(expr.label);
-    if (loopScope !== null && loopScope.continueTarget !== null) {
+    const loopScopeRes = this.findScopeWithContinueTarget(expr.label);
+    if (loopScopeRes.ok && loopScopeRes.value.continueTarget !== null) {
       // Finalize this iteration's locals before the next (Spec §5.5).
-      this.emitCleanupDropsThroughScope(loopScope, null);
-      this.emitGoto(loopScope.continueTarget);
+      this.emitCleanupDropsThroughScope(loopScopeRes.value, null);
+      this.emitGoto(loopScopeRes.value.continueTarget);
       this.finishBlock();
     }
     this.currentBlockId = this.allocBlockId();
@@ -7978,18 +8069,17 @@ export class CfgBuilder {
    * @param label - Loop label, or `null` for the innermost loop.
    * @returns The matching scope, or `null`.
    */
-  private findScopeWithBreakTarget(label: string | null): CfgScope | null {
+  private findScopeWithBreakTarget(label: string | null): LookupResult<CfgScope> {
     let curr: CfgScope | null = this.currentScope;
     while (curr !== null) {
       if (curr.breakTarget !== null) {
         if (label === null || curr.label === label) {
-          return curr;
+          return ok<CfgScope, NotFound>(curr);
         }
       }
       curr = curr.parent;
     }
-    const absent: CfgScope | null = null;
-    return absent;
+    return notFound<CfgScope>();
   }
 
   /**
@@ -7998,18 +8088,17 @@ export class CfgBuilder {
    * @param label - Loop label, or `null` for the innermost loop.
    * @returns The matching scope, or `null`.
    */
-  private findScopeWithContinueTarget(label: string | null): CfgScope | null {
+  private findScopeWithContinueTarget(label: string | null): LookupResult<CfgScope> {
     let curr: CfgScope | null = this.currentScope;
     while (curr !== null) {
       if (curr.continueTarget !== null) {
         if (label === null || curr.label === label) {
-          return curr;
+          return ok<CfgScope, NotFound>(curr);
         }
       }
       curr = curr.parent;
     }
-    const absent: CfgScope | null = null;
-    return absent;
+    return notFound<CfgScope>();
   }
 
   /**
@@ -8222,8 +8311,10 @@ export class CfgBuilder {
     const innerTypeId: TypeId = this.typeOfOperand(innerOperand);
     const innerRepr: TypeRepr = this.interner.resolve(innerTypeId);
     let resultTypeId: TypeId = innerTypeId;
+    let isTask: boolean = false;
     if (innerRepr.kind === "Task") {
       resultTypeId = innerRepr.result;
+      isTask = true;
     } else if (
       (innerRepr.kind === "Struct" || innerRepr.kind === "Opaque") &&
       innerRepr.args.length > 0
@@ -8233,19 +8324,46 @@ export class CfgBuilder {
       );
       if (entry !== undefined && entry.name === "Task") {
         resultTypeId = innerRepr.args[0]!;
+        isTask = true;
       }
     }
+    // If the inner expression is not a Task[T], `await` is a no-op
+    // (Spec §12.1: awaiting a non-Task value returns the value itself).
+    // This occurs in the Task.cancel / Task.poll methods where `await`
+    // is applied to poll results (I32) or other non-Task expressions.
+    if (!isTask) {
+      return innerOperand;
+    }
+    // Store the task in a local that survives across the Suspend yield.
+    const taskLocal: LocalId = this.allocLocal(innerTypeId);
+    this.emitAssign(place(taskLocal), { kind: "Use", operand: innerOperand });
+    // Emit a Call to the `await` intrinsic. The C codegen recognizes this
+    // intrinsic and emits the proper poll-and-extract sequence.
     const resultLocal: LocalId = this.allocLocal(resultTypeId);
-    this.emitAssign(place(resultLocal), { kind: "Use", operand: innerOperand });
-    const resumeBlock: number = this.allocBlockId();
-    this.suspendCount += 1;
-    this.pushInstr({
-      kind: "Suspend",
-      resumeBlock: makeBlockId(resumeBlock),
-    });
-    this.finishBlock();
-    this.currentBlockId = resumeBlock;
-    this.currentInstrs = [];
+    if (this.awaitIntrinsicDefId !== null) {
+      const nextBlock: number = this.allocBlockId();
+      this.callCount += 1;
+      this.pushInstr({
+        kind: "Call",
+        dest: place(resultLocal),
+        func: {
+          kind: "Const",
+          value: { kind: "GlobalRef", defId: this.awaitIntrinsicDefId, type: innerTypeId },
+        },
+        args: [{ kind: "Use", place: place(taskLocal) }],
+        next: makeBlockId(nextBlock),
+        unwind: this.currentUnwindBlockId !== null ? makeBlockId(this.currentUnwindBlockId) : null,
+        span: expr.span,
+      });
+      this.finishBlock();
+      this.currentBlockId = nextBlock;
+      this.currentInstrs = [];
+    } else {
+      this.emitAssign(place(resultLocal), {
+        kind: "Use",
+        operand: { kind: "Use", place: place(taskLocal) },
+      });
+    }
     return { kind: "Use", place: place(resultLocal) };
   }
 
@@ -8279,7 +8397,39 @@ export class CfgBuilder {
       taskTypeId = this.makeTaskType(innerTypeId);
     }
     const taskLocal: LocalId = this.allocLocal(taskTypeId);
-    this.emitAssign(place(taskLocal), { kind: "Use", operand: innerOperand });
+    // Emit a Call to the `spawn` intrinsic. The C codegen recognizes this
+    // intrinsic and emits the proper task-construction + executor-
+    // registration sequence: it allocates a ready-task frame, copies the
+    // inner value into it, and calls `aster_spawn_task` to register the
+    // task with the executor's join registry and worker queue (Master
+    // Plan §17.13 / Spec §12.2). The resulting `Task[T]` fat pointer is
+    // stored in taskLocal.
+    if (this.spawnIntrinsicDefId !== null) {
+      // Store the inner value in a local so it can be passed as a Call arg.
+      const innerLocal: LocalId = this.allocLocal(innerTypeId);
+      this.emitAssign(place(innerLocal), { kind: "Use", operand: innerOperand });
+      const nextBlock: number = this.allocBlockId();
+      this.callCount += 1;
+      this.pushInstr({
+        kind: "Call",
+        dest: place(taskLocal),
+        func: {
+          kind: "Const",
+          value: { kind: "GlobalRef", defId: this.spawnIntrinsicDefId, type: taskTypeId },
+        },
+        args: [{ kind: "Use", place: place(innerLocal) }],
+        next: makeBlockId(nextBlock),
+        unwind: this.currentUnwindBlockId !== null ? makeBlockId(this.currentUnwindBlockId) : null,
+        span: expr.span,
+      });
+      this.finishBlock();
+      this.currentBlockId = nextBlock;
+      this.currentInstrs = [];
+    } else {
+      // Fallback: if the spawn intrinsic DefId is not registered (e.g. in
+      // unit tests that bypass Builtins), assign the inner value directly.
+      this.emitAssign(place(taskLocal), { kind: "Use", operand: innerOperand });
+    }
     return { kind: "Use", place: place(taskLocal) };
   }
 
@@ -8292,8 +8442,9 @@ export class CfgBuilder {
    * @returns Interned Task type.
    */
   private makeTaskType(resultTypeId: TypeId): TypeId {
-    const concreteTask: DefId | null = this.resolveConcreteShadowTypeDefId("Task");
-    if (concreteTask !== null) {
+    const concreteTaskRes = this.resolveConcreteShadowTypeDefId("Task");
+    if (concreteTaskRes.ok) {
+      const concreteTask: DefId = concreteTaskRes.value;
       const entry: SymbolEntry | undefined = this.signatureChecker.defTableRef.lookup(concreteTask);
       if (
         entry !== undefined &&
@@ -8320,20 +8471,19 @@ export class CfgBuilder {
    * @param name - The type name.
    * @returns The concrete DefId, or `null` if only the builtin exists.
    */
-  private resolveConcreteShadowTypeDefId(name: string): DefId | null {
+  private resolveConcreteShadowTypeDefId(name: string): LookupResult<DefId> {
     const localBinding = this.lookupModuleScope("type", name);
-    if (localBinding !== null && !isBuiltinDefId(localBinding.defId)) {
-      return localBinding.defId;
+    if (localBinding.ok && !isBuiltinDefId(localBinding.value.defId)) {
+      return ok<DefId, NotFound>(localBinding.value.defId);
     }
     const coreScope = this.signatureChecker.defTableRef.lookupModuleNamespace("core");
     if (coreScope !== undefined) {
       const coreBinding = coreScope.lookupLocal("type", name);
       if (coreBinding !== null && !isBuiltinDefId(coreBinding.defId)) {
-        return coreBinding.defId;
+        return ok<DefId, NotFound>(coreBinding.defId);
       }
     }
-    const absent: DefId | null = null;
-    return absent;
+    return notFound<DefId>();
   }
 
   /**
@@ -8407,7 +8557,7 @@ export class CfgBuilder {
       if (capturedLocal === undefined) {
         continue;
       }
-      const capturedDecl: LocalDecl | undefined = this.locals[capturedLocal as unknown as number];
+      const capturedDecl: LocalDecl | undefined = this.locals[capturedLocal];
       const capturedType: TypeId =
         capturedDecl !== undefined ? capturedDecl.type : this.interner.intern(errorType());
       // Unique-captures emit a Unique borrow so the LoanTracker sees
@@ -8434,7 +8584,7 @@ export class CfgBuilder {
       if (capturedLocal === undefined) {
         continue;
       }
-      const capturedDecl: LocalDecl | undefined = this.locals[capturedLocal as unknown as number];
+      const capturedDecl: LocalDecl | undefined = this.locals[capturedLocal];
       const capturedType: TypeId =
         capturedDecl !== undefined ? capturedDecl.type : this.interner.intern(errorType());
       // Shared-captures emit a Shared borrow so multiple closures can
@@ -9323,12 +9473,9 @@ export class CfgBuilder {
     // Detect a Range iterable with statically-known integer endpoints
     // (start=0, finish=N) and lower as a filled `[T; N]` array.
     if (expr.iterable.kind === "Range") {
-      const rangeLowered: Operand | null = this.tryLowerArrayComprehensionOverRange(
-        expr,
-        expectedType,
-      );
-      if (rangeLowered !== null) {
-        return rangeLowered;
+      const rangeLoweredRes = this.tryLowerArrayComprehensionOverRange(expr, expectedType);
+      if (rangeLoweredRes.ok) {
+        return rangeLoweredRes.value;
       }
     }
     // Fallback: allocate an empty Aggregate (type Error) and lower the
@@ -9376,10 +9523,9 @@ export class CfgBuilder {
       readonly span: SourceSpan;
     },
     expectedType?: TypeId,
-  ): Operand | null {
+  ): LookupResult<Operand> {
     if (expr.iterable.kind !== "Range") {
-      const absent: Operand | null = null;
-      return absent;
+      return notFound<Operand>();
     }
     const rangeExpr: {
       readonly start: Expr;
@@ -9392,12 +9538,13 @@ export class CfgBuilder {
     // `finish = IntLit(N)`. When either endpoint is not an integer
     // literal, the array length cannot be statically computed, so we
     // fall back to the legacy path.
-    const startLit: bigint | null = this.tryExtractIntLitValue(rangeExpr.start);
-    const finishLit: bigint | null = this.tryExtractIntLitValue(rangeExpr.finish);
-    if (startLit === null || finishLit === null) {
-      const absent: Operand | null = null;
-      return absent;
+    const startLitRes = this.tryExtractIntLitValue(rangeExpr.start);
+    const finishLitRes = this.tryExtractIntLitValue(rangeExpr.finish);
+    if (!startLitRes.ok || !finishLitRes.ok) {
+      return notFound<Operand>();
     }
+    const startLit: bigint = startLitRes.value;
+    const finishLit: bigint = finishLitRes.value;
     // Compute the array length. For exclusive `a..b`, length = b - a.
     // For inclusive `a..=b`, length = b - a + 1.
     let length: bigint = finishLit - startLit;
@@ -9567,7 +9714,7 @@ export class CfgBuilder {
     // exitBlock: continue lowering here.
     this.currentBlockId = exitBlockId;
     this.currentInstrs = [];
-    return { kind: "Use", place: place(resultLocal) };
+    return ok<Operand, NotFound>({ kind: "Use", place: place(resultLocal) });
   }
 
   /**
@@ -9583,12 +9730,11 @@ export class CfgBuilder {
    * @param expr - The expression to extract from.
    * @returns The integer value, or `null` if not a static literal.
    */
-  private tryExtractIntLitValue(expr: Expr): bigint | null {
+  private tryExtractIntLitValue(expr: Expr): LookupResult<bigint> {
     if (expr.kind !== "IntLit") {
-      const absent: bigint | null = null;
-      return absent;
+      return notFound<bigint>();
     }
-    return expr.value;
+    return ok<bigint, NotFound>(expr.value);
   }
 
   /**
@@ -9760,7 +9906,7 @@ export class CfgBuilder {
     const pathName: string = expr.path.segments.length > 0 ? expr.path.segments[0]!.name : "";
     const typeBound: boolean =
       pathName.length > 0 &&
-      (BUILTINS_BY_NAME.has(pathName) || this.lookupModuleScope("type", pathName) !== null);
+      (BUILTINS_BY_NAME.has(pathName) || this.lookupModuleScope("type", pathName).ok);
     if (!typeBound && this.interner.resolve(structType).kind === "Error") {
       const fieldsMap: Map<string, TypeId> = new Map();
       for (let i = 0; i < expr.fields.length; i++) {
@@ -9831,8 +9977,8 @@ export class CfgBuilder {
     }
     // Check the module scope's TYPE namespace.
     const binding = this.lookupModuleScope("type", name);
-    if (binding !== null) {
-      const sig: Signature = this.signatureChecker.signatureOf(binding.defId);
+    if (binding.ok) {
+      const sig: Signature = this.signatureChecker.signatureOf(binding.value.defId);
       return this.interner.intern(sig.selfType);
     }
     return this.interner.intern(errorType());
@@ -9872,8 +10018,8 @@ export class CfgBuilder {
    */
   private resolveNamedTypeId(name: string): TypeId {
     const binding = this.lookupModuleScope("type", name);
-    if (binding !== null) {
-      const sig: Signature = this.signatureChecker.signatureOf(binding.defId);
+    if (binding.ok) {
+      const sig: Signature = this.signatureChecker.signatureOf(binding.value.defId);
       return this.interner.intern(sig.selfType);
     }
     return this.interner.intern(errorType());
@@ -9996,15 +10142,11 @@ export class CfgBuilder {
    * @param condition - The `if` condition that may contain a type check.
    */
   private bindTypeCheckNarrowing(condition: Condition): void {
-    const info: {
-      local: LocalId;
-      arm: TypeId;
-      armIndex: number;
-      remaining: TypeId[];
-    } | null = this.typeCheckNarrowingInfo(condition, false);
-    if (info === null) {
+    const infoRes = this.typeCheckNarrowingInfo(condition, false);
+    if (!infoRes.ok) {
       return;
     }
+    const info = infoRes.value;
     const narrowedLocal: LocalId = this.allocLocal(info.arm);
     this.emitAssign(place(narrowedLocal), {
       kind: "Use",
@@ -10026,15 +10168,11 @@ export class CfgBuilder {
    * @param condition - The `if` condition that may contain a type check.
    */
   private bindTypeCheckComplement(condition: Condition): void {
-    const info: {
-      local: LocalId;
-      arm: TypeId;
-      armIndex: number;
-      remaining: TypeId[];
-    } | null = this.typeCheckNarrowingInfo(condition, true);
-    if (info === null || info.remaining.length === 0) {
+    const infoRes = this.typeCheckNarrowingInfo(condition, true);
+    if (!infoRes.ok || infoRes.value.remaining.length === 0) {
       return;
     }
+    const info = infoRes.value;
     if (info.remaining.length !== 1) {
       // Multiple arms still possible: record a flow-type override on
       // the same storage local. Discriminant tags stay those of the
@@ -10051,9 +10189,7 @@ export class CfgBuilder {
     // One remaining arm: extract the payload via Downcast. Assigning
     // the whole sum into a Bool/U32/Text local leaves a composite in a
     // scalar slot and makes `if item` lower as `if (sum_struct)`.
-    let sumRepr: TypeRepr = this.interner.resolve(
-      this.locals[info.local as unknown as number]!.type,
-    );
+    let sumRepr: TypeRepr = this.interner.resolve(this.locals[info.local]!.type);
     while (sumRepr.kind === "Ref" || sumRepr.kind === "Ptr") {
       sumRepr = this.interner.resolve(sumRepr.inner);
     }
@@ -10089,7 +10225,7 @@ export class CfgBuilder {
       }
       scope = scope.parent;
     }
-    return this.locals[local as unknown as number]!.type;
+    return this.locals[local]!.type;
   }
 
   /**
@@ -10102,34 +10238,47 @@ export class CfgBuilder {
   private typeCheckNarrowingInfo(
     condition: Condition,
     includeComplement: boolean,
-  ): {
+  ): LookupResult<{
     readonly local: LocalId;
     readonly arm: TypeId;
     readonly armIndex: number;
     readonly remaining: TypeId[];
-  } | null {
-    type NarrowInfo = {
-      readonly local: LocalId;
-      readonly arm: TypeId;
-      readonly armIndex: number;
-      readonly remaining: TypeId[];
-    };
-    const absent: NarrowInfo | null = null;
+  }> {
     if (condition.kind !== "Expr" || condition.expr.kind !== "TypeCheck") {
-      return absent;
+      return notFound<{
+        readonly local: LocalId;
+        readonly arm: TypeId;
+        readonly armIndex: number;
+        readonly remaining: TypeId[];
+      }>();
     }
     const typeCheck = condition.expr;
     if (typeCheck.expr.kind !== "Path" || typeCheck.expr.path.segments.length !== 1) {
-      return absent;
+      return notFound<{
+        readonly local: LocalId;
+        readonly arm: TypeId;
+        readonly armIndex: number;
+        readonly remaining: TypeId[];
+      }>();
     }
     const name: string = typeCheck.expr.path.segments[0]!.name;
     const local: LocalId | undefined = this.lookupLocal(name);
     if (local === undefined) {
-      return absent;
+      return notFound<{
+        readonly local: LocalId;
+        readonly arm: TypeId;
+        readonly armIndex: number;
+        readonly remaining: TypeId[];
+      }>();
     }
-    const localDecl: LocalDecl | undefined = this.locals[local as unknown as number];
+    const localDecl: LocalDecl | undefined = this.locals[local];
     if (localDecl === undefined) {
-      return absent;
+      return notFound<{
+        readonly local: LocalId;
+        readonly arm: TypeId;
+        readonly armIndex: number;
+        readonly remaining: TypeId[];
+      }>();
     }
     // Storage type carries the Discriminant tag space; the effective
     // (flow-narrowed) type carries the still-possible arms.
@@ -10138,7 +10287,12 @@ export class CfgBuilder {
       storageRepr = this.interner.resolve(storageRepr.inner);
     }
     if (storageRepr.kind !== "Sum") {
-      return absent;
+      return notFound<{
+        readonly local: LocalId;
+        readonly arm: TypeId;
+        readonly armIndex: number;
+        readonly remaining: TypeId[];
+      }>();
     }
     let effectiveRepr: TypeRepr = this.interner.resolve(this.effectiveLocalType(local));
     while (effectiveRepr.kind === "Ref" || effectiveRepr.kind === "Ptr") {
@@ -10149,15 +10303,33 @@ export class CfgBuilder {
     const arm: TypeId = this.resolveTypeNode(typeCheck.checkType);
     const armIndex: number = this.findSumArmIndex(storageRepr.arms, arm);
     if (armIndex < 0) {
-      return absent;
+      return notFound<{
+        readonly local: LocalId;
+        readonly arm: TypeId;
+        readonly armIndex: number;
+        readonly remaining: TypeId[];
+      }>();
     }
     if (this.findSumArmIndex(activeArms, arm) < 0) {
-      return absent;
+      return notFound<{
+        readonly local: LocalId;
+        readonly arm: TypeId;
+        readonly armIndex: number;
+        readonly remaining: TypeId[];
+      }>();
     }
     const remaining: TypeId[] = includeComplement
       ? activeArms.filter((candidate: TypeId): boolean => !this.sumArmTypesEqual(candidate, arm))
       : [];
-    return { local, arm, armIndex, remaining };
+    return ok<
+      {
+        readonly local: LocalId;
+        readonly arm: TypeId;
+        readonly armIndex: number;
+        readonly remaining: TypeId[];
+      },
+      NotFound
+    >({ local, arm, armIndex, remaining });
   }
 
   /**
@@ -10294,7 +10466,8 @@ export class CfgBuilder {
       inner: innerType,
       mutable: expr.mutable,
     });
-    const borrowedPlace: Place | null = this.lowerPlace(expr.expr);
+    const borrowedPlaceRes = this.lowerPlace(expr.expr);
+    const borrowedPlace: Place | null = borrowedPlaceRes.ok ? borrowedPlaceRes.value : null;
     if (borrowedPlace === null) {
       // Not a place: lower the expression to a temporary and borrow that.
       const valueOperand: Operand = this.lowerExpr(expr.expr);
@@ -10342,11 +10515,12 @@ export class CfgBuilder {
    * @returns The resulting `Operand`.
    */
   private lowerMoveExpr(expr: { readonly expr: Expr; readonly span: SourceSpan }): Operand {
-    const srcPlace: Place | null = this.lowerPlace(expr.expr);
-    if (srcPlace === null) {
+    const srcPlaceRes = this.lowerPlace(expr.expr);
+    if (!srcPlaceRes.ok) {
       // Not a place: lower as a pass-through.
       return this.lowerExpr(expr.expr);
     }
+    const srcPlace: Place = srcPlaceRes.value;
     const dest: LocalId = this.allocLocal(this.interner.intern(errorType()));
     this.moveCount += 1;
     this.pushInstr({
@@ -10793,31 +10967,31 @@ function astBinOpToMir(op: AstBinOp): BinaryOp {
  * @returns The method name, or `null` when the operator does not
  *          desugar to an interface method call.
  */
-function mirBinOpMethodName(op: BinaryOp): string | null {
+function mirBinOpMethodName(op: BinaryOp): LookupResult<string> {
   switch (op) {
     case "Add":
     case "AddChecked":
-      return "add";
+      return ok<string, NotFound>("add");
     case "Sub":
     case "SubChecked":
-      return "sub";
+      return ok<string, NotFound>("sub");
     case "Mul":
     case "MulChecked":
-      return "mul";
+      return ok<string, NotFound>("mul");
     case "Div":
-      return "div";
+      return ok<string, NotFound>("div");
     case "Rem":
-      return "rem";
+      return ok<string, NotFound>("rem");
     case "BitAnd":
-      return "bitand";
+      return ok<string, NotFound>("bitand");
     case "BitOr":
-      return "bitor";
+      return ok<string, NotFound>("bitor");
     case "BitXor":
-      return "bitxor";
+      return ok<string, NotFound>("bitxor");
     case "Shl":
-      return "shl";
+      return ok<string, NotFound>("shl");
     case "Shr":
-      return "shr";
+      return ok<string, NotFound>("shr");
     case "Eq":
     case "Ne":
     case "Lt":
@@ -10826,8 +11000,7 @@ function mirBinOpMethodName(op: BinaryOp): string | null {
     case "Ge":
     case "And":
     case "Or": {
-      const absent: string | null = null;
-      return absent;
+      return notFound<string>();
     }
   }
 }
@@ -10867,38 +11040,37 @@ function astUnaryOpToMir(op: AstUnaryOp): UnaryOp {
  * @param op - The operator string (e.g. `"+="`).
  * @returns The `BinOp`, or `null` if not a compound-assign.
  */
-function compoundAssignOpToBinOp(op: AssignOp): AstBinOp | null {
+function compoundAssignOpToBinOp(op: AssignOp): LookupResult<AstBinOp> {
   switch (op) {
     case "+=":
-      return "+";
+      return ok<AstBinOp, NotFound>("+");
     case "-=":
-      return "-";
+      return ok<AstBinOp, NotFound>("-");
     case "*=":
-      return "*";
+      return ok<AstBinOp, NotFound>("*");
     case "/=":
-      return "/";
+      return ok<AstBinOp, NotFound>("/");
     case "%=":
-      return "%";
+      return ok<AstBinOp, NotFound>("%");
     case "&=":
-      return "&";
+      return ok<AstBinOp, NotFound>("&");
     case "|=":
-      return "|";
+      return ok<AstBinOp, NotFound>("|");
     case "^=":
-      return "^";
+      return ok<AstBinOp, NotFound>("^");
     case "<<=":
-      return "<<";
+      return ok<AstBinOp, NotFound>("<<");
     case ">>=":
-      return ">>";
+      return ok<AstBinOp, NotFound>(">>");
     case "+%=":
-      return "+%";
+      return ok<AstBinOp, NotFound>("+%");
     case "-%=":
-      return "-%";
+      return ok<AstBinOp, NotFound>("-%");
     case "*%=":
-      return "*%";
+      return ok<AstBinOp, NotFound>("*%");
     case "=": {
-      // Plain assignment is not a compound-assign; return null.
-      const absent: AstBinOp | null = null;
-      return absent;
+      // Plain assignment is not a compound-assign.
+      return notFound<AstBinOp>();
     }
   }
 }

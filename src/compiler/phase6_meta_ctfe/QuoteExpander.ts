@@ -62,6 +62,7 @@ import {
   makeSynthesizedProvenance,
 } from "./HygieneContext";
 import { type AstHandleId, type MetaValue, metaUnit } from "./MetaVm";
+import { notFound, type NotFound, type LookupResult, ok } from "../common/Result";
 
 // ---------------------------------------------------------------------------
 // Category / variant encoding for AST_ARENA_CONSTRUCT
@@ -186,7 +187,10 @@ export type AllocAst = (
  * @param id - Arena handle.
  * @returns Arena entry, or null when absent.
  */
-export type DerefAst = (id: AstHandleId) => { readonly payload: unknown } | null;
+export type DerefAst = (id: AstHandleId) => LookupResult<{
+  readonly payload: unknown;
+  readonly provenance?: { readonly sourceSpan?: SourceSpan };
+}>;
 
 /**
  * Whether an expression transitively contains an `Unquote` node.
@@ -202,7 +206,7 @@ export function exprContainsUnquote(expr: Expr): boolean {
  * Strip residual `Expr.Unquote` wrappers so quote-child lowering always
  * receives the inner operand of `#{...}` (Phase 4 item 9).
  *
- * Some AST positions historically stored a full Unquote Expr inside an
+ * Some AST positions may store a full Unquote Expr inside an
  * outer Unquote-kind node (e.g. DeclIdent). Defensive unwrapping keeps
  * CfgBuilder from seeing residual Unquotes outside QuoteExpander.
  *
@@ -223,50 +227,53 @@ export function unwrapUnquotePayload(expr: Expr): Expr {
  * @param v     - Evaluated unquote value.
  * @param span  - Fallback span.
  * @param deref - Arena dereference callback.
- * @returns An Expr, or null.
+ * @returns `ok(Expr)` when `v` resolves to an expression AST, or
+ *   `notFound` when no expression representation exists.
  */
-export function metaValueToExpr(v: MetaValue, span: SourceSpan, deref: DerefAst): Expr | null {
+export function metaValueToExpr(
+  v: MetaValue,
+  span: SourceSpan,
+  deref: DerefAst,
+): LookupResult<Expr> {
   if (v.kind === "ExprHandle") {
     const entry = deref(v.id);
-    if (entry === null) {
-      const absent: Expr | null = null;
-      return absent;
+    if (!entry.ok) {
+      return notFound<Expr>();
     }
-    return entry.payload as Expr;
+    return ok<Expr, NotFound>(entry.value.payload as Expr);
   }
   if (v.kind === "TypeHandle") {
     const entry = deref(v.id);
-    if (entry !== null) {
-      const payload = entry.payload as TypeNode;
+    if (entry.ok) {
+      const payload = entry.value.payload as TypeNode;
       if (payload.kind === "Path") {
-        return { kind: "Path", path: payload.path, span: payload.span };
+        return ok<Expr, NotFound>({ kind: "Path", path: payload.path, span: payload.span });
       }
     }
   }
   if (v.kind === "Text") {
-    return { kind: "StringLit", value: v.s, span };
+    return ok<Expr, NotFound>({ kind: "StringLit", value: v.s, span });
   }
   if (v.kind === "DeclHandle") {
     const entry = deref(v.id);
-    if (entry !== null) {
-      const payload = entry.payload as { kind?: string; ident?: { name: string } };
+    if (entry.ok) {
+      const payload = entry.value.payload as { kind?: string; ident?: { name: string } };
       if (payload.kind === "Ident" && payload.ident !== undefined) {
-        return {
+        return ok<Expr, NotFound>({
           kind: "Path",
           path: {
             segments: [{ name: payload.ident.name, generics: [], span }],
             span,
           },
           span,
-        };
+        });
       }
     }
   }
   if (v.kind === "Unit") {
-    return { kind: "Block", stmts: [], span };
+    return ok<Expr, NotFound>({ kind: "Block", stmts: [], span });
   }
-  const absent: Expr | null = null;
-  return absent;
+  return notFound<Expr>();
 }
 
 /**
@@ -573,21 +580,20 @@ export class QuoteExpander {
   }
 
   /**
-   * Read a string field from a MetaValue (Text or Null→absent).
+   * Read a string field from a MetaValue (Text or Unit→NotFound).
    *
    * @param v - Field value.
-   * @returns String, or null when the field is absent/Unit.
+   * @returns `ok(string)` when the field is `Text`, or `notFound` when the
+   *   field is absent/Unit/not a string.
    */
-  private fieldStr(v: MetaValue | undefined): string | null {
+  private fieldStr(v: MetaValue | undefined): LookupResult<string> {
     if (v === undefined || v.kind === "Unit") {
-      const absent: string | null = null;
-      return absent;
+      return notFound<string>();
     }
     if (v.kind === "Text") {
-      return v.s;
+      return ok<string, NotFound>(v.s);
     }
-    const absentText: string | null = null;
-    return absentText;
+    return notFound<string>();
   }
 
   /**
@@ -597,7 +603,8 @@ export class QuoteExpander {
    * @returns String (empty when missing).
    */
   private fieldStrReq(v: MetaValue | undefined): string {
-    return this.fieldStr(v) ?? "";
+    const r: LookupResult<string> = this.fieldStr(v);
+    return r.ok ? r.value : "";
   }
 
   /**
@@ -667,11 +674,11 @@ export class QuoteExpander {
       v.kind === "PatHandle"
     ) {
       const entry = this.derefAst(v.id);
-      if (entry === null) {
+      if (!entry.ok) {
         const absentEntry: unknown = null;
         return absentEntry;
       }
-      return entry.payload;
+      return entry.value.payload;
     }
     const absentKind: unknown = null;
     return absentKind;
@@ -1136,12 +1143,12 @@ export class QuoteExpander {
    * Cast payload to GenericParams.
    *
    * @param p - Payload list of generic params.
-   * @returns GenericParams, or null when absent/empty.
+   * @returns `ok(GenericParams)` when `p` is a non-empty list, or `notFound`
+   *   when `p` is null/empty.
    */
-  private asGenericParams(p: unknown[] | null): GenericParams | null {
+  private asGenericParams(p: unknown[] | null): LookupResult<GenericParams> {
     if (p === null || p.length === 0) {
-      const absent: GenericParams | null = null;
-      return absent;
+      return notFound<GenericParams>();
     }
     const params: GenericParam[] = [];
     for (const item of p) {
@@ -1177,7 +1184,7 @@ export class QuoteExpander {
         }
       }
     }
-    return { params, span: SYNTHETIC_SPAN };
+    return ok<GenericParams, NotFound>({ params, span: SYNTHETIC_SPAN });
   }
 
   /**
@@ -1222,7 +1229,8 @@ export class QuoteExpander {
           modifiers: this.modsFrom(fields[2]),
           span,
         };
-      case "Import":
+      case "Import": {
+        const aliasR: LookupResult<string> = this.fieldStr(fields[2]);
         return {
           kind: "Import",
           path: this.asPath(this.payloadOf(fields[0])),
@@ -1236,11 +1244,12 @@ export class QuoteExpander {
                   span: rec.span ?? span,
                 };
               }),
-          alias: this.fieldStr(fields[2]),
+          alias: aliasR.ok ? aliasR.value : null,
           attributes: this.attrsFrom(fields[3]),
           modifiers: this.modsFrom(fields[4]),
           span,
         };
+      }
       case "Const":
         return {
           kind: "Const",
@@ -1271,12 +1280,13 @@ export class QuoteExpander {
         const whereClauses: WhereClause[] = this.listPayloads(fields[6]).map((p) =>
           this.asWhereClause(p),
         );
+        const genericsR: LookupResult<GenericParams> = this.asGenericParams(
+          this.isAbsent(fields[1]) ? null : this.listPayloads(fields[1]),
+        );
         return {
           kind: "Fun",
           name: this.asDeclIdent(this.payloadOf(fields[0])),
-          generics: this.asGenericParams(
-            this.isAbsent(fields[1]) ? null : this.listPayloads(fields[1]),
-          ),
+          generics: genericsR.ok ? genericsR.value : null,
           params: { params, span },
           retType: this.isAbsent(fields[3]) ? null : this.asTypeNode(this.payloadOf(fields[3])),
           givenParams: given === null ? null : { params: given, span },
@@ -1295,12 +1305,13 @@ export class QuoteExpander {
         const namedFields: StructField[] | null = this.isAbsent(fields[3])
           ? null
           : this.listPayloads(fields[3]).map((p) => this.asStructField(p));
+        const genericsR: LookupResult<GenericParams> = this.asGenericParams(
+          this.isAbsent(fields[1]) ? null : this.listPayloads(fields[1]),
+        );
         return {
           kind: "Struct",
           name: this.asDeclIdent(this.payloadOf(fields[0])),
-          generics: this.asGenericParams(
-            this.isAbsent(fields[1]) ? null : this.listPayloads(fields[1]),
-          ),
+          generics: genericsR.ok ? genericsR.value : null,
           tupleFields,
           fields: namedFields,
           attributes: this.attrsFrom(fields[4]),
@@ -1308,42 +1319,48 @@ export class QuoteExpander {
           span,
         };
       }
-      case "Enum":
+      case "Enum": {
+        const genericsR: LookupResult<GenericParams> = this.asGenericParams(
+          this.isAbsent(fields[1]) ? null : this.listPayloads(fields[1]),
+        );
         return {
           kind: "Enum",
           name: this.asDeclIdent(this.payloadOf(fields[0])),
-          generics: this.asGenericParams(
-            this.isAbsent(fields[1]) ? null : this.listPayloads(fields[1]),
-          ),
+          generics: genericsR.ok ? genericsR.value : null,
           variants: this.listPayloads(fields[2]).map((p) => this.asEnumVariant(p)),
           attributes: this.attrsFrom(fields[3]),
           modifiers: this.modsFrom(fields[4]),
           span,
         };
-      case "Union":
+      }
+      case "Union": {
+        const genericsR: LookupResult<GenericParams> = this.asGenericParams(
+          this.isAbsent(fields[1]) ? null : this.listPayloads(fields[1]),
+        );
         return {
           kind: "Union",
           name: this.asDeclIdent(this.payloadOf(fields[0])),
-          generics: this.asGenericParams(
-            this.isAbsent(fields[1]) ? null : this.listPayloads(fields[1]),
-          ),
+          generics: genericsR.ok ? genericsR.value : null,
           fields: this.listPayloads(fields[2]).map((p) => this.asUnionField(p)),
           attributes: this.attrsFrom(fields[3]),
           modifiers: this.modsFrom(fields[4]),
           span,
         };
-      case "Interface":
+      }
+      case "Interface": {
+        const genericsR: LookupResult<GenericParams> = this.asGenericParams(
+          this.isAbsent(fields[1]) ? null : this.listPayloads(fields[1]),
+        );
         return {
           kind: "Interface",
           name: this.asDeclIdent(this.payloadOf(fields[0])),
-          generics: this.asGenericParams(
-            this.isAbsent(fields[1]) ? null : this.listPayloads(fields[1]),
-          ),
+          generics: genericsR.ok ? genericsR.value : null,
           members: this.listPayloads(fields[2]).map((p) => p as InterfaceMember),
           attributes: this.attrsFrom(fields[3]),
           modifiers: this.modsFrom(fields[4]),
           span,
         };
+      }
       case "Conform": {
         const tgtPayload: unknown = this.payloadOf(fields[0]);
         const ifacePayload: unknown = this.payloadOf(fields[1]);
@@ -1368,19 +1385,21 @@ export class QuoteExpander {
           modifiers: this.modsFrom(fields[4]),
           span,
         };
-      case "TypeAlias":
+      case "TypeAlias": {
+        const genericsR: LookupResult<GenericParams> = this.asGenericParams(
+          this.isAbsent(fields[2]) ? null : this.listPayloads(fields[2]),
+        );
         return {
           kind: "TypeAlias",
           opaque: this.fieldBool(fields[0]),
           name: this.asDeclIdent(this.payloadOf(fields[1])),
-          generics: this.asGenericParams(
-            this.isAbsent(fields[2]) ? null : this.listPayloads(fields[2]),
-          ),
+          generics: genericsR.ok ? genericsR.value : null,
           aliased: this.isAbsent(fields[3]) ? null : this.asTypeNode(this.payloadOf(fields[3])),
           attributes: this.attrsFrom(fields[4]),
           modifiers: this.modsFrom(fields[5]),
           span,
         };
+      }
       case "Extern":
         return {
           kind: "Extern",
@@ -1407,18 +1426,20 @@ export class QuoteExpander {
           modifiers: this.modsFrom(fields[2]),
           span,
         };
-      case "AssociatedType":
+      case "AssociatedType": {
+        const genericsR: LookupResult<GenericParams> = this.asGenericParams(
+          this.isAbsent(fields[1]) ? null : this.listPayloads(fields[1]),
+        );
         return {
           kind: "AssociatedType",
           name: this.asDeclIdent(this.payloadOf(fields[0])),
-          generics: this.asGenericParams(
-            this.isAbsent(fields[1]) ? null : this.listPayloads(fields[1]),
-          ),
+          generics: genericsR.ok ? genericsR.value : null,
           whereClauses: this.listPayloads(fields[2]).map((p) => this.asWhereClause(p)),
           attributes: this.attrsFrom(fields[3]),
           modifiers: this.modsFrom(fields[4]),
           span,
         };
+      }
       case "InterfaceConst":
         return {
           kind: "InterfaceConst",
@@ -1531,20 +1552,24 @@ export class QuoteExpander {
   private buildExpr(variant: string, fields: readonly MetaValue[]): Expr {
     const span: SourceSpan = SYNTHETIC_SPAN;
     switch (variant) {
-      case "IntLit":
+      case "IntLit": {
+        const suffixR: LookupResult<string> = this.fieldStr(fields[1]);
         return {
           kind: "IntLit",
           value: this.fieldInt(fields[0]),
-          suffix: this.fieldStr(fields[1]),
+          suffix: suffixR.ok ? suffixR.value : null,
           span,
         };
-      case "FloatLit":
+      }
+      case "FloatLit": {
+        const suffixR: LookupResult<string> = this.fieldStr(fields[1]);
         return {
           kind: "FloatLit",
           value: this.fieldStrReq(fields[0]),
-          suffix: this.fieldStr(fields[1]),
+          suffix: suffixR.ok ? suffixR.value : null,
           span,
         };
+      }
       case "StringLit":
         return { kind: "StringLit", value: this.fieldStrReq(fields[0]), span };
       case "ByteLit":
@@ -1683,27 +1708,31 @@ export class QuoteExpander {
           value: this.isAbsent(fields[0]) ? null : this.asExpr(this.payloadOf(fields[0])),
           span,
         };
-      case "Break":
+      case "Break": {
+        const labelR: LookupResult<string> = this.fieldStr(fields[0]);
         return {
           kind: "Break",
-          label: this.fieldStr(fields[0]),
+          label: labelR.ok ? labelR.value : null,
           ...this.labelTags(),
           value: this.isAbsent(fields[1]) ? null : this.asExpr(this.payloadOf(fields[1])),
           span,
         };
+      }
       case "Panic":
         return {
           kind: "Panic",
           value: this.isAbsent(fields[0]) ? null : this.asExpr(this.payloadOf(fields[0])),
           span,
         };
-      case "Continue":
+      case "Continue": {
+        const labelR: LookupResult<string> = this.fieldStr(fields[0]);
         return {
           kind: "Continue",
-          label: this.fieldStr(fields[0]),
+          label: labelR.ok ? labelR.value : null,
           ...this.labelTags(),
           span,
         };
+      }
       case "Raise":
         return {
           kind: "Raise",
@@ -1789,12 +1818,12 @@ export class QuoteExpander {
         };
       }
       case "While": {
-        const label: string | null = this.fieldStr(fields[0]);
+        const labelR: LookupResult<string> = this.fieldStr(fields[0]);
         const condition: Condition = this.asCondition(this.payloadOf(fields[1]));
         const bodyAndElse: unknown[] = this.tailPayloads(fields, 2);
         return {
           kind: "While",
-          label,
+          label: labelR.ok ? labelR.value : null,
           ...this.labelTags(),
           condition,
           body: bodyAndElse.map((p) => this.asStmt(p)),
@@ -1803,14 +1832,15 @@ export class QuoteExpander {
         };
       }
       case "For": {
-        const label: string | null = this.fieldStr(fields[0]);
-        const iterMode: IterMode = (this.fieldStr(fields[1]) ?? "move") as IterMode;
+        const labelR: LookupResult<string> = this.fieldStr(fields[0]);
+        const iterModeR: LookupResult<string> = this.fieldStr(fields[1]);
+        const iterMode: IterMode = (iterModeR.ok ? iterModeR.value : "move") as IterMode;
         const pattern: Pattern = this.asPattern(this.payloadOf(fields[2]));
         const iterable: Expr = this.asExpr(this.payloadOf(fields[3]));
         const body: Stmt[] = this.tailPayloads(fields, 4).map((p) => this.asStmt(p));
         return {
           kind: "For",
-          label,
+          label: labelR.ok ? labelR.value : null,
           ...this.labelTags(),
           iterMode,
           pattern,
@@ -1820,14 +1850,16 @@ export class QuoteExpander {
           span,
         };
       }
-      case "Loop":
+      case "Loop": {
+        const labelR: LookupResult<string> = this.fieldStr(fields[0]);
         return {
           kind: "Loop",
-          label: this.fieldStr(fields[0]),
+          label: labelR.ok ? labelR.value : null,
           ...this.labelTags(),
           body: this.tailPayloads(fields, 1).map((p) => this.asStmt(p)),
           span,
         };
+      }
       case "Match": {
         const scrutinee: Expr = this.asExpr(this.payloadOf(fields[0]));
         const rest: unknown[] = this.tailPayloads(fields, 1);
@@ -1925,15 +1957,17 @@ export class QuoteExpander {
           span,
         };
       }
-      case "ArrayComprehension":
+      case "ArrayComprehension": {
+        const iterModeR: LookupResult<string> = this.fieldStr(fields[1]);
         return {
           kind: "ArrayComprehension",
           body: this.asExpr(this.payloadOf(fields[0])),
-          iterMode: (this.fieldStr(fields[1]) ?? "move") as IterMode,
+          iterMode: (iterModeR.ok ? iterModeR.value : "move") as IterMode,
           pattern: this.asPattern(this.payloadOf(fields[2])),
           iterable: this.asExpr(this.payloadOf(fields[3])),
           span,
         };
+      }
       case "AnonStruct":
         return {
           kind: "AnonStruct",
@@ -2209,9 +2243,10 @@ export class QuoteExpander {
       };
     }
     if (variant === "ImportItem") {
+      const aliasR: LookupResult<string> = this.fieldStr(fields[1]);
       return {
         name: this.fieldStrReq(fields[0]),
-        alias: this.fieldStr(fields[1]),
+        alias: aliasR.ok ? aliasR.value : null,
         span,
       };
     }
@@ -2435,7 +2470,8 @@ export class QuoteExpander {
   private buildDeclModifierPayload(variant: string, fields: readonly MetaValue[]): unknown {
     if (variant === "Visibility") {
       const visKind: string = this.fieldStrReq(fields[0]);
-      const scope: string | null = this.fieldStr(fields[1]);
+      const scopeR: LookupResult<string> = this.fieldStr(fields[1]);
+      const scope: string | null = scopeR.ok ? scopeR.value : null;
       const visibility: Visibility = {
         kind:
           visKind === "Public" ? "Public" : visKind === "PublicScoped" ? "PublicScoped" : "Private",

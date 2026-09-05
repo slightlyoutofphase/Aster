@@ -33,6 +33,7 @@ import type {
   TypeRepr,
 } from "../phase5_signature_type/SignatureCheck";
 import { BUILTINS_BY_DEFID } from "../common/Builtins";
+import { notFound, type NotFound, type LookupResult, ok } from "../common/Result";
 import type { NamespaceResolver, FunctionNameMangler } from "./CExprLowering";
 import type { CTypeLayout } from "./CTypeLayout";
 import {
@@ -164,28 +165,29 @@ export class CVtableBuilder {
    *
    * @param concreteDefId  - The concrete type's DefId.
    * @param interfaceDefId - The interface's DefId.
-   * @returns The mangled vtable-instance identifier, or `null` when
-   *          no such conformance was registered.
+   * @returns `LookupResult<string>` — succeeds with the mangled vtable-instance
+   *          identifier, or fails with `NotFound` when no such conformance
+   *          was registered.
    */
-  public vtableInstanceName(concreteDefId: DefId, interfaceDefId: DefId): string | null {
+  public vtableInstanceName(concreteDefId: DefId, interfaceDefId: DefId): LookupResult<string> {
     const key: string = `${concreteDefId}|${interfaceDefId}`;
     const registered: boolean = this.pairs.some(
       (p: ConformancePair): boolean => `${p.concreteDefId}|${p.interfaceDefId}` === key,
     );
     if (!registered) {
-      const absent: string | null = null;
-      return absent;
+      return notFound<string>();
     }
     const concreteEntry: SymbolEntry | undefined = this.defTable.lookup(concreteDefId);
     const interfaceEntry: SymbolEntry | undefined = this.defTable.lookup(interfaceDefId);
     if (concreteEntry === undefined || interfaceEntry === undefined) {
-      const absent: string | null = null;
-      return absent;
+      return notFound<string>();
     }
-    return mangleVtableInstanceName(
-      this.modulePathOf(interfaceDefId),
-      sanitizeCIdent(concreteEntry.name),
-      sanitizeCIdent(interfaceEntry.name),
+    return ok<string, NotFound>(
+      mangleVtableInstanceName(
+        this.modulePathOf(interfaceDefId),
+        sanitizeCIdent(concreteEntry.name),
+        sanitizeCIdent(interfaceEntry.name),
+      ),
     );
   }
 
@@ -458,8 +460,35 @@ export class CVtableBuilder {
           ) {
             emitter.appendLine(`return (${retCType})${callExpr};`);
           } else {
-            emitter.appendLine(`${concreteRetCType} _res = ${callExpr};`);
-            emitter.appendLine(`return *((${retCType}*)&_res);`);
+            // Type-erased return conversion: the interface method's
+            // return type (retCType, e.g. `void*`) differs from the
+            // concrete method's return type (concreteRetCType, e.g.
+            // `int8_t`). The previous pattern
+            //   `concreteRetCType _res = callExpr; return *((retCType*)&_res);`
+            // was undefined behavior when sizeof(concreteRetCType) <
+            // sizeof(retCType): the dereference read sizeof(retCType)
+            // bytes from a stack local that only held
+            // sizeof(concreteRetCType) initialized bytes, leaking
+            // uninitialized stack data into the returned value.
+            //
+            // The well-defined conversion is a zero-initialized union
+            // of the two types: the union is max(sizeof(concreteRetCType),
+            // sizeof(retCType)) bytes, all initially zero. Writing the
+            // concrete return value sets the first sizeof(concreteRetCType)
+            // bytes; the remaining bytes stay zero. Reading the retCType
+            // field returns a value whose low bytes are the concrete
+            // return value and whose high bytes are zero — which is what
+            // the caller's `((ConcreteRetT)void_ptr)` cast expects.
+            //
+            // Per master plan §17.8, the type-erased vtable model
+            // assumes return values fit in a register (pointer-sized).
+            // If a future method returns a composite larger than
+            // `void*`, the union will be sizeof(composite) bytes and
+            // the high bytes of the returned `void*` will be zero —
+            // the caller's extraction cast must be updated separately.
+            emitter.appendLine(`union { ${concreteRetCType} _v; ${retCType} _p; } _res_u = {0};`);
+            emitter.appendLine(`_res_u._v = ${callExpr};`);
+            emitter.appendLine(`return _res_u._p;`);
           }
         } else {
           emitter.appendLine(`return ${callExpr};`);

@@ -83,7 +83,7 @@ import type {
   Signature,
   ParamInfo,
 } from "../phase5_signature_type/SignatureCheck";
-import { ok, err, type Result } from "../common/Result";
+import { ok, err, notFound, type Result, type LookupResult, type NotFound } from "../common/Result";
 import type { EffectChecker } from "./EffectChecker";
 import type { BodyContext } from "./BodyChecker";
 import { resolveTypeNodeWithScope } from "./TypeNodeResolver";
@@ -469,15 +469,25 @@ export class ExprChecker {
       existing.typeId = typeId;
       existing.expectedTypeId = expected;
       if (expr.kind === "Quote" && existing.quoteCategory === null) {
-        existing.quoteCategory = this.quoteCategoryFromExpected(expected);
+        const quoteCat: LookupResult<import("./BodyChecker").QuoteCategory> =
+          this.quoteCategoryFromExpected(expected);
+        existing.quoteCategory = quoteCat.ok ? quoteCat.value : null;
       }
       return;
     }
+    const quoteCategory: import("./BodyChecker").QuoteCategory | null =
+      expr.kind === "Quote"
+        ? (() => {
+            const r: LookupResult<import("./BodyChecker").QuoteCategory> =
+              this.quoteCategoryFromExpected(expected);
+            return r.ok ? r.value : null;
+          })()
+        : null;
     this.exprTyping.set(expr, {
       typeId,
       expectedTypeId: expected,
       resolvedCalleeDefId: null,
-      quoteCategory: expr.kind === "Quote" ? this.quoteCategoryFromExpected(expected) : null,
+      quoteCategory,
     });
   }
 
@@ -485,14 +495,14 @@ export class ExprChecker {
    * Map an expected TypeId to a {@link QuoteCategory} (Phase 4 item 8).
    *
    * @param expected - Expected type, or `null`.
-   * @returns Quote category, or `null` when undetermined.
+   * @returns `LookupResult<QuoteCategory>` — succeeds with the quote category
+   *   when one applies, or fails with `NotFound` when undetermined.
    */
   private quoteCategoryFromExpected(
     expected: TypeId | null,
-  ): import("./BodyChecker").QuoteCategory | null {
+  ): LookupResult<import("./BodyChecker").QuoteCategory> {
     if (expected === null) {
-      const absent: import("./BodyChecker").QuoteCategory | null = null;
-      return absent;
+      return notFound<import("./BodyChecker").QuoteCategory>();
     }
     const repr: TypeRepr = this.interner.resolve(expected);
     if (
@@ -501,30 +511,28 @@ export class ExprChecker {
       repr.kind !== "Enum" &&
       repr.kind !== "Union"
     ) {
-      const absent: import("./BodyChecker").QuoteCategory | null = null;
-      return absent;
+      return notFound<import("./BodyChecker").QuoteCategory>();
     }
     const name: string | undefined = this.signatureChecker.defTableRef.lookup(repr.defId)?.name;
     if (name === "Decl") {
-      return "Decl";
+      return ok<import("./BodyChecker").QuoteCategory, NotFound>("Decl");
     }
     if (name === "Expr") {
-      return "Expr";
+      return ok<import("./BodyChecker").QuoteCategory, NotFound>("Expr");
     }
     if (name === "TypeNode") {
-      return "TypeNode";
+      return ok<import("./BodyChecker").QuoteCategory, NotFound>("TypeNode");
     }
     if (name === "Pattern") {
-      return "Pattern";
+      return ok<import("./BodyChecker").QuoteCategory, NotFound>("Pattern");
     }
     if (name === "Ident") {
-      return "DeclIdent";
+      return ok<import("./BodyChecker").QuoteCategory, NotFound>("DeclIdent");
     }
     if (name === "AstList") {
-      return "AstList";
+      return ok<import("./BodyChecker").QuoteCategory, NotFound>("AstList");
     }
-    const absent: import("./BodyChecker").QuoteCategory | null = null;
-    return absent;
+    return notFound<import("./BodyChecker").QuoteCategory>();
   }
 
   /**
@@ -757,8 +765,8 @@ export class ExprChecker {
   private checkIntLit(expr: Extract<Expr, { kind: "IntLit" }>, expected: TypeId | null): TypeId {
     // Suffix overrides everything.
     if (expr.suffix !== null) {
-      const prim: PrimitiveType | null = suffixToPrimitive(expr.suffix);
-      if (prim === null) {
+      const primRes: LookupResult<PrimitiveType> = suffixToPrimitive(expr.suffix);
+      if (!primRes.ok) {
         this.diagnostics.push({
           code: "E0627",
           message: `unknown integer suffix "${expr.suffix}"`,
@@ -766,6 +774,7 @@ export class ExprChecker {
         });
         return this.errorTypeId;
       }
+      const prim: PrimitiveType = primRes.value;
       const tid: TypeId = makePrimTypeId(this.interner, prim);
       if (!this.intLiteralFits(expr.value, prim)) {
         this.diagnostics.push({
@@ -828,7 +837,8 @@ export class ExprChecker {
     void expr;
     // The Text builtin is registered in the DefTable by Phase 4. We
     // resolve it via the builtin table.
-    return this.builtinTypeId("Text") ?? this.errorTypeId;
+    const textType: LookupResult<TypeId> = this.builtinTypeId("Text");
+    return textType.ok ? textType.value : this.errorTypeId;
   }
 
   /**
@@ -836,7 +846,8 @@ export class ExprChecker {
    */
   private checkByteLit(expr: Extract<Expr, { kind: "ByteLit" }>): TypeId {
     void expr;
-    return this.builtinTypeId("Bytes") ?? this.errorTypeId;
+    const bytesType: LookupResult<TypeId> = this.builtinTypeId("Bytes");
+    return bytesType.ok ? bytesType.value : this.errorTypeId;
   }
 
   /**
@@ -872,12 +883,13 @@ export class ExprChecker {
    * @returns The field's TypeId, or `null` if the value's type does not
    *          have a field with that name.
    */
-  private tryResolveFieldOnValue(valueDefId: DefId, fieldName: string): TypeId | null {
+  private tryResolveFieldOnValue(valueDefId: DefId, fieldName: string): LookupResult<TypeId> {
     // Recover the value's type. For ephemeral locals (negative DefIds
     // allocated by `bindLocal`), the type is stored in the BodyContext
     // side table; for top-level decls and builtins, fall back to the
     // signature checker's `signatureOf(DefId)` query.
-    const localType: TypeId | null = this.bodyContext.localTypeOf(valueDefId);
+    const localTypeRes: LookupResult<TypeId> = this.bodyContext.localTypeOf(valueDefId);
+    const localType: TypeId | null = localTypeRes.ok ? localTypeRes.value : null;
     const valueType: TypeId = localType ?? this.typeIdOfDefId(valueDefId);
     let targetType: TypeRepr = this.interner.resolve(valueType);
     // Strip a Ref/Mut/MutBypass to access the underlying type's fields (Spec §6.6:
@@ -887,8 +899,7 @@ export class ExprChecker {
     }
     // Spec §6.8 / audit §2.27: opaque representation is sealed.
     if (targetType.kind === "Opaque") {
-      const absent: TypeId | null = null;
-      return absent;
+      return notFound<TypeId>();
     }
     if (targetType.kind === "Struct" || targetType.kind === "Enum" || targetType.kind === "Union") {
       const sig: Signature = this.signatureChecker.signatureOf(targetType.defId);
@@ -910,12 +921,11 @@ export class ExprChecker {
             sig.genericParams,
             targetType.args,
           );
-          return this.interner.intern(substituted);
+          return ok<TypeId, NotFound>(this.interner.intern(substituted));
         }
-        return this.interner.intern(fieldInfo.ty);
+        return ok<TypeId, NotFound>(this.interner.intern(fieldInfo.ty));
       }
-      const absent: TypeId | null = null;
-      return absent;
+      return notFound<TypeId>();
     }
     // EnumVariant field access on a value-typed receiver (e.g. a
     // function parameter `level: ref LogLevel.error` resolved via
@@ -924,30 +934,24 @@ export class ExprChecker {
     // `ty` is the payload (StructRecord / Tuple / bare type); we look
     // up the payload field inside that type. Per Spec §8.5 line 696.
     if (targetType.kind === "EnumVariant") {
-      const payloadFieldTy: TypeId | null = this.lookupEnumVariantPayloadFieldType(
+      return this.lookupEnumVariantPayloadFieldType(
         targetType.enumDefId,
         targetType.variantName,
         fieldName,
         targetType.args,
       );
-      if (payloadFieldTy !== null) {
-        return payloadFieldTy;
-      }
-      const absent: TypeId | null = null;
-      return absent;
     }
     if (targetType.kind === "StructRecord") {
       const fieldTy: TypeId | undefined = targetType.fields.get(fieldName);
       if (fieldTy !== undefined) {
-        return fieldTy;
+        return ok<TypeId, NotFound>(fieldTy);
       }
-      const absent: TypeId | null = null;
-      return absent;
+      return notFound<TypeId>();
     }
     if (targetType.kind === "Tuple") {
       const idx: number = parseInt(fieldName, 10);
       if (!Number.isNaN(idx) && idx >= 0 && idx < targetType.elems.length) {
-        return targetType.elems[idx]!;
+        return ok<TypeId, NotFound>(targetType.elems[idx]!);
       }
     }
     // Builtin intrinsic field access: `Span[T].len` → `Usize`.
@@ -960,12 +964,14 @@ export class ExprChecker {
     // value-namespace lookup, which returns the span value's own type
     // (ignoring `.len` entirely) and causes cascading E0619/E0631
     // diagnostics on `len + 1` etc.
-    const intrinsicField: TypeId | null = this.tryBuiltinIntrinsicField(targetType, fieldName);
-    if (intrinsicField !== null) {
+    const intrinsicField: LookupResult<TypeId> = this.tryBuiltinIntrinsicField(
+      targetType,
+      fieldName,
+    );
+    if (intrinsicField.ok) {
       return intrinsicField;
     }
-    const absent: TypeId | null = null;
-    return absent;
+    return notFound<TypeId>();
   }
 
   /**
@@ -984,12 +990,11 @@ export class ExprChecker {
     variantName: string,
     fieldName: string,
     args: readonly TypeId[],
-  ): TypeId | null {
+  ): LookupResult<TypeId> {
     const sig: Signature = this.signatureChecker.signatureOf(enumDefId);
     const variantField = sig.fields.find((fi) => fi.name === variantName);
     if (variantField === undefined) {
-      const absent: TypeId | null = null;
-      return absent;
+      return notFound<TypeId>();
     }
     let fieldRepr: TypeRepr | null = null;
     const payload: TypeRepr = variantField.ty;
@@ -1009,8 +1014,7 @@ export class ExprChecker {
       fieldRepr = payload;
     }
     if (fieldRepr === null) {
-      const absent: TypeId | null = null;
-      return absent;
+      return notFound<TypeId>();
     }
     if (sig.genericParams.length > 0 && args.length > 0) {
       const substituted: TypeRepr = this.signatureChecker.substituteTypeVars(
@@ -1018,9 +1022,9 @@ export class ExprChecker {
         sig.genericParams,
         args,
       );
-      return this.interner.intern(substituted);
+      return ok<TypeId, NotFound>(this.interner.intern(substituted));
     }
-    return this.interner.intern(fieldRepr);
+    return ok<TypeId, NotFound>(this.interner.intern(fieldRepr));
   }
 
   /**
@@ -1065,19 +1069,17 @@ export class ExprChecker {
    * @returns The field's TypeId, or `null` if the type does not have
    *          a builtin intrinsic field with that name.
    */
-  private tryBuiltinIntrinsicField(targetType: TypeRepr, fieldName: string): TypeId | null {
+  private tryBuiltinIntrinsicField(targetType: TypeRepr, fieldName: string): LookupResult<TypeId> {
     if (targetType.kind === "Span") {
       if (fieldName === "len") {
-        return makePrimTypeId(this.interner, "Usize");
+        return ok<TypeId, NotFound>(makePrimTypeId(this.interner, "Usize"));
       }
       if (fieldName === "ptr" || fieldName === "data_ptr") {
-        return this.interner.intern({ kind: "Ptr", inner: targetType.elem });
+        return ok<TypeId, NotFound>(this.interner.intern({ kind: "Ptr", inner: targetType.elem }));
       }
-      const absent: TypeId | null = null;
-      return absent;
+      return notFound<TypeId>();
     }
-    const absent: TypeId | null = null;
-    return absent;
+    return notFound<TypeId>();
   }
 
   /**
@@ -1136,8 +1138,8 @@ export class ExprChecker {
     const variantName: string = path.segments[1]!.name;
     // The builtin `Maybe[T]` sum type (Spec §4.1, §6.5).
     if (typeName === "Maybe" && (variantName === "some" || variantName === "none")) {
-      const maybeDefId: DefId | null = this.bodyContext.builtinDefId("Maybe");
-      if (maybeDefId !== null) {
+      const maybeDefIdRes: LookupResult<DefId> = this.bodyContext.builtinDefId("Maybe");
+      if (maybeDefIdRes.ok) {
         // Resolve the inner type `T` in priority order:
         //   1. Explicit generic arg on the first segment (`Maybe[Text]`).
         //   2. Inferred from the payload (`Maybe.some(x)` where `x: T`).
@@ -1243,10 +1245,11 @@ export class ExprChecker {
             span: path.segments[0]!.span,
           };
           for (const gArg of path.segments[0]!.generics) {
-            const idxExpr: Expr | null = this.genericArgToIndexExpr(gArg);
-            if (idxExpr === null) {
+            const idxExprRes: LookupResult<Expr> = this.genericArgToIndexExpr(gArg);
+            if (!idxExprRes.ok) {
               return this.errorTypeId;
             }
+            const idxExpr: Expr = idxExprRes.value;
             const idxSpan: SourceSpan = expr.span;
             baseExpr = {
               kind: "Index",
@@ -1307,21 +1310,21 @@ export class ExprChecker {
       }
       const originId: number | undefined = path.segments[0]!.originModuleId;
       if (originId !== undefined) {
-        const originDef: DefId | null = this.bodyContext.resolveOriginModuleName(
+        const originDefRes: LookupResult<DefId> = this.bodyContext.resolveOriginModuleName(
           originId,
           first,
           "value",
         );
-        if (originDef !== null) {
-          return this.typeIdOfDefId(originDef);
+        if (originDefRes.ok) {
+          return this.typeIdOfDefId(originDefRes.value);
         }
-        const originType: DefId | null = this.bodyContext.resolveOriginModuleName(
+        const originTypeRes: LookupResult<DefId> = this.bodyContext.resolveOriginModuleName(
           originId,
           first,
           "type",
         );
-        if (originType !== null) {
-          return this.typeIdOfDefId(originType);
+        if (originTypeRes.ok) {
+          return this.typeIdOfDefId(originTypeRes.value);
         }
       }
     }
@@ -1354,9 +1357,12 @@ export class ExprChecker {
         lookupInScopeChain(this.bodyContext.currentScope, "value", firstName) ??
         this.bodyContext.moduleScope.lookupLocal("value", firstName);
       if (valueBinding !== null) {
-        const fieldType: TypeId | null = this.tryResolveFieldOnValue(valueBinding.defId, fieldName);
-        if (fieldType !== null) {
-          return fieldType;
+        const fieldType: LookupResult<TypeId> = this.tryResolveFieldOnValue(
+          valueBinding.defId,
+          fieldName,
+        );
+        if (fieldType.ok) {
+          return fieldType.value;
         }
         // Field not found on the value's type; fall through to other
         // handlers (the type-namespace handler may recognize it as a
@@ -1370,10 +1376,12 @@ export class ExprChecker {
       const variantName: string = path.segments[1]!.name;
       const originId: number | undefined =
         path.segments[0]!.originModuleId ?? path.segments[1]!.originModuleId;
-      const originTypeDef: DefId | null =
+      const originTypeDefRes: LookupResult<DefId> | null =
         originId !== undefined
           ? this.bodyContext.resolveOriginModuleName(originId, enumName, "type")
           : null;
+      const originTypeDef: DefId | null =
+        originTypeDefRes !== null && originTypeDefRes.ok ? originTypeDefRes.value : null;
       const typeBinding =
         lookupInScopeChain(this.bodyContext.currentScope, "type", enumName) ??
         this.bodyContext.moduleScope.lookupLocal("type", enumName) ??
@@ -1414,13 +1422,13 @@ export class ExprChecker {
         }
         // Origin-module value fallback (e.g. expand-site lacks the name).
         if (originId !== undefined) {
-          const originVal: DefId | null = this.bodyContext.resolveOriginModuleName(
+          const originValRes: LookupResult<DefId> = this.bodyContext.resolveOriginModuleName(
             originId,
             variantName,
             "value",
           );
-          if (originVal !== null) {
-            return this.typeIdOfDefId(originVal);
+          if (originValRes.ok) {
+            return this.typeIdOfDefId(originValRes.value);
           }
         }
       }
@@ -1446,7 +1454,11 @@ export class ExprChecker {
    */
   private checkTuple(expr: Extract<Expr, { kind: "Tuple" }>, expected: TypeId | null): TypeId {
     const elems: TypeId[] = [];
-    const expectedElems: TypeId[] | null = this.unpackTupleExpected(expected, expr.elems.length);
+    const expectedElemsRes: LookupResult<TypeId[]> = this.unpackTupleExpected(
+      expected,
+      expr.elems.length,
+    );
+    const expectedElems: TypeId[] | null = expectedElemsRes.ok ? expectedElemsRes.value : null;
     for (let i: number = 0; i < expr.elems.length; i++) {
       const child: Expr = expr.elems[i]!;
       const exp: TypeId | null = expectedElems !== null ? (expectedElems[i] ?? null) : null;
@@ -1469,7 +1481,8 @@ export class ExprChecker {
       }
       return this.errorTypeId;
     }
-    const expectedElem: TypeId | null = this.unpackArrayElemExpected(expected);
+    const expectedElemRes: LookupResult<TypeId> = this.unpackArrayElemExpected(expected);
+    const expectedElem: TypeId | null = expectedElemRes.ok ? expectedElemRes.value : null;
     const firstType: TypeId = this.checkExpr(expr.elems[0]!, expectedElem);
     for (let i: number = 1; i < expr.elems.length; i++) {
       void this.checkExpr(expr.elems[i]!, expectedElem ?? firstType);
@@ -1624,13 +1637,13 @@ export class ExprChecker {
       const originId: number | undefined =
         lastSegment.originModuleId ?? path.segments[0]!.originModuleId;
       if (originId !== undefined) {
-        const originDef: DefId | null = this.bodyContext.resolveOriginModuleName(
+        const originDefRes: LookupResult<DefId> = this.bodyContext.resolveOriginModuleName(
           originId,
           name,
           "type",
         );
-        if (originDef !== null) {
-          typeBinding = { defId: originDef, name, span: lastSegment.span };
+        if (originDefRes.ok) {
+          typeBinding = { defId: originDefRes.value, name, span: lastSegment.span };
         }
       }
     }
@@ -1875,7 +1888,8 @@ export class ExprChecker {
       target.path.segments[0]!.generics.length === 0
     ) {
       const name: string = target.path.segments[0]!.name;
-      if (this.bodyContext.isLocalMutable(name) === false) {
+      const mutRes: LookupResult<boolean> = this.bodyContext.isLocalMutable(name);
+      if (mutRes.ok && mutRes.value === false) {
         this.diagnostics.push({
           code: E0633_ASSIGN_TO_IMMUTABLE,
           message: `cannot assign to immutable binding "${name}" (use var)`,
@@ -1885,15 +1899,14 @@ export class ExprChecker {
       return;
     }
 
-    const mutable: boolean | null = this.isMutablePlace(target);
-    if (mutable === false) {
-      const rootName: string | null = this.rootLocalNameOfPlace(target);
+    const mutable: LookupResult<boolean> = this.isMutablePlace(target);
+    if (mutable.ok && mutable.value === false) {
+      const rootName: LookupResult<string> = this.rootLocalNameOfPlace(target);
       this.diagnostics.push({
         code: E0633_ASSIGN_TO_IMMUTABLE,
-        message:
-          rootName !== null
-            ? `cannot assign through immutable binding "${rootName}" (use var)`
-            : "cannot assign to immutable place",
+        message: rootName.ok
+          ? `cannot assign through immutable binding "${rootName.value}" (use var)`
+          : "cannot assign to immutable place",
         span,
       });
     }
@@ -1903,9 +1916,10 @@ export class ExprChecker {
    * Whether a projected place (field / index / deref) is mutable.
    *
    * @param place - FieldAccess / Index / Deref / multi-segment Path.
-   * @returns `true` / `false` when decidable; `null` when unknown.
+   * @returns `LookupResult<boolean>` — succeeds with `true`/`false` when
+   *   decidable, or fails with `NotFound` when unknown.
    */
-  private isMutablePlace(place: Expr): boolean | null {
+  private isMutablePlace(place: Expr): LookupResult<boolean> {
     let curr: Expr = place;
     let sawDeref: boolean = false;
     for (;;) {
@@ -1929,34 +1943,32 @@ export class ExprChecker {
       }
       if (curr.kind === "Path") {
         if (curr.path.segments.length === 0) {
-          const absent: boolean | null = null;
-          return absent;
+          return notFound<boolean>();
         }
         const rootName: string = curr.path.segments[0]!.name;
         const fieldViaPath: boolean = curr.path.segments.length > 1;
         // Value-position `data[0]` may be a Path segment with `[0]`
         // stored as generics rather than an Index node.
         const indexViaGenerics: boolean = curr.path.segments.some((s) => s.generics.length > 0);
-        const mutFlag: boolean | null = this.bodyContext.isLocalMutable(rootName);
+        const mutFlagRes: LookupResult<boolean> = this.bodyContext.isLocalMutable(rootName);
+        const mutFlag: boolean | null = mutFlagRes.ok ? mutFlagRes.value : null;
         if (mutFlag === true) {
-          return true;
+          return ok<boolean, NotFound>(true);
         }
         if (mutFlag === null) {
-          const absent: boolean | null = null;
-          return absent;
+          return notFound<boolean>();
         }
         // `let` local: allow interior writes only through mut ref / ptr.
-        const ty: TypeId | null = this.typeIdOfLocalName(rootName);
-        if (ty !== null && this.typeAllowsInteriorMutation(ty)) {
-          return true;
+        const ty: LookupResult<TypeId> = this.typeIdOfLocalName(rootName);
+        if (ty.ok && this.typeAllowsInteriorMutation(ty.value)) {
+          return ok<boolean, NotFound>(true);
         }
         if (sawDeref || fieldViaPath || indexViaGenerics) {
-          return false;
+          return ok<boolean, NotFound>(false);
         }
-        return false;
+        return ok<boolean, NotFound>(false);
       }
-      const absent: boolean | null = null;
-      return absent;
+      return notFound<boolean>();
     }
   }
 
@@ -1964,15 +1976,15 @@ export class ExprChecker {
    * Resolve the TypeId of a currently-bound local by name.
    *
    * @param name - The local binding name.
-   * @returns The local's TypeId, or `null` if not found.
+   * @returns `LookupResult<TypeId>` — succeeds with the local's TypeId, or
+   *   fails with `NotFound` if not bound.
    */
-  private typeIdOfLocalName(name: string): TypeId | null {
+  private typeIdOfLocalName(name: string): LookupResult<TypeId> {
     const binding = lookupInScopeChain(this.bodyContext.currentScope, "value", name);
     if (binding === null) {
-      const absent: TypeId | null = null;
-      return absent;
+      return notFound<TypeId>();
     }
-    return this.typeIdOfDefId(binding.defId);
+    return ok<TypeId, NotFound>(this.typeIdOfDefId(binding.defId));
   }
 
   /**
@@ -2003,9 +2015,10 @@ export class ExprChecker {
    * (value-position `.` is path syntax per Spec §18).
    *
    * @param place - FieldAccess / Index / Deref / Path chain.
-   * @returns The root local name, or `null` if not a local path.
+   * @returns `LookupResult<string>` — succeeds with the root local name,
+   *   or fails with `NotFound` if not a local path.
    */
-  private rootLocalNameOfPlace(place: Expr): string | null {
+  private rootLocalNameOfPlace(place: Expr): LookupResult<string> {
     let curr: Expr = place;
     for (;;) {
       if (curr.kind === "FieldAccess") {
@@ -2025,10 +2038,9 @@ export class ExprChecker {
         continue;
       }
       if (curr.kind === "Path" && curr.path.segments.length >= 1) {
-        return curr.path.segments[0]!.name;
+        return ok<string, NotFound>(curr.path.segments[0]!.name);
       }
-      const absent: string | null = null;
-      return absent;
+      return notFound<string>();
     }
   }
 
@@ -2140,16 +2152,17 @@ export class ExprChecker {
     // Non-primitive operand: the operator desugars to an interface
     // method call (e.g. `a + b` → `Add::add(a, b)`). Look up the
     // conformance in Σ for the LHS's type.
-    const ifaceName: string | null = binOpInterfaceName(op);
-    if (ifaceName !== null) {
-      const resultType: TypeId | null = this.resolveOperatorConformance(
+    const ifaceNameRes: LookupResult<string> = binOpInterfaceName(op);
+    if (ifaceNameRes.ok) {
+      const ifaceName: string = ifaceNameRes.value;
+      const resultType: LookupResult<TypeId> = this.resolveOperatorConformance(
         lhsType,
         lhsRepr,
         ifaceName,
         rhsType,
       );
-      if (resultType !== null) {
-        return resultType;
+      if (resultType.ok) {
+        return resultType.value;
       }
       // No conformance found. Fall through to the type-mismatch check.
     }
@@ -2177,18 +2190,18 @@ export class ExprChecker {
    * @param lhsRepr    - The LHS operand's TypeRepr.
    * @param ifaceName  - The interface name (e.g. `"Add"`).
    * @param rhsType    - The RHS operand's TypeId (for arg-type matching).
-   * @returns The result TypeId, or `null` if no conformance was found.
+   * @returns `LookupResult<TypeId>` — succeeds with the result TypeId, or
+   *          fails with `NotFound` if no conformance was found.
    */
   private resolveOperatorConformance(
     lhsType: TypeId,
     lhsRepr: TypeRepr,
     ifaceName: string,
     rhsType: TypeId,
-  ): TypeId | null {
+  ): LookupResult<TypeId> {
     const conformanceEnv = this.bodyContext.conformanceEnv;
     if (conformanceEnv === null) {
-      const absent: TypeId | null = null;
-      return absent;
+      return notFound<TypeId>();
     }
     // Resolve the target type's DefId. Strip Ref to get the underlying
     // type's DefId.
@@ -2202,14 +2215,12 @@ export class ExprChecker {
       targetType.kind !== "Union" &&
       targetType.kind !== "Opaque"
     ) {
-      const absent: TypeId | null = null;
-      return absent;
+      return notFound<TypeId>();
     }
     // Look up the interface builtin by name (Add, Sub, Mul, etc.).
     const ifaceEntry: BuiltinEntry | undefined = BUILTINS_BY_NAME.get(ifaceName);
     if (ifaceEntry === undefined) {
-      const absent: TypeId | null = null;
-      return absent;
+      return notFound<TypeId>();
     }
     // Query Σ for `(target, iface)` conformance witnesses.
     const witnesses: readonly WitnessEntry[] = conformanceEnv.query(
@@ -2217,8 +2228,7 @@ export class ExprChecker {
       ifaceEntry.defId,
     );
     if (witnesses.length === 0) {
-      const absent: TypeId | null = null;
-      return absent;
+      return notFound<TypeId>();
     }
     // Take the first witness (Spec §11.4.2 Strict Unambiguous Priority
     // is enforced by Phase 9 LSWR; here we accept any witness for
@@ -2237,13 +2247,13 @@ export class ExprChecker {
           }
           // Resolve the aliased type via the body context's module
           // scope (TYPE namespace).
-          return this.resolveTypeNode(member.aliased);
+          return ok<TypeId, NotFound>(this.resolveTypeNode(member.aliased));
         }
       }
     }
     // No `Output` bound — fall back to the LHS type.
     void rhsType;
-    return lhsType;
+    return ok<TypeId, NotFound>(lhsType);
   }
 
   /**
@@ -3072,7 +3082,12 @@ export class ExprChecker {
     // enclosing `unsafe do` block. Gate every Path callee (including
     // early-return resolution paths below) by DefId.
     if (expr.callee.kind === "Path") {
-      const unsafeCalleeDefId: DefId | null = this.resolveValuePathDefId(expr.callee.path);
+      const unsafeCalleeDefIdRes: LookupResult<DefId> = this.resolveValuePathDefId(
+        expr.callee.path,
+      );
+      const unsafeCalleeDefId: DefId | null = unsafeCalleeDefIdRes.ok
+        ? unsafeCalleeDefIdRes.value
+        : null;
       if (unsafeCalleeDefId !== null && this.signatureChecker.isUnsafeFunction(unsafeCalleeDefId)) {
         this.effectChecker.validateUnsafeOperation("call to unsafe function", expr.span);
       }
@@ -3550,14 +3565,14 @@ export class ExprChecker {
           expr.callee.path.segments[0]!.originModuleId ??
           expr.callee.path.segments[1]!.originModuleId;
         if (originId !== undefined) {
-          const originDef: DefId | null = this.bodyContext.resolveOriginModuleName(
+          const originDefRes: LookupResult<DefId> = this.bodyContext.resolveOriginModuleName(
             originId,
             firstName,
             "type",
           );
-          if (originDef !== null) {
+          if (originDefRes.ok) {
             typeBinding = {
-              defId: originDef,
+              defId: originDefRes.value,
               name: firstName,
               span: expr.callee.path.segments[0]!.span,
             };
@@ -3718,7 +3733,8 @@ export class ExprChecker {
     let inferredArgsForWhere: readonly TypeId[] | null = null;
     let calleeSigForWhere: Signature | null = null;
     if (expr.callee.kind === "Path") {
-      const calleeDefId: DefId | null = this.resolveValuePathDefId(expr.callee.path);
+      const calleeDefIdRes: LookupResult<DefId> = this.resolveValuePathDefId(expr.callee.path);
+      const calleeDefId: DefId | null = calleeDefIdRes.ok ? calleeDefIdRes.value : null;
       if (calleeDefId !== null) {
         this.noteResolvedCallee(expr, calleeDefId);
         const calleeSig: Signature = this.signatureChecker.signatureOf(calleeDefId);
@@ -3777,7 +3793,8 @@ export class ExprChecker {
     // (Master Plan: Variadic FFI Type Promotion).
     let isVariadic: boolean = false;
     if (expr.callee.kind === "Path") {
-      const calleeDefId: DefId | null = this.resolveValuePathDefId(expr.callee.path);
+      const calleeDefIdRes: LookupResult<DefId> = this.resolveValuePathDefId(expr.callee.path);
+      const calleeDefId: DefId | null = calleeDefIdRes.ok ? calleeDefIdRes.value : null;
       if (calleeDefId !== null && this.signatureChecker.isVariadicFunction(calleeDefId)) {
         isVariadic = true;
       }
@@ -3825,7 +3842,8 @@ export class ExprChecker {
         const calleeParamInfo: ParamInfo | undefined = calleeSigForWhere.params[i];
         isTypeParamPos = calleeParamInfo !== undefined && calleeParamInfo.isTypeParam;
       } else if (expr.callee.kind === "Path") {
-        const calleeDefId: DefId | null = this.resolveValuePathDefId(expr.callee.path);
+        const calleeDefIdRes: LookupResult<DefId> = this.resolveValuePathDefId(expr.callee.path);
+        const calleeDefId: DefId | null = calleeDefIdRes.ok ? calleeDefIdRes.value : null;
         if (calleeDefId !== null) {
           const sig: Signature = this.signatureChecker.signatureOf(calleeDefId);
           if (sig.kind === "function") {
@@ -3868,7 +3886,8 @@ export class ExprChecker {
       if (calleeSigForWhere !== null) {
         this.validateCalleeWhereClauses(calleeSigForWhere, inferredArgsForWhere, expr.span);
       } else {
-        const calleeDefId: DefId | null = this.resolveValuePathDefId(expr.callee.path);
+        const calleeDefIdRes: LookupResult<DefId> = this.resolveValuePathDefId(expr.callee.path);
+        const calleeDefId: DefId | null = calleeDefIdRes.ok ? calleeDefIdRes.value : null;
         if (calleeDefId !== null) {
           const calleeSig: Signature = this.signatureChecker.signatureOf(calleeDefId);
           if (calleeSig.kind === "function") {
@@ -3880,9 +3899,11 @@ export class ExprChecker {
       // invoked through a `var` binding.
       if (expr.callee.path.segments.length === 1) {
         const calleeName: string = expr.callee.path.segments[0]!.name;
+        const mutRes: LookupResult<boolean> = this.bodyContext.isLocalMutable(calleeName);
         if (
           this.bodyContext.isUniqueCaptureLocal(calleeName) &&
-          this.bodyContext.isLocalMutable(calleeName) === false
+          mutRes.ok &&
+          mutRes.value === false
         ) {
           this.diagnostics.push({
             code: E0634_MUTABLE_CLOSURE_LET,
@@ -3958,8 +3979,9 @@ export class ExprChecker {
     // what makes `Maybe[T].is_some()` resolve to the
     // `extend Maybe do pub fun is_some(self: ref Maybe[T]) -> Bool`
     // block's `is_some` method (Spec §6.5).
-    const targetTypeDefId: DefId | null = this.typeDefIdOfRepr(targetType);
-    if (targetTypeDefId !== null && this.bodyContext.extendStaticMethods !== null) {
+    const targetTypeDefIdRes: LookupResult<DefId> = this.typeDefIdOfRepr(targetType);
+    if (targetTypeDefIdRes.ok && this.bodyContext.extendStaticMethods !== null) {
+      const targetTypeDefId: DefId = targetTypeDefIdRes.value;
       const key: string = `${targetTypeDefId as number}::${methodName}`;
       // Consult both `extendStaticMethods` (no `self` parameter)
       // and `extendInstanceMethods` (with `self`). The former is
@@ -5047,14 +5069,14 @@ export class ExprChecker {
     // payload type (StructRecord / Tuple / bare).
     if (targetType.kind === "EnumVariant") {
       const fieldName: string = this.declIdentName(expr.field);
-      const payloadFieldTy: TypeId | null = this.lookupEnumVariantPayloadFieldType(
+      const payloadFieldTy: LookupResult<TypeId> = this.lookupEnumVariantPayloadFieldType(
         targetType.enumDefId,
         targetType.variantName,
         fieldName,
         targetType.args,
       );
-      if (payloadFieldTy !== null) {
-        return payloadFieldTy;
+      if (payloadFieldTy.ok) {
+        return payloadFieldTy.value;
       }
       this.diagnostics.push({
         code: E0621_NO_SUCH_FIELD,
@@ -5092,9 +5114,12 @@ export class ExprChecker {
     // Builtin intrinsic field access: `Span[T].len` → `Usize`.
     // See `tryBuiltinIntrinsicField` for the full rationale.
     const fieldName: string = this.declIdentName(expr.field);
-    const intrinsicField: TypeId | null = this.tryBuiltinIntrinsicField(targetType, fieldName);
-    if (intrinsicField !== null) {
-      return intrinsicField;
+    const intrinsicField: LookupResult<TypeId> = this.tryBuiltinIntrinsicField(
+      targetType,
+      fieldName,
+    );
+    if (intrinsicField.ok) {
+      return intrinsicField.value;
     }
     // Unknown base type for field access.
     return this.errorTypeId;
@@ -5237,14 +5262,14 @@ export class ExprChecker {
     }
     // Spec §7.8 / Master Plan §7.7: `a[i]` desugars to
     // `Subscript::at(a, i)` / `at_mut` for non-primitive types.
-    const subscriptResult: TypeId | null = this.resolveSubscriptIndex(
+    const subscriptResult: LookupResult<TypeId> = this.resolveSubscriptIndex(
       collRepr,
       indexType,
       baseIsMutableBorrow,
       expr.span,
     );
-    if (subscriptResult !== null) {
-      return subscriptResult;
+    if (subscriptResult.ok) {
+      return subscriptResult.value;
     }
     this.diagnostics.push({
       code: E0628_INDEX_NOT_SUPPORTED,
@@ -5263,29 +5288,28 @@ export class ExprChecker {
    * @param indexType           - Type of the index expression.
    * @param baseIsMutableBorrow - Whether the base was behind `mut`.
    * @param span                - Source span for diagnostics.
-   * @returns The indexed result type, or `null` if unresolved.
+   * @returns `LookupResult<TypeId>` — succeeds with the indexed result
+   *   type, or fails with `NotFound` if unresolved.
    */
   private resolveSubscriptIndex(
     collRepr: TypeRepr,
     indexType: TypeId,
     baseIsMutableBorrow: boolean,
     span: SourceSpan,
-  ): TypeId | null {
+  ): LookupResult<TypeId> {
     void span;
     const conformanceEnv = this.bodyContext.conformanceEnv;
     if (conformanceEnv === null) {
-      const absent: TypeId | null = null;
-      return absent;
+      return notFound<TypeId>();
     }
-    const ifaceDefId: DefId | null = this.lookupNamedTypeDefId("Subscript");
-    if (ifaceDefId === null) {
-      const absent: TypeId | null = null;
-      return absent;
+    const ifaceDefId: LookupResult<DefId> = this.lookupNamedTypeDefId("Subscript");
+    if (!ifaceDefId.ok) {
+      return notFound<TypeId>();
     }
     const targetDefIds: DefId[] = [];
-    const primary: DefId | null = this.typeDefIdOfRepr(collRepr);
-    if (primary !== null) {
-      targetDefIds.push(primary);
+    const primary: LookupResult<DefId> = this.typeDefIdOfRepr(collRepr);
+    if (primary.ok) {
+      targetDefIds.push(primary.value);
     }
     // Structural Text ≡ Span[U8]: Text's Subscript conformances are
     // keyed under Text's DefId even when the value is canonicalized
@@ -5304,24 +5328,28 @@ export class ExprChecker {
       }
     }
     for (const targetDefId of targetDefIds) {
-      const witnesses: readonly WitnessEntry[] = conformanceEnv.query(targetDefId, ifaceDefId);
+      const witnesses: readonly WitnessEntry[] = conformanceEnv.query(
+        targetDefId,
+        ifaceDefId.value,
+      );
       for (const witness of witnesses) {
         if (!this.witnessSubscriptIndexMatches(witness, indexType)) {
           continue;
         }
-        const outputType: TypeId | null = this.witnessAssociatedType(witness, "Output");
-        if (outputType === null) {
+        const outputType: LookupResult<TypeId> = this.witnessAssociatedType(witness, "Output");
+        if (!outputType.ok) {
           continue;
         }
-        return this.interner.intern({
-          kind: "Ref",
-          inner: outputType,
-          mutable: baseIsMutableBorrow,
-        });
+        return ok<TypeId, NotFound>(
+          this.interner.intern({
+            kind: "Ref",
+            inner: outputType.value,
+            mutable: baseIsMutableBorrow,
+          }),
+        );
       }
     }
-    const absent: TypeId | null = null;
-    return absent;
+    return notFound<TypeId>();
   }
 
   /**
@@ -5351,9 +5379,10 @@ export class ExprChecker {
    *
    * @param witness - The conformance witness.
    * @param name    - Associated type name (e.g. `"Output"`, `"Element"`).
-   * @returns The resolved TypeId, or `null` if absent.
+   * @returns `LookupResult<TypeId>` — succeeds with the resolved TypeId,
+   *   or fails with `NotFound` if absent.
    */
-  private witnessAssociatedType(witness: WitnessEntry, name: string): TypeId | null {
+  private witnessAssociatedType(witness: WitnessEntry, name: string): LookupResult<TypeId> {
     for (const member of witness.decl.members) {
       if (member.kind === "TypeAlias") {
         const aliasName: string = this.declIdentName(member.name);
@@ -5361,12 +5390,11 @@ export class ExprChecker {
           if (member.aliased === null) {
             continue;
           }
-          return this.resolveTypeNode(member.aliased);
+          return ok<TypeId, NotFound>(this.resolveTypeNode(member.aliased));
         }
       }
     }
-    const absent: TypeId | null = null;
-    return absent;
+    return notFound<TypeId>();
   }
 
   /**
@@ -5442,8 +5470,8 @@ export class ExprChecker {
     void this.checkExpr(expr.start, usizeType);
     void this.checkExpr(expr.finish, usizeType);
     const structName: string = expr.inclusive ? "RangeInclusive" : "Range";
-    const rangeType: TypeId | null = this.lookupNamedTypeId(structName);
-    if (rangeType === null) {
+    const rangeType: LookupResult<TypeId> = this.lookupNamedTypeId(structName);
+    if (!rangeType.ok) {
       this.diagnostics.push({
         code: E0619_TYPE_MISMATCH,
         message: `range expression requires core type "${structName}" to be in scope`,
@@ -5451,7 +5479,7 @@ export class ExprChecker {
       });
       return this.errorTypeId;
     }
-    return rangeType;
+    return rangeType.value;
   }
 
   /**
@@ -5465,16 +5493,16 @@ export class ExprChecker {
    * package `core`.
    *
    * @param name - The type name to look up in the TYPE namespace.
-   * @returns The TypeId, or `null` if unbound.
+   * @returns `LookupResult<TypeId>` — succeeds with the TypeId, or fails
+   *   with `NotFound` if unbound.
    */
-  private lookupNamedTypeId(name: string): TypeId | null {
-    const defId: DefId | null = this.lookupNamedTypeDefId(name);
-    if (defId === null) {
-      const absent: TypeId | null = null;
-      return absent;
+  private lookupNamedTypeId(name: string): LookupResult<TypeId> {
+    const defId: LookupResult<DefId> = this.lookupNamedTypeDefId(name);
+    if (!defId.ok) {
+      return notFound<TypeId>();
     }
-    const sig: Signature = this.signatureChecker.signatureOf(defId);
-    return this.interner.intern(sig.selfType);
+    const sig: Signature = this.signatureChecker.signatureOf(defId.value);
+    return ok<TypeId, NotFound>(this.interner.intern(sig.selfType));
   }
 
   /**
@@ -5482,24 +5510,24 @@ export class ExprChecker {
    * package `core` for well-known language types (`Range`, …).
    *
    * @param name - The type name.
-   * @returns The DefId, or `null` if unbound.
+   * @returns `LookupResult<DefId>` — succeeds with the DefId, or fails
+   *   with `NotFound` if unbound.
    */
-  private lookupNamedTypeDefId(name: string): DefId | null {
+  private lookupNamedTypeDefId(name: string): LookupResult<DefId> {
     const binding =
       lookupInScopeChain(this.bodyContext.currentScope, "type", name) ??
       this.bodyContext.moduleScope.lookupLocal("type", name);
     if (binding !== null) {
-      return binding.defId;
+      return ok<DefId, NotFound>(binding.defId);
     }
     // Spec §7.8: `a..b` / `a..=b` always yield core.Range /
     // core.RangeInclusive regardless of whether the current file
     // imported those names.
     const fromCore: DefId | null = this.bodyContext.crossModuleTypeResolver("core", name);
     if (fromCore === null) {
-      const absent: DefId | null = null;
-      return absent;
+      return notFound<DefId>();
     }
-    return fromCore;
+    return ok<DefId, NotFound>(fromCore);
   }
 
   /**
@@ -5511,10 +5539,10 @@ export class ExprChecker {
     if (repr.kind !== "Struct") {
       return false;
     }
-    const rangeDef: DefId | null = this.lookupNamedTypeDefId("Range");
-    const inclDef: DefId | null = this.lookupNamedTypeDefId("RangeInclusive");
+    const rangeDef: LookupResult<DefId> = this.lookupNamedTypeDefId("Range");
+    const inclDef: LookupResult<DefId> = this.lookupNamedTypeDefId("RangeInclusive");
     return (
-      (rangeDef !== null && repr.defId === rangeDef) || (inclDef !== null && repr.defId === inclDef)
+      (rangeDef.ok && repr.defId === rangeDef.value) || (inclDef.ok && repr.defId === inclDef.value)
     );
   }
 
@@ -5928,9 +5956,9 @@ export class ExprChecker {
       // Spec §7.3.2: structural Range / RangeInclusive iterate Usize.
       elemType = makePrimTypeId(this.interner, "Usize");
     } else {
-      const iterableElem: TypeId | null = this.resolveIterableElementType(iterType);
-      if (iterableElem !== null) {
-        elemType = iterableElem;
+      const iterableElem: LookupResult<TypeId> = this.resolveIterableElementType(iterType);
+      if (iterableElem.ok) {
+        elemType = iterableElem.value;
       }
     }
     // Per Spec §7.3.2, the `IterMode` desugars directly into Aster's
@@ -5971,59 +5999,58 @@ export class ExprChecker {
    * (Spec §7.3.1): `Iterable::Iter` then `Sequence::Element`.
    *
    * @param iterType - The collection expression's type.
-   * @returns The element TypeId, or `null` if no Iterable conformance.
+   * @returns `LookupResult<TypeId>` — succeeds with the element TypeId,
+   *   or fails with `NotFound` if no Iterable conformance.
    */
-  private resolveIterableElementType(iterType: TypeId): TypeId | null {
+  private resolveIterableElementType(iterType: TypeId): LookupResult<TypeId> {
     const conformanceEnv = this.bodyContext.conformanceEnv;
     if (conformanceEnv === null) {
-      const absent: TypeId | null = null;
-      return absent;
+      return notFound<TypeId>();
     }
     let collRepr: TypeRepr = this.interner.resolve(iterType);
     if (collRepr.kind === "Ref" || collRepr.kind === "MutBypass") {
       collRepr = this.interner.resolve(collRepr.inner);
     }
-    const targetDefId: DefId | null = this.typeDefIdOfRepr(collRepr);
-    if (targetDefId === null) {
-      const absent: TypeId | null = null;
-      return absent;
+    const targetDefId: LookupResult<DefId> = this.typeDefIdOfRepr(collRepr);
+    if (!targetDefId.ok) {
+      return notFound<TypeId>();
     }
-    const iterableIface: DefId | null = this.lookupNamedTypeDefId("Iterable");
-    if (iterableIface === null) {
-      const absent: TypeId | null = null;
-      return absent;
+    const iterableIface: LookupResult<DefId> = this.lookupNamedTypeDefId("Iterable");
+    if (!iterableIface.ok) {
+      return notFound<TypeId>();
     }
     const iterableWitnesses: readonly WitnessEntry[] = conformanceEnv.query(
-      targetDefId,
-      iterableIface,
+      targetDefId.value,
+      iterableIface.value,
     );
     if (iterableWitnesses.length === 0) {
-      const absent: TypeId | null = null;
-      return absent;
+      return notFound<TypeId>();
     }
-    const iterAssoc: TypeId | null = this.witnessAssociatedType(iterableWitnesses[0]!, "Iter");
-    if (iterAssoc === null) {
-      const absent: TypeId | null = null;
-      return absent;
+    const iterAssoc: LookupResult<TypeId> = this.witnessAssociatedType(
+      iterableWitnesses[0]!,
+      "Iter",
+    );
+    if (!iterAssoc.ok) {
+      return notFound<TypeId>();
     }
-    let iterRepr: TypeRepr = this.interner.resolve(iterAssoc);
+    let iterRepr: TypeRepr = this.interner.resolve(iterAssoc.value);
     if (iterRepr.kind === "Ref") {
       iterRepr = this.interner.resolve(iterRepr.inner);
     }
-    const iterDefId: DefId | null = this.typeDefIdOfRepr(iterRepr);
-    if (iterDefId === null) {
-      const absent: TypeId | null = null;
-      return absent;
+    const iterDefId: LookupResult<DefId> = this.typeDefIdOfRepr(iterRepr);
+    if (!iterDefId.ok) {
+      return notFound<TypeId>();
     }
-    const sequenceIface: DefId | null = this.lookupNamedTypeDefId("Sequence");
-    if (sequenceIface === null) {
-      const absent: TypeId | null = null;
-      return absent;
+    const sequenceIface: LookupResult<DefId> = this.lookupNamedTypeDefId("Sequence");
+    if (!sequenceIface.ok) {
+      return notFound<TypeId>();
     }
-    const seqWitnesses: readonly WitnessEntry[] = conformanceEnv.query(iterDefId, sequenceIface);
+    const seqWitnesses: readonly WitnessEntry[] = conformanceEnv.query(
+      iterDefId.value,
+      sequenceIface.value,
+    );
     if (seqWitnesses.length === 0) {
-      const absent: TypeId | null = null;
-      return absent;
+      return notFound<TypeId>();
     }
     return this.witnessAssociatedType(seqWitnesses[0]!, "Element");
   }
@@ -6203,9 +6230,9 @@ export class ExprChecker {
         catchesAllErrors = true;
         continue;
       }
-      const handledType: TypeId | null = this.extractErrorTypeFromPattern(c.pattern);
-      if (handledType !== null) {
-        handledErrorTypes.push(handledType);
+      const handledType: LookupResult<TypeId> = this.extractErrorTypeFromPattern(c.pattern);
+      if (handledType.ok) {
+        handledErrorTypes.push(handledType.value);
       }
     }
     // Push a child effect context with the handled error types, then
@@ -6286,27 +6313,25 @@ export class ExprChecker {
    * first segment does not resolve to a type.
    *
    * @param pattern - The arm's pattern.
-   * @returns The TypeId of the handled error type, or `null`.
+   * @returns `LookupResult<TypeId>` — succeeds with the TypeId of the
+   *   handled error type, or fails with `NotFound` if undeterminable.
    */
-  private extractErrorTypeFromPattern(pattern: Pattern): TypeId | null {
+  private extractErrorTypeFromPattern(pattern: Pattern): LookupResult<TypeId> {
     if (pattern.kind !== "Enum") {
-      const absent: TypeId | null = null;
-      return absent;
+      return notFound<TypeId>();
     }
     const path: Path = pattern.path;
     if (path.segments.length === 0) {
-      const absent: TypeId | null = null;
-      return absent;
+      return notFound<TypeId>();
     }
     const typeName: string = path.segments[0]!.name;
     const typeBinding =
       lookupInScopeChain(this.bodyContext.currentScope, "type", typeName) ??
       this.bodyContext.moduleScope.lookupLocal("type", typeName);
     if (typeBinding === null) {
-      const absent: TypeId | null = null;
-      return absent;
+      return notFound<TypeId>();
     }
-    return this.typeIdOfDefId(typeBinding.defId);
+    return ok<TypeId, NotFound>(this.typeIdOfDefId(typeBinding.defId));
   }
 
   /**
@@ -6734,10 +6759,10 @@ export class ExprChecker {
    */
   public checkFinalizerPartialMove(place: Expr, span: SourceSpan): void {
     const projection = this.asFieldProjection(place);
-    if (projection === null) {
+    if (!projection.ok) {
       return;
     }
-    const targetType: TypeId = this.checkExpr(projection.base, null);
+    const targetType: TypeId = this.checkExpr(projection.value.base, null);
     const repr: TypeRepr = this.interner.resolve(targetType);
     if (
       (repr.kind !== "Struct" && repr.kind !== "Enum" && repr.kind !== "Union") ||
@@ -6761,7 +6786,7 @@ export class ExprChecker {
       if (symName === "Finalizer") {
         this.diagnostics.push({
           code: E0609_FINALIZER_PARTIAL_MOVE,
-          message: `Cannot partially move field "${projection.fieldName}" from type because it implements Finalizer`,
+          message: `Cannot partially move field "${projection.value.fieldName}" from type because it implements Finalizer`,
           span,
         });
         return;
@@ -6774,12 +6799,14 @@ export class ExprChecker {
    * (`r.data` parses as Path segments `[r, data]` per Spec §18).
    *
    * @param place - Candidate field-projection expression.
-   * @returns Base expression and field name, or `null` if not a field.
+   * @returns `LookupResult<{ base: Expr; fieldName: string }>` — succeeds
+   *   with base expression and field name, or fails with `NotFound` if
+   *   not a field.
    */
-  private asFieldProjection(place: Expr): { base: Expr; fieldName: string } | null {
+  private asFieldProjection(place: Expr): LookupResult<{ base: Expr; fieldName: string }> {
     if (place.kind === "FieldAccess") {
       const fieldName: string = place.field.kind === "Name" ? place.field.name : "field";
-      return { base: place.base, fieldName };
+      return ok<{ base: Expr; fieldName: string }, NotFound>({ base: place.base, fieldName });
     }
     if (place.kind === "Path" && place.path.segments.length >= 2) {
       const segments = place.path.segments;
@@ -6802,11 +6829,10 @@ export class ExprChecker {
         },
         span: baseSpan,
       };
-      return { base, fieldName };
+      return ok<{ base: Expr; fieldName: string }, NotFound>({ base, fieldName });
     }
-    // Not a field projection (eslint bans bare `return null`).
-    const absent: { base: Expr; fieldName: string } | null = null;
-    return absent;
+    // Not a field projection.
+    return notFound<{ base: Expr; fieldName: string }>();
   }
 
   /**
@@ -7146,7 +7172,7 @@ export class ExprChecker {
             const structPat = pat.payload[0]!;
             for (const pf of structPat.fields) {
               const fieldName: string = this.declIdentName(pf.name);
-              const fieldTypeTid: TypeId | null =
+              const fieldTypeTid: LookupResult<TypeId> =
                 variantField !== undefined
                   ? this.lookupEnumVariantPayloadFieldType(
                       enumRepr.defId,
@@ -7154,9 +7180,9 @@ export class ExprChecker {
                       fieldName,
                       enumRepr.args,
                     )
-                  : null;
-              if (fieldTypeTid !== null && pf.pattern !== null) {
-                this.bindPattern(pf.pattern, fieldTypeTid, mutable);
+                  : notFound<TypeId>();
+              if (fieldTypeTid.ok && pf.pattern !== null) {
+                this.bindPattern(pf.pattern, fieldTypeTid.value, mutable);
               }
             }
           }
@@ -7993,9 +8019,9 @@ export class ExprChecker {
    * propagate `complex_tuple`'s tuple type to the sub-patterns).
    */
   private typeIdOfDefId(defId: DefId): TypeId {
-    const localType: TypeId | null = this.bodyContext.localTypeOf(defId);
-    if (localType !== null) {
-      return localType;
+    const localTypeRes: LookupResult<TypeId> = this.bodyContext.localTypeOf(defId);
+    if (localTypeRes.ok) {
+      return localTypeRes.value;
     }
     const sig: Signature = this.signatureChecker.signatureOf(defId);
     if (sig.selfType.kind === "Error") {
@@ -8005,63 +8031,59 @@ export class ExprChecker {
   }
 
   /**
-   * Resolve a builtin type name to its TypeId, or null if no such
+   * Resolve a builtin type name to its TypeId, or `NotFound` if no such
    * builtin exists.
    */
-  private builtinTypeId(name: string): TypeId | null {
-    const defId = this.bodyContext.builtinDefId(name);
-    if (defId === null) {
-      const absent: TypeId | null = null;
-      return absent;
+  private builtinTypeId(name: string): LookupResult<TypeId> {
+    const defIdRes: LookupResult<DefId> = this.bodyContext.builtinDefId(name);
+    if (!defIdRes.ok) {
+      return notFound<TypeId>();
     }
+    const defId: DefId = defIdRes.value;
     const sig: Signature = this.signatureChecker.signatureOf(defId);
-    return this.interner.intern(sig.selfType);
+    return ok<TypeId, NotFound>(this.interner.intern(sig.selfType));
   }
 
   /**
    * Unpack an expected tuple type into its element TypeIds.
    */
-  private unpackTupleExpected(expected: TypeId | null, arity: number): TypeId[] | null {
+  private unpackTupleExpected(expected: TypeId | null, arity: number): LookupResult<TypeId[]> {
     if (expected === null) {
-      const absent: TypeId[] | null = null;
-      return absent;
+      return notFound<TypeId[]>();
     }
     const repr: TypeRepr = this.interner.resolve(expected);
     if (repr.kind !== "Tuple" || repr.elems.length !== arity) {
-      const absent: TypeId[] | null = null;
-      return absent;
+      return notFound<TypeId[]>();
     }
-    return [...repr.elems];
+    return ok<TypeId[], NotFound>([...repr.elems]);
   }
 
   /**
    * Unpack an expected array type into its element TypeId.
    */
-  private unpackArrayElemExpected(expected: TypeId | null): TypeId | null {
+  private unpackArrayElemExpected(expected: TypeId | null): LookupResult<TypeId> {
     if (expected === null) {
-      const absent: TypeId | null = null;
-      return absent;
+      return notFound<TypeId>();
     }
     const repr: TypeRepr = this.interner.resolve(expected);
     if (repr.kind !== "Array") {
-      const absent: TypeId | null = null;
-      return absent;
+      return notFound<TypeId>();
     }
-    return repr.elem;
+    return ok<TypeId, NotFound>(repr.elem);
   }
 
   /**
-   * Resolve a value-namespace `Path` to its `DefId`, or `null` when
+   * Resolve a value-namespace `Path` to its `DefId`, or `NotFound` when
    * the path does not name a module-level / imported value binding.
    * Used for DefId-based checks (unsafe-fun gating, intrinsic identity).
    *
    * @param path - The path to resolve.
-   * @returns The binding's DefId, or `null`.
+   * @returns `LookupResult<DefId>` — succeeds with the binding's DefId,
+   *   or fails with `NotFound`.
    */
-  private resolveValuePathDefId(path: Path): DefId | null {
+  private resolveValuePathDefId(path: Path): LookupResult<DefId> {
     if (path.segments.length === 0) {
-      const absent: DefId | null = null;
-      return absent;
+      return notFound<DefId>();
     }
     // Single-segment: module-level / imported value, then macro
     // namespace for sibling `meta fun` callees (Spec §11).
@@ -8082,22 +8104,21 @@ export class ExprChecker {
         this.bodyContext.moduleScope.lookupLocal("value", name) ??
         this.bodyContext.moduleScope.lookupLocal("macro", name);
       if (binding !== null) {
-        return binding.defId;
+        return ok<DefId, NotFound>(binding.defId);
       }
       // Origin-module free names from expanded quote AST (Phase 6 item 8).
       const originId: number | undefined = path.segments[0]!.originModuleId;
       if (originId !== undefined) {
-        const originDef: DefId | null = this.bodyContext.resolveOriginModuleName(
+        const originDefRes: LookupResult<DefId> = this.bodyContext.resolveOriginModuleName(
           originId,
           name,
           "value",
         );
-        if (originDef !== null) {
-          return originDef;
+        if (originDefRes.ok) {
+          return ok<DefId, NotFound>(originDefRes.value);
         }
       }
-      const absent: DefId | null = null;
-      return absent;
+      return notFound<DefId>();
     }
     // Multi-segment package-qualified value (`core.unsafe_detach`):
     // look up the final segment in the MODULE scope (imports flatten
@@ -8106,10 +8127,9 @@ export class ExprChecker {
     const lastName: string = path.segments[path.segments.length - 1]!.name;
     const lastBinding = this.bodyContext.moduleScope.lookupLocal("value", lastName);
     if (lastBinding === null) {
-      const absent: DefId | null = null;
-      return absent;
+      return notFound<DefId>();
     }
-    return lastBinding.defId;
+    return ok<DefId, NotFound>(lastBinding.defId);
   }
 
   /**
@@ -8998,41 +9018,41 @@ export class ExprChecker {
    * block's `is_some` method (Spec §6.5).
    *
    * @param repr - The resolved TypeRepr (after stripping Ref/MutBypass).
-   * @returns The type's DefId, or `null` if the TypeRepr has no
-   *          associated DefId (e.g. primitives, tuples, arrays, Fn).
+   * @returns `LookupResult<DefId>` — succeeds with the type's DefId, or
+   *          fails with `NotFound` if the TypeRepr has no associated
+   *          DefId (e.g. primitives, tuples, arrays, Fn).
    */
-  private typeDefIdOfRepr(repr: TypeRepr): DefId | null {
+  private typeDefIdOfRepr(repr: TypeRepr): LookupResult<DefId> {
     if (
       repr.kind === "Struct" ||
       repr.kind === "Enum" ||
       repr.kind === "Union" ||
       repr.kind === "Opaque"
     ) {
-      return repr.defId;
+      return ok<DefId, NotFound>(repr.defId);
     }
     if (repr.kind === "Maybe") {
       const entry: BuiltinEntry | undefined = BUILTINS_BY_NAME.get("Maybe");
-      return entry !== undefined ? entry.defId : null;
+      return entry !== undefined ? ok<DefId, NotFound>(entry.defId) : notFound<DefId>();
     }
     if (repr.kind === "Span") {
       const entry: BuiltinEntry | undefined = BUILTINS_BY_NAME.get("Span");
-      return entry !== undefined ? entry.defId : null;
+      return entry !== undefined ? ok<DefId, NotFound>(entry.defId) : notFound<DefId>();
     }
     if (repr.kind === "Task") {
       const entry: BuiltinEntry | undefined = BUILTINS_BY_NAME.get("Task");
-      return entry !== undefined ? entry.defId : null;
+      return entry !== undefined ? ok<DefId, NotFound>(entry.defId) : notFound<DefId>();
     }
     if (repr.kind === "MutBypass") {
       const entry: BuiltinEntry | undefined = BUILTINS_BY_NAME.get("MutBypass");
-      return entry !== undefined ? entry.defId : null;
+      return entry !== undefined ? ok<DefId, NotFound>(entry.defId) : notFound<DefId>();
     }
     // Primitive builtins carry reserved DefIds used as
     // `extendInstanceMethods` / conformance keys (`Usize::fmt`, …).
     if (repr.kind === "Primitive") {
-      return builtinDefIdForPrim(repr.prim);
+      return ok<DefId, NotFound>(builtinDefIdForPrim(repr.prim));
     }
-    const absent: DefId | null = null;
-    return absent;
+    return notFound<DefId>();
   }
 
   /**
@@ -9122,21 +9142,21 @@ export class ExprChecker {
    *   left as a generic-args path.
    *
    * @param arg The generic argument to convert.
-   * @returns The equivalent `Expr`, or `null` if the argument cannot
-   *   be reinterpreted as an index expression.
+   * @returns `LookupResult<Expr>` — succeeds with the equivalent `Expr`,
+   *   or fails with `NotFound` if the argument cannot be reinterpreted as
+   *   an index expression.
    */
-  private genericArgToIndexExpr(arg: GenericArg): Expr | null {
+  private genericArgToIndexExpr(arg: GenericArg): LookupResult<Expr> {
     if (arg.kind === "Expr") {
-      return arg.expr;
+      return ok<Expr, NotFound>(arg.expr);
     }
     // `arg.kind === "Type"`. Only Path types can be converted back to
     // Path expressions.
     const ty: TypeNode = arg.ty;
     if (ty.kind === "Path") {
-      return { kind: "Path", path: ty.path, span: ty.span };
+      return ok<Expr, NotFound>({ kind: "Path", path: ty.path, span: ty.span });
     }
-    const absent: Expr | null = null;
-    return absent;
+    return notFound<Expr>();
   }
 
   /**
@@ -9223,62 +9243,64 @@ function isComparisonOrLogicalBinOp(op: BinOp): boolean {
  *
  * Aster's binary operators on non-primitive types desugar to interface
  * method calls. This function returns the interface name to look up
- * in the ConformanceEnv Σ. Returns `null` for operators that have no
- * corresponding interface (comparison and logical operators, which
- * always return Bool and don't require a conformance lookup).
+ * in the ConformanceEnv Σ. Fails with `NotFound` for operators that
+ * have no corresponding interface (logical operators, which always
+ * return Bool and don't require a conformance lookup).
  *
  * @param op - The binary operator.
- * @returns The interface name (e.g. `"Add"`), or `null`.
+ * @returns `LookupResult<string>` — succeeds with the interface name
+ *   (e.g. `"Add"`), or fails with `NotFound`.
  */
-function binOpInterfaceName(op: BinOp): string | null {
+function binOpInterfaceName(op: BinOp): LookupResult<string> {
   switch (op) {
     case "+":
-      return "Add";
+      return ok<string, NotFound>("Add");
     case "-":
-      return "Sub";
+      return ok<string, NotFound>("Sub");
     case "*":
-      return "Mul";
+      return ok<string, NotFound>("Mul");
     case "/":
-      return "Div";
+      return ok<string, NotFound>("Div");
     case "%":
-      return "Rem";
+      return ok<string, NotFound>("Rem");
     case "+%":
-      return "WrapAdd";
+      return ok<string, NotFound>("WrapAdd");
     case "-%":
-      return "WrapSub";
+      return ok<string, NotFound>("WrapSub");
     case "*%":
-      return "WrapMul";
+      return ok<string, NotFound>("WrapMul");
     case "&":
-      return "BitAnd";
+      return ok<string, NotFound>("BitAnd");
     case "|":
-      return "BitOr";
+      return ok<string, NotFound>("BitOr");
     case "^":
-      return "BitXor";
+      return ok<string, NotFound>("BitXor");
     case "<<":
-      return "Shl";
+      return ok<string, NotFound>("Shl");
     case ">>":
-      return "Shr";
+      return ok<string, NotFound>("Shr");
     case "==":
     case "!=":
     case "<":
     case ">":
     case "<=":
     case ">=":
-      return "Equatable";
+      return ok<string, NotFound>("Equatable");
     case "and":
-    case "or": {
+    case "or":
       // Logical operators do not desugar to interface method calls;
       // they always return Bool and require Bool operands.
-      const absent: string | null = null;
-      return absent;
-    }
+      return notFound<string>();
   }
 }
 
 /**
  * Convert a numeric suffix string to its `PrimitiveType`.
+ *
+ * @returns `LookupResult<PrimitiveType>` — succeeds with the matching
+ *   primitive, or fails with `NotFound` if the suffix is unknown.
  */
-function suffixToPrimitive(suffix: string): PrimitiveType | null {
+function suffixToPrimitive(suffix: string): LookupResult<PrimitiveType> {
   const map: ReadonlyMap<string, PrimitiveType> = new Map<string, PrimitiveType>([
     ["i8", "I8"],
     ["u8", "U8"],
@@ -9297,10 +9319,9 @@ function suffixToPrimitive(suffix: string): PrimitiveType | null {
   ]);
   const prim: PrimitiveType | undefined = map.get(suffix);
   if (prim === undefined) {
-    const absent: PrimitiveType | null = null;
-    return absent;
+    return notFound<PrimitiveType>();
   }
-  return prim;
+  return ok<PrimitiveType, NotFound>(prim);
 }
 
 /**
@@ -9497,9 +9518,9 @@ function resolveTypeRepr(
         return sig.selfType;
       }
       // Try builtin.
-      const builtinDefId = ctx.builtinDefId(name);
-      if (builtinDefId !== null) {
-        const sig: Signature = checker.signatureOf(builtinDefId);
+      const builtinDefIdRes: LookupResult<DefId> = ctx.builtinDefId(name);
+      if (builtinDefIdRes.ok) {
+        const sig: Signature = checker.signatureOf(builtinDefIdRes.value);
         return sig.selfType;
       }
       return errorType();

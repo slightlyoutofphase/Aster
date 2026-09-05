@@ -625,21 +625,35 @@ export class BorrowChecker {
     regionGraph.analyze();
     // Walk the CFG forward to enforce invalidation rules.
     regionGraph.walkForward();
-    // Run the async-borrow check if this is an async function.
+    // Run the async-borrow check. The AsyncBorrowCheck now uses the solved
+    // RegionGraph for per-instruction liveness at each Suspend (rather than
+    // the stale post-walk liveLoanIds), gates the MutBypass anti-leak scan
+    // on the dest local's type, and scans spawn Call sites for capture-
+    // invalidation (E0711). It runs for every function (the MutBypass and
+    // spawn scans are not async-specific); the Suspend yield-invalidation
+    // check (E0710) runs only for async functions.
     let asyncContext;
     if (this.isAsyncFun(decl)) {
-      // Collect captured parent locals. The async fun capture
-      // semantics (analyzing the environment struct's captured
-      // places) are fully implemented in Phase 10's CAsyncLowering.
-      // The AsyncBorrowCheck runs against the empty capture set in
-      // Phase 8; the analysis still executes (and emits no
-      // diagnostics) so the per-function MIR is produced.
+      // For an `async fun`, the function's own frame is self-contained —
+      // it does not capture parent locals from a lexical scope (unlike an
+      // `async do` block, which captures outer locals into an environment
+      // struct). The captured-parent-local set is therefore legitimately
+      // empty for async funs; E0710 fires only when an async block's
+      // captured set is populated (a future enhancement that will derive
+      // the set from CfgBuilder's closure-capture metadata).
       const captured: Set<number> = new Set();
       asyncContext = makeAsyncContext(captured, decl.span);
     } else {
       asyncContext = emptyAsyncContext();
     }
-    const asyncCheck: AsyncBorrowCheck = new AsyncBorrowCheck(body, loanTracker, asyncContext);
+    const asyncCheck: AsyncBorrowCheck = new AsyncBorrowCheck(
+      body,
+      loanTracker,
+      regionGraph,
+      this.interner,
+      (defId: DefId) => this.signatureChecker.defTableRef.lookup(defId)?.name,
+      asyncContext,
+    );
     asyncCheck.check();
     // Collect diagnostics.
     let diagnosticCount: number = 0;

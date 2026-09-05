@@ -226,7 +226,7 @@ export class WitnessStamper {
     // indices and are NOT stable across compilations; the underlying TypeRepr
     // structure is what determines type identity.
     const repr: ReturnType<TypeInterner["resolve"]> = this.interner.resolve(id);
-    return WitnessStamper.fingerprintTypeRepr(repr);
+    return this.fingerprintTypeRepr(repr);
   }
 
   /**
@@ -234,10 +234,17 @@ export class WitnessStamper {
    * identical `TypeRepr`s produce the same fingerprint (after canonical
    * sorting by the `TypeInterner`).
    *
+   * This is an INSTANCE method so that nested `TypeId` references are
+   * resolved through {@link fingerprintTypeId} (which uses the interner
+   * to walk the TypeRepr structure). Using `String(TypeId)` for nested
+   * args would produce insertion-order-dependent fingerprints that break
+   * the §11.4.5 cross-compilation determinism claim that AMU incremental
+   * builds rely on.
+   *
    * @param repr - The type representation.
    * @returns The structural fingerprint string.
    */
-  private static fingerprintTypeRepr(repr: import("../common/Types").TypeRepr): string {
+  private fingerprintTypeRepr(repr: import("../common/Types").TypeRepr): string {
     if (repr.kind === "Primitive") {
       return `P:${repr.prim}`;
     }
@@ -247,41 +254,50 @@ export class WitnessStamper {
       repr.kind === "Union" ||
       repr.kind === "Opaque"
     ) {
-      const args: string = repr.args.map((a: TypeId) => String(a)).join(",");
+      const args: string = repr.args.map((a: TypeId) => this.fingerprintTypeId(a)).join(",");
       return `${repr.kind[0]}:${repr.defId as number}|[${args}]`;
     }
     if (repr.kind === "Ref") {
-      return `R:${repr.mutable ? "M" : "S"}(${String(repr.inner)})`;
+      return `R:${repr.mutable ? "M" : "S"}(${this.fingerprintTypeId(repr.inner)})`;
     }
     if (repr.kind === "Ptr") {
-      return `Pt:${String(repr.inner)}`;
+      return `Pt:${this.fingerprintTypeId(repr.inner)}`;
     }
     if (repr.kind === "Tuple") {
-      return `T:${repr.elems.map((a: TypeId) => String(a)).join(",")}`;
+      return `T:${repr.elems.map((a: TypeId) => this.fingerprintTypeId(a)).join(",")}`;
     }
     if (repr.kind === "Array") {
-      return `A:${String(repr.elem)}:${repr.length.toString()}`;
+      return `A:${this.fingerprintTypeId(repr.elem)}:${repr.length.toString()}`;
     }
     if (repr.kind === "Span") {
-      return `Sp:${String(repr.elem)}`;
+      return `Sp:${this.fingerprintTypeId(repr.elem)}`;
     }
     if (repr.kind === "Fn") {
-      return `F:${repr.params.map((a: TypeId) => String(a)).join(",")}->${String(repr.ret)}`;
+      return `F:${repr.params.map((a: TypeId) => this.fingerprintTypeId(a)).join(",")}->${this.fingerprintTypeId(repr.ret)}`;
     }
     if (repr.kind === "Sum") {
-      return `S:${repr.arms.map((a: TypeId) => String(a)).join("|")}`;
+      return `S:${repr.arms.map((a: TypeId) => this.fingerprintTypeId(a)).join("|")}`;
     }
     if (repr.kind === "StructRecord") {
       const fields: string = Array.from(repr.fields.entries())
-        .map(([n, t]: [string, TypeId]) => `${n}=${String(t)}`)
+        .map(([n, t]: [string, TypeId]) => `${n}=${this.fingerprintTypeId(t)}`)
         .join(",");
       return `SR:${fields}${repr.open ? "+" : ""}`;
     }
     if (repr.kind === "Any") {
       const ifaces: string = repr.interfaces
-        .map((i) => `${i.defId as number}[${i.args.map((a: TypeId) => String(a)).join(",")}]`)
+        .map(
+          (i) =>
+            `${i.defId as number}[${i.args.map((a: TypeId) => this.fingerprintTypeId(a)).join(",")}]`,
+        )
         .join(",");
-      return `Any:${ifaces}`;
+      const bounds: string = repr.assocBounds
+        .map(
+          (b) =>
+            `${b.assocDefId as number}[${b.args.map((a: TypeId) => this.fingerprintTypeId(a)).join(",")}]=${this.fingerprintTypeId(b.type)}`,
+        )
+        .join(",");
+      return `Any:${ifaces}|${bounds}`;
     }
     if (repr.kind === "Never") {
       return "N";
@@ -293,13 +309,13 @@ export class WitnessStamper {
       return `Tv:${repr.id}`;
     }
     if (repr.kind === "Task") {
-      return `Tsk:${String(repr.result)}`;
+      return `Tsk:${this.fingerprintTypeId(repr.result)}`;
     }
     if (repr.kind === "MutBypass") {
-      return `Mb:${String(repr.inner)}`;
+      return `Mb:${this.fingerprintTypeId(repr.inner)}`;
     }
     if (repr.kind === "Maybe") {
-      return `M:${String(repr.inner)}`;
+      return `M:${this.fingerprintTypeId(repr.inner)}`;
     }
     return "Err";
   }

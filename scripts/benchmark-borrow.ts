@@ -12,12 +12,12 @@
 
 import { performance } from "node:perf_hooks";
 import { resolve } from "node:path";
-import { DiagnosticEngine } from "../src/compiler/driver/DiagnosticEngine.ts";
-import { Workspace } from "../src/compiler/driver/Workspace.ts";
-import { CacheManager } from "../src/compiler/driver/CacheManager.ts";
-import { Driver } from "../src/compiler/driver/Driver.ts";
-import { QueryOrchestrator, type BuildResult } from "../src/compiler/driver/QueryOrchestrator.ts";
-import { DEFAULT_CONFIG } from "../src/compiler/main.ts";
+import { DiagnosticEngine } from "../src/compiler/driver/DiagnosticEngine";
+import { Workspace } from "../src/compiler/driver/Workspace";
+import { CacheManager } from "../src/compiler/driver/CacheManager";
+import { Driver } from "../src/compiler/driver/Driver";
+import { QueryOrchestrator, type BuildResult } from "../src/compiler/driver/QueryOrchestrator";
+import { DEFAULT_CONFIG } from "../src/compiler/main";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 

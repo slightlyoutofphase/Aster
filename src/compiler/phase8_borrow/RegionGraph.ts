@@ -41,7 +41,7 @@
  */
 
 import type { MirBody, BasicBlock, MirInstr, Operand, Place, LocalId } from "../mir/MirNodes";
-import type { LoanTracker } from "./LoanTracker";
+import type { LoanTracker, LoanId } from "./LoanTracker";
 import { SYNTHETIC_SPAN, type SourceSpan } from "../common/Span";
 
 /**
@@ -426,6 +426,41 @@ export class RegionGraph {
   }
 
   /**
+   * Get the set of loans live immediately BEFORE a specific instruction
+   * within a block.
+   *
+   * This recomputes the per-instruction liveness for the requested block
+   * on demand (the dataflow solution in `liveIn`/`liveOut` is already
+   * final after {@link analyze}). The result is the live-loan set at the
+   * point just before instruction `instrIdx` of block `blockId`.
+   *
+   * Used by {@link AsyncBorrowCheck} to obtain the precise live-loan set
+   * at each `Suspend` instruction, rather than relying on the stale
+   * post-walk `loanTracker.liveLoanIds` (which holds whatever was live at
+   * the last instruction of the last block).
+   *
+   * @param blockId  - The block ID.
+   * @param instrIdx - The instruction index within the block.
+   * @returns The set of live loan IDs before that instruction.
+   */
+  public liveLoansBeforeInstr(blockId: number, instrIdx: number): ReadonlySet<LoanId> {
+    const block: BasicBlock | undefined = this.body.blocks.find(
+      (b: BasicBlock) => b.id === blockId,
+    );
+    if (block === undefined) {
+      return new Set<LoanId>();
+    }
+    const perInstr: Set<LoanId>[] = this.computePerInstrLiveness(
+      block,
+      this.liveOutOf(blockId).liveLoans as ReadonlySet<LoanId>,
+    );
+    if (instrIdx < 0 || instrIdx >= perInstr.length) {
+      return new Set<LoanId>();
+    }
+    return perInstr[instrIdx]!;
+  }
+
+  /**
    * Get the successors of a block.
    *
    * @param blockId - The block ID.
@@ -480,7 +515,8 @@ export class RegionGraph {
       // backward from live_out[B]. The result is `liveAtInstr[i]` —
       // the set of loans live JUST BEFORE instruction i (i.e. the live
       // set against which instruction i's accesses should be validated).
-      const liveOut: ReadonlySet<number> = this.liveOutOf(block.id).liveLoans;
+      const liveOut: ReadonlySet<LoanId> = this.liveOutOf(block.id)
+        .liveLoans as ReadonlySet<LoanId>;
       // Reset the loan-alias map for this block's backward walk.
       this.loanAliases = null;
       // Pre-scan the block forward to build the loan-alias map. When
@@ -492,7 +528,7 @@ export class RegionGraph {
       // indices > the Assign would be processed before the alias is
       // recorded, missing the loan.
       this.buildLoanAliases(block);
-      const liveAtInstr: Set<number>[] = this.computePerInstrLiveness(block, liveOut);
+      const liveAtInstr: ReadonlySet<LoanId>[] = this.computePerInstrLiveness(block, liveOut);
       // Clear the alias map after the backward walk (it's per-block).
       this.loanAliases = null;
       // Walk instructions in forward order, validating each against
@@ -599,11 +635,11 @@ export class RegionGraph {
     }
   }
 
-  private computePerInstrLiveness(block: BasicBlock, liveOut: ReadonlySet<number>): Set<number>[] {
+  private computePerInstrLiveness(block: BasicBlock, liveOut: ReadonlySet<LoanId>): Set<LoanId>[] {
     const n: number = block.instructions.length;
-    const result: Set<number>[] = [];
+    const result: Set<LoanId>[] = [];
     // Start with liveOut as the live set after the last instruction.
-    const live: Set<number> = new Set(liveOut);
+    const live: Set<LoanId> = new Set(liveOut);
     // Walk backward.
     for (let i: number = n - 1; i >= 0; i--) {
       const instr: MirInstr = block.instructions[i]!;
@@ -611,7 +647,10 @@ export class RegionGraph {
       switch (instr.kind) {
         case "Borrow": {
           // The issued loan is NOT live before this instruction.
-          const loansHere: readonly number[] = this.loanTracker.loansIssuedAt(block.id, i);
+          const loansHere: readonly LoanId[] = this.loanTracker.loansIssuedAt(
+            block.id,
+            i,
+          ) as readonly LoanId[];
           for (const loanId of loansHere) {
             live.delete(loanId);
           }
@@ -624,7 +663,9 @@ export class RegionGraph {
         case "Drop": {
           // Loans killed by this Drop are live BEFORE the Drop.
           const droppedLocal: number = instr.place.local;
-          for (const loanId of this.loanTracker.loansForBorrowedLocal(droppedLocal)) {
+          for (const loanId of this.loanTracker.loansForBorrowedLocal(
+            droppedLocal,
+          ) as readonly LoanId[]) {
             live.add(loanId);
           }
           for (const loanId of this.loanTracker.loansForHoldingLocal(droppedLocal)) {
@@ -825,7 +866,10 @@ export class RegionGraph {
         // The borrowed place is read (we are taking a reference to it).
         // Then a new loan is issued over the borrowed place.
         this.loanTracker.validateRead(instr.place, span);
-        const loansHere: readonly number[] = this.loanTracker.loansIssuedAt(blockId, instrIdx);
+        const loansHere: readonly LoanId[] = this.loanTracker.loansIssuedAt(
+          blockId,
+          instrIdx,
+        ) as readonly LoanId[];
         for (const loanId of loansHere) {
           const loan = this.loanTracker.getLoan(loanId);
           if (loan !== undefined) {

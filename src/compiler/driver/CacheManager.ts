@@ -51,7 +51,7 @@ import {
   type AmuQueryEdge,
 } from "../amu/AmuFormat";
 import type { ModuleId } from "../common/Symbol";
-import { ok, err, type Result } from "../common/Result";
+import { ok, err, notFound, type Result, type NotFound, type LookupResult } from "../common/Result";
 
 /**
  * A recorded query demand edge: `caller -> demanded`.
@@ -378,22 +378,22 @@ export class CacheManager {
    * hash directory or by scanning the cache for a matching moduleHash.
    *
    * @param packageKey - Stable package name/path.
-   * @returns The previous reader, or `null`.
+   * @returns A `LookupResult` of the previous reader; `notFound` if no prior
+   *   AMU exists for this package key.
    */
-  public getPreviousReaderForPackageKey(packageKey: string): AmuReader | null {
+  public getPreviousReaderForPackageKey(packageKey: string): LookupResult<AmuReader> {
     const prevKey: string | undefined = this.packageKeyToHashKey.get(packageKey);
     if (prevKey !== undefined) {
       const hot: AmuReader | undefined = this.hotReadersByHash.get(prevKey);
       if (hot !== undefined) {
-        return hot;
+        return ok<AmuReader, NotFound>(hot);
       }
       const path: string = join(this.cacheRoot, prevKey, "module.amu");
       if (existsSync(path)) {
-        return new AmuReader(new Uint8Array(readFileSync(path)));
+        return ok<AmuReader, NotFound>(new AmuReader(new Uint8Array(readFileSync(path))));
       }
     }
-    const absent: AmuReader | null = null;
-    return absent;
+    return notFound<AmuReader>();
   }
 
   /**
@@ -481,9 +481,9 @@ export class CacheManager {
       if (e.irBlockOffset === AMU_IR_BLOCK_SENTINEL) {
         return;
       }
-      const h: bigint | null = previous.hashIrPayloadAt(e.irBlockOffset);
-      if (h !== null) {
-        prevById.set(e.canonicalId, h);
+      const hRes: LookupResult<bigint> = previous.hashIrPayloadAt(e.irBlockOffset);
+      if (hRes.ok) {
+        prevById.set(e.canonicalId, hRes.value);
       }
     });
     const changed: number[] = [];
@@ -494,10 +494,11 @@ export class CacheManager {
         }
         return;
       }
-      const h: bigint | null = next.hashIrPayloadAt(e.irBlockOffset);
-      if (h === null) {
+      const hRes: LookupResult<bigint> = next.hashIrPayloadAt(e.irBlockOffset);
+      if (!hRes.ok) {
         return;
       }
+      const h: bigint = hRes.value;
       const prev: bigint | undefined = prevById.get(e.canonicalId);
       if (prev === undefined || prev !== h) {
         changed.push(e.canonicalId);

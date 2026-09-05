@@ -46,8 +46,9 @@ import {
  * A lex-stage error (Master Plan §6.3 diagnostic codes E0001, E0002).
  *
  * `LexError` is the input to a `Diagnostic` produced by the diagnostic engine;
- * the lexer returns a `Result<Token[], LexError>` so callers can decide how to
- * surface the error.
+ * the lexer returns a `Result<Token[], readonly LexError[]>` so callers can
+ * decide how to surface the errors (typically: emit a `Diagnostic` per
+ * `LexError` to support multi-error reporting per §8.3).
  */
 export interface LexError {
   /** Diagnostic code (e.g. `E0001`, `E0002`). */
@@ -124,9 +125,10 @@ interface LexState {
  *
  * @param fileId   - The file-table index for span construction.
  * @param source   - The raw UTF-8 source bytes.
- * @returns `ok(tokens)` on success, `err(lexError)` on failure.
+ * @returns `ok(tokens)` on success, `err(lexErrors)` on failure (with
+ *          all collected errors, not just the first, per §8.3).
  */
-export function lexFile(fileId: FileId, source: Uint8Array): Result<Token[], LexError> {
+export function lexFile(fileId: FileId, source: Uint8Array): Result<Token[], readonly LexError[]> {
   // Step 1: UTF-8 validation. The TextDecoder with `fatal: true` rejects
   // invalid byte sequences by throwing; we trap that and convert to a
   // LexError (E0001) per §8.2.
@@ -135,12 +137,14 @@ export function lexFile(fileId: FileId, source: Uint8Array): Result<Token[], Lex
     const decoder: TextDecoder = new TextDecoder("utf-8", { fatal: true });
     src = decoder.decode(source);
   } catch {
-    return err<LexError, Token[]>({
-      code: "E0001",
-      message: "Source file contains invalid UTF-8",
-      line: 1,
-      column: 1,
-    });
+    return err<readonly LexError[], Token[]>([
+      {
+        code: "E0001",
+        message: "Source file contains invalid UTF-8",
+        line: 1,
+        column: 1,
+      },
+    ]);
   }
 
   // Step 2: Precompute line-start offsets for span computation. We walk the
@@ -175,7 +179,7 @@ export function lexFile(fileId: FileId, source: Uint8Array): Result<Token[], Lex
   scanTokens(state);
 
   if (state.errors.length > 0) {
-    return err<LexError, Token[]>(state.errors[0]!);
+    return err<readonly LexError[], Token[]>(state.errors);
   }
   return ok(state.tokens);
 }
@@ -1172,10 +1176,12 @@ function scanPunctuation(s: LexState): void {
     startPos,
   );
   // Skip the offending character so the scanner can make progress. Emit a
-  // synthetic `@` token as a recovery placeholder; the parser's error
-  // recovery will resynchronize to the next clean boundary.
+  // synthetic `Error` token as a recovery placeholder; the parser's error
+  // recovery will skip it (parseAttributes and other `@`-consuming sites
+  // don't recognize "Error" so they bail out cleanly, and the parser's
+  // `consume()`/`expect()` machinery advances past it).
   s.pos += ch.length;
-  emit(s, "@", ch, s.pos);
+  emit(s, "Error", ch, s.pos);
 }
 
 /**

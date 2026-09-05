@@ -72,6 +72,7 @@ import {
 } from "../mir/MirNodes";
 import { makeDefId } from "../common/Symbol";
 import { makeTypeId } from "../common/Types";
+import { notFound, type NotFound, type LookupResult, ok } from "../common/Result";
 import { createHash } from "node:crypto";
 
 /** MirInstr kind opcodes (mirror of AmuWriter). */
@@ -297,12 +298,12 @@ interface MirNodeView {
  * Read one 16-byte MIR node.
  *
  * @param src - Byte source.
- * @returns Node view, or null if truncated.
+ * @returns `LookupResult<MirNodeView>` — succeeds with the node view, or
+ *   fails with `NotFound` if the source is truncated.
  */
-function readMirNode(src: ByteSource): MirNodeView | null {
+function readMirNode(src: ByteSource): LookupResult<MirNodeView> {
   if (src.remaining < AMU_MIR_NODE_SIZE) {
-    const absent: MirNodeView | null = null;
-    return absent;
+    return notFound<MirNodeView>();
   }
   const kind: number = src.readU8();
   const opcode: number = src.readU8();
@@ -312,7 +313,7 @@ function readMirNode(src: ByteSource): MirNodeView | null {
   const a: number = src.readU32();
   const b: number = src.readU32();
   const c: number = src.readU32();
-  return { kind, opcode, overflow, a, b, c };
+  return ok<MirNodeView, NotFound>({ kind, opcode, overflow, a, b, c });
 }
 
 /**
@@ -330,24 +331,23 @@ class MirNodeCursor {
     return this.nodes.length - this.idx;
   }
 
-  public take(): MirNodeView | null {
+  public take(): LookupResult<MirNodeView> {
     if (this.idx >= this.nodes.length) {
-      const absent: MirNodeView | null = null;
-      return absent;
+      return notFound<MirNodeView>();
     }
     const n = this.nodes[this.idx]!;
     this.idx += 1;
-    return n;
+    return ok<MirNodeView, NotFound>(n);
   }
 
   public takeN(n: number): MirNodeView[] {
     const out: MirNodeView[] = [];
     for (let i: number = 0; i < n; i++) {
       const v = this.take();
-      if (v === null) {
+      if (!v.ok) {
         break;
       }
-      out.push(v);
+      out.push(v.value);
     }
     return out;
   }
@@ -360,10 +360,11 @@ class MirNodeCursor {
  * @returns Operand.
  */
 function decodeOperandFromNodes(cur: MirNodeCursor): Operand {
-  const head = cur.take();
-  if (head === null) {
+  const headResult = cur.take();
+  if (!headResult.ok) {
     return { kind: "Use", place: { local: makeLocalId(0), projections: [] } };
   }
+  const head: MirNodeView = headResult.value;
   if (head.opcode === 0x20) {
     // Place use: a=local, b=projCount, overflow=proj nodes.
     const projNodes = cur.takeN(head.overflow);
@@ -461,10 +462,11 @@ function decodeProjectionsFromNodes(nodes: readonly MirNodeView[]): Projection[]
   const cur = new MirNodeCursor(nodes);
   const out: Projection[] = [];
   while (cur.remaining > 0) {
-    const head = cur.take();
-    if (head === null) {
+    const headResult = cur.take();
+    if (!headResult.ok) {
       break;
     }
+    const head: MirNodeView = headResult.value;
     switch (head.opcode) {
       case 0x40:
         out.push({ kind: "Field", index: head.a });
@@ -502,10 +504,11 @@ function decodeProjectionsFromNodes(nodes: readonly MirNodeView[]): Projection[]
  * @returns Place.
  */
 function decodePlaceFromNodes(cur: MirNodeCursor): Place {
-  const head = cur.take();
-  if (head === null || head.opcode !== 0x50) {
+  const headResult = cur.take();
+  if (!headResult.ok || headResult.value.opcode !== 0x50) {
     return { local: makeLocalId(0), projections: [] };
   }
+  const head: MirNodeView = headResult.value;
   const projNodes = cur.takeN(head.overflow);
   return {
     local: makeLocalId(head.a),
@@ -520,10 +523,11 @@ function decodePlaceFromNodes(cur: MirNodeCursor): Place {
  * @returns Rvalue.
  */
 function decodeRvalueFromNodes(cur: MirNodeCursor): Rvalue {
-  const head = cur.take();
-  if (head === null) {
+  const headResult = cur.take();
+  if (!headResult.ok) {
     return { kind: "Null", type: makeTypeId(0) };
   }
+  const head: MirNodeView = headResult.value;
   switch (head.opcode) {
     case 0x10: {
       const nested = new MirNodeCursor(cur.takeN(head.overflow));
@@ -610,17 +614,19 @@ function decodeRvalueFromNodes(cur: MirNodeCursor): Rvalue {
  * Decode one instruction (primary + overflow) from a cursor.
  *
  * @param cur - Cursor positioned on INSTR node.
- * @returns Instruction, or null if invalid.
+ * @returns `LookupResult<MirInstr>` — succeeds with the decoded
+ *   instruction, or fails with `NotFound` if the cursor is exhausted or
+ *   the head node is not an INSTR node.
  */
-function decodeInstrFromNodes(cur: MirNodeCursor): MirInstr | null {
-  const head = cur.take();
-  if (head === null || head.kind !== NODE_KIND_INSTR) {
-    const absent: MirInstr | null = null;
-    return absent;
+function decodeInstrFromNodes(cur: MirNodeCursor): LookupResult<MirInstr> {
+  const headResult = cur.take();
+  if (!headResult.ok || headResult.value.kind !== NODE_KIND_INSTR) {
+    return notFound<MirInstr>();
   }
+  const head: MirNodeView = headResult.value;
   const kind: MirInstr["kind"] | undefined = INSTR_OP_FROM_BYTE.get(head.opcode);
   if (kind === undefined) {
-    return { kind: "Goto", target: makeBlockId(0) };
+    return ok<MirInstr, NotFound>({ kind: "Goto", target: makeBlockId(0) });
   }
   const overflowNodes = cur.takeN(head.overflow);
   const nested = new MirNodeCursor(overflowNodes);
@@ -628,33 +634,33 @@ function decodeInstrFromNodes(cur: MirNodeCursor): MirInstr | null {
     case "Assign": {
       const place = decodePlaceFromNodes(nested);
       const rvalue = decodeRvalueFromNodes(nested);
-      return { kind: "Assign", place, rvalue };
+      return ok<MirInstr, NotFound>({ kind: "Assign", place, rvalue });
     }
     case "Borrow": {
       const dest = decodePlaceFromNodes(nested);
       const place = decodePlaceFromNodes(nested);
-      return {
+      return ok<MirInstr, NotFound>({
         kind: "Borrow",
         dest,
         place,
         mode: head.a !== 0 ? "Unique" : "Shared",
-      };
+      });
     }
     case "Move": {
       const dest = decodePlaceFromNodes(nested);
       const srcPlace = decodePlaceFromNodes(nested);
-      return { kind: "Move", dest, src: srcPlace };
+      return ok<MirInstr, NotFound>({ kind: "Move", dest, src: srcPlace });
     }
     case "Copy": {
       const dest = decodePlaceFromNodes(nested);
       const srcPlace = decodePlaceFromNodes(nested);
-      return { kind: "Copy", dest, src: srcPlace };
+      return ok<MirInstr, NotFound>({ kind: "Copy", dest, src: srcPlace });
     }
     case "Call": {
       // First overflow node is layout header.
-      const layout = nested.take();
-      const destLen = layout?.a ?? 0;
-      const funcLen = layout?.b ?? 0;
+      const layoutResult = nested.take();
+      const destLen = layoutResult.ok ? layoutResult.value.a : 0;
+      const funcLen = layoutResult.ok ? layoutResult.value.b : 0;
       const destNodes = nested.takeN(destLen);
       const funcNodes = nested.takeN(funcLen);
       const argNodes = nested.takeN(nested.remaining);
@@ -668,34 +674,34 @@ function decodeInstrFromNodes(cur: MirNodeCursor): MirInstr | null {
       }
       const unwindFlag = head.b & 0xff;
       const unwind: BlockId | null = unwindFlag === 0 ? null : makeBlockId(head.c);
-      return {
+      return ok<MirInstr, NotFound>({
         kind: "Call",
         dest,
         func,
         args,
         next: makeBlockId(head.a),
         unwind,
-      };
+      });
     }
     case "Goto":
-      return { kind: "Goto", target: makeBlockId(head.a) };
+      return ok<MirInstr, NotFound>({ kind: "Goto", target: makeBlockId(head.a) });
     case "Branch": {
       const cond = decodeOperandFromNodes(nested);
-      return {
+      return ok<MirInstr, NotFound>({
         kind: "Branch",
         cond,
         then: makeBlockId(head.a),
         else: makeBlockId(head.b),
-      };
+      });
     }
     case "Return":
-      return { kind: "Return", value: decodeOperandFromNodes(nested) };
+      return ok<MirInstr, NotFound>({ kind: "Return", value: decodeOperandFromNodes(nested) });
     case "Drop":
-      return { kind: "Drop", place: decodePlaceFromNodes(nested) };
+      return ok<MirInstr, NotFound>({ kind: "Drop", place: decodePlaceFromNodes(nested) });
     case "Suspend":
-      return { kind: "Suspend", resumeBlock: makeBlockId(head.a) };
+      return ok<MirInstr, NotFound>({ kind: "Suspend", resumeBlock: makeBlockId(head.a) });
     default:
-      return { kind: "Goto", target: makeBlockId(0) };
+      return ok<MirInstr, NotFound>({ kind: "Goto", target: makeBlockId(0) });
   }
 }
 
@@ -711,10 +717,11 @@ function decodeBody(src: ByteSource): MirBody {
   const localCount: number = src.readU32();
   const locals: LocalDecl[] = [];
   for (let i: number = 0; i < localCount; i++) {
-    const n = readMirNode(src);
-    if (n === null || n.kind !== NODE_KIND_LOCAL) {
+    const nResult = readMirNode(src);
+    if (!nResult.ok || nResult.value.kind !== NODE_KIND_LOCAL) {
       return { locals: [], argCount: 0, blocks: [] };
     }
+    const n: MirNodeView = nResult.value;
     locals.push({
       id: makeLocalId(n.a),
       type: makeTypeId(n.b),
@@ -736,25 +743,26 @@ function decodeBody(src: ByteSource): MirBody {
     const nodeCount: number = payloadByteLen / AMU_MIR_NODE_SIZE;
     const nodes: MirNodeView[] = [];
     for (let ni: number = 0; ni < nodeCount; ni++) {
-      const n = readMirNode(src);
-      if (n === null) {
+      const nResult = readMirNode(src);
+      if (!nResult.ok) {
         return { locals, argCount, blocks };
       }
-      nodes.push(n);
+      nodes.push(nResult.value);
     }
     const cur = new MirNodeCursor(nodes);
-    const hdr = cur.take();
-    if (hdr === null || hdr.kind !== NODE_KIND_BLOCK_HDR) {
+    const hdrResult = cur.take();
+    if (!hdrResult.ok || hdrResult.value.kind !== NODE_KIND_BLOCK_HDR) {
       return { locals, argCount, blocks };
     }
+    const hdr: MirNodeView = hdrResult.value;
     const instrCount: number = hdr.b;
     const instructions: MirInstr[] = [];
     for (let ii: number = 0; ii < instrCount; ii++) {
       const instr = decodeInstrFromNodes(cur);
-      if (instr === null) {
+      if (!instr.ok) {
         break;
       }
-      instructions.push(instr);
+      instructions.push(instr.value);
     }
     blocks.push({ id: makeBlockId(hdr.a), instructions });
   }
@@ -945,84 +953,84 @@ export class AmuReader {
    * the full array (zero-allocation production path, Spec §14.3.1 Sec3).
    *
    * @param index - Zero-based Section 3 index.
-   * @returns The export entry, or `null` if `index` is out of range.
+   * @returns `LookupResult<AmuExportEntry>` — succeeds with the entry, or
+   *   fails with `NotFound` if `index` is out of range.
    */
-  public readExportAt(index: number): AmuExportEntry | null {
+  public readExportAt(index: number): LookupResult<AmuExportEntry> {
     if (index < 0 || index >= this.exportCount) {
-      const absent: AmuExportEntry | null = null;
-      return absent;
+      return notFound<AmuExportEntry>();
     }
     const offset: number = this.headerInfo.sec3Offset + index * AMU_EXPORT_ENTRY_SIZE;
-    return this.decodeExportAt(offset);
+    return ok<AmuExportEntry, NotFound>(this.decodeExportAt(offset));
   }
 
   /**
    * Read a single Section 4 (Conformance) entry by index.
    *
    * @param index - Zero-based Section 4 index.
-   * @returns The conformance entry, or `null` if out of range.
+   * @returns `LookupResult<AmuConformanceEntry>` — succeeds with the entry,
+   *   or fails with `NotFound` if out of range.
    */
-  public readConformanceAt(index: number): AmuConformanceEntry | null {
+  public readConformanceAt(index: number): LookupResult<AmuConformanceEntry> {
     if (index < 0 || index >= this.conformanceCount) {
-      const absent: AmuConformanceEntry | null = null;
-      return absent;
+      return notFound<AmuConformanceEntry>();
     }
     const offset: number = this.headerInfo.sec4Offset + index * AMU_CONFORMANCE_ENTRY_SIZE;
-    return this.decodeConformanceAt(offset);
+    return ok<AmuConformanceEntry, NotFound>(this.decodeConformanceAt(offset));
   }
 
   /**
    * Read a single Section 2 (Dependency) entry by index.
    *
    * @param index - Zero-based Section 2 index.
-   * @returns The dependency entry, or `null` if out of range.
+   * @returns `LookupResult<AmuDependencyEntry>` — succeeds with the entry,
+   *   or fails with `NotFound` if out of range.
    */
-  public readDependencyAt(index: number): AmuDependencyEntry | null {
+  public readDependencyAt(index: number): LookupResult<AmuDependencyEntry> {
     if (index < 0 || index >= this.dependencyCount) {
-      const absent: AmuDependencyEntry | null = null;
-      return absent;
+      return notFound<AmuDependencyEntry>();
     }
     const offset: number = this.headerInfo.sec2Offset + index * AMU_DEPENDENCY_ENTRY_SIZE;
-    return {
+    return ok<AmuDependencyEntry, NotFound>({
       hash: this.view.getBigUint64(offset, true),
       pathStringIndex: this.view.getUint32(offset + 8, true),
-    };
+    });
   }
 
   /**
    * Read a single Foreign Symbol Table entry by index.
    *
    * @param index - Zero-based foreign-symbol index.
-   * @returns The foreign symbol entry, or `null` if out of range.
+   * @returns `LookupResult<AmuForeignSymbolEntry>` — succeeds with the
+   *   entry, or fails with `NotFound` if out of range.
    */
-  public readForeignSymbolAt(index: number): AmuForeignSymbolEntry | null {
+  public readForeignSymbolAt(index: number): LookupResult<AmuForeignSymbolEntry> {
     if (index < 0 || index >= this.foreignSymbolCount) {
-      const absent: AmuForeignSymbolEntry | null = null;
-      return absent;
+      return notFound<AmuForeignSymbolEntry>();
     }
     const offset: number = this.headerInfo.sec2bOffset + index * AMU_FOREIGN_SYMBOL_ENTRY_SIZE;
-    return {
+    return ok<AmuForeignSymbolEntry, NotFound>({
       dependencyIndex: this.view.getUint32(offset, true),
       remoteCanonicalId: this.view.getUint32(offset + 4, true),
-    };
+    });
   }
 
   /**
    * Read a single Section 6 (Query Edge) entry by index.
    *
    * @param index - Zero-based Section 6 index.
-   * @returns The query edge, or `null` if out of range.
+   * @returns `LookupResult<AmuQueryEdge>` — succeeds with the edge, or
+   *   fails with `NotFound` if out of range.
    */
-  public readQueryEdgeAt(index: number): AmuQueryEdge | null {
+  public readQueryEdgeAt(index: number): LookupResult<AmuQueryEdge> {
     if (index < 0 || index >= this.queryEdgeCount) {
-      const absent: AmuQueryEdge | null = null;
-      return absent;
+      return notFound<AmuQueryEdge>();
     }
     const offset: number = this.headerInfo.sec6Offset + index * AMU_QUERY_EDGE_SIZE;
-    return {
+    return ok<AmuQueryEdge, NotFound>({
       callerCanonicalId: this.view.getUint32(offset, true),
       demandedCanonicalId: this.view.getUint32(offset + 4, true),
-    };
+    });
   }
 
   /**
@@ -1110,27 +1118,29 @@ export class AmuReader {
   /**
    * Find the first Section 3 export whose Section 1 name slice equals the
    * given UTF-8 `needle` (Spec §14.3.1 Sec1 Usage / §14.3 Zero-Allocation
-   * Query). Returns the entry and its index, or `null`.
+   * Query). Returns the entry and its index, or `NotFound`.
    *
    * This replaces the production pattern of `readExports()` + linear
    * `findIndex` by name with a zero-allocation scan that decodes one entry
    * at a time and compares names via {@link stringSliceEquals}.
    *
    * @param needle - UTF-8 bytes of the name to match.
-   * @returns The matching entry + index, or `null`.
+   * @returns `LookupResult<{ index: number; entry: AmuExportEntry }>` —
+   *   succeeds with the matching entry + index, or fails with `NotFound`.
    */
-  public findExportByName(needle: Uint8Array): { index: number; entry: AmuExportEntry } | null {
+  public findExportByName(
+    needle: Uint8Array,
+  ): LookupResult<{ index: number; entry: AmuExportEntry }> {
     const count: number = this.exportCount;
     for (let i: number = 0; i < count; i++) {
       const offset: number = this.headerInfo.sec3Offset + i * AMU_EXPORT_ENTRY_SIZE;
       const entry: AmuExportEntry = this.decodeExportAt(offset);
       const nameOffset: number = entry.nameStringIndex >= 0 ? entry.nameStringIndex : 0;
       if (this.stringSliceEquals(nameOffset, needle)) {
-        return { index: i, entry };
+        return ok<{ index: number; entry: AmuExportEntry }, NotFound>({ index: i, entry });
       }
     }
-    const absent: { index: number; entry: AmuExportEntry } | null = null;
-    return absent;
+    return notFound<{ index: number; entry: AmuExportEntry }>();
   }
 
   /**
@@ -1232,12 +1242,12 @@ export class AmuReader {
    * `readStringPool()[index]`.
    *
    * @param index - Zero-based index into the sorted Section 1 pool.
-   * @returns The decoded string, or `null` if `index` is out of range.
+   * @returns `LookupResult<string>` — succeeds with the decoded string, or
+   *   fails with `NotFound` if `index` is out of range.
    */
-  public readStringByIndex(index: number): string | null {
+  public readStringByIndex(index: number): LookupResult<string> {
     if (index < 0) {
-      const absent: string | null = null;
-      return absent;
+      return notFound<string>();
     }
     const start: number = this.headerInfo.sec1Offset;
     const end: number = this.headerInfo.sec2Offset;
@@ -1246,7 +1256,7 @@ export class AmuReader {
     while (pos < end) {
       if (curIdx === index) {
         const src: ByteSource = new ByteSource(this.bytes, pos);
-        return src.readCString();
+        return ok<string, NotFound>(src.readCString());
       }
       while (pos < end && this.bytes[pos] !== 0) {
         pos += 1;
@@ -1254,8 +1264,7 @@ export class AmuReader {
       pos += 1;
       curIdx += 1;
     }
-    const absent: string | null = null;
-    return absent;
+    return notFound<string>();
   }
 
   /**
@@ -1393,9 +1402,10 @@ export class AmuReader {
    * Does **not** call {@link readExports}.
    *
    * @param canonicalId - The Canonical ID to find.
-   * @returns The export entry, or `null` if absent.
+   * @returns `LookupResult<AmuExportEntry>` — succeeds with the entry, or
+   *   fails with `NotFound` if absent.
    */
-  public findExportByCanonicalId(canonicalId: number): AmuExportEntry | null {
+  public findExportByCanonicalId(canonicalId: number): LookupResult<AmuExportEntry> {
     const start: number = this.headerInfo.sec3Offset;
     const count: number = Math.floor((this.headerInfo.sec4Offset - start) / AMU_EXPORT_ENTRY_SIZE);
     let lo: number = 0;
@@ -1407,14 +1417,14 @@ export class AmuReader {
       if (entryCanonicalId === canonicalId) {
         const itemKindByte: number = this.view.getUint8(offset + 4);
         const itemKind: AmuItemKind | undefined = AMU_ITEM_KIND_FROM_BYTE.get(itemKindByte);
-        return {
+        return ok<AmuExportEntry, NotFound>({
           canonicalId: entryCanonicalId,
           itemKind: itemKind === undefined ? "function" : itemKind,
           nameStringIndex: this.view.getUint32(offset + 5, true),
           signatureHash: this.view.getBigUint64(offset + 9, true),
           signatureOffset: this.view.getUint32(offset + 17, true),
           irBlockOffset: this.view.getUint32(offset + 21, true),
-        };
+        });
       }
       if (entryCanonicalId < canonicalId) {
         lo = mid + 1;
@@ -1422,8 +1432,7 @@ export class AmuReader {
         hi = mid - 1;
       }
     }
-    const absent: AmuExportEntry | null = null;
-    return absent;
+    return notFound<AmuExportEntry>();
   }
 
   /**
@@ -1436,9 +1445,13 @@ export class AmuReader {
    *
    * @param targetTypeId - The target type Canonical ID.
    * @param interfaceId - The interface Canonical ID.
-   * @returns The conformance entry, or `null` if absent.
+   * @returns `LookupResult<AmuConformanceEntry>` — succeeds with the entry,
+   *   or fails with `NotFound` if absent.
    */
-  public findConformance(targetTypeId: number, interfaceId: number): AmuConformanceEntry | null {
+  public findConformance(
+    targetTypeId: number,
+    interfaceId: number,
+  ): LookupResult<AmuConformanceEntry> {
     const start: number = this.headerInfo.sec4Offset;
     const count: number = Math.floor(
       (this.headerInfo.sec5Offset - start) / AMU_CONFORMANCE_ENTRY_SIZE,
@@ -1466,17 +1479,16 @@ export class AmuReader {
         hi = mid - 1;
         continue;
       }
-      return {
+      return ok<AmuConformanceEntry, NotFound>({
         targetTypeId: entryTargetTypeId,
         interfaceId: entryInterfaceId,
         witnessUuid: this.bytes.subarray(offset + 8, offset + 24),
         irHash: this.view.getBigUint64(offset + 24, true),
         signatureOffset: this.view.getUint32(offset + 32, true),
         irBlockOffset: this.view.getUint32(offset + 36, true),
-      };
+      });
     }
-    const absent: AmuConformanceEntry | null = null;
-    return absent;
+    return notFound<AmuConformanceEntry>();
   }
 
   /**
@@ -1484,23 +1496,22 @@ export class AmuReader {
    * (the offset of the Sec5 `[u32 len][u8 kind][payload]` chunk).
    *
    * @param absoluteOffset - Absolute file offset of the length prefix.
-   * @returns The decoded contract, or `null` if the chunk is missing/wrong kind.
+   * @returns `LookupResult<AmuSignatureContract>` — succeeds with the decoded
+   *   contract, or fails with `NotFound` if the chunk is missing/wrong kind.
    */
-  public readSignaturePayloadAt(absoluteOffset: number): AmuSignatureContract | null {
+  public readSignaturePayloadAt(absoluteOffset: number): LookupResult<AmuSignatureContract> {
     if (absoluteOffset === 0 || absoluteOffset >= this.bytes.length) {
-      const absent: AmuSignatureContract | null = null;
-      return absent;
+      return notFound<AmuSignatureContract>();
     }
     const src: ByteSource = new ByteSource(this.bytes, absoluteOffset);
     const len: number = src.readU32();
     const kind: number = src.readU8();
     if (kind !== AMU_SEC5_KIND_SIGNATURE) {
-      const absentKind: AmuSignatureContract | null = null;
-      return absentKind;
+      return notFound<AmuSignatureContract>();
     }
     const contract: AmuSignatureContract = decodeAmuSignatureContract(src);
     void len;
-    return contract;
+    return ok<AmuSignatureContract, NotFound>(contract);
   }
 
   /**
@@ -1509,25 +1520,26 @@ export class AmuReader {
    *
    * @param absoluteOffset - Absolute file offset of the length prefix, or
    *   {@link AMU_IR_BLOCK_SENTINEL}.
-   * @returns The decoded MIR + type table, or `null` if sentinel/missing/wrong kind.
-   *   TypeIds inside `mir` are dense indices into `types`. Call targets use
-   *   partitioned Canonical IDs (Intrinsic / Local / Foreign).
+   * @returns `LookupResult<{ mir: MirFunction; types: AmuTypeNode[] }>` —
+   *   succeeds with the decoded MIR + type table, or fails with `NotFound`
+   *   if sentinel/missing/wrong kind. TypeIds inside `mir` are dense
+   *   indices into `types`. Call targets use partitioned Canonical IDs
+   *   (Intrinsic / Local / Foreign).
    */
-  public readIrBlockAt(absoluteOffset: number): { mir: MirFunction; types: AmuTypeNode[] } | null {
+  public readIrBlockAt(
+    absoluteOffset: number,
+  ): LookupResult<{ mir: MirFunction; types: AmuTypeNode[] }> {
     if (absoluteOffset === AMU_IR_BLOCK_SENTINEL || absoluteOffset === 0) {
-      const absentSentinel: { mir: MirFunction; types: AmuTypeNode[] } | null = null;
-      return absentSentinel;
+      return notFound<{ mir: MirFunction; types: AmuTypeNode[] }>();
     }
     if (absoluteOffset >= this.bytes.length) {
-      const absentBounds: { mir: MirFunction; types: AmuTypeNode[] } | null = null;
-      return absentBounds;
+      return notFound<{ mir: MirFunction; types: AmuTypeNode[] }>();
     }
     const src: ByteSource = new ByteSource(this.bytes, absoluteOffset);
     const len: number = src.readU32();
     const kind: number = src.readU8();
     if (kind !== AMU_SEC5_KIND_MIR) {
-      const absentKind: { mir: MirFunction; types: AmuTypeNode[] } | null = null;
-      return absentKind;
+      return notFound<{ mir: MirFunction; types: AmuTypeNode[] }>();
     }
     const blockStart: number = src.position;
     const decoded: { mir: MirFunction; types: AmuTypeNode[] } = decodeMirFunction(src);
@@ -1537,7 +1549,7 @@ export class AmuReader {
     if (consumed !== expectedPayload) {
       src.skip(expectedPayload - consumed);
     }
-    return decoded;
+    return ok<{ mir: MirFunction; types: AmuTypeNode[] }, NotFound>(decoded);
   }
 
   /**
@@ -1545,36 +1557,33 @@ export class AmuReader {
    * (Phase 8 item 13). Does not decode MIR — hashes canonical bytes only.
    *
    * @param absoluteOffset - Absolute file offset of the Sec5 length prefix.
-   * @returns Low-64 SHA-256 of the MIR payload (excluding framing), or null.
+   * @returns `LookupResult<bigint>` — succeeds with the low-64 SHA-256 of
+   *   the MIR payload (excluding framing), or fails with `NotFound`.
    */
-  public hashIrPayloadAt(absoluteOffset: number): bigint | null {
+  public hashIrPayloadAt(absoluteOffset: number): LookupResult<bigint> {
     if (
       absoluteOffset === AMU_IR_BLOCK_SENTINEL ||
       absoluteOffset === 0 ||
       absoluteOffset >= this.bytes.length
     ) {
-      const absent: bigint | null = null;
-      return absent;
+      return notFound<bigint>();
     }
     const src: ByteSource = new ByteSource(this.bytes, absoluteOffset);
     if (src.remaining < 5) {
-      const short: bigint | null = null;
-      return short;
+      return notFound<bigint>();
     }
     const len: number = src.readU32();
     const kind: number = src.readU8();
     if (kind !== AMU_SEC5_KIND_MIR) {
-      const wrong: bigint | null = null;
-      return wrong;
+      return notFound<bigint>();
     }
     const payloadLen: number = len - 1;
     if (payloadLen < 0 || src.remaining < payloadLen) {
-      const bad: bigint | null = null;
-      return bad;
+      return notFound<bigint>();
     }
     const payload: Uint8Array = this.bytes.subarray(src.position, src.position + payloadLen);
     const digest = createHash("sha256").update(payload).digest();
-    return digest.readBigUInt64LE(digest.length - 8);
+    return ok<bigint, NotFound>(digest.readBigUInt64LE(digest.length - 8));
   }
 
   /**
@@ -1625,8 +1634,10 @@ export class AmuReader {
       if (ex.signatureOffset === 0) {
         continue;
       }
-      const contract: AmuSignatureContract | null = this.readSignaturePayloadAt(ex.signatureOffset);
-      if (contract === null) {
+      const contract: LookupResult<AmuSignatureContract> = this.readSignaturePayloadAt(
+        ex.signatureOffset,
+      );
+      if (!contract.ok) {
         continue;
       }
       // Re-encode is not needed for MirModule; store raw payload bytes from file.

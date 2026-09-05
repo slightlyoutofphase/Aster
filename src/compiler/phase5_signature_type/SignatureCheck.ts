@@ -91,7 +91,7 @@ import { TypeInterner, primType, errorType, voidType, neverType } from "../commo
 import type { DefTable, Namespace } from "../phase4_resolve/DefTable";
 import { Scope, lookupInScopeChain } from "../phase4_resolve/DefTable";
 import type { Scope as ScopeType } from "../phase4_resolve/DefTable";
-import { type Result, ok, err } from "../common/Result";
+import { type Result, ok, err, notFound, type NotFound, type LookupResult } from "../common/Result";
 import {
   DelegationExpander,
   E0420_DELEGATE_UNKNOWN_FIELD,
@@ -1071,35 +1071,42 @@ export class SignatureChecker {
    */
   private expandDelegationBlock(decl: ConformDecl | ExtendDecl, moduleScope: ScopeType): void {
     const targetRepr: TypeRepr = this.resolveTypeNode(decl.targetType);
-    const targetDefId: DefId | null = this.nominalDefId(targetRepr);
-    if (targetDefId === null) {
+    const targetDefId: LookupResult<DefId> = this.nominalDefId(targetRepr);
+    if (!targetDefId.ok) {
       return;
     }
+    const targetDefIdValue: DefId = targetDefId.value;
     const host: DelegationExpansionHost = {
-      findInterfaceDecl: (signature: Signature): InterfaceDecl | null =>
-        this.findInterfaceDecl(signature),
+      findInterfaceDecl: (signature: Signature): InterfaceDecl | null => {
+        const r: LookupResult<InterfaceDecl> = this.findInterfaceDecl(signature);
+        return r.ok ? r.value : null;
+      },
       registerForwardingMethod: (name: string, funDecl: FunDecl): DefId =>
-        this.registerDelegatedMethod(name, funDecl, moduleScope, targetDefId),
+        this.registerDelegatedMethod(name, funDecl, moduleScope, targetDefIdValue),
       validateForwardingTarget: (
         fieldName: string,
         methodName: string,
         span: SourceSpan,
-      ): boolean => this.validateForwardingTarget(targetDefId, fieldName, methodName, span),
+      ): boolean => this.validateForwardingTarget(targetDefIdValue, fieldName, methodName, span),
       validateDelegationField: (fieldName: string, span: SourceSpan): boolean =>
-        this.validateDelegationField(targetDefId, fieldName, span),
+        this.validateDelegationField(targetDefIdValue, fieldName, span),
     };
     if (decl.kind === "Conform") {
       const interfaceRepr: TypeRepr = this.resolveTypeNode(decl.ifaceType);
-      const interfaceDefId: DefId | null = this.nominalDefId(interfaceRepr);
-      if (interfaceDefId === null) {
+      const interfaceDefId: LookupResult<DefId> = this.nominalDefId(interfaceRepr);
+      if (!interfaceDefId.ok) {
         return;
       }
-      const interfaceSignature: Signature = this.signatureOf(interfaceDefId);
-      const interfaceDecl: InterfaceDecl | null = this.findInterfaceDecl(interfaceSignature);
-      if (interfaceDecl === null) {
+      const interfaceSignature: Signature = this.signatureOf(interfaceDefId.value);
+      const interfaceDecl: LookupResult<InterfaceDecl> = this.findInterfaceDecl(interfaceSignature);
+      if (!interfaceDecl.ok) {
         return;
       }
-      const expander: DelegationExpander = new DelegationExpander(this.errors, host, targetDefId);
+      const expander: DelegationExpander = new DelegationExpander(
+        this.errors,
+        host,
+        targetDefIdValue,
+      );
       const methods: readonly SynthesizedForwardingMethod[] = expander.expandConformDelegates(
         decl,
         interfaceSignature,
@@ -1107,7 +1114,11 @@ export class SignatureChecker {
       void methods;
       return;
     }
-    const expander: DelegationExpander = new DelegationExpander(this.errors, host, targetDefId);
+    const expander: DelegationExpander = new DelegationExpander(
+      this.errors,
+      host,
+      targetDefIdValue,
+    );
     const methods: readonly SynthesizedForwardingMethod[] = expander.expandExtendDelegates(decl);
     void methods;
   }
@@ -1116,16 +1127,16 @@ export class SignatureChecker {
    * Return the registered source AST for a locally compiled interface.
    *
    * @param signature - The interface signature being delegated to.
-   * @returns The matching interface declaration, or `null` for AMU-only APIs.
+   * @returns The matching interface declaration, or `NotFound` for AMU-only
+   *          APIs that have no local AST.
    */
-  private findInterfaceDecl(signature: Signature): InterfaceDecl | null {
+  private findInterfaceDecl(signature: Signature): LookupResult<InterfaceDecl> {
     const entry: { readonly decl: Decl; readonly moduleScope: ScopeType } | undefined =
       this.modulesByDefId.get(signature.defId);
     if (entry !== undefined && entry.decl.kind === "Interface") {
-      return entry.decl;
+      return ok<InterfaceDecl, NotFound>(entry.decl);
     }
-    const absent: InterfaceDecl | null = null;
-    return absent;
+    return notFound<InterfaceDecl>();
   }
 
   /**
@@ -1184,10 +1195,11 @@ export class SignatureChecker {
       return false;
     }
     const fieldRepr: TypeRepr = this.resolveTypeNode(field.ty);
-    const fieldTypeDefId: DefId | null = this.nominalDefId(fieldRepr);
-    const delegatedMethod: FunDecl | null =
-      fieldTypeDefId === null ? null : this.findMethodOnType(fieldTypeDefId, methodName);
-    if (delegatedMethod === null) {
+    const fieldTypeDefId: LookupResult<DefId> = this.nominalDefId(fieldRepr);
+    const delegatedMethod: LookupResult<FunDecl> = !fieldTypeDefId.ok
+      ? notFound<FunDecl>()
+      : this.findMethodOnType(fieldTypeDefId.value, methodName);
+    if (!delegatedMethod.ok) {
       this.errors.push({
         code: E0421_DELEGATE_UNKNOWN_METHOD,
         message: `delegate method "${methodName}" is not available on field "${fieldName}"`,
@@ -1199,7 +1211,7 @@ export class SignatureChecker {
     if (
       this.isPublicType(target) &&
       field.visibility?.kind === "Private" &&
-      !this.isPublicFunction(delegatedMethod)
+      !this.isPublicFunction(delegatedMethod.value)
     ) {
       this.errors.push({
         code: E0422_DELEGATE_PRIVACY_VIOLATION,
@@ -1255,9 +1267,9 @@ export class SignatureChecker {
    *
    * @param typeDefId - The delegated field's canonical nominal type.
    * @param name      - The requested method name.
-   * @returns The matching function AST, or `null` if it is unavailable.
+   * @returns The matching function AST, or `NotFound` if it is unavailable.
    */
-  private findMethodOnType(typeDefId: DefId, name: string): FunDecl | null {
+  private findMethodOnType(typeDefId: DefId, name: string): LookupResult<FunDecl> {
     for (const [methodDefId, receiverDefId] of this.extendMethodToType) {
       if (receiverDefId !== typeDefId) {
         continue;
@@ -1268,42 +1280,40 @@ export class SignatureChecker {
         entry.decl.kind === "Fun" &&
         this.declIdentName(entry.decl.name) === name
       ) {
-        return entry.decl;
+        return ok<FunDecl, NotFound>(entry.decl);
       }
     }
     for (const conform of this.conformDecls) {
       const targetRepr: TypeRepr = this.resolveTypeNode(conform.decl.targetType);
-      const targetId: DefId | null = this.nominalDefId(targetRepr);
-      if (targetId !== typeDefId) {
+      const targetId: LookupResult<DefId> = this.nominalDefId(targetRepr);
+      if (!targetId.ok || targetId.value !== typeDefId) {
         continue;
       }
       for (const member of conform.decl.members) {
         if (member.kind === "Fun" && this.declIdentName(member.name) === name) {
-          return member;
+          return ok<FunDecl, NotFound>(member);
         }
       }
     }
-    const absent: FunDecl | null = null;
-    return absent;
+    return notFound<FunDecl>();
   }
 
   /**
    * Extract a nominal declaration DefId from a resolved type.
    *
    * @param repr - The resolved type representation.
-   * @returns Its nominal DefId, or `null` for non-nominal types.
+   * @returns Its nominal DefId, or `NotFound` for non-nominal types.
    */
-  private nominalDefId(repr: TypeRepr): DefId | null {
+  private nominalDefId(repr: TypeRepr): LookupResult<DefId> {
     if (
       repr.kind === "Struct" ||
       repr.kind === "Enum" ||
       repr.kind === "Union" ||
       repr.kind === "Opaque"
     ) {
-      return repr.defId;
+      return ok<DefId, NotFound>(repr.defId);
     }
-    const absent: DefId | null = null;
-    return absent;
+    return notFound<DefId>();
   }
 
   /**
@@ -3438,6 +3448,24 @@ export class SignatureChecker {
    * @param repr - The type representation.
    * @returns The `LayoutInfo`, or `null` for types without a static layout.
    */
+  /**
+   * Public wrapper for {@link layoutOfTypeRepr} that accepts a `TypeId`.
+   * Used by the WhereSolver (§13.7) to evaluate `size_of(T) <= N` and
+   * `align_of(T) <= N` predicates (§11.2).
+   *
+   * @param typeId - The type to compute layout for.
+   * @returns The `LayoutInfo`, or `null` for types without a static layout.
+   */
+  public layoutOfTypeId(typeId: TypeId): LayoutInfo | null {
+    return this.layoutOfTypeRepr(this.interner.resolve(typeId));
+  }
+
+  /**
+   * Compute the static layout (size + alignment) for a `TypeRepr`.
+   *
+   * @param repr - The type representation.
+   * @returns The `LayoutInfo`, or `null` for types without a static layout.
+   */
   private layoutOfTypeRepr(repr: TypeRepr): LayoutInfo | null {
     if (repr.kind === "Primitive") {
       return this.layoutOfPrimitive(repr.prim);
@@ -4531,7 +4559,15 @@ export class SignatureChecker {
 
   /**
    * Check object safety of an interface (Spec §6.9).
-   * Emits E0405_NOT_OBJECT_SAFE if any method returns `Self` or has a parameter referencing `Self`.
+   *
+   * Emits E0405_NOT_OBJECT_SAFE if any method:
+   *  - Returns `Self` (directly or nested in generic args / tuples / etc.).
+   *  - Has a parameter referencing `Self` (directly or nested).
+   *  - Has its own generic parameters (a generic method cannot be
+   *    dispatched through a vtable — the concrete type args are not
+   *    known at the call site).
+   *  - Returns an unbounded associated type (the concrete type is not
+   *    known at the vtable dispatch site without a bound).
    */
   public checkObjectSafety(interfaceDefId: DefId, span: SourceSpan): void {
     const entry = this.modulesByDefId.get(interfaceDefId);
@@ -4541,6 +4577,17 @@ export class SignatureChecker {
       for (const m of iface.members) {
         if (m.kind === "Fun") {
           const methodName: string = this.declIdentName(m.name) ?? "method";
+          // §6.9: generic methods are not object-safe because the concrete
+          // type arguments are not known at the vtable dispatch site.
+          if (m.generics !== null && m.generics.params.length > 0) {
+            this.errors.push({
+              code: E0405_NOT_OBJECT_SAFE,
+              message: `Interface "${ifaceName}" is not object-safe: method "${methodName}" has generic parameters (cannot be dispatched through a vtable)`,
+              span,
+              defId: interfaceDefId,
+            });
+            continue;
+          }
           const retTy: TypeNode | null = m.retType;
           if (retTy !== null && this.typeNodeReferencesSelf(retTy)) {
             this.errors.push({
@@ -4549,7 +4596,7 @@ export class SignatureChecker {
               span,
               defId: interfaceDefId,
             });
-            break;
+            continue;
           }
           const paramsList = m.params.params;
           for (let i = 0; i < paramsList.length; i++) {
@@ -4579,14 +4626,75 @@ export class SignatureChecker {
     }
   }
 
+  /**
+   * Recursively check whether a `TypeNode` references `Self` anywhere in
+   * its structure (Spec §6.9).
+   *
+   * This recurses into:
+   *  - Path segments (direct `Self` or `Self` nested in generic args like
+   *    `Span[Self]`, `Ref[Self]`, `Array[Self; N]`).
+   *  - Ref / Ptr / Any inner types.
+   *  - Tuple elements.
+   *  - Array element types.
+   *  - Fn parameter / return / raises types.
+   *  - Sum / Intersection arms.
+   *  - StructRecord field types.
+   *
+   * Without this recursion, an interface with `fn foo() -> Span[Self]`
+   * would pass the check while being unsound to call through an
+   * existential `any I` vtable (the concrete `Self` is not known at the
+   * dispatch site).
+   *
+   * @param ty - The type node to check.
+   * @returns `true` iff `Self` appears anywhere in the type tree.
+   */
   private typeNodeReferencesSelf(ty: TypeNode): boolean {
-    if (ty.kind === "Path") {
-      const segs = ty.path.segments;
-      if (segs.length === 1 && segs[0] !== undefined && segs[0].name === "Self") {
-        return true;
+    switch (ty.kind) {
+      case "Path": {
+        // Check each segment for the name "Self", and recurse into
+        // generic args (e.g. `Span[Self]`, `HashMap[String, Self]`).
+        for (const seg of ty.path.segments) {
+          if (seg.name === "Self") {
+            return true;
+          }
+          for (const ga of seg.generics) {
+            if (ga.kind === "Type" && this.typeNodeReferencesSelf(ga.ty)) {
+              return true;
+            }
+          }
+        }
+        return false;
+      }
+      case "Ref":
+      case "Ptr":
+      case "Any":
+        return this.typeNodeReferencesSelf(ty.inner);
+      case "Tuple":
+        return ty.elems.some((e: TypeNode) => this.typeNodeReferencesSelf(e));
+      case "Array":
+        return this.typeNodeReferencesSelf(ty.elem);
+      case "Fn":
+        return (
+          ty.params.some((p: TypeNode) => this.typeNodeReferencesSelf(p)) ||
+          this.typeNodeReferencesSelf(ty.ret) ||
+          ty.raises.some((r: TypeNode) => this.typeNodeReferencesSelf(r))
+        );
+      case "Sum":
+      case "Intersection":
+        return ty.arms.some((a: TypeNode) => this.typeNodeReferencesSelf(a));
+      case "StructRecord":
+        return ty.fields.some((f: { readonly ty: TypeNode }) => this.typeNodeReferencesSelf(f.ty));
+      case "Infer":
+      case "Unquote":
+      case "Where":
+      case "ErrorType":
+        return false;
+      default: {
+        const _exhaustive: never = ty;
+        void _exhaustive;
+        return false;
       }
     }
-    return false;
   }
 
   /**

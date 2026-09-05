@@ -64,6 +64,7 @@ import {
   type Condition,
 } from "../phase3_parser/AstNodes";
 import type { SourceSpan } from "../common/Span";
+import { notFound, type NotFound, type LookupResult, ok } from "../common/Result";
 import type { DefId } from "../common/Symbol";
 import type { TypeInterner } from "../common/Types";
 import { type BodyTypeError, E0612_UNSAFE_DETACH_CAPTURES } from "./ExprChecker";
@@ -103,8 +104,16 @@ export interface LinearTypeCheckerOptions {
 
 /**
  * A tracked Task-typed binding.
+ *
+ * Each binding is identified by a unique numeric `id` rather than by its
+ * source name, so that shadowing (a `let t` in an inner scope reusing the
+ * name of an outer `let t`) does not overwrite the outer binding's tracking
+ * record. The {@link LinearTypeChecker.nameToBindingId} map resolves a
+ * source name to the innermost currently-tracked binding with that name.
  */
 interface TaskBinding {
+  /** The unique tracking id (monotonically allocated). */
+  readonly id: number;
   /** The source-level name of the binding. */
   readonly name: string;
   /** The span where the binding was introduced (for diagnostics). */
@@ -121,6 +130,19 @@ interface TaskBinding {
 }
 
 /**
+ * A snapshot of the linear-tracking state at a branch point, capturing both
+ * each binding's consumed flag (keyed by unique binding id) and the
+ * name-to-binding-id map (so shadowing introduced inside an arm can be
+ * cleanly undone on restore).
+ */
+interface BranchSnapshot {
+  /** Consumed flags for every binding that existed before the branch. */
+  readonly consumed: Map<number, boolean>;
+  /** The name-to-binding-id map as it was before the branch. */
+  readonly nameMap: Map<string, number>;
+}
+
+/**
  * The linear type checker.
  *
  * Constructed per-function and invoked after the BodyChecker's main
@@ -130,8 +152,12 @@ interface TaskBinding {
 export class LinearTypeChecker {
   /** The accumulated diagnostics. */
   private readonly diagnostics: BodyTypeError[] = [];
-  /** The currently-tracked Task bindings, keyed by name. */
-  private readonly bindings: Map<string, TaskBinding> = new Map();
+  /** The currently-tracked Task bindings, keyed by unique binding id. */
+  private readonly bindings: Map<number, TaskBinding> = new Map();
+  /** Resolves a source name to the innermost tracked binding with that name. */
+  private readonly nameToBindingId: Map<string, number> = new Map();
+  /** Monotonic allocator for unique binding ids. */
+  private nextBindingId: number = 0;
   /** Canonical DefId of `core::unsafe_detach`, or null. */
   private readonly unsafeDetachDefId: DefId | null;
   /** Resolves value paths to DefIds. */
@@ -175,6 +201,8 @@ export class LinearTypeChecker {
   public checkFunction(decl: FunDecl, _isAsync: boolean): void {
     void _isAsync;
     this.bindings.clear();
+    this.nameToBindingId.clear();
+    this.nextBindingId = 0;
     this.mutLocalNames.clear();
     const body: FunBody = decl.body as FunBody;
     if (body.kind === "Expr") {
@@ -193,12 +221,15 @@ export class LinearTypeChecker {
     if (body.kind === "Block") {
       const lastStmt: Stmt | undefined = body.stmts[body.stmts.length - 1];
       if (lastStmt !== undefined && lastStmt.kind === "Expr" && lastStmt.expr.kind === "Path") {
-        const retName: string | null = this.pathLastName(lastStmt.expr.path);
-        if (retName !== null) {
-          const binding: TaskBinding | undefined = this.bindings.get(retName);
-          if (binding !== undefined && !binding.consumed) {
-            binding.consumed = true;
-            binding.consumedAt = lastStmt.span;
+        const retNameRes: LookupResult<string> = this.pathLastName(lastStmt.expr.path);
+        if (retNameRes.ok) {
+          const bindingId: number | undefined = this.nameToBindingId.get(retNameRes.value);
+          if (bindingId !== undefined) {
+            const binding: TaskBinding | undefined = this.bindings.get(bindingId);
+            if (binding !== undefined && !binding.consumed) {
+              binding.consumed = true;
+              binding.consumedAt = lastStmt.span;
+            }
           }
         }
       }
@@ -231,13 +262,17 @@ export class LinearTypeChecker {
         const initIsTask: boolean = this.exprProducesTask(stmt.init);
         if (initIsTask && stmt.pattern.kind === "Ident") {
           const hasCapturedBorrows: boolean = this.spawnBodyCapturesMutLocals(stmt.init);
-          this.bindings.set(stmt.pattern.name, {
+          const id: number = this.nextBindingId;
+          this.nextBindingId += 1;
+          this.bindings.set(id, {
+            id,
             name: stmt.pattern.name,
             span: stmt.span,
             consumed: false,
             consumedAt: null,
             hasCapturedBorrows,
           });
+          this.nameToBindingId.set(stmt.pattern.name, id);
         }
         // Walk the initializer for nested consumption sites.
         this.walkExpr(stmt.init);
@@ -347,14 +382,14 @@ export class LinearTypeChecker {
         // flags afterward (a binding is consumed after the if only if
         // every reachable arm consumed it).
         this.walkCondition(expr.condition);
-        const preBranch: Map<string, boolean> = this.snapshotConsumedFlags();
-        const armResults: Map<string, boolean>[] = [];
+        const preBranch: BranchSnapshot = this.snapshotBranch();
+        const armResults: Map<number, boolean>[] = [];
 
         for (const s of expr.thenBody) {
           this.walkStmt(s);
         }
         armResults.push(this.snapshotConsumedFlags());
-        this.restoreConsumedFlags(preBranch);
+        this.restoreBranch(preBranch);
 
         for (const elif of expr.elseIfs) {
           this.walkCondition(elif.condition);
@@ -362,7 +397,7 @@ export class LinearTypeChecker {
             this.walkStmt(s);
           }
           armResults.push(this.snapshotConsumedFlags());
-          this.restoreConsumedFlags(preBranch);
+          this.restoreBranch(preBranch);
         }
 
         if (expr.elseBody !== null) {
@@ -373,7 +408,7 @@ export class LinearTypeChecker {
         } else {
           // No else: there is an implicit path that skips every arm, so
           // no binding becomes newly consumed on that path.
-          armResults.push(new Map(preBranch));
+          armResults.push(new Map(preBranch.consumed));
         }
 
         this.applyConsumedIntersection(preBranch, armResults);
@@ -381,10 +416,21 @@ export class LinearTypeChecker {
       }
       case "While": {
         this.walkCondition(expr.condition);
+        // Spec §12.1: a `while` body may execute zero times, so any Task
+        // consumed only inside the body is NOT guaranteed consumed on the
+        // fall-through path. Snapshot the pre-loop state, walk the body
+        // (which both tracks nested consumption and emits E0610 for
+        // loop-body-local bindings that leak within a single iteration),
+        // then restore the pre-loop state so pre-existing bindings remain
+        // unconsumed unless consumed outside the loop.
+        const preLoop: BranchSnapshot = this.snapshotBranch();
         for (const s of expr.body) {
           this.walkStmt(s);
         }
+        this.restoreBranch(preLoop);
         if (expr.elseBody !== null) {
+          // The `else` arm runs if the loop never executed; walk it on
+          // the pre-loop state (already restored above).
           for (const s of expr.elseBody) {
             this.walkStmt(s);
           }
@@ -393,9 +439,13 @@ export class LinearTypeChecker {
       }
       case "For": {
         this.walkExpr(expr.iterable);
+        // A `for` body may execute zero times — same may-not-run
+        // semantics as `while`.
+        const preLoop: BranchSnapshot = this.snapshotBranch();
         for (const s of expr.body) {
           this.walkStmt(s);
         }
+        this.restoreBranch(preLoop);
         if (expr.elseBody !== null) {
           for (const s of expr.elseBody) {
             this.walkStmt(s);
@@ -404,7 +454,15 @@ export class LinearTypeChecker {
         break;
       }
       case "Match": {
+        // Spec §12.1: each match case is a distinct path; a Task must be
+        // consumed on ALL cases (like an if/else with N arms). Walk the
+        // scrutinee, then snapshot and walk each case from the pre-match
+        // state, restoring between cases. Bindings introduced inside a
+        // case body are scoped to that case (leaks emit E0610 on restore).
         this.walkExpr(expr.scrutinee);
+        const preMatch: BranchSnapshot = this.snapshotBranch();
+        const caseResults: Map<number, boolean>[] = [];
+        const hasElse: boolean = expr.elseBody !== null;
         for (const c of expr.cases) {
           if (c.guard !== null) {
             this.walkExpr(c.guard);
@@ -412,7 +470,19 @@ export class LinearTypeChecker {
           for (const s of c.body) {
             this.walkStmt(s);
           }
+          caseResults.push(this.snapshotConsumedFlags());
+          this.restoreBranch(preMatch);
         }
+        if (hasElse) {
+          for (const s of expr.elseBody!) {
+            this.walkStmt(s);
+          }
+          caseResults.push(this.snapshotConsumedFlags());
+        } else {
+          // No else: an implicit non-matching path skips every case.
+          caseResults.push(new Map(preMatch.consumed));
+        }
+        this.applyConsumedIntersection(preMatch, caseResults);
         break;
       }
       case "Return": {
@@ -469,8 +539,24 @@ export class LinearTypeChecker {
       case "FieldAccess":
       case "TypeCheck":
       case "Pipeline":
-      case "Range":
-      case "Loop":
+      case "Range": {
+        // No linear-relevant constructs; walk children defensively.
+        this.walkExprChildren(expr);
+        break;
+      }
+      case "Loop": {
+        // A `loop` body always executes at least once, but `break` may
+        // exit before a consumption site is reached. Treat conservatively:
+        // snapshot, walk the body (catching body-local leaks), then restore
+        // to pre-loop so pre-existing bindings consumed only inside the
+        // loop are not considered guaranteed consumed after it.
+        const preLoop: BranchSnapshot = this.snapshotBranch();
+        for (const s of expr.body) {
+          this.walkStmt(s);
+        }
+        this.restoreBranch(preLoop);
+        break;
+      }
       case "Break":
       case "Continue":
       case "Panic":
@@ -497,11 +583,15 @@ export class LinearTypeChecker {
     if (taskExpr.kind !== "Path") {
       return;
     }
-    const name: string | null = this.pathLastName(taskExpr.path);
-    if (name === null) {
+    const nameRes: LookupResult<string> = this.pathLastName(taskExpr.path);
+    if (!nameRes.ok) {
       return;
     }
-    const binding: TaskBinding | undefined = this.bindings.get(name);
+    const bindingId: number | undefined = this.nameToBindingId.get(nameRes.value);
+    if (bindingId === undefined) {
+      return;
+    }
+    const binding: TaskBinding | undefined = this.bindings.get(bindingId);
     if (binding !== undefined && binding.hasCapturedBorrows) {
       this.diagnostics.push({
         code: E0612_UNSAFE_DETACH_CAPTURES,
@@ -521,11 +611,11 @@ export class LinearTypeChecker {
     if (receiver.kind !== "Path") {
       return false;
     }
-    const name: string | null = this.pathLastName(receiver.path);
-    if (name === null) {
+    const nameRes: LookupResult<string> = this.pathLastName(receiver.path);
+    if (!nameRes.ok) {
       return false;
     }
-    return this.bindings.has(name);
+    return this.nameToBindingId.has(nameRes.value);
   }
 
   /**
@@ -851,28 +941,43 @@ export class LinearTypeChecker {
   /**
    * Snapshot whether each currently tracked Task binding is consumed.
    *
-   * @returns A map from binding name to its current `consumed` flag.
+   * @returns A map from binding id to its current `consumed` flag.
    */
-  private snapshotConsumedFlags(): Map<string, boolean> {
-    const snap: Map<string, boolean> = new Map();
-    for (const [name, binding] of this.bindings) {
-      snap.set(name, binding.consumed);
+  private snapshotConsumedFlags(): Map<number, boolean> {
+    const snap: Map<number, boolean> = new Map();
+    for (const [id, binding] of this.bindings) {
+      snap.set(id, binding.consumed);
     }
     return snap;
   }
 
   /**
-   * Restore consumption flags to a pre-branch snapshot and drop any
-   * Task bindings that were introduced only inside the arm just walked.
-   * Bindings created in the arm and left unconsumed emit E0610 here
-   * (they go out of scope with the arm).
+   * Snapshot the full branch state: consumed flags (keyed by binding id)
+   * and the name-to-binding-id map (so shadowing introduced inside an arm
+   * can be cleanly undone on restore).
+   *
+   * @returns A {@link BranchSnapshot} capturing the pre-branch state.
+   */
+  private snapshotBranch(): BranchSnapshot {
+    return {
+      consumed: this.snapshotConsumedFlags(),
+      nameMap: new Map(this.nameToBindingId),
+    };
+  }
+
+  /**
+   * Restore consumption flags and the name map to a pre-branch snapshot
+   * and drop any Task bindings that were introduced only inside the arm
+   * just walked. Bindings created in the arm and left unconsumed emit
+   * E0610 here (they go out of scope with the arm).
    *
    * @param snap - Snapshot taken before the arm began.
    */
-  private restoreConsumedFlags(snap: Map<string, boolean>): void {
-    for (const [name, binding] of [...this.bindings.entries()]) {
-      const prior: boolean | undefined = snap.get(name);
+  private restoreBranch(snap: BranchSnapshot): void {
+    for (const [id, binding] of [...this.bindings.entries()]) {
+      const prior: boolean | undefined = snap.consumed.get(id);
       if (prior === undefined) {
+        // This binding was introduced inside the arm; it goes out of scope.
         if (!binding.consumed) {
           this.diagnostics.push({
             code: E0610_TASK_NOT_CONSUMED,
@@ -880,13 +985,19 @@ export class LinearTypeChecker {
             span: binding.span,
           });
         }
-        this.bindings.delete(name);
+        this.bindings.delete(id);
         continue;
       }
       binding.consumed = prior;
       if (!prior) {
         binding.consumedAt = null;
       }
+    }
+    // Restore the name-to-binding-id map so that a name shadowed inside
+    // the arm once again resolves to the outer binding (if any).
+    this.nameToBindingId.clear();
+    for (const [name, id] of snap.nameMap) {
+      this.nameToBindingId.set(name, id);
     }
   }
 
@@ -899,16 +1010,16 @@ export class LinearTypeChecker {
    * @param armResults - Per-arm snapshots after walking each arm.
    */
   private applyConsumedIntersection(
-    preBranch: Map<string, boolean>,
-    armResults: readonly Map<string, boolean>[],
+    preBranch: BranchSnapshot,
+    armResults: readonly Map<number, boolean>[],
   ): void {
-    for (const [name, binding] of this.bindings) {
-      if (!preBranch.has(name)) {
+    for (const [id, binding] of this.bindings) {
+      if (!preBranch.consumed.has(id)) {
         continue;
       }
       let consumedOnAllPaths: boolean = true;
       for (const arm of armResults) {
-        if (!(arm.get(name) ?? false)) {
+        if (!(arm.get(id) ?? false)) {
           consumedOnAllPaths = false;
           break;
         }
@@ -968,11 +1079,15 @@ export class LinearTypeChecker {
     if (expr.kind !== "Path") {
       return;
     }
-    const name: string | null = this.pathLastName(expr.path);
-    if (name === null) {
+    const nameRes: LookupResult<string> = this.pathLastName(expr.path);
+    if (!nameRes.ok) {
       return;
     }
-    const binding: TaskBinding | undefined = this.bindings.get(name);
+    const bindingId: number | undefined = this.nameToBindingId.get(nameRes.value);
+    if (bindingId === undefined) {
+      return;
+    }
+    const binding: TaskBinding | undefined = this.bindings.get(bindingId);
     if (binding === undefined) {
       return;
     }
@@ -992,20 +1107,20 @@ export class LinearTypeChecker {
   }
 
   /**
-   * Extract the last segment's name from a Path, or null if the path
-   * has no name (e.g. unquote).
+   * Extract the last segment's name from a Path, or a `NotFound` result if
+   * the path has no name (e.g. unquote).
    *
    * @param path - The path.
-   * @returns The last segment's name, or null.
+   * @returns A `LookupResult<string>` carrying the last segment's name,
+   *          or `notFound` if the path is empty.
    */
-  private pathLastName(path: Path): string | null {
+  private pathLastName(path: Path): LookupResult<string> {
     if (path.segments.length === 0) {
-      const absent: string | null = null;
-      return absent;
+      return notFound<string>();
     }
     const lastSeg = path.segments[path.segments.length - 1]!;
     // PathSegment.name is a plain string (not a DeclIdent).
-    return lastSeg.name;
+    return ok<string, NotFound>(lastSeg.name);
   }
 
   /**

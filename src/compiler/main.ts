@@ -40,8 +40,12 @@ import { runAmuSelfTest } from "./driver/AmuSelfTest";
 import { SYNTHETIC_SPAN } from "./common/Span";
 import { makeModuleId } from "./common/Symbol";
 import { SriValidator } from "./phase1_workspace/SriValidator";
-import { parseManifest } from "./phase1_workspace/ManifestParser";
-import { type Result, ok, err } from "./common/Result";
+import {
+  parseManifest,
+  findTopLevelHashValueRange,
+  type HashValueRange,
+} from "./phase1_workspace/ManifestParser";
+import { type Result, ok, err, type LookupResult } from "./common/Result";
 import { readFileSync, writeFileSync, existsSync, readdirSync, statSync } from "node:fs";
 import { resolve, dirname, basename, join, relative, sep } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -433,18 +437,24 @@ function parseFormat(v: string | undefined): Result<OutputFormat, string> {
 }
 
 /**
- * Parse a numeric CLI argument, falling back to `fallback` on invalid input.
+ * Parse a positive-integer CLI argument, falling back to `fallback` on
+ * invalid input. Rejects `0`, negative numbers, and `Infinity`/`NaN` for
+ * `--max-errors` / `--ctfe-step-limit` per §3.4 (CLI args must be positive
+ * finite integers).
  *
  * @param v        - The raw string.
  * @param fallback - The fallback value.
- * @returns The parsed number, or `fallback`.
+ * @returns The parsed positive integer, or `fallback` on invalid input.
  */
 function parseNumber(v: string | undefined, fallback: number): number {
   if (v === undefined) {
     return fallback;
   }
   const n: number = Number(v);
-  return Number.isFinite(n) ? n : fallback;
+  if (!Number.isFinite(n) || !Number.isInteger(n) || n <= 0) {
+    return fallback;
+  }
+  return n;
 }
 
 /**
@@ -917,7 +927,15 @@ function findDependencyDir(depName: string, baseDir?: string): Result<string, st
  * Update the `hash` field of a `package.manifest` file on disk.
  *
  * Preserves all formatting, comments, and structure of the manifest file,
- * only replacing the value of the `hash` field, or adding it if missing.
+ * only replacing the value of the TOP-LEVEL `hash` field, or adding it if
+ * missing.
+ *
+ * Per §14.6.5, only the package's OWN `hash` field is updated. Nested
+ * dependency `hash` fields inside `dependencies: { ... }` are preserved
+ * verbatim. The structural scanner ({@link findTopLevelHashValueRange})
+ * tracks brace depth to identify the top-level field, avoiding the regex
+ * over-matching bug where a dependency's `hash:` field could be corrupted
+ * if it textually precedes the top-level `hash:`.
  *
  * @param manifestPath - The absolute path to the package.manifest file.
  * @param newHash      - The new hash string value.
@@ -925,11 +943,13 @@ function findDependencyDir(depName: string, baseDir?: string): Result<string, st
 function updateManifestHashOnDisk(manifestPath: string, newHash: string): void {
   const text = readFileSync(manifestPath, "utf8");
   let updatedText: string;
-  const hashRegex = /(\bhash\s*:\s*)"[^"]*"/;
-  if (hashRegex.test(text)) {
-    updatedText = text.replace(hashRegex, `$1"${newHash}"`);
+  const range: LookupResult<HashValueRange> = findTopLevelHashValueRange(text);
+  if (range.ok) {
+    // Replace the value between the quotes with the new hash.
+    updatedText =
+      text.slice(0, range.value.valueStart) + newHash + text.slice(range.value.valueEnd);
   } else {
-    // If no hash field exists, insert it right after the opening brace
+    // If no top-level hash field exists, insert it right after the opening brace
     updatedText = text.replace(/\{\s*/, `{\n    hash: "${newHash}",\n    `);
   }
   writeFileSync(manifestPath, updatedText, "utf8");

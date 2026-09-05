@@ -172,6 +172,7 @@ export function generateRuntimeC(): string {
  * .c files. It carries no executable code beyond the three definitions
  * and exists solely to satisfy the linker.
  */
+#include "aster_executor.h"
 #include "aster_prelude.h"
 
 _Thread_local _aster_unwind_frame_t* _aster_unwind_top   = NULL;
@@ -195,6 +196,18 @@ const PRELUDE_HEADER_BANNER: string = `/*
  *   6. Checked-arithmetic helpers (§17.11).
  *   7. Bounds-checking helpers (§17.12).
  *   8. Common closure/task vtable typedefs (§17.7, §17.13).
+ *
+ * It also includes aster_executor.h (declarations only — the
+ * implementation is compiled separately via aster_main_wrapper.c's
+ * #define ASTER_EXECUTOR_IMPL) so that every TU can call the async
+ * runtime functions (aster_spawn_task, aster_poll_spawned, etc.) and
+ * reference the aster_task_vtable_t / aster_waker_t types.
+ *
+ * NOTE: aster_executor.h is included by each .c file's standard
+ * preamble (before aster_prelude.h via aster_workspace.h), NOT by the
+ * prelude itself. This avoids double-inclusion of the executor's
+ * implementation section (which is outside the header's include guard)
+ * when ASTER_EXECUTOR_IMPL is defined in aster_main_wrapper.c.
  */
 #ifndef ASTER_PRELUDE_H
 #define ASTER_PRELUDE_H
@@ -207,6 +220,16 @@ const PRELUDE_HEADER_BANNER: string = `/*
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
+
+/* NOTE: aster_executor.h is NOT included here. It is included by each
+ * .c file's standard preamble (before this header is reached via
+ * aster_workspace.h). Including it here would cause double-inclusion of
+ * the executor's implementation section (which is outside its include
+ * guard) when ASTER_EXECUTOR_IMPL is defined in aster_main_wrapper.c.
+ * The executor types (aster_task_vtable_t, aster_waker_t,
+ * aster_spawn_task, aster_poll_spawned, aster_thread_yield) are
+ * available because the standard preamble includes aster_executor.h
+ * before aster_workspace.h includes this header. */
 
 #ifdef __cplusplus
 extern "C" {
@@ -871,7 +894,89 @@ const PRELUDE_CLOSURE_TASK_VTABLES: string = `
 
 /* The Task[T] fat-pointer struct. Per §17.13.6. The aster_task_t
  * typedef is also defined by aster_executor.h.
- */`;
+ */
+
+/* ---------------------------------------------------------------------------
+ * Async poll result codes (Master Plan §17.13).
+ *
+ * The poll function returns int32_t:
+ *   0 = READY  (the task has completed; result is available)
+ *   1 = PENDING (the task has yielded; call poll again later)
+ * ------------------------------------------------------------------------- */
+#define ASTER_POLL_READY   0
+#define ASTER_POLL_PENDING 1
+
+/* ---------------------------------------------------------------------------
+ * Ready-task vtable — a generic vtable for a task that is already
+ * completed. Used by the \`spawn\` intrinsic when the spawned expression
+ * evaluates to a concrete value (T) rather than a state-machine
+ * constructor call. The frame is a heap-allocated T; \`get_result\`
+ * returns the frame pointer itself (the frame IS the result).
+ *
+ * The Aster-level \`TaskVTable[T]\` struct has the same field layout as
+ * \`aster_task_vtable_t\` (poll, get_result, cancel, destroy — all
+ * function pointers with compatible signatures), so a pointer to this
+ * vtable can be cast to \`ptr TaskVTable[T]\` and stored in the
+ * Aster-level \`Task[T]\` struct.
+ * ------------------------------------------------------------------------- */
+static int32_t _aster_ready_task_poll(void* _coro, aster_waker_t _waker) {
+    (void)_coro; (void)_waker;
+    return ASTER_POLL_READY;
+}
+static void* _aster_ready_task_get_result(void* _coro) {
+    return _coro;
+}
+static void _aster_ready_task_cancel(void* _coro) {
+    (void)_coro;
+}
+static void _aster_ready_task_destroy(void* _coro) {
+    free(_coro);
+}
+static const aster_task_vtable_t _aster_ready_task_vtable = {
+    _aster_ready_task_poll,
+    _aster_ready_task_get_result,
+    _aster_ready_task_cancel,
+    _aster_ready_task_destroy,
+};
+
+/* ---------------------------------------------------------------------------
+ * _aster_spawn_value — allocates a ready-task frame holding a copy of the
+ * given value, registers it with the executor via aster_spawn_task, and
+ * returns the coro_ptr (the frame pointer). The caller is responsible for
+ * constructing the Aster-level Task[T] struct that wraps this coro_ptr +
+ * the ready-task vtable.
+ *
+ * @param value  Pointer to the value to copy into the frame.
+ * @param size   Size of the value in bytes.
+ * @returns      The coro_ptr (frame pointer) for the spawned task.
+ * ------------------------------------------------------------------------- */
+static inline void* _aster_spawn_value(const void* value, size_t size) {
+    void* frame = malloc(size);
+    memcpy(frame, value, size);
+    aster_spawn_task(frame, (void*)&_aster_ready_task_vtable);
+    return frame;
+}
+
+/* ---------------------------------------------------------------------------
+ * _aster_await_task — polls a spawned task until READY, then extracts the
+ * result via the vtable's get_result function pointer.
+ *
+ * @param coro_ptr    The task's coroutine pointer (from Task.coro_ptr).
+ * @param vtable_ptr  The task's vtable pointer (from Task.vtable, cast to
+ *                    void* — the vtable layout is compatible with
+ *                    aster_task_vtable_t regardless of T).
+ * @returns           A void* pointing to the result data. The caller casts
+ *                    this to T* and dereferences to extract the typed result.
+ * ------------------------------------------------------------------------- */
+static inline void* _aster_await_task(void* coro_ptr, void* vtable_ptr) {
+    aster_task_vtable_t* vt = (aster_task_vtable_t*)vtable_ptr;
+    aster_waker_t aw;
+    memset(&aw, 0, sizeof(aw));
+    while (aster_poll_spawned(coro_ptr, aw) == ASTER_POLL_PENDING) {
+        aster_thread_yield();
+    }
+    return vt->get_result(coro_ptr);
+}`;
 
 const PRELUDE_FOOTER: string = `
 #ifdef __cplusplus
@@ -912,8 +1017,8 @@ export function generateMainWrapper(userMainMangledName: string): string {
  * entry point and read it via the \`std.args\` accessor.
  */
 #define ASTER_EXECUTOR_IMPL
-#include "aster_prelude.h"
 #include "aster_executor.h"
+#include "aster_prelude.h"
 
 /* Forward declare the mangled user's main function. Per the Aster
  * language specification, \`main\` takes no parameters and returns

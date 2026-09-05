@@ -1,6 +1,6 @@
 {
     name: "external_b",
-    hash: "0x5f0fa895d470c7803e7ed4921b7248689df159f86805e5e3d570bbe80f50bd42",
+    hash: "0x38b688978eca75cc65828c90397a26f0a90849089a2030339d7e4eedd7fc0cc5",
     version: "1.0.0",
     target: "library",
     modules: [

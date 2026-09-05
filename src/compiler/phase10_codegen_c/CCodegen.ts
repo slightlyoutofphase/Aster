@@ -105,6 +105,7 @@ import {
 } from "./CMangler";
 import { isExternallyDeclaredName } from "./CStdlibNames";
 import { builtinDefIdForPrim } from "../common/Builtins";
+import { ok, notFound, type NotFound, type LookupResult } from "../common/Result";
 
 /**
  * The name of the shared workspace header emitted into the output
@@ -329,9 +330,9 @@ export class CCodegen {
    *
    * @param methodDefId - The finalize method DefId.
    * @param placeTypeId - Concrete type of the place being dropped.
-   * @returns Mangled §19 symbol, or null.
+   * @returns Mangled §19 symbol, or `NotFound` if unresolved.
    */
-  private resolveFinalizerName(methodDefId: DefId, placeTypeId: TypeId): string | null {
+  private resolveFinalizerName(methodDefId: DefId, placeTypeId: TypeId): LookupResult<string> {
     const placeRepr: TypeRepr = this.interner.resolve(this.stripTypeWrappers(placeTypeId));
     const placeHasTypeArgs: boolean =
       (placeRepr.kind === "Struct" ||
@@ -349,7 +350,7 @@ export class CCodegen {
       return this.resolveMonoCalleeName(methodDefId, [placeTypeId]);
     }
     const modulePath: string = this.namespaceOf(methodDefId) ?? "_";
-    return this.mangleFunctionName(methodDefId, modulePath, "finalize");
+    return ok<string, NotFound>(this.mangleFunctionName(methodDefId, modulePath, "finalize"));
   }
 
   /**
@@ -558,34 +559,42 @@ export class CCodegen {
    *
    * @param calleeDefId - Generic callee DefId.
    * @param argTypeIds  - Concrete argument TypeIds (receiver first).
-   * @returns Mangled mono symbol, or null.
+   * @returns Mangled mono symbol, or `NotFound` if no specialization
+   *          could be derived.
    */
   private resolveMonoCalleeName(
     calleeDefId: DefId,
     argTypeIds: readonly TypeId[],
     resultTypeId?: TypeId,
-  ): string | null {
-    const matched: MonoResult | null = this.findMatchingMono(calleeDefId, argTypeIds, resultTypeId);
-    if (matched !== null) {
-      return this.mangleMonoFunctionName(matched);
+  ): LookupResult<string> {
+    const matched: LookupResult<MonoResult> = this.findMatchingMono(
+      calleeDefId,
+      argTypeIds,
+      resultTypeId,
+    );
+    if (matched.ok) {
+      return ok<string, NotFound>(this.mangleMonoFunctionName(matched.value));
     }
     // Demand-driven monomorphization (§15.4): infer Substs and specialize.
-    const mono: Monomorphizer | null = this.monomorphizerForDef(calleeDefId);
-    if (mono === null) {
-      const absent: string | null = null;
-      return absent;
+    const mono: LookupResult<Monomorphizer> = this.monomorphizerForDef(calleeDefId);
+    if (!mono.ok) {
+      return notFound<string>();
     }
-    const substs = mono.inferSubstsFromArgTypes(calleeDefId, argTypeIds, undefined, resultTypeId);
-    const result: MonoResult = mono.monomorphize(calleeDefId, substs);
+    const substs = mono.value.inferSubstsFromArgTypes(
+      calleeDefId,
+      argTypeIds,
+      undefined,
+      resultTypeId,
+    );
+    const result: MonoResult = mono.value.monomorphize(calleeDefId, substs);
     // Fail closed: never emit an unspecialized generic template name
     // (Master Plan §15.4 / §16 / §19). Empty Substs means inference
     // failed to bind type / witness arguments.
     if (!Monomorphizer.isSpecialized(substs) || result.mir.body === null) {
-      const absent: string | null = null;
-      return absent;
+      return notFound<string>();
     }
     this.registerMonoResult(result);
-    return this.mangleMonoFunctionName(result);
+    return ok<string, NotFound>(this.mangleMonoFunctionName(result));
   }
 
   /**
@@ -605,13 +614,14 @@ export class CCodegen {
    * @param ifaceMethodDefId - The interface method's DefId.
    * @param ifaceDefId      - The interface's DefId.
    * @param recvTypeId      - The receiver's TypeId (may be Ref/Ptr wrapped).
-   * @returns The mangled C symbol, or `null` if no conformance is known.
+   * @returns The mangled C symbol, or `NotFound` if no conformance
+   *          is known.
    */
   private resolveConcreteMethodName(
     ifaceMethodDefId: DefId,
     ifaceDefId: DefId,
     recvTypeId: TypeId,
-  ): string | null {
+  ): LookupResult<string> {
     // Strip Ref/Ptr wrappers to recover the bare receiver type.
     const baseTypeId: TypeId = this.stripTypeWrappers(recvTypeId);
     const baseRepr: TypeRepr = this.interner.resolve(baseTypeId);
@@ -631,14 +641,12 @@ export class CCodegen {
     ) {
       concreteDefId = baseRepr.defId;
     } else {
-      const absent: string | null = null;
-      return absent;
+      return notFound<string>();
     }
     // Recover the interface method's source-level name.
     const ifaceMethodEntry: SymbolEntry | undefined = this.defTable.lookup(ifaceMethodDefId);
     if (ifaceMethodEntry === undefined) {
-      const absent: string | null = null;
-      return absent;
+      return notFound<string>();
     }
     const methodName: string = ifaceMethodEntry.name;
     // Search every resolved module's extendInstanceMethods for the
@@ -665,10 +673,11 @@ export class CCodegen {
       }
       const modulePath: string =
         this.namespaceOf(concreteMethodDefId) ?? this.modulePathOfFallback(concreteMethodDefId);
-      return this.mangleFunctionName(concreteMethodDefId, modulePath, methodName);
+      return ok<string, NotFound>(
+        this.mangleFunctionName(concreteMethodDefId, modulePath, methodName),
+      );
     }
-    const absent: string | null = null;
-    return absent;
+    return notFound<string>();
   }
 
   /**
@@ -692,27 +701,26 @@ export class CCodegen {
    * @param calleeDefId  - Generic callee.
    * @param argTypeIds   - Argument types.
    * @param resultTypeId - Optional call destination type.
-   * @returns Matching result, or null.
+   * @returns Matching result, or `NotFound` if none in the cache.
    */
   private findMatchingMono(
     calleeDefId: DefId,
     argTypeIds: readonly TypeId[],
     resultTypeId?: TypeId,
-  ): MonoResult | null {
+  ): LookupResult<MonoResult> {
     const candidates: MonoResult[] | undefined = this.monoBySourceDefId.get(calleeDefId);
     if (candidates === undefined || candidates.length === 0) {
-      const absent: MonoResult | null = null;
-      return absent;
+      return notFound<MonoResult>();
     }
     const sig: Signature = this.checker.signatureOf(calleeDefId);
     // Prefer exact Self / positional generic-param match via inferred substs.
-    const mono: Monomorphizer | null = this.monomorphizerForDef(calleeDefId);
-    if (mono !== null) {
+    const mono: LookupResult<Monomorphizer> = this.monomorphizerForDef(calleeDefId);
+    if (mono.ok) {
       const want: ReturnType<Monomorphizer["inferSubstsFromArgTypes"]> =
-        mono.inferSubstsFromArgTypes(calleeDefId, argTypeIds, undefined, resultTypeId);
+        mono.value.inferSubstsFromArgTypes(calleeDefId, argTypeIds, undefined, resultTypeId);
       for (const c of candidates) {
         if (this.substsMatch(c.substs, want, sig.genericParams)) {
-          return c;
+          return ok<MonoResult, NotFound>(c);
         }
       }
     }
@@ -729,15 +737,14 @@ export class CCodegen {
       for (const c of candidates) {
         const got: TypeId | undefined = c.substs.types.get(selfGp);
         if (got !== undefined && this.typesStructurallyEqual(got, wantSelf)) {
-          return c;
+          return ok<MonoResult, NotFound>(c);
         }
       }
     }
     if (candidates.length === 1 && Monomorphizer.isSpecialized(candidates[0]!.substs)) {
-      return candidates[0]!;
+      return ok<MonoResult, NotFound>(candidates[0]!);
     }
-    const absent: MonoResult | null = null;
-    return absent;
+    return notFound<MonoResult>();
   }
 
   /**
@@ -800,23 +807,22 @@ export class CCodegen {
    * def's home module; fall back to any registered monomorphizer).
    *
    * @param defId - Callee DefId.
-   * @returns A monomorphizer, or null.
+   * @returns A monomorphizer, or `NotFound` if none is registered.
    */
-  private monomorphizerForDef(defId: DefId): Monomorphizer | null {
+  private monomorphizerForDef(defId: DefId): LookupResult<Monomorphizer> {
     const ns: string | undefined = this.namespaceOf(defId);
     if (ns !== undefined) {
       for (const [mid, mono] of this.monomorphizers) {
         const resolved: ResolvedModule | undefined = this.resolvedModules.get(mid);
         if (resolved !== undefined && resolved.namespace === ns) {
-          return mono;
+          return ok<Monomorphizer, NotFound>(mono);
         }
       }
     }
     for (const mono of this.monomorphizers.values()) {
-      return mono;
+      return ok<Monomorphizer, NotFound>(mono);
     }
-    const absent: Monomorphizer | null = null;
-    return absent;
+    return notFound<Monomorphizer>();
   }
 
   /**
@@ -969,11 +975,16 @@ export class CCodegen {
       progress = false;
       const before: number = this.specializedMonoResults.length;
       for (const resolved of this.resolvedModules.values()) {
-        const walkedDefIds: ReadonlySet<DefId> = new Set([
-          ...resolved.topLevelDefIds,
-          ...(resolved.extendStaticMethodDecls.keys() as unknown as ReadonlyArray<DefId>),
-          ...(resolved.extendInstanceMethodDecls.keys() as unknown as ReadonlyArray<DefId>),
-        ]);
+        const walkedDefIds: Set<DefId> = new Set<DefId>();
+        for (const d of resolved.topLevelDefIds) {
+          walkedDefIds.add(d);
+        }
+        for (const k of resolved.extendStaticMethodDecls.keys()) {
+          walkedDefIds.add(k);
+        }
+        for (const k of resolved.extendInstanceMethodDecls.keys()) {
+          walkedDefIds.add(k);
+        }
         for (const defId of walkedDefIds) {
           const entry: SymbolEntry | undefined = this.defTable.lookup(defId);
           if (entry === undefined || entry.kind !== "function") {
@@ -2036,12 +2047,12 @@ export class CCodegen {
    *
    * @param resolved - The resolved module.
    * @param name     - The source-level name of the const/static.
-   * @returns The AST decl, or `null` if not found.
+   * @returns The AST decl, or `NotFound` if not found.
    */
   private findConstStaticAstDecl(
     resolved: ResolvedModule,
     name: string,
-  ): ConstDecl | StaticDecl | null {
+  ): LookupResult<ConstDecl | StaticDecl> {
     for (const rawMod of resolved.rawModules) {
       for (const decl of rawMod.decls) {
         if (decl.kind !== "Const" && decl.kind !== "Static") {
@@ -2049,12 +2060,11 @@ export class CCodegen {
         }
         const declName: string = decl.name.kind === "Name" ? decl.name.name : "";
         if (declName === name) {
-          return decl;
+          return ok<ConstDecl | StaticDecl, NotFound>(decl);
         }
       }
     }
-    const absent: ConstDecl | StaticDecl | null = null;
-    return absent;
+    return notFound<ConstDecl | StaticDecl>();
   }
 
   /**
@@ -2092,11 +2102,11 @@ export class CCodegen {
       // prototype in the shared workspace header so other translation
       // units can reference the symbol. Non-pub decls are invisible to
       // other TUs (Namespace Firewall, Spec §6.1).
-      const astDecl: ConstDecl | StaticDecl | null = this.findConstStaticAstDecl(
+      const astDecl: LookupResult<ConstDecl | StaticDecl> = this.findConstStaticAstDecl(
         resolved,
         entry.name,
       );
-      const isPub: boolean = astDecl !== null && this.isConstStaticPub(astDecl);
+      const isPub: boolean = astDecl.ok && this.isConstStaticPub(astDecl.value);
       if (!isPub) {
         continue;
       }
@@ -2982,11 +2992,11 @@ export class CCodegen {
       if (entry.kind !== "constant" && entry.kind !== "static") {
         continue;
       }
-      const astDecl: ConstDecl | StaticDecl | null = this.findConstStaticAstDecl(
+      const astDecl: LookupResult<ConstDecl | StaticDecl> = this.findConstStaticAstDecl(
         resolved,
         entry.name,
       );
-      const isPub: boolean = astDecl !== null && this.isConstStaticPub(astDecl);
+      const isPub: boolean = astDecl.ok && this.isConstStaticPub(astDecl.value);
       // Suppress dead `const` definitions: per Spec §6.3, const "has no
       // runtime storage unless materialized for ABI reasons." When CTFE
       // fully evaluates an initializer (e.g. `const T = S + 2` → 42),

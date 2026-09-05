@@ -21,6 +21,7 @@
  * as belonging to the intrinsic space.
  */
 
+import { notFound, type NotFound, type LookupResult, ok } from "./Result";
 import { DefId, makeDefId } from "./Symbol";
 import { PrimitiveType } from "./Types";
 
@@ -486,17 +487,18 @@ export function encodeBuiltinIntrinsicCanonicalId(builtinTableIndex: number): nu
  * encodes a {@link BUILTINS} entry.
  *
  * @param payload - Canonical payload from {@link intrinsicIndex}.
- * @returns Session builtin DefId, or `null` if not a table builtin.
+ * @returns `LookupResult<DefId>` — succeeds with the session builtin DefId
+ *   if the payload encodes a {@link BUILTINS} entry (or the AST-arena
+ *   construction primitive), or fails with `NotFound` otherwise.
  */
-export function sessionBuiltinDefIdFromIntrinsicPayload(payload: number): DefId | null {
+export function sessionBuiltinDefIdFromIntrinsicPayload(payload: number): LookupResult<DefId> {
   if (payload === AST_ARENA_CONSTRUCT_INTRINSIC_INDEX) {
-    return AST_ARENA_CONSTRUCT_DEFID;
+    return ok<DefId, NotFound>(AST_ARENA_CONSTRUCT_DEFID);
   }
   if (payload >= 1 && payload <= BUILTINS.length) {
-    return BUILTINS[payload - 1]!.defId;
+    return ok<DefId, NotFound>(BUILTINS[payload - 1]!.defId);
   }
-  const absent: DefId | null = null;
-  return absent;
+  return notFound<DefId>();
 }
 
 /**
@@ -504,17 +506,18 @@ export function sessionBuiltinDefIdFromIntrinsicPayload(payload: number): DefId 
  * index (for AMU write).
  *
  * @param defId - Session DefId.
- * @returns Builtin table index, or `null` if not a {@link BUILTINS} entry.
+ * @returns `LookupResult<number>` — succeeds with the builtin table index
+ *   (or the AST-arena construction intrinsic index) if `defId` is a
+ *   {@link BUILTINS} entry, or fails with `NotFound` otherwise.
  */
-export function builtinTableIndexOfDefId(defId: DefId): number | null {
+export function builtinTableIndexOfDefId(defId: DefId): LookupResult<number> {
   if (defId === AST_ARENA_CONSTRUCT_DEFID) {
-    return AST_ARENA_CONSTRUCT_INTRINSIC_INDEX;
+    return ok<number, NotFound>(AST_ARENA_CONSTRUCT_INTRINSIC_INDEX);
   }
   for (let i: number = 0; i < BUILTINS.length; i++) {
     if (BUILTINS[i]!.defId === defId) {
-      return i;
+      return ok<number, NotFound>(i);
     }
   }
-  const absent: number | null = null;
-  return absent;
+  return notFound<number>();
 }

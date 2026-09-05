@@ -188,13 +188,13 @@ export class IntrinsicRegistry {
    * checks.
    */
   private registerArithmeticIntrinsics(): void {
-    // Checked arithmetic: emit the runtime helper that panics on overflow.
-    // The runtime helpers are named _aster_<op>_<type> (e.g. _aster_add_i64).
-    // The C-emitter selects the helper based on the operand type, which
-    // is passed via the operand's C type annotation. For the registry,
-    // we emit a generic checked-add that uses the i64 helper as the
-    // canonical form; the type-aware codegen will refine this when
-    // the operand type is known.
+    // Intrinsic registry callbacks for arithmetic operators (+,-,*,/,%,<<,>>).
+    // These are FALLBACKS only — CExprLowering.lowerCheckedArithIntrinsic
+    // intercepts these BEFORE the IntrinsicRegistry lookup, dispatching to
+    // the proper type-aware _aster_<op>_<suffix> runtime helper based on
+    // the operand TypeIds. The registry callbacks are retained for
+    // completeness (e.g., for any future callsite that goes through the
+    // generic intrinsic registry directly).
     this.register("+", (args: readonly string[]) => {
       if (args.length !== 2) {
         return `/* @intrinsic("+") arity error */ 0`;

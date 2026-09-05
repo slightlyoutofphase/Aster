@@ -31,7 +31,7 @@ import type {
 } from "../mir/MirNodes";
 import type { TypeId, TypeInterner, TypeRepr } from "../common/Types";
 import { primType } from "../common/Types";
-import { ok, err, type Result } from "../common/Result";
+import { ok, err, notFound, type Result, type NotFound, type LookupResult } from "../common/Result";
 import type { DefId, SymbolEntry } from "../common/Symbol";
 import type { SignatureChecker, Signature } from "../phase5_signature_type/SignatureCheck";
 import type { DefTable } from "../phase4_resolve/DefTable";
@@ -87,13 +87,14 @@ export type FunctionNameMangler = (defId: DefId, modulePath: string, itemName: s
  *
  * @param calleeDefId - Generic function DefId.
  * @param argTypeIds  - Concrete argument types (receiver first).
- * @returns Mangled specialized symbol, or `null` if no specialization.
+ * @returns Mangled specialized symbol, or `NotFound` if no specialization
+ *          is available.
  */
 export type MonoCalleeResolver = (
   calleeDefId: DefId,
   argTypeIds: readonly TypeId[],
   resultTypeId?: TypeId,
-) => string | null;
+) => LookupResult<string>;
 
 /**
  * Resolves an interface-method call on a concrete, fully-monomorphized
@@ -111,13 +112,13 @@ export type MonoCalleeResolver = (
  * @param ifaceDefId      - The interface's DefId (parent module).
  * @param recvTypeId      - The receiver's TypeId (may be Ref/Ptr wrapped).
  * @returns The mangled C symbol of the concrete implementation, or
- *          `null` if no concrete conformance is known.
+ *          `NotFound` if no concrete conformance is known.
  */
 export type ConcreteMethodResolver = (
   ifaceMethodDefId: DefId,
   ifaceDefId: DefId,
   recvTypeId: TypeId,
-) => string | null;
+) => LookupResult<string>;
 
 /**
  * Reports an unrecoverable call-resolution failure to the codegen driver.
@@ -1071,11 +1072,11 @@ export class CExprLowering {
    */
   private lowerIndexBoundOperand(operand: Operand): string {
     const expr: string = this.lowerOperand(operand);
-    const typeId: TypeId | undefined = this.operandTypeId(operand);
-    if (typeId === undefined) {
+    const typeIdRes: LookupResult<TypeId> = this.operandTypeId(operand);
+    if (!typeIdRes.ok) {
       return expr;
     }
-    const repr: TypeRepr = this.interner.resolve(typeId);
+    const repr: TypeRepr = this.interner.resolve(typeIdRes.value);
     if (repr.kind === "Void" || repr.kind === "Error") {
       return "((size_t)0)";
     }
@@ -1411,9 +1412,9 @@ export class CExprLowering {
     let effectiveType: TypeId = type;
     const typeRepr: TypeRepr = this.interner.resolve(type);
     if (typeRepr.kind === "Error") {
-      const recovered: TypeId | undefined = this.firstConcreteOperandType([lhs, rhs]);
-      if (recovered !== undefined) {
-        effectiveType = recovered;
+      const recoveredRes: LookupResult<TypeId> = this.firstConcreteOperandType([lhs, rhs]);
+      if (recoveredRes.ok) {
+        effectiveType = recoveredRes.value;
       }
     }
     const record = this.layout.layoutOf(effectiveType);
@@ -1501,17 +1502,17 @@ export class CExprLowering {
     // width (Issue 12). This handles `size_t < uint8_t` by casting the
     // uint8_t operand UP to size_t, not the size_t DOWN to uint8_t.
     if (isComparison && !isVoidPtrResult) {
-      const lhsType: TypeId | null = this.operandTypeIdStrict(lhs);
-      const rhsType: TypeId | null = this.operandTypeIdStrict(rhs);
+      const lhsTypeRes: LookupResult<TypeId> = this.operandTypeIdStrict(lhs);
+      const rhsTypeRes: LookupResult<TypeId> = this.operandTypeIdStrict(rhs);
       let compareType: string = "int64_t";
       let lhsCType: string = "";
       let rhsCType: string = "";
-      if (lhsType !== null) {
-        const lhsLayout = this.layout.layoutOf(lhsType);
+      if (lhsTypeRes.ok) {
+        const lhsLayout = this.layout.layoutOf(lhsTypeRes.value);
         lhsCType = lhsLayout.cTypeName;
       }
-      if (rhsType !== null) {
-        const rhsLayout = this.layout.layoutOf(rhsType);
+      if (rhsTypeRes.ok) {
+        const rhsLayout = this.layout.layoutOf(rhsTypeRes.value);
         rhsCType = rhsLayout.cTypeName;
       }
       // Detect composite-typed operands (struct/enum/union/etc.) in
@@ -1520,17 +1521,17 @@ export class CExprLowering {
       // type) and isCompositeType (checks the resolved TypeId) for
       // maximum coverage.
       const lhsComposite: boolean =
-        (lhsType !== null && this.isCompositeType(lhsType)) || this.operandIsComposite(lhs);
+        (lhsTypeRes.ok && this.isCompositeType(lhsTypeRes.value)) || this.operandIsComposite(lhs);
       const rhsComposite: boolean =
-        (rhsType !== null && this.isCompositeType(rhsType)) || this.operandIsComposite(rhs);
+        (rhsTypeRes.ok && this.isCompositeType(rhsTypeRes.value)) || this.operandIsComposite(rhs);
       if (lhsComposite || rhsComposite) {
         return `(${this.lowerZeroValue(this.interner.intern(primType("Bool")))})`;
       }
       // Pick the wider type. If both are concrete numeric types, use the
       // one with the larger size; on tie, use lhs's type.
-      if (lhsType !== null && rhsType !== null) {
-        const lhsLayout = this.layout.layoutOf(lhsType);
-        const rhsLayout = this.layout.layoutOf(rhsType);
+      if (lhsTypeRes.ok && rhsTypeRes.ok) {
+        const lhsLayout = this.layout.layoutOf(lhsTypeRes.value);
+        const rhsLayout = this.layout.layoutOf(rhsTypeRes.value);
         if (rhsLayout.sizeOf > lhsLayout.sizeOf) {
           compareType = rhsLayout.cTypeName;
         } else {
@@ -1651,38 +1652,37 @@ export class CExprLowering {
    * used by {@link RuntimeHeaders} checked-arithmetic helpers.
    *
    * @param cTypeName - The C type name (e.g. `"int32_t"`, `"size_t"`).
-   * @returns The helper suffix, or `null` when the type is not an
+   * @returns The helper suffix, or `NotFound` when the type is not an
    *          integer width with a dedicated helper.
    */
-  private arithHelperSuffix(cTypeName: string): string | null {
+  private arithHelperSuffix(cTypeName: string): LookupResult<string> {
     switch (cTypeName) {
       case "int8_t":
-        return "i8";
+        return ok<string, NotFound>("i8");
       case "int16_t":
-        return "i16";
+        return ok<string, NotFound>("i16");
       case "int32_t":
-        return "i32";
+        return ok<string, NotFound>("i32");
       case "int64_t":
-        return "i64";
+        return ok<string, NotFound>("i64");
       case "aster_I128_t":
-        return "i128";
+        return ok<string, NotFound>("i128");
       case "intptr_t":
-        return "isize";
+        return ok<string, NotFound>("isize");
       case "uint8_t":
-        return "u8";
+        return ok<string, NotFound>("u8");
       case "uint16_t":
-        return "u16";
+        return ok<string, NotFound>("u16");
       case "uint32_t":
-        return "u32";
+        return ok<string, NotFound>("u32");
       case "uint64_t":
-        return "u64";
+        return ok<string, NotFound>("u64");
       case "aster_U128_t":
-        return "u128";
+        return ok<string, NotFound>("u128");
       case "size_t":
-        return "usize";
+        return ok<string, NotFound>("usize");
       default: {
-        const absent: string | null = null;
-        return absent;
+        return notFound<string>();
       }
     }
   }
@@ -1708,14 +1708,82 @@ export class CExprLowering {
     rawOp: string,
     forceHelper: boolean = false,
   ): string {
-    const suffix: string | null = this.arithHelperSuffix(cTypeName);
-    if (suffix !== null) {
-      return `_aster_${op}_${suffix}(${lhsExpr}, ${rhsExpr})`;
+    const suffixRes: LookupResult<string> = this.arithHelperSuffix(cTypeName);
+    if (suffixRes.ok) {
+      return `_aster_${op}_${suffixRes.value}(${lhsExpr}, ${rhsExpr})`;
     }
     if (forceHelper) {
       return `_aster_${op}_i64(${lhsExpr}, ${rhsExpr})`;
     }
     return `(${lhsExpr} ${rawOp} ${rhsExpr})`;
+  }
+
+  /**
+   * Intercept an arithmetic intrinsic call (`+`, `-`, `*`, `/`, `%`,
+   * `<<`, `>>`, `+%`, `-%`, `*%`) and emit a checked helper call
+   * using the operand type information (§17.11 / §1.1).
+   *
+   * This is called BEFORE the IntrinsicRegistry callback so that the
+   * checked helpers (`_aster_add_i32`, `_aster_div_u64`, etc.) are used
+   * instead of the raw C operators the IntrinsicRegistry emits. Without
+   * this interception, `@intrinsic("+")` calls (reached via generic-call
+   * monomorphization or vtable dispatch) would bypass the overflow /
+   * division-by-zero / shift-range checks mandated by §1.1.
+   *
+   * @param intrinsicName - The intrinsic name (e.g. `"+"`, `"<<"`).
+   * @param args          - The lowered C expression arguments.
+   * @param argTypeIds    - The TypeIds of the arguments.
+   * @returns The checked helper C expression, or `null` if the intrinsic
+   *          is not an arithmetic intrinsic or the operand type is unknown.
+   */
+  private lowerCheckedArithIntrinsic(
+    intrinsicName: string,
+    args: readonly string[],
+    argTypeIds: readonly TypeId[],
+  ): LookupResult<string> {
+    if (args.length !== 2 || argTypeIds.length < 2) {
+      return notFound<string>();
+    }
+    const lhsExpr: string = args[0]!;
+    const rhsExpr: string = args[1]!;
+    // Resolve the operand type from the first argument (the LHS).
+    const lhsTypeId: TypeId = argTypeIds[0]!;
+    const lhsRepr: TypeRepr = this.interner.resolve(lhsTypeId);
+    if (lhsRepr.kind !== "Primitive") {
+      return notFound<string>();
+    }
+    const lhsLayout = this.layout.layoutOf(lhsTypeId);
+    const cTypeName: string = lhsLayout.cTypeName;
+    const suffixRes: LookupResult<string> = this.arithHelperSuffix(cTypeName);
+    if (!suffixRes.ok) {
+      return notFound<string>();
+    }
+    const suffix: string = suffixRes.value;
+    switch (intrinsicName) {
+      case "+":
+        return ok<string, NotFound>(`_aster_add_${suffix}(${lhsExpr}, ${rhsExpr})`);
+      case "-":
+        return ok<string, NotFound>(`_aster_sub_${suffix}(${lhsExpr}, ${rhsExpr})`);
+      case "*":
+        return ok<string, NotFound>(`_aster_mul_${suffix}(${lhsExpr}, ${rhsExpr})`);
+      case "/":
+        return ok<string, NotFound>(`_aster_div_${suffix}(${lhsExpr}, ${rhsExpr})`);
+      case "%":
+        return ok<string, NotFound>(`_aster_rem_${suffix}(${lhsExpr}, ${rhsExpr})`);
+      case "<<":
+        return ok<string, NotFound>(`_aster_shl_${suffix}(${lhsExpr}, ${rhsExpr})`);
+      case ">>":
+        return ok<string, NotFound>(`_aster_shr_${suffix}(${lhsExpr}, ${rhsExpr})`);
+      case "+%":
+        return ok<string, NotFound>(`((int64_t)((uint64_t)${lhsExpr} + (uint64_t)${rhsExpr}))`);
+      case "-%":
+        return ok<string, NotFound>(`((int64_t)((uint64_t)${lhsExpr} - (uint64_t)${rhsExpr}))`);
+      case "*%":
+        return ok<string, NotFound>(`((int64_t)((uint64_t)${lhsExpr} * (uint64_t)${rhsExpr}))`);
+      default: {
+        return notFound<string>();
+      }
+    }
   }
 
   /**
@@ -1735,8 +1803,8 @@ export class CExprLowering {
     lhsExpr: string,
     rhsExpr: string,
   ): string {
-    const suffix: string | null = this.arithHelperSuffix(cTypeName);
-    const resolved: string = suffix !== null ? suffix : "i64";
+    const suffixRes: LookupResult<string> = this.arithHelperSuffix(cTypeName);
+    const resolved: string = suffixRes.ok ? suffixRes.value : "i64";
     return `_aster_${op}_${resolved}(${lhsExpr}, ${rhsExpr})`;
   }
 
@@ -1750,20 +1818,19 @@ export class CExprLowering {
    * @param operands - The operands to scan.
    * @returns The first concrete `TypeId`, or `undefined`.
    */
-  private firstConcreteOperandType(operands: readonly Operand[]): TypeId | undefined {
+  private firstConcreteOperandType(operands: readonly Operand[]): LookupResult<TypeId> {
     for (const op of operands) {
-      const opType: TypeId | undefined = this.operandTypeId(op);
-      if (opType === undefined) {
+      const opTypeRes: LookupResult<TypeId> = this.operandTypeId(op);
+      if (!opTypeRes.ok) {
         continue;
       }
-      const opRepr: TypeRepr = this.interner.resolve(opType);
+      const opRepr: TypeRepr = this.interner.resolve(opTypeRes.value);
       if (opRepr.kind === "Error") {
         continue;
       }
-      return opType;
+      return ok<TypeId, NotFound>(opTypeRes.value);
     }
-    const notFound: TypeId | undefined = undefined;
-    return notFound;
+    return notFound<TypeId>();
   }
 
   /**
@@ -1772,37 +1839,39 @@ export class CExprLowering {
    * referenced local's type from the shared `localTypes` map.
    *
    * @param op - The operand to inspect.
-   * @returns The operand's `TypeId`, or `undefined` if not available.
+   * @returns The operand's `TypeId`, or `NotFound` if not available.
    */
-  private operandTypeId(op: Operand): TypeId | undefined {
+  private operandTypeId(op: Operand): LookupResult<TypeId> {
     switch (op.kind) {
       case "Const": {
         const val = op.value;
         if (val.kind === "Int" || val.kind === "Float" || val.kind === "Null") {
-          return val.type;
+          return ok<TypeId, NotFound>(val.type);
         }
         if (val.kind === "Bool") {
-          return this.interner.intern(primType("Bool"));
+          return ok<TypeId, NotFound>(this.interner.intern(primType("Bool")));
         }
         if (val.kind === "Char") {
-          return this.interner.intern(primType("Char"));
+          return ok<TypeId, NotFound>(this.interner.intern(primType("Char")));
         }
         if (val.kind === "Str" || val.kind === "Bytes") {
-          return this.interner.intern({ kind: "Span", elem: this.interner.intern(primType("U8")) });
+          return ok<TypeId, NotFound>(
+            this.interner.intern({ kind: "Span", elem: this.interner.intern(primType("U8")) }),
+          );
         }
         if (val.kind === "GlobalRef") {
-          return val.type;
+          return ok<TypeId, NotFound>(val.type);
         }
-        const notFound: TypeId | undefined = undefined;
-        return notFound;
+        return notFound<TypeId>();
       }
       case "Use": {
         const baseType: TypeId | undefined = this.localTypes.get(op.place.local);
         if (baseType === undefined) {
-          const absent: TypeId | undefined = undefined;
-          return absent;
+          return notFound<TypeId>();
         }
-        return this.projectTypeThroughProjections(baseType, op.place.projections);
+        return ok<TypeId, NotFound>(
+          this.projectTypeThroughProjections(baseType, op.place.projections),
+        );
       }
     }
   }
@@ -1985,10 +2054,11 @@ export class CExprLowering {
   }
 
   /**
-   * A stricter variant of {@link operandTypeId} that returns `null`
-   * (rather than `undefined`) so callers can use it in
-   * non-`Result`-returning control flow without tripping the
-   * `no-restricted-syntax` rule that bans `return undefined`.
+   * A stricter variant of {@link operandTypeId} that returns
+   * `LookupResult<TypeId>` (rather than `TypeId | undefined`) so
+   * callers can use it in non-`Result`-returning control flow without
+   * tripping the `no-restricted-syntax` rule that bans `return
+   * undefined`/`return null`.
    *
    * Used by {@link lowerAggregate} to decide whether to wrap an
    * operand in `{ ... }` for sub-initialization. Also exposed
@@ -1996,15 +2066,10 @@ export class CExprLowering {
    * determine an operand's type for Call argument coercion.
    *
    * @param op - The operand to inspect.
-   * @returns The operand's `TypeId`, or `null` if not available.
+   * @returns The operand's `TypeId`, or `NotFound` if not available.
    */
-  public operandTypeIdStrict(op: Operand): TypeId | null {
-    const tid: TypeId | undefined = this.operandTypeId(op);
-    if (tid === undefined) {
-      const absent: TypeId | null = null;
-      return absent;
-    }
-    return tid;
+  public operandTypeIdStrict(op: Operand): LookupResult<TypeId> {
+    return this.operandTypeId(op);
   }
 
   /**
@@ -2094,9 +2159,9 @@ export class CExprLowering {
       record.cTypeName === "void*" ||
       record.cTypeName.endsWith("*");
     if (isTargetPointer) {
-      const opType: TypeId | undefined = this.operandTypeId(operand);
-      if (opType !== undefined) {
-        const opRepr: TypeRepr = this.interner.resolve(opType);
+      const opTypeRes: LookupResult<TypeId> = this.operandTypeId(operand);
+      if (opTypeRes.ok) {
+        const opRepr: TypeRepr = this.interner.resolve(opTypeRes.value);
         const isFloat: boolean =
           opRepr.kind === "Primitive" && (opRepr.prim === "F32" || opRepr.prim === "F64");
         if (isFloat) {
@@ -2111,10 +2176,11 @@ export class CExprLowering {
     // and emit a zero literal, breaking Display length scans over
     // snprintf buffers (`while ... and *buf[len] as U8 != 0`).
     if (!isTargetPointer && !this.isCompositeType(type) && operand.kind === "Use") {
-      const opType: TypeId | undefined = this.operandTypeId(operand);
-      if (opType !== undefined) {
-        const opRepr: TypeRepr = this.interner.resolve(opType);
-        const isOpAggregate: boolean = opRepr.kind === "Void" || this.isCompositeType(opType);
+      const opTypeRes: LookupResult<TypeId> = this.operandTypeId(operand);
+      if (opTypeRes.ok) {
+        const opRepr: TypeRepr = this.interner.resolve(opTypeRes.value);
+        const isOpAggregate: boolean =
+          opRepr.kind === "Void" || this.isCompositeType(opTypeRes.value);
         if (isOpAggregate) {
           return this.lowerZeroValue(type);
         }
@@ -2300,9 +2366,9 @@ export class CExprLowering {
    */
   private lowerLen(operand: Operand): string {
     const expr: string = this.lowerOperand(operand);
-    const opType: TypeId | undefined = this.operandTypeId(operand);
-    if (opType !== undefined) {
-      const repr: TypeRepr = this.interner.resolve(opType);
+    const opTypeRes: LookupResult<TypeId> = this.operandTypeId(operand);
+    if (opTypeRes.ok) {
+      const repr: TypeRepr = this.interner.resolve(opTypeRes.value);
       if (repr.kind === "Ref" || repr.kind === "Ptr") {
         return `(${expr}->len)`;
       }
@@ -2315,9 +2381,9 @@ export class CExprLowering {
    */
   private lowerDiscriminant(operand: Operand): string {
     const expr: string = this.lowerOperand(operand);
-    const opType: TypeId | undefined = this.operandTypeId(operand);
+    const opTypeRes: LookupResult<TypeId> = this.operandTypeId(operand);
     let isPtrAccess: boolean = false;
-    let valueType: TypeId | undefined = opType;
+    let valueType: TypeId | undefined = opTypeRes.ok ? opTypeRes.value : undefined;
     if (valueType !== undefined) {
       let repr: TypeRepr = this.interner.resolve(valueType);
       if (repr.kind === "Ref" || repr.kind === "Ptr") {
@@ -2365,9 +2431,9 @@ export class CExprLowering {
     let effectiveType: TypeId = ty;
     const tyRepr: TypeRepr = this.interner.resolve(ty);
     if (tyRepr.kind === "Error" && fields.length > 0) {
-      const recovered: TypeId | undefined = this.firstConcreteOperandType(fields);
-      if (recovered !== undefined) {
-        effectiveType = recovered;
+      const recoveredRes: LookupResult<TypeId> = this.firstConcreteOperandType(fields);
+      if (recoveredRes.ok) {
+        effectiveType = recoveredRes.value;
       }
     }
     // Enum variant construction (Master Plan §17.4): stamp the parent
@@ -2455,7 +2521,8 @@ export class CExprLowering {
       // field is composite. If the operand's type matches the
       // field's type, emit the bare expression — gcc will copy
       // the value (scalar or struct) correctly.
-      const operandTypeId: TypeId | null = this.operandTypeIdStrict(f);
+      const operandTypeIdRes: LookupResult<TypeId> = this.operandTypeIdStrict(f);
+      const operandTypeId: TypeId | null = operandTypeIdRes.ok ? operandTypeIdRes.value : null;
       const typesMatch: boolean =
         operandTypeId !== null &&
         ((operandTypeId as number) === (fieldTypeId as number) ||
@@ -2876,11 +2943,11 @@ export class CExprLowering {
    *          otherwise (including when the type is unknown).
    */
   private operandIsComposite(op: Operand): boolean {
-    const opType: TypeId | undefined = this.operandTypeId(op);
-    if (opType === undefined) {
+    const opTypeRes: LookupResult<TypeId> = this.operandTypeId(op);
+    if (!opTypeRes.ok) {
       return false;
     }
-    return this.isCompositeType(opType);
+    return this.isCompositeType(opTypeRes.value);
   }
 
   /**
@@ -2992,26 +3059,26 @@ export class CExprLowering {
             recvTypeId !== undefined &&
             entry.parentModule !== null
           ) {
-            const concreteName: string | null = this.concreteMethodResolver(
+            const concreteNameRes: LookupResult<string> = this.concreteMethodResolver(
               calleeDefId,
               entry.parentModule,
               recvTypeId,
             );
-            if (concreteName !== null) {
-              return `${concreteName}(${args.join(", ")})`;
+            if (concreteNameRes.ok) {
+              return `${concreteNameRes.value}(${args.join(", ")})`;
             }
           }
           // Fallback: try the mono callee resolver. If Phase 9
           // produced a concrete monomorphization for this pair,
           // emit a direct call and skip the stub.
           if (this.monoCalleeResolver !== null) {
-            const monoName: string | null = this.monoCalleeResolver(
+            const monoNameRes: LookupResult<string> = this.monoCalleeResolver(
               calleeDefId,
               argTypeIds ?? (recvTypeId !== undefined ? [recvTypeId] : []),
               resultTypeId,
             );
-            if (monoName !== null) {
-              return `${monoName}(${args.join(", ")})`;
+            if (monoNameRes.ok) {
+              return `${monoNameRes.value}(${args.join(", ")})`;
             }
           }
           // Neither resolver produced a concrete symbol. This can
@@ -3043,13 +3110,13 @@ export class CExprLowering {
       const calleeSigForMono: Signature = this.checker.signatureOf(calleeDefId);
       if (calleeSigForMono.genericParams.length > 0) {
         if (this.monoCalleeResolver !== null) {
-          const monoName: string | null = this.monoCalleeResolver(
+          const monoNameRes: LookupResult<string> = this.monoCalleeResolver(
             calleeDefId,
             argTypeIds ?? (recvTypeId !== undefined ? [recvTypeId] : []),
             resultTypeId,
           );
-          if (monoName !== null) {
-            return `${monoName}(${args.join(", ")})`;
+          if (monoNameRes.ok) {
+            return `${monoNameRes.value}(${args.join(", ")})`;
           }
         }
         const calEntry: SymbolEntry | undefined = this.defTable.lookup(calleeDefId);
@@ -3146,6 +3213,83 @@ export class CExprLowering {
               }
             }
           }
+          // Proper async intrinsic handling (Master Plan §17.13, §12.1-12.2).
+          // The `spawn` intrinsic wraps a concrete value T into a ready
+          // Task[T] (heap-allocated frame + ready-task vtable) and registers
+          // it with the executor via `aster_spawn_task`. The `await`
+          // intrinsic polls the task via `aster_poll_spawned` in a blocking
+          // loop (yielding between polls to let worker threads advance the
+          // task), then extracts the result via `vtable->get_result`.
+          //
+          // These handlers need type information (sizeof(T), the C type
+          // name) that the generic IntrinsicRegistry callback doesn't
+          // receive, so they are intercepted here before the registry
+          // lookup.
+          if (entry.name === "spawn" && args.length >= 1) {
+            const innerTypeId: TypeId | undefined =
+              argTypeIds !== undefined ? argTypeIds[0] : undefined;
+            if (innerTypeId !== undefined && resultTypeId !== undefined) {
+              const innerLayout = this.layout.layoutOf(innerTypeId);
+              const innerSize: number = innerLayout.sizeOf;
+              const taskLayout = this.layout.layoutOf(resultTypeId);
+              const taskCType: string = taskLayout.cTypeName;
+              // Construct a ready Task[T]: call _aster_spawn_value to
+              // allocate a frame, copy the value, and register with the
+              // executor. Then construct the Aster Task[T] struct with
+              // coro_ptr = frame, vtable = &_aster_ready_task_vtable.
+              // The vtable field is typed (TaskVTable[T]*), but the
+              // ready-task vtable has the same layout; we set it via
+              // raw byte offset (sizeof(void*) = offset of vtable) to
+              // avoid a type-mismatch cast that would trigger -Werror.
+              return `({ ${taskCType} _tmp; memset(&_tmp, 0, sizeof(_tmp)); _tmp.coro_ptr = _aster_spawn_value(&(${args[0]!}), ${innerSize}UL); *(void**)((char*)&_tmp + sizeof(void*)) = (void*)&_aster_ready_task_vtable; _tmp.is_spawned = 1; _tmp; })`;
+            }
+            return `/* @intrinsic("spawn") type error */ 0`;
+          }
+          if (entry.name === "await" && args.length === 1) {
+            const taskTypeId: TypeId | undefined =
+              argTypeIds !== undefined ? argTypeIds[0] : undefined;
+            if (taskTypeId !== undefined && resultTypeId !== undefined) {
+              const resultLayout = this.layout.layoutOf(resultTypeId);
+              const resultCType: string = resultLayout.cTypeName;
+              // Poll the task via _aster_await_task (which calls
+              // aster_poll_spawned in a loop and extracts the result),
+              // then cast the void* result to T* and dereference.
+              // The task struct's first field is coro_ptr (void*);
+              // the second is vtable (typed pointer, but compatible
+              // with aster_task_vtable_t). We pass them as void* to
+              // the helper.
+              return `*((${resultCType}*)_aster_await_task(${args[0]!}.coro_ptr, (void*)${args[0]!}.vtable))`;
+            }
+            return `/* @intrinsic("await") type error */ 0`;
+          }
+          if (entry.name === "yield_now") {
+            // In the blocking-await model, yield_now yields the thread
+            // to let the executor's worker threads run. In the full
+            // state-machine model, this would return ASTER_POLL_PENDING
+            // to the caller; but since the current codegen compiles
+            // async function bodies as straight-line C within the poll
+            // function, a thread yield is the correct translation.
+            return `(aster_thread_yield(), (void)0)`;
+          }
+          // §17.11 Checked arithmetic intrinsics: intercept `+`, `-`,
+          // `*`, `/`, `%`, `<<`, `>>` BEFORE the IntrinsicRegistry
+          // callback so the checked helpers (_aster_<op>_<suffix>) are
+          // used instead of raw C operators. The IntrinsicRegistry's
+          // callbacks emit raw operators (violating §1.1's mandate that
+          // "checked arithmetic MUST physically include runtime overflow
+          // checks"); this interception uses the operand type info
+          // (available here via argTypeIds) to dispatch to the same
+          // checked helpers used by lowerBinOp.
+          if (args.length === 2 && argTypeIds !== undefined && argTypeIds.length >= 2) {
+            const checkedRes: LookupResult<string> = this.lowerCheckedArithIntrinsic(
+              entry.name,
+              args,
+              argTypeIds,
+            );
+            if (checkedRes.ok) {
+              return checkedRes.value;
+            }
+          }
           const builtinCallback = this.intrinsics.lookup(entry.name);
           if (builtinCallback !== undefined) {
             return builtinCallback(args);
@@ -3181,9 +3325,9 @@ export class CExprLowering {
     // env struct reachable from inside the exec function and what
     // makes a global `fun` reference coercible to a closure.
     if (funcOperand !== null && funcOperand.kind === "Use") {
-      const funcTypeId: TypeId | undefined = this.operandTypeId(funcOperand);
-      if (funcTypeId !== undefined) {
-        const funcRepr: TypeRepr = this.interner.resolve(funcTypeId);
+      const funcTypeIdRes: LookupResult<TypeId> = this.operandTypeId(funcOperand);
+      if (funcTypeIdRes.ok) {
+        const funcRepr: TypeRepr = this.interner.resolve(funcTypeIdRes.value);
         // Direct closure-struct local: type is `Fn`.
         if (funcRepr.kind === "Fn") {
           const funcExpr: string = this.lowerOperand(funcOperand);
@@ -3298,19 +3442,18 @@ export class CExprLowering {
    * included). Used for libc special-casing (`snprintf`, …).
    *
    * @param calleeDefId - The callee's DefId.
-   * @returns The source name, or `null` if unresolved.
+   * @returns `LookupResult<string>` — succeeds with the source name, or
+   *          fails with `NotFound` if unresolved.
    */
-  public lookupCalleeSourceName(calleeDefId: DefId | undefined): string | null {
+  public lookupCalleeSourceName(calleeDefId: DefId | undefined): LookupResult<string> {
     if (calleeDefId === undefined) {
-      const absent: string | null = null;
-      return absent;
+      return notFound<string>();
     }
     const entry: SymbolEntry | undefined = this.defTable.lookup(calleeDefId);
     if (entry === undefined) {
-      const absent: string | null = null;
-      return absent;
+      return notFound<string>();
     }
-    return entry.name;
+    return ok<string, NotFound>(entry.name);
   }
 
   /**

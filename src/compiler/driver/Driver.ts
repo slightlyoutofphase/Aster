@@ -43,6 +43,18 @@ import {
 } from "../common/Symbol";
 
 /**
+ * A function that extracts a canonical-ID integer from a query's raw
+ * (pre-internment) key value. Used by the demand-edge recorder (§18.5.1)
+ * and the invalidation propagator to map compound keys (e.g.
+ * `ctfe_eval`'s `CtfeEvalKey` object) to their primary DefId for AMU
+ * Section 6 edge serialization.
+ *
+ * For primitive-keyed queries (e.g. `signature_of(DefId)`), the raw key
+ * IS the canonical ID and no extractor needs to be registered.
+ */
+export type CanonicalIdExtractor = (key: unknown) => number;
+
+/**
  * The interned string key for a query invocation.
  *
  * Per §3.2.1, compound query parameters must be deterministically stringified
@@ -133,6 +145,21 @@ export class Driver {
   /** The memoized in-flight / completed query results. */
   private readonly database: Map<QueryKey, Promise<Result<unknown, readonly Diagnostic[]>>> =
     new Map();
+  /**
+   * Per-query canonical-ID extractors (§3.2.1 / §18.5.1). Compound-keyed
+   * queries (e.g. `ctfe_eval`) register an extractor that maps the raw
+   * key object to its primary DefId for AMU Section 6 demand-edge
+   * recording. Primitive-keyed queries (e.g. `signature_of(DefId)`) do
+   * not need to register — the raw key IS the canonical ID.
+   */
+  private readonly canonicalIdExtractors: Map<string, CanonicalIdExtractor> = new Map();
+  /**
+   * Side-map from interned query key → canonical ID, populated during
+   * `evaluate` so `invalidateKeysForCanonicalIds` can look up the
+   * canonical ID without re-parsing the interned string (which is
+   * unreliable for compound keys like `ctfe_eval:{...}`).
+   */
+  private readonly keyToCanonicalId: Map<QueryKey, number> = new Map();
   /** The cache manager (for demand-edge recording). */
   private readonly cache: CacheManager;
   /** The diagnostic engine (for cycle diagnostics and taint). */
@@ -168,6 +195,24 @@ export class Driver {
    */
   public register<K, V>(name: string, provider: QueryProvider<K, V>): void {
     this.providers.set(name, provider as unknown as QueryProvider<unknown, unknown>);
+  }
+
+  /**
+   * Register a canonical-ID extractor for a compound-keyed query
+   * (§3.2.1 / §18.5.1).
+   *
+   * Compound-keyed queries (e.g. `ctfe_eval`, whose key is a
+   * `CtfeEvalKey` object with a `targetDefId` field) must register an
+   * extractor so the demand-edge recorder can map the raw key to its
+   * primary DefId for AMU Section 6 serialization. Without this, the
+   * legacy `extractCanonicalId` string parser returns `0` for JSON-
+   * stringified compound keys, breaking incremental invalidation.
+   *
+   * @param name      - The query name (must match a registered provider).
+   * @param extractor - The canonical-ID extraction function.
+   */
+  public registerCanonicalIdExtractor(name: string, extractor: CanonicalIdExtractor): void {
+    this.canonicalIdExtractors.set(name, extractor);
   }
 
   /**
@@ -265,12 +310,23 @@ export class Driver {
     // §18.5.1: record the demand edge for AMU Section 6 serialization.
     // Issue 3.5: include the query name so invalidateByIrChange can
     // distinguish signature-only edges from IR-body edges.
+    //
+    // The canonical IDs are extracted from the RAW key values (before
+    // internment) via per-query extractors. For primitive-keyed queries
+    // (e.g. `signature_of(DefId)`), the raw key IS the canonical ID.
+    // For compound-keyed queries (e.g. `ctfe_eval`), a registered
+    // extractor maps the structured key to its primary DefId. This is
+    // correct because the raw key is available here; the legacy
+    // `extractCanonicalId` string parser is unreliable for JSON-stringified
+    // compound keys (it returns 0 for `ctfe_eval:{...}`).
     if (callerKey !== null) {
-      this.cache.recordDemandEdge(
-        extractCanonicalId(callerKey),
-        extractCanonicalId(queryKey),
-        queryName,
-      );
+      const callerCanonical: number = this.lookupCanonicalId(callerKey);
+      const demandedCanonical: number = this.extractCanonicalIdFromRaw(queryName, key);
+      // Cache the demanded canonical ID for invalidateKeysForCanonicalIds.
+      if (demandedCanonical > 0) {
+        this.keyToCanonicalId.set(queryKey, demandedCanonical);
+      }
+      this.cache.recordDemandEdge(callerCanonical, demandedCanonical, queryName);
     }
 
     // Memoization: return the in-flight / completed Promise if present.
@@ -353,9 +409,14 @@ export class Driver {
     const idSet: Set<number> = new Set(canonicalIds);
     let deleted: number = 0;
     for (const key of [...this.database.keys()]) {
-      const id: number = extractCanonicalId(key);
+      // Look up the cached canonical ID (populated during evaluate).
+      // Fall back to the legacy string parser for queries that did not
+      // register an extractor (primitive-keyed queries where the raw key
+      // IS the canonical ID).
+      const id: number = this.keyToCanonicalId.get(key) ?? extractCanonicalId(key);
       if (id > 0 && idSet.has(id)) {
         this.database.delete(key);
+        this.keyToCanonicalId.delete(key);
         deleted += 1;
       }
     }
@@ -371,14 +432,65 @@ export class Driver {
    */
   public clearDatabase(): void {
     this.database.clear();
+    this.keyToCanonicalId.clear();
+  }
+
+  /**
+   * Extract the canonical ID from a raw (pre-internment) key value using
+   * the per-query extractor registry (§3.2.1 / §18.5.1).
+   *
+   * For primitive-keyed queries (number/string/bigint keys), the raw key
+   * IS the canonical ID. For compound-keyed queries (e.g. `ctfe_eval`
+   * whose key is a `CtfeEvalKey` object), the registered extractor maps
+   * the structured key to its primary DefId.
+   *
+   * @param queryName - The query name.
+   * @param key       - The raw key value.
+   * @returns The canonical ID, or `0` if no extractor is registered and the
+   *          key is not a primitive.
+   */
+  private extractCanonicalIdFromRaw(queryName: string, key: unknown): number {
+    const extractor: CanonicalIdExtractor | undefined = this.canonicalIdExtractors.get(queryName);
+    if (extractor !== undefined) {
+      return extractor(key);
+    }
+    // Primitive keys: number / string / bigint are their own canonical ID.
+    if (typeof key === "number") {
+      return key;
+    }
+    if (typeof key === "bigint") {
+      return Number(key);
+    }
+    if (typeof key === "string") {
+      const n: number = Number(key);
+      return Number.isFinite(n) ? n : 0;
+    }
+    return 0;
+  }
+
+  /**
+   * Look up the cached canonical ID for an interned caller key. Caller
+   * keys are always looked up from the side-map (populated when the caller
+   * was itself evaluated as a demanded query).
+   *
+   * @param key - The interned caller query key.
+   * @returns The cached canonical ID, or `0`.
+   */
+  private lookupCanonicalId(key: QueryKey): number {
+    return this.keyToCanonicalId.get(key) ?? extractCanonicalId(key);
   }
 }
 
 /**
  * Extract a canonical-ID integer from an interned query key of the form
- * `"queryName:id"`. Used when recording demand edges (§18.5.1).
+ * `"queryName:id"`. Used as a FALLBACK by `invalidateKeysForCanonicalIds`
+ * when no per-query extractor was registered and no side-map entry exists.
  *
- * Keys whose id portion is non-numeric yield `0`.
+ * This string-based parser is reliable ONLY for primitive-keyed queries
+ * (e.g. `signature_of:42`). For compound-keyed queries (e.g.
+ * `ctfe_eval:{...}`), it returns `0` because the JSON suffix is
+ * non-numeric. The proper extraction path for compound keys is the
+ * per-query extractor registered via `registerCanonicalIdExtractor`.
  *
  * @param key - The interned query key.
  * @returns The canonical ID, or `0`.

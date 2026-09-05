@@ -164,3 +164,55 @@ export function flatten<T, E>(r: Result<Result<T, E>, E>): Result<T, E> {
 export function toArray<T, E>(r: Result<T, E>): readonly T[] {
   return r.ok ? [r.value] : [];
 }
+
+/**
+ * The canonical "not found" error type.
+ *
+ * Used as the error channel of {@link Result} for any lookup, backtracking,
+ * or optional-retrieval function that fails because the target entity is
+ * absent. Per the AsterToCTranspilerImplementationMasterPlan §1.3
+ * ("Self-Hosting Readiness") and §3.3 ("Result Type"), such functions MUST
+ * return `Result<T, NotFound>` rather than `T | null` (which would require
+ * an illegal `return null` evasion of the `no-null-return` eslint rule).
+ *
+ * `NotFound` is a branded unit type: the only inhabitant is the singleton
+ * returned by {@link notFound}. This guarantees that error-channel
+ * discrimination is exhaustive and total — there is exactly one way for a
+ * lookup to fail.
+ */
+export interface NotFound {
+  readonly _notFoundBrand: unique symbol;
+}
+
+/**
+ * The singleton inhabitant of {@link NotFound}.
+ *
+ * Constructed once and re-used by every {@link notFound} call so that
+ * identity-based comparisons remain stable. The branded interface ensures
+ * TypeScript rejects any attempt to fabricate a `NotFound` literal by hand.
+ */
+const NOT_FOUND_SINGLETON: NotFound = {
+  _notFoundBrand: Symbol("NotFound"),
+} as NotFound;
+
+/**
+ * Construct a failed `Result` whose error channel is {@link NotFound}.
+ *
+ * This is the canonical "lookup miss" sentinel per the Aster transpiler
+ * master plan §1.3. Replaces the prior `const absent: T | null = null;
+ * return absent;` evasion pattern with a total, type-safe form.
+ *
+ * @typeParam T - The success value type (inferred from the call-site context).
+ * @returns A `Result<T, NotFound>` in the error state.
+ */
+export function notFound<T>(): Result<T, NotFound> {
+  return err<NotFound, T>(NOT_FOUND_SINGLETON);
+}
+
+/**
+ * Convenience type alias for the common case of a lookup that may fail with
+ * {@link NotFound}. `LookupResult<T>` is shorthand for `Result<T, NotFound>`.
+ *
+ * @typeParam T - The success value type.
+ */
+export type LookupResult<T> = Result<T, NotFound>;

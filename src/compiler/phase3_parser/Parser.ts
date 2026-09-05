@@ -388,7 +388,7 @@ export class Parser {
     let i: number = this.pos;
     while (i < this.tokens.length) {
       const k: TokenKind = this.tokens[i]!.kind;
-      if (k !== "Newline") {
+      if (k !== "Newline" && k !== "Error") {
         return k;
       }
       i += 1;
@@ -439,7 +439,7 @@ export class Parser {
     let i: number = this.pos;
     while (i < this.tokens.length) {
       const t: Token = this.tokens[i]!;
-      if (t.kind !== "Newline") {
+      if (t.kind !== "Newline" && t.kind !== "Error") {
         return t;
       }
       i += 1;
@@ -555,10 +555,16 @@ export class Parser {
   }
 
   /**
-   * Skip all consecutive `Newline` tokens (without consuming `Semicolon`s).
+   * Skip all consecutive `Newline` and `Error` tokens (without consuming
+   * `Semicolon`s). `Error` tokens are emitted by the lexer's
+   * unknown-character recovery (§8.6); they carry no parseable value and
+   * are skipped by the parser's resynchronization loop.
    */
   private skipNewlines(): void {
-    while (this.pos < this.tokens.length && this.tokens[this.pos]!.kind === "Newline") {
+    while (
+      this.pos < this.tokens.length &&
+      (this.tokens[this.pos]!.kind === "Newline" || this.tokens[this.pos]!.kind === "Error")
+    ) {
       this.pos += 1;
     }
   }
@@ -2020,10 +2026,17 @@ export class Parser {
     let payload: EnumVariantPayload | null = null;
     if (this.consume("(")) {
       this.skipNewlines();
-      // Try struct-style first: `name: T, name: T`.
+      // Try struct-style first: `name: T, name: T`. Field names may be
+      // keywords accepted as identifier-like (e.g. `view: T`, `ptr: T`)
+      // per §3.2. Only `ref`/`mut`/`move` and structural keywords are
+      // excluded (per isIdentifierLikeKeyword).
       const snapshot: number = this.pos;
       const firstTok: Token = this.peek();
-      if (firstTok.kind === "Ident" && this.peek2Kind() === ":") {
+      const firstIsFieldName: boolean =
+        firstTok.kind === "Ident" ||
+        firstTok.kind === "Self" ||
+        isIdentifierLikeKeyword(firstTok.kind);
+      if (firstIsFieldName && this.peek2Kind() === ":") {
         // Struct-style.
         const fields: { name: DeclIdent; ty: TypeNode }[] = [];
         const fname: DeclIdent = this.parseDeclIdent();

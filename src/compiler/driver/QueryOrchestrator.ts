@@ -58,7 +58,7 @@ import {
   type SymbolKind,
   type SymbolEntry,
 } from "../common/Symbol";
-import { ok, err, type Result } from "../common/Result";
+import { ok, err, type Result, notFound, type NotFound, type LookupResult } from "../common/Result";
 import {
   PackageLoader,
   type WorkspaceDag,
@@ -99,6 +99,7 @@ import type {
   MetaFieldInfo,
   MetaCallProfileEntry,
 } from "../phase6_meta_ctfe/MetaVm";
+import type { ExpansionContext } from "../phase6_meta_ctfe/HygieneContext";
 import {
   makeAstHandleId,
   metaText,
@@ -487,6 +488,19 @@ export class QueryOrchestrator {
     );
     this.driver.register<number, Signature>("signature_of", this.signatureOfProvider);
     this.driver.register<CtfeEvalKey, MetaValue | null>("ctfe_eval", this.ctfeEvalProvider);
+    // Register the ctfe_eval canonical-ID extractor so AMU Section 6
+    // demand edges correctly record the target DefId (§18.5.1). Without
+    // this, the legacy string parser returns 0 for JSON-stringified
+    // compound keys, breaking incremental invalidation for macros/consts.
+    this.driver.registerCanonicalIdExtractor("ctfe_eval", (key: unknown): number => {
+      if (typeof key === "object" && key !== null && "targetDefId" in key) {
+        const tid: unknown = key.targetDefId;
+        if (typeof tid === "number") {
+          return tid;
+        }
+      }
+      return 0;
+    });
     this.driver.register<number, { exprCount: number; stmtCount: number }>(
       "typecheck_body",
       this.typecheckBodyProvider,
@@ -707,9 +721,9 @@ export class QueryOrchestrator {
         return ok<SurfaceDefTableResult, readonly Diagnostic[]>(primed);
       }
       // Prime the package from AMU so surfaceResults gets populated.
-      const pkg: WorkspaceDagPackage | null = this.packageForModuleId(moduleId);
-      if (pkg !== null) {
-        this.primeAmuOnlyPackage(pkg);
+      const pkgRes: LookupResult<WorkspaceDagPackage> = this.packageForModuleId(moduleId);
+      if (pkgRes.ok) {
+        this.primeAmuOnlyPackage(pkgRes.value);
       }
       const afterPrime: SurfaceDefTableResult | undefined = this.surfaceResults.get(moduleId);
       if (afterPrime !== undefined) {
@@ -743,15 +757,17 @@ export class QueryOrchestrator {
       }
       const lexResult = lexFile(fileId, sourceBytes);
       if (!lexResult.ok) {
-        this.engine.emit(
-          makeDiagnostic(
-            "error",
-            lexResult.error.code,
-            lexResult.error.message,
-            span(fileId, lexResult.error.line, lexResult.error.column, 1),
-            makeModuleId(moduleId),
-          ),
-        );
+        for (const lexErr of lexResult.error) {
+          this.engine.emit(
+            makeDiagnostic(
+              "error",
+              lexErr.code,
+              lexErr.message,
+              span(fileId, lexErr.line, lexErr.column, 1),
+              makeModuleId(moduleId),
+            ),
+          );
+        }
         continue;
       }
       const parseOutput = parseFileWithRecovery(fileId, lexResult.value);
@@ -994,11 +1010,14 @@ export class QueryOrchestrator {
     let evalResult: Result<MetaValue | null, readonly Diagnostic[]>;
     if (operand.kind === "Call" && operand.callee.kind === "Path") {
       // resolveValuePathInScope already probes value then macro (Spec §4.6).
-      const calleeDefId: DefId | null = resolveValuePathInScope(moduleScope, operand.callee.path);
-      if (calleeDefId !== null && this.checker.isMetaFunction(calleeDefId)) {
+      const calleeDefIdRes: LookupResult<DefId> = resolveValuePathInScope(
+        moduleScope,
+        operand.callee.path,
+      );
+      if (calleeDefIdRes.ok && this.checker.isMetaFunction(calleeDefIdRes.value)) {
         // Ensure the meta fun's signature is available before arg prep.
-        await ctx.demand<number, Signature>("signature_of", calleeDefId);
-        const sig: Signature = this.checker.signatureOf(calleeDefId);
+        await ctx.demand<number, Signature>("signature_of", calleeDefIdRes.value);
+        const sig: Signature = this.checker.signatureOf(calleeDefIdRes.value);
         const metaArgs: MetaValue[] = await this.prepareMetaCallArgs(
           operand,
           sig,
@@ -1006,8 +1025,13 @@ export class QueryOrchestrator {
           ownerAttrDefId,
         );
         // Seed ownership so nested ephemerals resolve module scope.
-        this.defIdToModuleId.set(calleeDefId, makeModuleId(moduleId));
-        evalResult = await this.demandCtfeEvalKey(ctx, calleeDefId, metaArgs, operand.span);
+        this.defIdToModuleId.set(calleeDefIdRes.value, makeModuleId(moduleId));
+        evalResult = await this.demandCtfeEvalKey(
+          ctx,
+          calleeDefIdRes.value,
+          metaArgs,
+          operand.span,
+        );
       } else {
         evalResult = await this.evalEphemeralUnquoteExpr(operand, ctx, ownerAttrDefId);
       }
@@ -1147,7 +1171,7 @@ export class QueryOrchestrator {
     }
     const bindResult = binder.bindSynthesizedDecls(macroResult.value.synthesizedDecls);
     if (this.ctfe !== null) {
-      binder.setExpansionContext(null, null);
+      binder.setExpansionContext(notFound<ExpansionContext>(), null);
     }
     if (!bindResult.ok) {
       const failDiag: Diagnostic = makeDiagnostic(
@@ -1261,8 +1285,8 @@ export class QueryOrchestrator {
     // intercept will succeed and the source path below is never reached.
     this.registerEphemeralWithCheckers(defId as DefId);
     this.checker.prepareDelegationExpansion();
-    const amuSigEarly: Signature | null = this.trySignatureOfAmuIntercept(defId as DefId);
-    if (amuSigEarly !== null) {
+    const amuSigEarlyRes: LookupResult<Signature> = this.trySignatureOfAmuIntercept(defId as DefId);
+    if (amuSigEarlyRes.ok) {
       return ok<Signature, readonly Diagnostic[]>(this.checker.signatureOf(defId as DefId));
     }
     // Source path: demand surface so the expand → ctfe_eval → mir_of →
@@ -1292,8 +1316,8 @@ export class QueryOrchestrator {
     }
     await this.expandTypePositionUnquotes(defId as DefId, ctx);
     this.checker.prepareDelegationExpansion();
-    const amuSig: Signature | null = this.trySignatureOfAmuIntercept(defId as DefId);
-    if (amuSig !== null) {
+    const amuSigRes: LookupResult<Signature> = this.trySignatureOfAmuIntercept(defId as DefId);
+    if (amuSigRes.ok) {
       return ok<Signature, readonly Diagnostic[]>(this.checker.signatureOf(defId as DefId));
     }
     const sig: Signature = this.checker.signatureOf(defId as DefId);
@@ -1334,10 +1358,11 @@ export class QueryOrchestrator {
       if (this.ctfe === null) {
         return `${kind}:payload`;
       }
-      const entry = this.ctfe.derefAst(makeAstHandleId(id));
-      if (entry === null || entry.payload === undefined || entry.payload === null) {
+      const entryRes = this.ctfe.derefAst(makeAstHandleId(id));
+      if (!entryRes.ok || entryRes.value.payload === undefined || entryRes.value.payload === null) {
         return `${kind}:empty`;
       }
+      const entry = entryRes.value;
       // Structural payload fingerprint — never the raw arena id alone.
       try {
         return `${kind}:${JSON.stringify(entry.payload)}`;
@@ -1603,9 +1628,9 @@ export class QueryOrchestrator {
     // dependency DefIds are AMU-backed (populated via primeAmuOnlyPackage
     // / primeDependencyResolveFromAmu), so this intercept will succeed
     // for DefIds with a real (non-sentinel) IR block offset.
-    const amuMir: MirOfResult | null = this.tryMirOfAmuIntercept(defId as DefId);
-    if (amuMir !== null) {
-      return ok<MirOfResult, readonly Diagnostic[]>(amuMir);
+    const amuMirRes: LookupResult<MirOfResult> = this.tryMirOfAmuIntercept(defId as DefId);
+    if (amuMirRes.ok) {
+      return ok<MirOfResult, readonly Diagnostic[]>(amuMirRes.value);
     }
     {
       const ownerMir: ModuleId | undefined = this.defIdToModuleId.get(defId);
@@ -1697,10 +1722,11 @@ export class QueryOrchestrator {
         if (decl.kind !== "Fun") {
           continue;
         }
-        const funName: string | null = extractDeclName(decl);
-        if (funName === null) {
+        const funNameRes: LookupResult<string> = extractDeclName(decl);
+        if (!funNameRes.ok) {
           continue;
         }
+        const funName: string = funNameRes.value;
         const defId: DefId | null = this.lookupDefId(resolved, funName);
         if (defId !== null) {
           demandedDefIds.add(defId);
@@ -1764,8 +1790,8 @@ export class QueryOrchestrator {
         this.accumulateMirStats(r.value);
       }
     }
-    const pkg: WorkspaceDagPackage | null = this.packageForModuleId(moduleId);
-    if (pkg === null) {
+    const pkgRes: LookupResult<WorkspaceDagPackage> = this.packageForModuleId(moduleId);
+    if (!pkgRes.ok) {
       return ok<MirOfModuleResult, readonly Diagnostic[]>({
         moduleId,
         written: false,
@@ -1773,6 +1799,7 @@ export class QueryOrchestrator {
         irBlockCount: 0,
       });
     }
+    const pkg: WorkspaceDagPackage = pkgRes.value;
     // §18.5 AMU corruption guard: when this package was fully intercepted
     // from AMU (rawModules is empty — source was never parsed), do NOT
     // rewrite its AMU.  The on-disk AMU is valid (SRI-verified) and
@@ -1929,9 +1956,11 @@ export class QueryOrchestrator {
       resolved.conformanceEnv,
       this.driver.cacheManager,
     );
-    monomorphizer.setAmuCache(this.driver.cacheManager, (d: DefId): bigint | null =>
-      this.packageHashForDefId(d),
-    );
+    monomorphizer.setAmuCache(this.driver.cacheManager, (d: DefId): bigint | null => {
+      const res: LookupResult<bigint> = this.packageHashForDefId(d);
+      const out: bigint | null = res.ok ? res.value : null;
+      return out;
+    });
     monomorphizer.setTypeRemapper(
       (
         mir: MirFunction,
@@ -1940,9 +1969,11 @@ export class QueryOrchestrator {
         reader?: AmuReader | null,
       ): MirFunction => this.remapPortableMir(mir, types, liveDefId, this.interner, reader ?? null),
     );
-    monomorphizer.setExportFinder((reader: AmuReader, d: DefId): AmuExportEntry | null =>
-      this.findAmuExportForDef(reader, d),
-    );
+    monomorphizer.setExportFinder((reader: AmuReader, d: DefId): AmuExportEntry | null => {
+      const res: LookupResult<AmuExportEntry> = this.findAmuExportForDef(reader, d);
+      const out: AmuExportEntry | null = res.ok ? res.value : null;
+      return out;
+    });
     this.monomorphizerRegistry.set(moduleId, monomorphizer);
     const monoResults = monomorphizer.monomorphizeAllGenericCallSites(moduleFunDefIds);
     // Proactively stamp ALL conformance entries in the module's
@@ -2412,9 +2443,9 @@ export class QueryOrchestrator {
     for (const [extDefId, extDecl] of resolved.extendStaticMethodDecls) {
       this.funDeclByDefId.set(extDefId, extDecl);
       this.defIdToModuleId.set(extDefId, moduleId);
-      const extName: string | null = extractDeclName(extDecl);
-      if (extName !== null) {
-        this.nameToDefId.set(extName, extDefId);
+      const extNameRes: LookupResult<string> = extractDeclName(extDecl);
+      if (extNameRes.ok) {
+        this.nameToDefId.set(extNameRes.value, extDefId);
       }
     }
     for (const [instDefId, instDecl] of resolved.extendInstanceMethodDecls) {
@@ -2435,21 +2466,22 @@ export class QueryOrchestrator {
   private indexDeclsFromResolved(resolved: ResolvedModule, declByDefId: Map<number, Decl>): void {
     for (const rawMod of resolved.rawModules) {
       for (const decl of rawMod.decls) {
-        const name: string | null = extractDeclName(decl);
-        if (name === null) {
+        const nameRes: LookupResult<string> = extractDeclName(decl);
+        if (!nameRes.ok) {
           continue;
         }
+        const name: string = nameRes.value;
         const typeBinding = resolved.moduleScope.lookupLocal("type", name);
         const valueBinding = resolved.moduleScope.lookupLocal("value", name);
         const macroBinding = resolved.moduleScope.lookupLocal("macro", name);
-        const defId: DefId | null = resolveDeclBindingDefId(
+        const defIdRes: LookupResult<DefId> = resolveDeclBindingDefId(
           decl,
           typeBinding,
           valueBinding,
           macroBinding,
         );
-        if (defId !== null) {
-          declByDefId.set(defId, decl);
+        if (defIdRes.ok) {
+          declByDefId.set(defIdRes.value, decl);
         }
       }
     }
@@ -2544,10 +2576,9 @@ export class QueryOrchestrator {
     }
     const moduleScope: Scope = env.moduleScope;
     const resolver: ImplicitUnquoteCallResolver = {
-      resolveCallCallee: (call: Extract<Expr, { kind: "Call" }>): DefId | null => {
+      resolveCallCallee: (call: Extract<Expr, { kind: "Call" }>): LookupResult<DefId> => {
         if (call.callee.kind !== "Path") {
-          const absent: DefId | null = null;
-          return absent;
+          return notFound<DefId>();
         }
         return resolveValuePathInScope(moduleScope, call.callee.path);
       },
@@ -2664,11 +2695,14 @@ export class QueryOrchestrator {
     const inner: Expr = unquote.expr;
     let evalResult: Result<MetaValue | null, readonly Diagnostic[]>;
     if (inner.kind === "Call" && inner.callee.kind === "Path") {
-      const calleeDefId: DefId | null = resolveValuePathInScope(moduleScope, inner.callee.path);
-      if (calleeDefId !== null && this.checker.isMetaFunction(calleeDefId)) {
-        const sig: Signature = this.checker.signatureOf(calleeDefId);
+      const calleeDefIdRes: LookupResult<DefId> = resolveValuePathInScope(
+        moduleScope,
+        inner.callee.path,
+      );
+      if (calleeDefIdRes.ok && this.checker.isMetaFunction(calleeDefIdRes.value)) {
+        const sig: Signature = this.checker.signatureOf(calleeDefIdRes.value);
         const metaArgs: MetaValue[] = await this.prepareMetaCallArgs(inner, sig, ctx, callerDefId);
-        evalResult = await this.demandCtfeEvalKey(ctx, calleeDefId, metaArgs, inner.span);
+        evalResult = await this.demandCtfeEvalKey(ctx, calleeDefIdRes.value, metaArgs, inner.span);
       } else {
         evalResult = await this.evalEphemeralUnquoteExpr(inner, ctx, callerDefId);
       }
@@ -2689,10 +2723,10 @@ export class QueryOrchestrator {
       this.engine.emit(diag);
       return err<readonly Diagnostic[], Expr>([diag]);
     }
-    const converted: Expr | null = metaValueToExpr(evalResult.value, unquote.span, (id) =>
+    const convertedRes: LookupResult<Expr> = metaValueToExpr(evalResult.value, unquote.span, (id) =>
       this.ctfe!.derefAst(id),
     );
-    if (converted === null) {
+    if (!convertedRes.ok) {
       const diag: Diagnostic = makeDiagnostic(
         "error",
         "E0403",
@@ -2705,7 +2739,7 @@ export class QueryOrchestrator {
     }
     // Residual Unquotes inside the fragment are expanded on the next
     // depth iteration of {@link expandBodyMacros} (Master Plan §12.2.3).
-    void exprContainsUnquote(converted);
+    void exprContainsUnquote(convertedRes.value);
     // Localized NameBinder: bind injected locals with QueryContext ephemeral IDs.
     // Phase 6 items 8–10: install active expansion context for hygienic
     // binding and E0404 / diagnostic attribution on the expanded fragment.
@@ -2713,8 +2747,8 @@ export class QueryOrchestrator {
       const expCtx = this.ctfe.currentExpansionContext();
       this.bodyChecker.setExpansionDiagnosticContext(expCtx, this.ctfe.hygiene);
     }
-    void bindExpandedExprFragment(converted, moduleScope, allocEphemeral);
-    return ok<Expr, readonly Diagnostic[]>(converted);
+    void bindExpandedExprFragment(convertedRes.value, moduleScope, allocEphemeral);
+    return ok<Expr, readonly Diagnostic[]>(convertedRes.value);
   }
 
   /**
@@ -3031,9 +3065,9 @@ export class QueryOrchestrator {
         );
         continue;
       }
-      const entry = this.ctfe.derefAst(mv.id);
-      if (entry?.payload !== undefined && entry.payload !== null) {
-        this.typeUnquoteResults.set(this.unquoteExprKey(expr), entry.payload as TypeNode);
+      const entryRes = this.ctfe.derefAst(mv.id);
+      if (entryRes.ok && entryRes.value.payload !== undefined && entryRes.value.payload !== null) {
+        this.typeUnquoteResults.set(this.unquoteExprKey(expr), entryRes.value.payload as TypeNode);
       }
     }
     // Store pending unquotes for on-demand evaluation when concrete
@@ -3136,11 +3170,15 @@ export class QueryOrchestrator {
         );
         continue;
       }
-      const astEntry = this.ctfe.derefAst(mv.id);
-      if (astEntry?.payload !== undefined && astEntry.payload !== null) {
+      const astEntryRes = this.ctfe.derefAst(mv.id);
+      if (
+        astEntryRes.ok &&
+        astEntryRes.value.payload !== undefined &&
+        astEntryRes.value.payload !== null
+      ) {
         this.typeUnquoteResults.set(
           this.unquoteExprKey(entry.unquoteExpr),
-          astEntry.payload as TypeNode,
+          astEntryRes.value.payload as TypeNode,
         );
         resolved += 1;
       }
@@ -3258,10 +3296,11 @@ export class QueryOrchestrator {
           if (decl.kind !== "Fun") {
             continue;
           }
-          const funName: string | null = extractDeclName(decl);
-          if (funName === null) {
+          const funNameRes: LookupResult<string> = extractDeclName(decl);
+          if (!funNameRes.ok) {
             continue;
           }
+          const funName: string = funNameRes.value;
           const defId: DefId | null = this.lookupDefId(resolved, funName);
           if (defId !== null) {
             // Prefer the expanded FunDecl from funDeclByDefId when
@@ -3344,10 +3383,11 @@ export class QueryOrchestrator {
           if (decl.kind !== "Fun") {
             continue;
           }
-          const funName: string | null = extractDeclName(decl);
-          if (funName === null) {
+          const funNameRes: LookupResult<string> = extractDeclName(decl);
+          if (!funNameRes.ok) {
             continue;
           }
+          const funName: string = funNameRes.value;
           const defId: DefId | null = this.lookupDefId(resolved, funName);
           if (defId !== null) {
             // Prefer the expanded FunDecl from funDeclByDefId when
@@ -3402,19 +3442,25 @@ export class QueryOrchestrator {
    */
   private makeCrossResolver(): CrossModuleResolver {
     return (packageName: string, itemName: string, namespace: Namespace): DefId | null => {
-      const scopes: readonly Scope[] | undefined = this.packageScopes.get(packageName);
-      if (scopes === undefined) {
-        const absent: DefId | null = null;
-        return absent;
-      }
-      for (const scope of scopes) {
-        const binding = scope.lookupLocal(namespace, itemName);
-        if (binding !== null) {
-          return binding.defId;
+      // §1.3/§3.3: Build a `LookupResult<DefId>` internally and bridge back to
+      // `DefId | null` at the boundary so the callback still matches the
+      // (not-yet-converted) `CrossModuleResolver` interface while eliminating
+      // the `const absent: DefId | null = null; return absent;` eslint evasion.
+      const r: LookupResult<DefId> = (() => {
+        const scopes: readonly Scope[] | undefined = this.packageScopes.get(packageName);
+        if (scopes === undefined) {
+          return notFound<DefId>();
         }
-      }
-      const absent2: DefId | null = null;
-      return absent2;
+        for (const scope of scopes) {
+          const binding = scope.lookupLocal(namespace, itemName);
+          if (binding !== null) {
+            return ok<DefId, NotFound>(binding.defId);
+          }
+        }
+        return notFound<DefId>();
+      })();
+      const out: DefId | null = r.ok ? r.value : null;
+      return out;
     };
   }
 
@@ -3499,38 +3545,52 @@ export class QueryOrchestrator {
     if (this.checker === null || this.ctfe === null) {
       return;
     }
-    this.ctfe.setTypeInfoProvider((payload: unknown): MetaTypeInfo | null =>
-      this.buildMetaTypeInfoFromPayload(payload),
-    );
+    this.ctfe.setTypeInfoProvider((payload: unknown): MetaTypeInfo | null => {
+      const res: LookupResult<MetaTypeInfo> = this.buildMetaTypeInfoFromPayload(payload);
+      const out: MetaTypeInfo | null = res.ok ? res.value : null;
+      return out;
+    });
     // Phase 9 items 5–6: route Type.info / layout / bounds through demand.
     this.ctfe.setReflectTypeInfoProvider(
       async (payload: unknown, _callerDefId: DefId | null): Promise<MetaTypeInfo | null> => {
         void _callerDefId;
-        const qctx: QueryContext | null = this.activeCtfeQueryContext;
-        if (payload === null || typeof payload !== "object") {
-          const absent: MetaTypeInfo | null = null;
-          return absent;
-        }
-        const typeNode: TypeNode = payload as TypeNode;
-        const resolved: { readonly defId: DefId; readonly name: string } | null =
-          this.resolveTypeNodeNominal(typeNode);
-        if (resolved === null) {
-          const absent: MetaTypeInfo | null = null;
-          return absent;
-        }
-        // Demand signature_of so the reverse dependency edge is recorded
-        // identically for source-lowered and AMU-loaded meta callers.
-        if (qctx !== null) {
-          const demandResult = await qctx.demand<number, Signature>("signature_of", resolved.defId);
-          if (!demandResult.ok) {
-            const absentDemand: MetaTypeInfo | null = null;
-            return absentDemand;
+        // §1.3/§3.3: Build a `LookupResult<MetaTypeInfo>` internally and bridge
+        // back to `MetaTypeInfo | null` at the boundary so the callback still
+        // matches the (not-yet-converted) `ReflectTypeInfoProvider` interface
+        // while eliminating the `const absent: MetaTypeInfo | null = null;
+        // return absent;` eslint evasion.
+        const r: LookupResult<MetaTypeInfo> = await (async () => {
+          const qctx: QueryContext | null = this.activeCtfeQueryContext;
+          if (payload === null || typeof payload !== "object") {
+            return notFound<MetaTypeInfo>();
           }
-          return this.metaTypeInfoFromSignature(demandResult.value, typeNode, resolved.name);
-        }
-        // No active query context: fall back to direct signatureOf (still
-        // memoized on the checker).
-        return this.buildMetaTypeInfoFromPayload(payload);
+          const typeNode: TypeNode = payload as TypeNode;
+          const resolvedRes: LookupResult<{ readonly defId: DefId; readonly name: string }> =
+            this.resolveTypeNodeNominal(typeNode);
+          if (!resolvedRes.ok) {
+            return notFound<MetaTypeInfo>();
+          }
+          const resolved = resolvedRes.value;
+          // Demand signature_of so the reverse dependency edge is recorded
+          // identically for source-lowered and AMU-loaded meta callers.
+          if (qctx !== null) {
+            const demandResult = await qctx.demand<number, Signature>(
+              "signature_of",
+              resolved.defId,
+            );
+            if (!demandResult.ok) {
+              return notFound<MetaTypeInfo>();
+            }
+            return ok<MetaTypeInfo, NotFound>(
+              this.metaTypeInfoFromSignature(demandResult.value, typeNode, resolved.name),
+            );
+          }
+          // No active query context: fall back to direct signatureOf (still
+          // memoized on the checker).
+          return this.buildMetaTypeInfoFromPayload(payload);
+        })();
+        const out: MetaTypeInfo | null = r.ok ? r.value : null;
+        return out;
       },
     );
   }
@@ -3540,26 +3600,25 @@ export class QueryOrchestrator {
    * going through QueryContext (sync fallback).
    *
    * @param payload - Arena TypeNode payload.
-   * @returns MetaTypeInfo or null.
+   * @returns `LookupResult<MetaTypeInfo>` — succeeds with the reflection data,
+   *   or fails with `NotFound` when the payload cannot be resolved.
    */
-  private buildMetaTypeInfoFromPayload(payload: unknown): MetaTypeInfo | null {
+  private buildMetaTypeInfoFromPayload(payload: unknown): LookupResult<MetaTypeInfo> {
     if (this.checker === null) {
-      const absent: MetaTypeInfo | null = null;
-      return absent;
+      return notFound<MetaTypeInfo>();
     }
     if (payload === null || typeof payload !== "object") {
-      const absent: MetaTypeInfo | null = null;
-      return absent;
+      return notFound<MetaTypeInfo>();
     }
     const typeNode: TypeNode = payload as TypeNode;
-    const resolved: { readonly defId: DefId; readonly name: string } | null =
+    const resolvedRes: LookupResult<{ readonly defId: DefId; readonly name: string }> =
       this.resolveTypeNodeNominal(typeNode);
-    if (resolved === null) {
-      const absent: MetaTypeInfo | null = null;
-      return absent;
+    if (!resolvedRes.ok) {
+      return notFound<MetaTypeInfo>();
     }
+    const resolved = resolvedRes.value;
     const sig: Signature = this.checker.signatureOf(resolved.defId);
-    return this.metaTypeInfoFromSignature(sig, typeNode, resolved.name);
+    return ok<MetaTypeInfo, NotFound>(this.metaTypeInfoFromSignature(sig, typeNode, resolved.name));
   }
 
   /**
@@ -3610,27 +3669,32 @@ export class QueryOrchestrator {
    * Resolve a TypeNode Path to a nominal DefId + display name.
    *
    * @param typeNode - Type AST from a TypeHandle arena payload.
-   * @returns DefId and name, or null when unresolvable.
+   * @returns `LookupResult<{ defId, name }>` — succeeds with the nominal
+   *   DefId and display name, or fails with `NotFound`.
    */
   private resolveTypeNodeNominal(
     typeNode: TypeNode,
-  ): { readonly defId: DefId; readonly name: string } | null {
+  ): LookupResult<{ readonly defId: DefId; readonly name: string }> {
     if (typeNode.kind !== "Path" || typeNode.path.segments.length === 0) {
-      const absent: { readonly defId: DefId; readonly name: string } | null = null;
-      return absent;
+      return notFound<{ readonly defId: DefId; readonly name: string }>();
     }
     const last = typeNode.path.segments[typeNode.path.segments.length - 1]!;
     const name: string = last.name;
     const userDefId: DefId | undefined = this.nameToDefId.get(name);
     if (userDefId !== undefined) {
-      return { defId: userDefId, name };
+      return ok<{ readonly defId: DefId; readonly name: string }, NotFound>({
+        defId: userDefId,
+        name,
+      });
     }
     const builtin = BUILTINS_BY_NAME.get(name);
     if (builtin !== undefined) {
-      return { defId: builtin.defId, name };
+      return ok<{ readonly defId: DefId; readonly name: string }, NotFound>({
+        defId: builtin.defId,
+        name,
+      });
     }
-    const absent2: { readonly defId: DefId; readonly name: string } | null = null;
-    return absent2;
+    return notFound<{ readonly defId: DefId; readonly name: string }>();
   }
 
   /**
@@ -3715,12 +3779,20 @@ export class QueryOrchestrator {
     indexByName.set("len", 1);
     conflicted.delete("len");
     this.ctfe.setFieldIndexResolver((fieldName: string): number | null => {
-      if (conflicted.has(fieldName)) {
-        const absent: number | null = null;
-        return absent;
-      }
-      const idx: number | undefined = indexByName.get(fieldName);
-      return idx === undefined ? null : idx;
+      // §1.3/§3.3: Build a `LookupResult<number>` internally and bridge back to
+      // `number | null` at the boundary so the callback still matches the
+      // (not-yet-converted) `setFieldIndexResolver` parameter type while
+      // eliminating the `const absent: number | null = null; return absent;`
+      // eslint evasion.
+      const r: LookupResult<number> = (() => {
+        if (conflicted.has(fieldName)) {
+          return notFound<number>();
+        }
+        const idx: number | undefined = indexByName.get(fieldName);
+        return idx === undefined ? notFound<number>() : ok<number, NotFound>(idx);
+      })();
+      const out: number | null = r.ok ? r.value : null;
+      return out;
     });
 
     const variantIndexByKey: Map<string, number> = new Map();
@@ -3743,10 +3815,11 @@ export class QueryOrchestrator {
           if (decl.kind !== "Enum") {
             continue;
           }
-          const enumName: string | null = extractDeclName(decl);
-          if (enumName === null) {
+          const enumNameRes: LookupResult<string> = extractDeclName(decl);
+          if (!enumNameRes.ok) {
             continue;
           }
+          const enumName: string = enumNameRes.value;
           for (let i: number = 0; i < decl.variants.length; i++) {
             const vIdent = decl.variants[i]!.name;
             const vName: string = vIdent.kind === "Name" ? vIdent.name : "_";
@@ -3757,12 +3830,20 @@ export class QueryOrchestrator {
       }
     }
     this.ctfe.setEnumVariantIndexResolver((key: string): number | null => {
-      if (variantConflicted.has(key)) {
-        const absent: number | null = null;
-        return absent;
-      }
-      const idx: number | undefined = variantIndexByKey.get(key);
-      return idx === undefined ? null : idx;
+      // §1.3/§3.3: Build a `LookupResult<number>` internally and bridge back to
+      // `number | null` at the boundary so the callback still matches the
+      // (not-yet-converted) `setEnumVariantIndexResolver` parameter type while
+      // eliminating the `const absent: number | null = null; return absent;`
+      // eslint evasion.
+      const r: LookupResult<number> = (() => {
+        if (variantConflicted.has(key)) {
+          return notFound<number>();
+        }
+        const idx: number | undefined = variantIndexByKey.get(key);
+        return idx === undefined ? notFound<number>() : ok<number, NotFound>(idx);
+      })();
+      const out: number | null = r.ok ? r.value : null;
+      return out;
     });
   }
 
@@ -3780,8 +3861,9 @@ export class QueryOrchestrator {
           void sigResult;
         }
         // Run the attribute evaluator on the declaration.
-        const declAst: Decl | null = findDeclForDefId(resolved, defId);
-        if (declAst !== null) {
+        const declAstRes: LookupResult<Decl> = findDeclForDefId(resolved, defId);
+        if (declAstRes.ok) {
+          const declAst: Decl = declAstRes.value;
           const attrEval: AttributeEval = new AttributeEval(
             checker.errorsRef as unknown as import("../phase5_signature_type/SignatureCheck").SignatureError[],
             defId as unknown as bigint,
@@ -3879,37 +3961,30 @@ export class QueryOrchestrator {
       // from signature attributes / checker metadata (Phase 8 item 3).
       if (this.checker !== null) {
         const checker = this.checker;
-        const sigResult = ((): "meta" | "const" | "runtime" | "extern" | null => {
-          try {
-            const sig = checker.signatureOf(id);
-            for (const attr of sig.attributes) {
-              if (attr.name === "meta") {
-                return "meta";
-              }
-              if (attr.name === "const") {
-                return "const";
-              }
-              if (attr.name === "intrinsic") {
-                return "const";
-              }
-            }
-            if (checker.isExternFunction(id)) {
-              return "extern";
-            }
-            return "runtime";
-          } catch (e: unknown) {
-            void e;
-            const absent: "meta" | "const" | "runtime" | "extern" | null = null;
-            return absent;
+        // §1.3/§3.3: `signatureOf` does NOT throw — it returns a poison
+        // Signature for unresolvable DefIds. The previous try/catch was
+        // dead defensive code that silently masked errors by returning
+        // null. Removed per the master plan's Result-type discipline.
+        const sig = checker.signatureOf(id);
+        for (const attr of sig.attributes) {
+          if (attr.name === "meta") {
+            return "meta";
           }
-        })();
-        if (sigResult !== null) {
-          return sigResult;
+          if (attr.name === "const") {
+            return "const";
+          }
+          if (attr.name === "intrinsic") {
+            return "const";
+          }
         }
+        if (checker.isExternFunction(id)) {
+          return "extern";
+        }
+        return "runtime";
       }
       return "runtime";
     };
-    const intrinsicNameProvider = (defId: DefId): string | null => {
+    const intrinsicNameProvider = (defId: DefId): LookupResult<string> => {
       const id: DefId = Number(defId) as DefId;
       // Resolve source-declared `@intrinsic` by canonical DefId and signature
       // metadata (Phase 5 item 2) — never by negative sentinel DefIds.
@@ -3923,68 +3998,57 @@ export class QueryOrchestrator {
             // was not normalized to StringLit) so AMU-backed intrinsic const
             // funs always dispatch through tryInterceptIntrinsic.
             if (a0.kind === "StringLit") {
-              return a0.value;
+              return ok<string, NotFound>(a0.value);
             }
             if (a0.kind === "Path") {
               const lastSeg = a0.path.segments[a0.path.segments.length - 1];
               if (lastSeg !== undefined) {
-                return lastSeg.name;
+                return ok<string, NotFound>(lastSeg.name);
               }
             }
           }
         }
         // CTFE-handled const methods without `@intrinsic` (e.g. Text.as_slice
         // is an unsafe addr reinterpret that MetaVm implements directly).
-        const declName: string | null = extractDeclName(decl);
-        if (declName === "as_slice") {
-          return "as_slice";
+        const declNameRes: LookupResult<string> = extractDeclName(decl);
+        if (declNameRes.ok && declNameRes.value === "as_slice") {
+          return ok<string, NotFound>("as_slice");
         }
       }
       if (this.checker !== null) {
         const checker = this.checker;
-        const fromSig: string | null = ((): string | null => {
-          try {
-            const sig = checker.signatureOf(id);
-            for (const attr of sig.attributes) {
-              if (attr.name === "intrinsic" && attr.args.length > 0) {
-                const a0 = attr.args[0]!;
-                // Accept both StringLit (normalized AMU reconstruction) and
-                // Path (defensive fallback) so intrinsic dispatch never
-                // silently misses an AMU-backed intrinsic const fun.
-                if (a0.kind === "StringLit") {
-                  return a0.value;
-                }
-                if (a0.kind === "Path") {
-                  const lastSeg = a0.path.segments[a0.path.segments.length - 1];
-                  if (lastSeg !== undefined) {
-                    return lastSeg.name;
-                  }
-                }
+        // §1.3/§3.3: `signatureOf` does NOT throw — it returns a poison
+        // Signature for unresolvable DefIds. The previous try/catch was
+        // dead defensive code that silently masked errors by returning
+        // null. Removed per the master plan's Result-type discipline.
+        const sig = checker.signatureOf(id);
+        for (const attr of sig.attributes) {
+          if (attr.name === "intrinsic" && attr.args.length > 0) {
+            const a0 = attr.args[0]!;
+            // Accept both StringLit (normalized AMU reconstruction) and
+            // Path (defensive fallback) so intrinsic dispatch never
+            // silently misses an AMU-backed intrinsic const fun.
+            if (a0.kind === "StringLit") {
+              return ok<string, NotFound>(a0.value);
+            }
+            if (a0.kind === "Path") {
+              const lastSeg = a0.path.segments[a0.path.segments.length - 1];
+              if (lastSeg !== undefined) {
+                return ok<string, NotFound>(lastSeg.name);
               }
             }
-            const absent: string | null = null;
-            return absent;
-          } catch (e: unknown) {
-            void e;
-            const absent: string | null = null;
-            return absent;
           }
-        })();
-        if (fromSig !== null) {
-          return fromSig;
         }
       }
       if (!isBuiltinDefId(id)) {
-        const absent: string | null = null;
-        return absent;
+        return notFound<string>();
       }
       for (const entry of BUILTINS) {
         if (entry.defId === id) {
-          return entry.name;
+          return ok<string, NotFound>(entry.name);
         }
       }
-      const absent2: string | null = null;
-      return absent2;
+      return notFound<string>();
     };
     // Phase 9 item 1: constructor fallback is all-denied. Active capabilities
     // always come from the defining package via setCapabilitiesForDefProvider.
@@ -3996,14 +4060,31 @@ export class QueryOrchestrator {
     this.ctfe = new CtfeInterpreter(deniedCaps, funKindProvider, this.config.ctfeStepLimit);
     this.ctfe.setProfileMeta(this.config.profileMeta);
     this.ctfe.setModuleIdProvider((defId: DefId): number | null => {
-      const mid: ModuleId | undefined = this.defIdToModuleId.get(defId);
-      if (mid === undefined) {
-        const absent: number | null = null;
-        return absent;
-      }
-      return mid;
+      // §1.3/§3.3: Build a `LookupResult<number>` internally and bridge back to
+      // `number | null` at the boundary so the callback still matches the
+      // (not-yet-converted) `setModuleIdProvider` parameter type while
+      // eliminating the `const absent: number | null = null; return absent;`
+      // eslint evasion.
+      const r: LookupResult<number> = (() => {
+        const mid: ModuleId | undefined = this.defIdToModuleId.get(defId);
+        if (mid === undefined) {
+          return notFound<number>();
+        }
+        return ok<number, NotFound>(mid);
+      })();
+      const out: number | null = r.ok ? r.value : null;
+      return out;
     });
-    this.ctfe.setIntrinsicNameProvider(intrinsicNameProvider);
+    // §1.3/§3.3: `intrinsicNameProvider` returns `LookupResult<string>`
+    // internally; bridge to `string | null` here so the callback still matches
+    // the (not-yet-converted) `setIntrinsicNameProvider` parameter type while
+    // eliminating the `const absent: string | null = null; return absent;`
+    // eslint evasion.
+    this.ctfe.setIntrinsicNameProvider((defId: DefId): string | null => {
+      const r: LookupResult<string> = intrinsicNameProvider(defId);
+      const out: string | null = r.ok ? r.value : null;
+      return out;
+    });
     // Phase 9 item 1: capabilities from the package that defines the meta fun.
     this.ctfe.setCapabilitiesForDefProvider((defId: DefId) =>
       this.capabilitiesForDefiningPackage(defId),
@@ -4019,6 +4100,22 @@ export class QueryOrchestrator {
       }
       return this.checker.isUnsafeFunction(defId);
     });
+    // §12.4: wire the TypeRepr resolver so CTFE Cast applies correct
+    // integer truncation / sign-extension.
+    this.ctfe.setTypeReprResolver((typeId: TypeId): TypeRepr | null => {
+      // §1.3/§3.3: Build a `LookupResult<TypeRepr>` internally and bridge back
+      // to `TypeRepr | null` at the boundary so the callback still matches the
+      // (not-yet-converted) `TypeReprResolver` interface while eliminating the
+      // `const absent: TypeRepr | null = null; return absent;` eslint evasion.
+      const r: LookupResult<TypeRepr> = (() => {
+        if (this.interner === null) {
+          return notFound<TypeRepr>();
+        }
+        return ok<TypeRepr, NotFound>(this.interner.resolve(typeId));
+      })();
+      const out: TypeRepr | null = r.ok ? r.value : null;
+      return out;
+    });
     // Phase 2 item 7 / Phase 11: no global DefId name resolver. Nested
     // MIR is demanded solely through QueryContext.demand("mir_of", …).
   }
@@ -4032,18 +4129,16 @@ export class QueryOrchestrator {
     if (this.ctfe === null) {
       return;
     }
-    this.ctfe.setAsyncMirDemander(async (defId: DefId): Promise<MirFunction | null> => {
+    this.ctfe.setAsyncMirDemander(async (defId: DefId): Promise<LookupResult<MirFunction>> => {
       const qctx: QueryContext | null = this.activeCtfeQueryContext;
       if (qctx === null) {
-        const absent: MirFunction | null = null;
-        return absent;
+        return notFound<MirFunction>();
       }
       const mirDemand = await qctx.demand<number, MirOfResult>("mir_of", defId);
       if (!mirDemand.ok) {
-        const absent: MirFunction | null = null;
-        return absent;
+        return notFound<MirFunction>();
       }
-      return mirDemand.value.mir;
+      return ok<MirFunction, NotFound>(mirDemand.value.mir);
     });
     // Wire the const/static value demander so that CTFE can resolve
     // `GlobalRef` operands referencing other const/static declarations
@@ -4052,32 +4147,38 @@ export class QueryOrchestrator {
     // The demander demands `ctfe_eval` for the referenced DefId through
     // the active query context (demand-driven, memoized, cycle-safe).
     this.ctfe.setAsyncConstValueDemander(async (defId: DefId): Promise<MetaValue | null> => {
-      // Only const/static DefIds have CTFE-evaluable initializers.
-      if (!this.constDeclByDefId.has(defId) && !this.staticDeclByDefId.has(defId)) {
-        const absent: MetaValue | null = null;
-        return absent;
-      }
-      // Fast path: the value was already computed by a prior ctfe_eval
-      // demand. Const/static values are immutable once computed.
-      const cached: MetaValue | undefined = this.constValuesByDefId.get(defId);
-      if (cached !== undefined) {
-        return cached;
-      }
-      // Slow path: demand ctfe_eval for the referenced const/static
-      // through the active query context. The query engine memoizes
-      // the result; a cyclic const dependency fails ctfe_eval and
-      // returns null, which the MetaVm treats as Unit.
-      const qctx: QueryContext | null = this.activeCtfeQueryContext;
-      if (qctx === null) {
-        const absent: MetaValue | null = null;
-        return absent;
-      }
-      const result = await this.demandCtfeEvalKey(qctx, defId);
-      if (!result.ok) {
-        const absent: MetaValue | null = null;
-        return absent;
-      }
-      return result.value;
+      // §1.3/§3.3: Build a `LookupResult<MetaValue>` internally and bridge back
+      // to `MetaValue | null` at the boundary so the callback still matches
+      // the (not-yet-converted) `setAsyncConstValueDemander` parameter type
+      // while eliminating the `const absent: MetaValue | null = null;
+      // return absent;` eslint evasion.
+      const r: LookupResult<MetaValue> = await (async () => {
+        // Only const/static DefIds have CTFE-evaluable initializers.
+        if (!this.constDeclByDefId.has(defId) && !this.staticDeclByDefId.has(defId)) {
+          return notFound<MetaValue>();
+        }
+        // Fast path: the value was already computed by a prior ctfe_eval
+        // demand. Const/static values are immutable once computed.
+        const cached: MetaValue | undefined = this.constValuesByDefId.get(defId);
+        if (cached !== undefined) {
+          return ok<MetaValue, NotFound>(cached);
+        }
+        // Slow path: demand ctfe_eval for the referenced const/static
+        // through the active query context. The query engine memoizes
+        // the result; a cyclic const dependency fails ctfe_eval and
+        // returns null, which the MetaVm treats as Unit.
+        const qctx: QueryContext | null = this.activeCtfeQueryContext;
+        if (qctx === null) {
+          return notFound<MetaValue>();
+        }
+        const result = await this.demandCtfeEvalKey(qctx, defId);
+        if (!result.ok || result.value === null) {
+          return notFound<MetaValue>();
+        }
+        return ok<MetaValue, NotFound>(result.value);
+      })();
+      const out: MetaValue | null = r.ok ? r.value : null;
+      return out;
     });
     // Phase 4: QuoteExpander emits constructor MIR via CfgBuilder; no
     // process-local quote-body registrar remains.
@@ -4120,22 +4221,20 @@ export class QueryOrchestrator {
     // Phase 6 item 8: free names in expanded quote AST resolve against the
     // synthesizing macro's origin module scope (e.g. `stdout` in `std`).
     this.bodyChecker.setOriginModuleNameResolver(
-      (originModuleId: number, name: string, namespace: "value" | "type"): DefId | null => {
+      (originModuleId: number, name: string, namespace: "value" | "type"): LookupResult<DefId> => {
         const resolved: ResolvedModule | undefined =
           this.resolvedModules.get(originModuleId) ??
           this.surfaceResults.get(originModuleId)?.surface;
         if (resolved === undefined) {
-          const absent: DefId | null = null;
-          return absent;
+          return notFound<DefId>();
         }
         const binding =
           resolved.moduleScope.lookupLocal(namespace, name) ??
           (namespace === "value" ? resolved.moduleScope.lookupLocal("macro", name) : null);
         if (binding === null) {
-          const absent2: DefId | null = null;
-          return absent2;
+          return notFound<DefId>();
         }
-        return binding.defId;
+        return ok<DefId, NotFound>(binding.defId);
       },
     );
     if (this.lastBodyRegEpoch !== this.registrationEpoch) {
@@ -4154,10 +4253,11 @@ export class QueryOrchestrator {
       for (const rawMod of resolved.rawModules) {
         for (const decl of rawMod.decls) {
           if (decl.kind === "Fun") {
-            const funName: string | null = extractDeclName(decl);
-            if (funName === null) {
+            const funNameRes: LookupResult<string> = extractDeclName(decl);
+            if (!funNameRes.ok) {
               continue;
             }
+            const funName: string = funNameRes.value;
             const defId: DefId | null = this.lookupDefId(resolved, funName);
             if (defId !== null) {
               const result = await ctx.demand<number, { exprCount: number; stmtCount: number }>(
@@ -4246,21 +4346,28 @@ export class QueryOrchestrator {
       // that are not imported in the consuming module.
       this.borrowChecker.setOriginModuleCalleeResolver(
         (originModuleId: number, name: string, namespace: "value" | "type"): DefId | null => {
-          const resolved: ResolvedModule | undefined =
-            this.resolvedModules.get(originModuleId) ??
-            this.surfaceResults.get(originModuleId)?.surface;
-          if (resolved === undefined) {
-            const absent: DefId | null = null;
-            return absent;
-          }
-          const binding =
-            resolved.moduleScope.lookupLocal(namespace, name) ??
-            (namespace === "value" ? resolved.moduleScope.lookupLocal("macro", name) : null);
-          if (binding === null) {
-            const absent2: DefId | null = null;
-            return absent2;
-          }
-          return binding.defId;
+          // §1.3/§3.3: Build a `LookupResult<DefId>` internally and bridge back
+          // to `DefId | null` at the boundary so the callback still matches the
+          // (not-yet-converted) `OriginModuleCalleeResolver` interface while
+          // eliminating the `const absent: DefId | null = null; return absent;`
+          // eslint evasion.
+          const r: LookupResult<DefId> = (() => {
+            const resolved: ResolvedModule | undefined =
+              this.resolvedModules.get(originModuleId) ??
+              this.surfaceResults.get(originModuleId)?.surface;
+            if (resolved === undefined) {
+              return notFound<DefId>();
+            }
+            const binding =
+              resolved.moduleScope.lookupLocal(namespace, name) ??
+              (namespace === "value" ? resolved.moduleScope.lookupLocal("macro", name) : null);
+            if (binding === null) {
+              return notFound<DefId>();
+            }
+            return ok<DefId, NotFound>(binding.defId);
+          })();
+          const out: DefId | null = r.ok ? r.value : null;
+          return out;
         },
       );
     }
@@ -4280,10 +4387,11 @@ export class QueryOrchestrator {
       for (const rawMod of resolved.rawModules) {
         for (const decl of rawMod.decls) {
           if (decl.kind === "Fun") {
-            const funName: string | null = extractDeclName(decl);
-            if (funName === null) {
+            const funNameRes: LookupResult<string> = extractDeclName(decl);
+            if (!funNameRes.ok) {
               continue;
             }
+            const funName: string = funNameRes.value;
             const defId: DefId | null = this.lookupDefId(resolved, funName);
             if (defId !== null) {
               const result = await ctx.demand<number, MirOfResult>("mir_of", defId);
@@ -4377,10 +4485,6 @@ export class QueryOrchestrator {
     if (this.workspaceDag === null) {
       return;
     }
-    const pkgByName: Map<string, WorkspaceDagPackage> = new Map();
-    for (const pkg of this.workspaceDag.packages) {
-      pkgByName.set(pkg.name, pkg);
-    }
     // Fixed-point: taint dependents of any currently-tainted module.
     let changed: boolean = true;
     while (changed) {
@@ -4413,7 +4517,6 @@ export class QueryOrchestrator {
         }
       }
     }
-    void pkgByName;
   }
 
   /**
@@ -4473,7 +4576,8 @@ export class QueryOrchestrator {
     }
     const packageHash: bigint = this.parsePackageHash(pkg);
     const cache = this.driver.cacheManager;
-    const previous: AmuReader | null = cache.getPreviousReaderForPackageKey(pkg.name);
+    const previousRes: LookupResult<AmuReader> = cache.getPreviousReaderForPackageKey(pkg.name);
+    const previous: AmuReader | null = previousRes.ok ? previousRes.value : null;
     // Collect selective IR blocks (const/meta/generic/@inline only) while
     // still consulting mirOf for ordinary functions for in-memory use.
     // Convert to portable MIR (dense type-table indices) before AMU write.
@@ -4491,10 +4595,11 @@ export class QueryOrchestrator {
           if (decl.kind !== "Fun") {
             continue;
           }
-          const funName: string | null = extractDeclName(decl);
-          if (funName === null) {
+          const funNameRes: LookupResult<string> = extractDeclName(decl);
+          if (!funNameRes.ok) {
             continue;
           }
+          const funName: string = funNameRes.value;
           const defId: DefId | null = this.lookupDefId(resolved, funName);
           if (defId === null) {
             continue;
@@ -4625,12 +4730,14 @@ export class QueryOrchestrator {
         if (entry === undefined) {
           continue;
         }
-        const itemKind: AmuItemKind | null = symbolKindToAmuItemKind(entry.kind);
-        if (itemKind === null) {
+        const itemKindRes: LookupResult<AmuItemKind> = symbolKindToAmuItemKind(entry.kind);
+        if (!itemKindRes.ok) {
           continue;
         }
+        const itemKind: AmuItemKind = itemKindRes.value;
         localDefIds.add(defId);
-        const exportName: string = this.amuExportNameForDef(defId) ?? entry.name;
+        const exportNameRes: LookupResult<string> = this.amuExportNameForDef(defId);
+        const exportName: string = exportNameRes.ok ? exportNameRes.value : entry.name;
         stringSet.add(exportName);
         exportCandidates.push({ defId, name: exportName, kind: itemKind });
       }
@@ -4640,7 +4747,8 @@ export class QueryOrchestrator {
           continue;
         }
         localDefIds.add(extDefId);
-        const exportName: string = this.amuExportNameForDef(extDefId) ?? entry.name;
+        const exportNameRes: LookupResult<string> = this.amuExportNameForDef(extDefId);
+        const exportName: string = exportNameRes.ok ? exportNameRes.value : entry.name;
         stringSet.add(exportName);
         exportCandidates.push({ defId: extDefId, name: exportName, kind: "function" });
       }
@@ -4650,7 +4758,8 @@ export class QueryOrchestrator {
           continue;
         }
         localDefIds.add(extDefId);
-        const exportName: string = this.amuExportNameForDef(extDefId) ?? entry.name;
+        const exportNameRes: LookupResult<string> = this.amuExportNameForDef(extDefId);
+        const exportName: string = exportNameRes.ok ? exportNameRes.value : entry.name;
         stringSet.add(exportName);
         exportCandidates.push({ defId: extDefId, name: exportName, kind: "function" });
       }
@@ -4686,8 +4795,10 @@ export class QueryOrchestrator {
         return;
       }
       // Same-package: Local Space only (Sec3), never Foreign.
-      const homePkg: WorkspaceDagPackage | null = this.packageForDefId(remoteDefId as DefId);
-      if (homePkg !== null && homePkg.name === pkg.name) {
+      const homePkgRes: LookupResult<WorkspaceDagPackage> = this.packageForDefId(
+        remoteDefId as DefId,
+      );
+      if (homePkgRes.ok && homePkgRes.value.name === pkg.name) {
         return;
       }
       let remoteLocalCanon: number | undefined = this.amuBackedDefIdLocalCanon.get(remoteDefId);
@@ -4696,18 +4807,21 @@ export class QueryOrchestrator {
       // during the dependency's Sec3 write (nested helpers, late registration).
       if (
         (remoteLocalCanon === undefined || remotePkgHash === undefined) &&
-        homePkg !== null &&
-        homePkg.name !== pkg.name
+        homePkgRes.ok &&
+        homePkgRes.value.name !== pkg.name
       ) {
-        const depHash: bigint = this.parsePackageHash(homePkg);
+        const depHash: bigint = this.parsePackageHash(homePkgRes.value);
         const depReaderResult = this.driver.cacheManager.getReaderForPackage(depHash);
         if (depReaderResult.ok) {
           const depReader = depReaderResult.value;
           const symEntry = this.defTable.lookup(remoteDefId as DefId);
-          const wantName: string =
-            symEntry !== undefined
-              ? (this.amuExportNameForDef(remoteDefId as DefId) ?? symEntry.name)
-              : "";
+          let wantName: string = "";
+          if (symEntry !== undefined) {
+            const wantNameRes: LookupResult<string> = this.amuExportNameForDef(
+              remoteDefId as DefId,
+            );
+            wantName = wantNameRes.ok ? wantNameRes.value : symEntry.name;
+          }
           if (wantName.length > 0) {
             // TRANSPILER_REMEDIATION_PLAN.md Issue 1: zero-allocation
             // production path. Walk the dependency AMU's Section 3 via
@@ -4758,8 +4872,8 @@ export class QueryOrchestrator {
           break;
         }
       }
-      if (depIdx === undefined && homePkg !== null) {
-        depIdx = depIndexByName.get(homePkg.name);
+      if (depIdx === undefined && homePkgRes.ok) {
+        depIdx = depIndexByName.get(homePkgRes.value.name);
       }
       if (depIdx === undefined) {
         return;
@@ -4781,17 +4895,19 @@ export class QueryOrchestrator {
       if (entry === undefined) {
         continue;
       }
-      const itemKind: AmuItemKind | null = symbolKindToAmuItemKind(entry.kind);
-      if (itemKind === null) {
+      const itemKindRes: LookupResult<AmuItemKind> = symbolKindToAmuItemKind(entry.kind);
+      if (!itemKindRes.ok) {
         continue;
       }
+      const itemKind: AmuItemKind = itemKindRes.value;
       // Only promote helpers that belong to this package (Phase 7 item 8).
-      const home: WorkspaceDagPackage | null = this.packageForDefId(defId);
-      if (home !== null && home.name !== pkg.name) {
+      const homeRes: LookupResult<WorkspaceDagPackage> = this.packageForDefId(defId);
+      if (homeRes.ok && homeRes.value.name !== pkg.name) {
         continue;
       }
       localDefIds.add(defId);
-      const exportName: string = this.amuExportNameForDef(defId) ?? entry.name;
+      const exportNameRes: LookupResult<string> = this.amuExportNameForDef(defId);
+      const exportName: string = exportNameRes.ok ? exportNameRes.value : entry.name;
       stringSet.add(exportName);
       exportCandidates.push({ defId, name: exportName, kind: itemKind });
       if (!this.defIdToModuleId.has(defId) && pkg.moduleIds.length > 0) {
@@ -4812,20 +4928,22 @@ export class QueryOrchestrator {
         if (isBuiltinDefId(id) || id === AST_ARENA_CONSTRUCT_DEFID) {
           return;
         }
-        const homePkg: WorkspaceDagPackage | null = this.packageForDefId(id);
-        if (homePkg === null || homePkg.name !== pkg.name) {
+        const homePkgRes: LookupResult<WorkspaceDagPackage> = this.packageForDefId(id);
+        if (!homePkgRes.ok || homePkgRes.value.name !== pkg.name) {
           return;
         }
         const entry = this.defTable.lookup(id);
         if (entry === undefined) {
           return;
         }
-        const itemKind: AmuItemKind | null = symbolKindToAmuItemKind(entry.kind);
-        if (itemKind === null) {
+        const itemKindRes: LookupResult<AmuItemKind> = symbolKindToAmuItemKind(entry.kind);
+        if (!itemKindRes.ok) {
           return;
         }
+        const itemKind: AmuItemKind = itemKindRes.value;
         localDefIds.add(id);
-        const exportName: string = this.amuExportNameForDef(id) ?? entry.name;
+        const exportNameRes: LookupResult<string> = this.amuExportNameForDef(id);
+        const exportName: string = exportNameRes.ok ? exportNameRes.value : entry.name;
         stringSet.add(exportName);
         exportCandidates.push({ defId: id, name: exportName, kind: itemKind });
         // Record module ownership for nested helpers so packageForDefId /
@@ -4973,9 +5091,9 @@ export class QueryOrchestrator {
       if (id === AST_ARENA_CONSTRUCT_DEFID) {
         return makeDefId(encodeIntrinsicId(AST_ARENA_CONSTRUCT_INTRINSIC_INDEX));
       }
-      const bi: number | null = builtinTableIndexOfDefId(id);
-      if (bi !== null && bi !== AST_ARENA_CONSTRUCT_INTRINSIC_INDEX) {
-        return makeDefId(encodeBuiltinIntrinsicCanonicalId(bi));
+      const biRes: LookupResult<number> = builtinTableIndexOfDefId(id);
+      if (biRes.ok && biRes.value !== AST_ARENA_CONSTRUCT_INTRINSIC_INDEX) {
+        return makeDefId(encodeBuiltinIntrinsicCanonicalId(biRes.value));
       }
       // Local Space: index into this AMU's Section 3.
       const sec3: number | undefined = sec3IndexBySessionDefId.get(n);
@@ -5362,33 +5480,33 @@ export class QueryOrchestrator {
    * Look up the {@link WorkspaceDagPackage} owning a module ID.
    *
    * @param moduleId - The module ID.
-   * @returns The package, or `null`.
+   * @returns `LookupResult<WorkspaceDagPackage>` — succeeds with the package
+   *   owning the module, or fails with `NotFound` when no package matches.
    */
-  private packageForModuleId(moduleId: number): WorkspaceDagPackage | null {
+  private packageForModuleId(moduleId: number): LookupResult<WorkspaceDagPackage> {
     if (this.workspaceDag === null) {
-      const absent: WorkspaceDagPackage | null = null;
-      return absent;
+      return notFound<WorkspaceDagPackage>();
     }
     for (const pkg of this.workspaceDag.packages) {
       for (const mid of pkg.moduleIds) {
         if ((mid as number) === moduleId) {
-          return pkg;
+          return ok<WorkspaceDagPackage, NotFound>(pkg);
         }
       }
     }
-    const absentPkg: WorkspaceDagPackage | null = null;
-    return absentPkg;
+    return notFound<WorkspaceDagPackage>();
   }
 
   /**
    * Look up the package that owns a DefId (via resolved module top-level IDs).
    *
    * @param defId - The DefId.
-   * @returns The package, or `null`.
+   * @returns `LookupResult<WorkspaceDagPackage>` — succeeds with the owning
+   *   package, or fails with `NotFound`.
    */
-  private packageForDefId(defId: DefId): WorkspaceDagPackage | null {
-    const direct: WorkspaceDagPackage | null = this.packageForDefIdDirect(defId);
-    if (direct !== null) {
+  private packageForDefId(defId: DefId): LookupResult<WorkspaceDagPackage> {
+    const direct: LookupResult<WorkspaceDagPackage> = this.packageForDefIdDirect(defId);
+    if (direct.ok) {
       return direct;
     }
     // Nested decls (e.g. struct FatPtr inside a function body) are allocated
@@ -5403,41 +5521,41 @@ export class QueryOrchestrator {
         break;
       }
       if (entry.kind === "module") {
-        const byModuleName: WorkspaceDagPackage | null = this.packageForModuleSymbolName(
+        const byModuleName: LookupResult<WorkspaceDagPackage> = this.packageForModuleSymbolName(
           entry.name,
         );
-        if (byModuleName !== null) {
+        if (byModuleName.ok) {
           return byModuleName;
         }
       }
       if (entry.parentModule === null || entry.parentModule === current) {
         break;
       }
-      const parentDirect: WorkspaceDagPackage | null = this.packageForDefIdDirect(
+      const parentDirect: LookupResult<WorkspaceDagPackage> = this.packageForDefIdDirect(
         entry.parentModule,
       );
-      if (parentDirect !== null) {
+      if (parentDirect.ok) {
         return parentDirect;
       }
       current = entry.parentModule;
     }
-    const absent: WorkspaceDagPackage | null = null;
-    return absent;
+    return notFound<WorkspaceDagPackage>();
   }
 
   /**
    * Direct package lookup without parentModule walking.
    *
    * @param defId - The DefId.
-   * @returns The owning package, or null.
+   * @returns `LookupResult<WorkspaceDagPackage>` — succeeds with the owning
+   *   package, or fails with `NotFound`.
    */
-  private packageForDefIdDirect(defId: DefId): WorkspaceDagPackage | null {
+  private packageForDefIdDirect(defId: DefId): LookupResult<WorkspaceDagPackage> {
     // Prefer the DefId→ModuleId index (covers top-level, extend, ephemeral
     // ownership recorded during resolve) before scanning maps.
     const indexedMid: ModuleId | undefined = this.defIdToModuleId.get(defId);
     if (indexedMid !== undefined) {
-      const fromIndex: WorkspaceDagPackage | null = this.packageForModuleId(indexedMid);
-      if (fromIndex !== null) {
+      const fromIndex: LookupResult<WorkspaceDagPackage> = this.packageForModuleId(indexedMid);
+      if (fromIndex.ok) {
         return fromIndex;
       }
     }
@@ -5458,61 +5576,59 @@ export class QueryOrchestrator {
         return this.packageForModuleId(moduleId);
       }
     }
-    const absent: WorkspaceDagPackage | null = null;
-    return absent;
+    return notFound<WorkspaceDagPackage>();
   }
 
   /**
    * Resolve a package from a module symbol name / namespace (nested-decl recovery).
    *
    * @param moduleSymbolName - Name on the module DefId or workspace namespace.
-   * @returns Matching package, or null.
+   * @returns `LookupResult<WorkspaceDagPackage>` — succeeds with the
+   *   matching package, or fails with `NotFound`.
    */
-  private packageForModuleSymbolName(moduleSymbolName: string): WorkspaceDagPackage | null {
+  private packageForModuleSymbolName(moduleSymbolName: string): LookupResult<WorkspaceDagPackage> {
     if (this.workspaceDag === null) {
-      const absent: WorkspaceDagPackage | null = null;
-      return absent;
+      return notFound<WorkspaceDagPackage>();
     }
     for (const pkg of this.workspaceDag.packages) {
       if (pkg.name === moduleSymbolName) {
-        return pkg;
+        return ok<WorkspaceDagPackage, NotFound>(pkg);
       }
       for (const modNs of pkg.modules) {
         if (modNs === moduleSymbolName || modNs.endsWith(`.${moduleSymbolName}`)) {
-          return pkg;
+          return ok<WorkspaceDagPackage, NotFound>(pkg);
         }
       }
       for (const mid of pkg.moduleIds) {
         const mod = this.workspace.getModule(mid);
         if (mod !== undefined && mod.namespace === moduleSymbolName) {
-          return pkg;
+          return ok<WorkspaceDagPackage, NotFound>(pkg);
         }
       }
     }
-    const absentPkg: WorkspaceDagPackage | null = null;
-    return absentPkg;
+    return notFound<WorkspaceDagPackage>();
   }
 
   /**
-   * Package identity hash for a DefId's home package, or `null`.
+   * Package identity hash for a DefId's home package.
    *
    * AMU-backed handle DefIds (allocated from Sec3 Local IDs) are looked up
    * via {@link amuBackedDefIdPackageHash} — never by export name (rule 8).
    *
    * @param defId - The DefId.
-   * @returns The package hash, or `null`.
+   * @returns `LookupResult<bigint>` — succeeds with the package hash, or
+   *   fails with `NotFound`.
    */
-  private packageHashForDefId(defId: DefId): bigint | null {
+  private packageHashForDefId(defId: DefId): LookupResult<bigint> {
     const amuHash: bigint | undefined = this.amuBackedDefIdPackageHash.get(defId);
     if (amuHash !== undefined) {
-      return amuHash;
+      return ok<bigint, NotFound>(amuHash);
     }
-    const pkg: WorkspaceDagPackage | null = this.packageForDefId(defId);
-    if (pkg === null) {
-      const absent: bigint | null = null;
-      return absent;
+    const pkgRes: LookupResult<WorkspaceDagPackage> = this.packageForDefId(defId);
+    if (!pkgRes.ok) {
+      return notFound<bigint>();
     }
-    return this.parsePackageHash(pkg);
+    return ok<bigint, NotFound>(this.parsePackageHash(pkgRes.value));
   }
 
   /**
@@ -5585,8 +5701,9 @@ export class QueryOrchestrator {
     this.amuBackedDefIdLocalCanon.set(fresh, localCanon >>> 0);
     // Prime signature from Sec3/Sec5 contract so funKind works without source.
     if (this.checker !== null) {
-      const contract = reader.readSignaturePayloadAt(exportEntry.signatureOffset);
-      if (contract !== null) {
+      const contractRes = reader.readSignaturePayloadAt(exportEntry.signatureOffset);
+      if (contractRes.ok) {
+        const contract = contractRes.value;
         const sig: Signature = this.amuContractToSignature(contract, fresh);
         this.checker.primeSignature(sig, contract.isVariadic, contract.funKind);
       }
@@ -5607,31 +5724,37 @@ export class QueryOrchestrator {
     readonly network: boolean;
   } {
     const denied = { readEnv: false, filesystem: false, network: false };
-    const pkg: WorkspaceDagPackage | null = this.packageForDefId(defId);
-    if (pkg !== null) {
+    const pkgRes: LookupResult<WorkspaceDagPackage> = this.packageForDefId(defId);
+    if (pkgRes.ok) {
       return {
-        readEnv: pkg.metaCapabilities.readEnv,
-        filesystem: pkg.metaCapabilities.filesystem,
-        network: pkg.metaCapabilities.network,
+        readEnv: pkgRes.value.metaCapabilities.readEnv,
+        filesystem: pkgRes.value.metaCapabilities.filesystem,
+        network: pkgRes.value.metaCapabilities.network,
       };
     }
     // AMU-loaded dependency: recover capabilities from Sec5 signature contract.
-    const packageHash: bigint | null = this.packageHashForDefId(defId);
-    if (packageHash === null) {
+    const packageHashRes: LookupResult<bigint> = this.packageHashForDefId(defId);
+    if (!packageHashRes.ok) {
       return denied;
     }
+    const packageHash: bigint = packageHashRes.value;
     const readerResult = this.driver.cacheManager.getReaderForPackage(packageHash);
     if (!readerResult.ok) {
       return denied;
     }
-    const exportEntry = this.findAmuExportForDef(readerResult.value, defId);
-    if (exportEntry === null) {
+    const exportEntryRes: LookupResult<AmuExportEntry> = this.findAmuExportForDef(
+      readerResult.value,
+      defId,
+    );
+    if (!exportEntryRes.ok) {
       return denied;
     }
-    const contract = readerResult.value.readSignaturePayloadAt(exportEntry.signatureOffset);
-    if (contract === null) {
+    const exportEntry: AmuExportEntry = exportEntryRes.value;
+    const contractRes = readerResult.value.readSignaturePayloadAt(exportEntry.signatureOffset);
+    if (!contractRes.ok) {
       return denied;
     }
+    const contract = contractRes.value;
     return {
       readEnv: contract.definingCapabilities.readEnv,
       filesystem: contract.definingCapabilities.filesystem,
@@ -5649,8 +5772,8 @@ export class QueryOrchestrator {
    * @returns `true` when execution may proceed; `false` when SRI failed.
    */
   private validateSriBeforeMetaMir(defId: DefId): boolean {
-    const pkg: WorkspaceDagPackage | null = this.packageForDefId(defId);
-    if (pkg === null) {
+    const pkgRes: LookupResult<WorkspaceDagPackage> = this.packageForDefId(defId);
+    if (!pkgRes.ok) {
       // Unknown home package: allow builtins / intrinsics; block others.
       if (isBuiltinDefId(defId) || defId === AST_ARENA_CONSTRUCT_DEFID) {
         return true;
@@ -5662,6 +5785,7 @@ export class QueryOrchestrator {
       // Try AMU path via package hash lookup failures as deny for deps.
       return true;
     }
+    const pkg: WorkspaceDagPackage = pkgRes.value;
     // Root package of this build: no dependency SRI required for its own MIR.
     if (this.workspaceDag !== null && pkg.name === this.workspaceDag.rootPackage) {
       return true;
@@ -5888,10 +6012,11 @@ export class QueryOrchestrator {
       // AMU), and returns `errorSignature` with `kind: "typeAlias"`
       // instead of the correct `kind: "enum"`/`"interface"`/etc.
       if (this.checker !== null && exportEntry.signatureOffset > 0) {
-        const contract: AmuSignatureContract | null = reader.readSignaturePayloadAt(
+        const contractRes: LookupResult<AmuSignatureContract> = reader.readSignaturePayloadAt(
           exportEntry.signatureOffset,
         );
-        if (contract !== null) {
+        if (contractRes.ok) {
+          const contract = contractRes.value;
           const sig: Signature = this.amuContractToSignature(contract, handle);
           this.checker.primeSignature(sig, contract.isVariadic, contract.funKind);
         }
@@ -6038,12 +6163,13 @@ export class QueryOrchestrator {
         if (exportEntry.signatureOffset <= 0) {
           return;
         }
-        const ifaceContract: AmuSignatureContract | null = reader.readSignaturePayloadAt(
+        const ifaceContractRes: LookupResult<AmuSignatureContract> = reader.readSignaturePayloadAt(
           exportEntry.signatureOffset,
         );
-        if (ifaceContract === null || ifaceContract.signatureKind !== "interface") {
+        if (!ifaceContractRes.ok || ifaceContractRes.value.signatureKind !== "interface") {
           return;
         }
+        const ifaceContract = ifaceContractRes.value;
         // Find the session DefId for this interface export.
         const ifaceDefId: DefId | undefined = this.amuLocalToSessionDefId.get(
           this.amuLocalSessionKey(
@@ -6169,8 +6295,8 @@ export class QueryOrchestrator {
     ) {
       return "type";
     }
-    const contract = reader.readSignaturePayloadAt(exportEntry.signatureOffset);
-    if (contract !== null && contract.funKind === "meta") {
+    const contractRes = reader.readSignaturePayloadAt(exportEntry.signatureOffset);
+    if (contractRes.ok && contractRes.value.funKind === "meta") {
       return "macro";
     }
     return "value";
@@ -6257,10 +6383,11 @@ export class QueryOrchestrator {
   }
 
   private tryResolveModuleAmuIntercept(moduleId: number): void {
-    const pkg: WorkspaceDagPackage | null = this.packageForModuleId(moduleId);
-    if (pkg === null) {
+    const pkgRes: LookupResult<WorkspaceDagPackage> = this.packageForModuleId(moduleId);
+    if (!pkgRes.ok) {
       return;
     }
+    const pkg: WorkspaceDagPackage = pkgRes.value;
     const packageHash: bigint = this.parsePackageHash(pkg);
     const readerResult: Result<AmuReader, AmuReaderLookupError> =
       this.driver.cacheManager.getReaderForPackage(packageHash);
@@ -6390,10 +6517,11 @@ export class QueryOrchestrator {
     if (dag === null) {
       return false;
     }
-    const pkg: WorkspaceDagPackage | null = this.packageForModuleId(moduleId);
-    if (pkg === null) {
+    const pkgRes: LookupResult<WorkspaceDagPackage> = this.packageForModuleId(moduleId);
+    if (!pkgRes.ok) {
       return false;
     }
+    const pkg: WorkspaceDagPackage = pkgRes.value;
     // Scope note: the root package is never intercepted from AMU.
     if (pkg.name === dag.rootPackage) {
       return false;
@@ -6444,8 +6572,8 @@ export class QueryOrchestrator {
   private primeDependencyResolveFromAmu(
     moduleId: number,
   ): Result<ResolvedModule, readonly Diagnostic[]> {
-    const pkg: WorkspaceDagPackage | null = this.packageForModuleId(moduleId);
-    if (pkg === null) {
+    const pkgRes: LookupResult<WorkspaceDagPackage> = this.packageForModuleId(moduleId);
+    if (!pkgRes.ok) {
       const diag: Diagnostic = makeDiagnostic(
         "fatal",
         "F0004",
@@ -6456,6 +6584,7 @@ export class QueryOrchestrator {
       this.engine.emit(diag);
       return err<readonly Diagnostic[], ResolvedModule>([diag]);
     }
+    const pkg: WorkspaceDagPackage = pkgRes.value;
     // Prime all modules of the package from the validated AMU.
     // primeAmuOnlyPackage populates resolvedModules, surfaceResults,
     // amuBackedDefIdPackageHash, amuBackedDefIdLocalCanon, etc.
@@ -6480,49 +6609,51 @@ export class QueryOrchestrator {
    * Try to serve `signature_of` from AMU Sec3+Sec5 (§18.5).
    *
    * @param defId - The DefId.
-   * @returns The primed signature, or `null` on miss.
+   * @returns `LookupResult<Signature>` — succeeds with the primed signature
+   *   from AMU, or fails with `NotFound` on miss.
    */
-  private trySignatureOfAmuIntercept(defId: DefId): Signature | null {
+  private trySignatureOfAmuIntercept(defId: DefId): LookupResult<Signature> {
     if (this.checker === null) {
-      const absent: Signature | null = null;
-      return absent;
+      return notFound<Signature>();
     }
-    const packageHash: bigint | null = this.packageHashForDefId(defId);
-    if (packageHash === null) {
-      const absentHash: Signature | null = null;
-      return absentHash;
+    const packageHashRes: LookupResult<bigint> = this.packageHashForDefId(defId);
+    if (!packageHashRes.ok) {
+      return notFound<Signature>();
     }
+    const packageHash: bigint = packageHashRes.value;
     const readerResult: Result<AmuReader, AmuReaderLookupError> =
       this.driver.cacheManager.getReaderForPackage(packageHash);
     if (!readerResult.ok) {
-      const absentReader: Signature | null = null;
-      return absentReader;
+      return notFound<Signature>();
     }
-    const exportEntry = this.findAmuExportForDef(readerResult.value, defId);
-    if (exportEntry === null) {
-      const absentExport: Signature | null = null;
-      return absentExport;
-    }
-    const contract: AmuSignatureContract | null = readerResult.value.readSignaturePayloadAt(
-      exportEntry.signatureOffset,
+    const exportEntryRes: LookupResult<AmuExportEntry> = this.findAmuExportForDef(
+      readerResult.value,
+      defId,
     );
-    if (contract === null) {
-      const absentContract: Signature | null = null;
-      return absentContract;
+    if (!exportEntryRes.ok) {
+      return notFound<Signature>();
     }
+    const exportEntry: AmuExportEntry = exportEntryRes.value;
+    const contractRes: LookupResult<AmuSignatureContract> =
+      readerResult.value.readSignaturePayloadAt(exportEntry.signatureOffset);
+    if (!contractRes.ok) {
+      return notFound<Signature>();
+    }
+    const contract = contractRes.value;
     const sig: Signature = this.amuContractToSignature(contract, defId);
     this.checker.primeSignature(sig, contract.isVariadic, contract.funKind);
     this.driver.cacheManager.recordIntercept("signature");
-    return sig;
+    return ok<Signature, NotFound>(sig);
   }
 
   /**
    * Try to serve `mir_of` from AMU Sec5 (§18.5), priming the borrow checker.
    *
    * @param defId - The DefId.
-   * @returns The primed MIR result, or `null` on miss/sentinel.
+   * @returns `LookupResult<MirOfResult>` — succeeds with the primed MIR
+   *   result from AMU, or fails with `NotFound` on miss/sentinel.
    */
-  private tryMirOfAmuIntercept(defId: DefId): MirOfResult | null {
+  private tryMirOfAmuIntercept(defId: DefId): LookupResult<MirOfResult> {
     // ctfe_eval demands mir_of during typecheck, before setupBorrowChecker.
     // Sec5 load must succeed without BorrowChecker; primeMir is optional.
     // Phase 8 item 2: meta funs use the same Section 5 read intercept as
@@ -6530,31 +6661,32 @@ export class QueryOrchestrator {
     // valid Sec5 MIR block is present.
     // Phase 9 item 2: SRI must succeed before loading dependency meta MIR.
     if (!this.validateSriBeforeMetaMir(defId)) {
-      const sriFailed: MirOfResult | null = null;
-      return sriFailed;
+      return notFound<MirOfResult>();
     }
-    const packageHash: bigint | null = this.packageHashForDefId(defId);
-    if (packageHash === null) {
-      const absentHash: MirOfResult | null = null;
-      return absentHash;
+    const packageHashRes: LookupResult<bigint> = this.packageHashForDefId(defId);
+    if (!packageHashRes.ok) {
+      return notFound<MirOfResult>();
     }
+    const packageHash: bigint = packageHashRes.value;
     const readerResult: Result<AmuReader, AmuReaderLookupError> =
       this.driver.cacheManager.getReaderForPackage(packageHash);
     if (!readerResult.ok) {
-      const absentReader: MirOfResult | null = null;
-      return absentReader;
+      return notFound<MirOfResult>();
     }
-    const exportEntry = this.findAmuExportForDef(readerResult.value, defId);
-    if (exportEntry === null || exportEntry.irBlockOffset === AMU_IR_BLOCK_SENTINEL) {
-      const absentExport: MirOfResult | null = null;
-      return absentExport;
+    const exportEntryRes: LookupResult<AmuExportEntry> = this.findAmuExportForDef(
+      readerResult.value,
+      defId,
+    );
+    if (!exportEntryRes.ok || exportEntryRes.value.irBlockOffset === AMU_IR_BLOCK_SENTINEL) {
+      return notFound<MirOfResult>();
     }
-    const decoded: { mir: MirFunction; types: AmuTypeNode[] } | null =
+    const exportEntry: AmuExportEntry = exportEntryRes.value;
+    const decodedRes: LookupResult<{ mir: MirFunction; types: AmuTypeNode[] }> =
       readerResult.value.readIrBlockAt(exportEntry.irBlockOffset);
-    if (decoded === null) {
-      const absentMir: MirOfResult | null = null;
-      return absentMir;
+    if (!decodedRes.ok) {
+      return notFound<MirOfResult>();
     }
+    const decoded = decodedRes.value;
     // Cold-boot Local identity exclusively via sessionDefIdForAmuLocalExport
     // (Phase 7 item 4 / rule 8; Edit 5).
     const boundSelf: DefId | null = this.sessionDefIdForAmuLocalExport(
@@ -6592,8 +6724,7 @@ export class QueryOrchestrator {
           makeModuleId(0),
         ),
       );
-      const poisonRejected: MirOfResult | null = null;
-      return poisonRejected;
+      return notFound<MirOfResult>();
     }
     let blockCount: number = 0;
     let instrCount: number = 0;
@@ -6622,7 +6753,7 @@ export class QueryOrchestrator {
       this.borrowChecker.primeMir(result);
     }
     this.driver.cacheManager.recordIntercept("mir");
-    return result;
+    return ok<MirOfResult, NotFound>(result);
   }
 
   /**
@@ -6662,13 +6793,13 @@ export class QueryOrchestrator {
    * IDs / Sec3 export names.
    *
    * @param defId - The live DefId.
-   * @returns The export name, or `null` if the symbol is unknown.
+   * @returns `LookupResult<string>` — succeeds with the export name, or
+   *   fails with `NotFound` if the symbol is unknown.
    */
-  private amuExportNameForDef(defId: DefId): string | null {
+  private amuExportNameForDef(defId: DefId): LookupResult<string> {
     const sym = this.defTable.lookup(defId);
     if (sym === undefined) {
-      const absent: string | null = null;
-      return absent;
+      return notFound<string>();
     }
     // Interface methods: `SymbolEntry.parentModule` is the interface
     // DefId (allocated by {@link SignatureCheck.lookupInterfaceMethod}).
@@ -6677,20 +6808,20 @@ export class QueryOrchestrator {
     if (sym.parentModule !== null) {
       const parent: SymbolEntry | undefined = this.defTable.lookup(sym.parentModule);
       if (parent !== undefined && parent.kind === "interface") {
-        return `${parent.name}.${sym.name}`;
+        return ok<string, NotFound>(`${parent.name}.${sym.name}`);
       }
     }
     for (const [, resolved] of this.resolvedModules) {
       const staticParent: DefId | undefined = resolved.extendMethodToType.get(defId);
       if (staticParent !== undefined) {
-        return `${this.defName(staticParent)}.${sym.name}`;
+        return ok<string, NotFound>(`${this.defName(staticParent)}.${sym.name}`);
       }
       const instParent: DefId | undefined = resolved.extendInstanceMethodToType.get(defId);
       if (instParent !== undefined) {
-        return `${this.defName(instParent)}.${sym.name}`;
+        return ok<string, NotFound>(`${this.defName(instParent)}.${sym.name}`);
       }
     }
-    return sym.name;
+    return ok<string, NotFound>(sym.name);
   }
 
   /**
@@ -6702,29 +6833,30 @@ export class QueryOrchestrator {
    *
    * @param reader - The package AMU reader.
    * @param defId  - Process-local handle DefId.
-   * @returns The matching export, or `null` on miss.
+   * @returns `LookupResult<AmuExportEntry>` — succeeds with the matching
+   *   export, or fails with `NotFound` on miss.
    */
-  private findAmuExportForDef(reader: AmuReader, defId: DefId): AmuExportEntry | null {
+  private findAmuExportForDef(reader: AmuReader, defId: DefId): LookupResult<AmuExportEntry> {
     // TRANSPILER_REMEDIATION_PLAN.md Issue 1: zero-allocation production
     // path. Resolve via single-entry accessor `readExportAt` (index lookup)
     // and binary-search `findExportByCanonicalId` (canonical-id lookup)
     // instead of materializing `readExports()`.
     const localCanon: number | undefined = this.amuBackedDefIdLocalCanon.get(defId);
     if (localCanon === undefined) {
-      const absent: AmuExportEntry | null = null;
-      return absent;
+      return notFound<AmuExportEntry>();
     }
     const idx: number = canonicalPayload(localCanon);
-    const byIndex: AmuExportEntry | null = reader.readExportAt(idx);
-    if (byIndex !== null && byIndex.canonicalId >>> 0 === localCanon >>> 0) {
-      return byIndex;
+    const byIndexRes: LookupResult<AmuExportEntry> = reader.readExportAt(idx);
+    if (byIndexRes.ok && byIndexRes.value.canonicalId >>> 0 === localCanon >>> 0) {
+      return byIndexRes;
     }
-    const byCanon: AmuExportEntry | null = reader.findExportByCanonicalId(localCanon >>> 0);
-    if (byCanon !== null) {
-      return byCanon;
+    const byCanonRes: LookupResult<AmuExportEntry> = reader.findExportByCanonicalId(
+      localCanon >>> 0,
+    );
+    if (byCanonRes.ok) {
+      return byCanonRes;
     }
-    const absentLocal: AmuExportEntry | null = null;
-    return absentLocal;
+    return notFound<AmuExportEntry>();
   }
 
   /**
@@ -6744,20 +6876,24 @@ export class QueryOrchestrator {
    * @returns `true` when the export has a real IR block offset.
    */
   private amuExportHasIrBlock(defId: DefId): boolean {
-    const packageHash: bigint | null = this.packageHashForDefId(defId);
-    if (packageHash === null) {
+    const packageHashRes: LookupResult<bigint> = this.packageHashForDefId(defId);
+    if (!packageHashRes.ok) {
       return false;
     }
+    const packageHash: bigint = packageHashRes.value;
     const readerResult: Result<AmuReader, AmuReaderLookupError> =
       this.driver.cacheManager.getReaderForPackage(packageHash);
     if (!readerResult.ok) {
       return false;
     }
-    const exportEntry: AmuExportEntry | null = this.findAmuExportForDef(readerResult.value, defId);
-    if (exportEntry === null) {
+    const exportEntryRes: LookupResult<AmuExportEntry> = this.findAmuExportForDef(
+      readerResult.value,
+      defId,
+    );
+    if (!exportEntryRes.ok) {
       return false;
     }
-    return exportEntry.irBlockOffset !== AMU_IR_BLOCK_SENTINEL;
+    return exportEntryRes.value.irBlockOffset !== AMU_IR_BLOCK_SENTINEL;
   }
 
   /**
@@ -7224,16 +7360,17 @@ export class QueryOrchestrator {
         break;
       }
     }
-    const homePkg: WorkspaceDagPackage | null = this.packageForDefId(sig.defId);
-    const definingPackageHash: bigint = homePkg !== null ? this.parsePackageHash(homePkg) : 0n;
-    const definingCapabilities: AmuPackageCapabilities =
-      homePkg !== null
-        ? {
-            readEnv: homePkg.metaCapabilities.readEnv,
-            filesystem: homePkg.metaCapabilities.filesystem,
-            network: homePkg.metaCapabilities.network,
-          }
-        : { readEnv: false, filesystem: false, network: false };
+    const homePkgRes: LookupResult<WorkspaceDagPackage> = this.packageForDefId(sig.defId);
+    const definingPackageHash: bigint = homePkgRes.ok
+      ? this.parsePackageHash(homePkgRes.value)
+      : 0n;
+    const definingCapabilities: AmuPackageCapabilities = homePkgRes.ok
+      ? {
+          readEnv: homePkgRes.value.metaCapabilities.readEnv,
+          filesystem: homePkgRes.value.metaCapabilities.filesystem,
+          network: homePkgRes.value.metaCapabilities.network,
+        }
+      : { readEnv: false, filesystem: false, network: false };
     return {
       defId: sig.defId,
       itemKind: kind,
@@ -7588,61 +7725,67 @@ export class QueryOrchestrator {
     methodName: string,
   ) => DefId | null {
     return (packageName: string, typeName: string, methodName: string): DefId | null => {
-      if (packageName === "" && typeName === "") {
+      // §1.3/§3.3: Build a `LookupResult<DefId>` internally and bridge back to
+      // `DefId | null` at the boundary so the callback still matches the
+      // (not-yet-converted) `CrossModuleStaticMethodResolver` interface while
+      // eliminating the `const absent: DefId | null = null; return absent;`
+      // eslint evasion.
+      const r: LookupResult<DefId> = (() => {
+        if (packageName === "" && typeName === "") {
+          for (const [, resolved] of this.resolvedModules) {
+            for (const [key, defId] of resolved.extendStaticMethods) {
+              const suffix: string = `::${methodName}`;
+              if (key.endsWith(suffix)) {
+                return ok<DefId, NotFound>(defId);
+              }
+            }
+          }
+          return notFound<DefId>();
+        }
+        if (typeName === "") {
+          const fnDefId: DefId | null = (this.crossResolver ?? this.makeCrossResolver())(
+            packageName,
+            methodName,
+            "value",
+          );
+          return fnDefId === null ? notFound<DefId>() : ok<DefId, NotFound>(fnDefId);
+        }
+        const typeDefId: DefId | null = (this.crossResolver ?? this.makeCrossResolver())(
+          packageName,
+          typeName,
+          "type",
+        );
+        if (typeDefId === null) {
+          return notFound<DefId>();
+        }
+        const lookupKey: string = `${typeDefId as number}::${methodName}`;
         for (const [, resolved] of this.resolvedModules) {
-          for (const [key, defId] of resolved.extendStaticMethods) {
-            const suffix: string = `::${methodName}`;
-            if (key.endsWith(suffix)) {
-              return defId;
+          const staticMethodDefId: DefId | undefined = resolved.extendStaticMethods.get(lookupKey);
+          if (staticMethodDefId !== undefined) {
+            return ok<DefId, NotFound>(staticMethodDefId);
+          }
+          // Instance/conform methods on the type (e.g. U32::fmt via Display).
+          const instanceMethodDefId: DefId | undefined =
+            resolved.extendInstanceMethods.get(lookupKey);
+          if (instanceMethodDefId !== undefined) {
+            return ok<DefId, NotFound>(instanceMethodDefId);
+          }
+        }
+        // Interface type: bind the interface method DefId so MIR Call sites
+        // such as `std::Display::fmt(...)` never lower to Const(Null).
+        if (this.checker !== null) {
+          const typeSig = this.checker.signatureOf(typeDefId);
+          if (typeSig.kind === "interface") {
+            const methodLookup = this.checker.lookupInterfaceMethod(typeDefId, methodName);
+            if (methodLookup.ok) {
+              return ok<DefId, NotFound>(methodLookup.value.defId);
             }
           }
         }
-        const absent: DefId | null = null;
-        return absent;
-      }
-      if (typeName === "") {
-        const fnDefId: DefId | null = (this.crossResolver ?? this.makeCrossResolver())(
-          packageName,
-          methodName,
-          "value",
-        );
-        return fnDefId;
-      }
-      const typeDefId: DefId | null = (this.crossResolver ?? this.makeCrossResolver())(
-        packageName,
-        typeName,
-        "type",
-      );
-      if (typeDefId === null) {
-        const absent: DefId | null = null;
-        return absent;
-      }
-      const lookupKey: string = `${typeDefId as number}::${methodName}`;
-      for (const [, resolved] of this.resolvedModules) {
-        const staticMethodDefId: DefId | undefined = resolved.extendStaticMethods.get(lookupKey);
-        if (staticMethodDefId !== undefined) {
-          return staticMethodDefId;
-        }
-        // Instance/conform methods on the type (e.g. U32::fmt via Display).
-        const instanceMethodDefId: DefId | undefined =
-          resolved.extendInstanceMethods.get(lookupKey);
-        if (instanceMethodDefId !== undefined) {
-          return instanceMethodDefId;
-        }
-      }
-      // Interface type: bind the interface method DefId so MIR Call sites
-      // such as `std::Display::fmt(...)` never lower to Const(Null).
-      if (this.checker !== null) {
-        const typeSig = this.checker.signatureOf(typeDefId);
-        if (typeSig.kind === "interface") {
-          const methodLookup = this.checker.lookupInterfaceMethod(typeDefId, methodName);
-          if (methodLookup.ok) {
-            return methodLookup.value.defId;
-          }
-        }
-      }
-      const absent: DefId | null = null;
-      return absent;
+        return notFound<DefId>();
+      })();
+      const out: DefId | null = r.ok ? r.value : null;
+      return out;
     };
   }
 
@@ -7781,7 +7924,12 @@ export class QueryOrchestrator {
     // cursor walk of Section 1) instead of materializing the full string
     // pool via `readStringPool()`.
     const readStrByIndex = (idx: number): string | null =>
-      reader !== null ? reader.readStringByIndex(idx) : null;
+      reader === null
+        ? null
+        : (() => {
+            const strRes: LookupResult<string> = reader.readStringByIndex(idx);
+            return strRes.ok ? strRes.value : null;
+          })();
     const body: MirBody | null =
       mir.body === null
         ? null
@@ -7826,9 +7974,9 @@ export class QueryOrchestrator {
     const raw: number = canon;
     if (isIntrinsicCanonicalId(raw)) {
       const payload: number = canonicalPayload(raw);
-      const builtin: DefId | null = sessionBuiltinDefIdFromIntrinsicPayload(payload);
-      if (builtin !== null) {
-        return builtin;
+      const builtinRes: LookupResult<DefId> = sessionBuiltinDefIdFromIntrinsicPayload(payload);
+      if (builtinRes.ok) {
+        return builtinRes.value;
       }
       // Unknown intrinsic: hard fail closed (Phase 7 item 9).
       return canon;
@@ -7841,10 +7989,11 @@ export class QueryOrchestrator {
       // TRANSPILER_REMEDIATION_PLAN.md Issue 1: zero-allocation production
       // path. Read the single Section 3 entry by index instead of
       // materializing `readExports()`.
-      const exportEntry: AmuExportEntry | null = reader.readExportAt(idx);
-      if (exportEntry === null) {
+      const exportEntryRes: LookupResult<AmuExportEntry> = reader.readExportAt(idx);
+      if (!exportEntryRes.ok) {
         return canon;
       }
+      const exportEntry = exportEntryRes.value;
       const resolved: DefId | null = this.sessionDefIdForAmuLocalExport(
         reader,
         packageHash,
@@ -7865,15 +8014,19 @@ export class QueryOrchestrator {
       }
       // TRANSPILER_REMEDIATION_PLAN.md Issue 1: zero-allocation production
       // path. Read single Section 2b / Section 2 entries by index.
-      const foreignEntry: AmuForeignSymbolEntry | null = reader.readForeignSymbolAt(idx);
-      if (foreignEntry === null) {
+      const foreignEntryRes: LookupResult<AmuForeignSymbolEntry> = reader.readForeignSymbolAt(idx);
+      if (!foreignEntryRes.ok) {
         return canon;
       }
+      const foreignEntry = foreignEntryRes.value;
       // Sec2b → dependency AMU + remote Local Canonical ID (items 3 / 4 / 7).
-      const dep: AmuDependencyEntry | null = reader.readDependencyAt(foreignEntry.dependencyIndex);
-      if (dep === null) {
+      const depRes: LookupResult<AmuDependencyEntry> = reader.readDependencyAt(
+        foreignEntry.dependencyIndex,
+      );
+      if (!depRes.ok) {
         return canon;
       }
+      const dep = depRes.value;
       const depHash: bigint = dep.hash;
       const depReaderResult = this.driver.cacheManager.getReaderForPackage(depHash);
       if (!depReaderResult.ok) {
@@ -8734,30 +8887,31 @@ function witnessIdToUuidBytes(id: WitnessId): Uint8Array {
  * Map a DefTable {@link SymbolKind} to an AMU Section 3 {@link AmuItemKind}.
  *
  * @param kind - The symbol kind.
- * @returns The AMU item kind, or `null` if the symbol is not exportable.
+ * @returns `LookupResult<AmuItemKind>` — succeeds with the AMU item kind,
+ *   or fails with `NotFound` if the symbol is not exportable.
  */
-function symbolKindToAmuItemKind(kind: SymbolKind): AmuItemKind | null {
+function symbolKindToAmuItemKind(kind: SymbolKind): LookupResult<AmuItemKind> {
   switch (kind) {
     case "function":
-      return "function";
+      return ok<AmuItemKind, NotFound>("function");
     case "struct":
-      return "struct";
+      return ok<AmuItemKind, NotFound>("struct");
     case "enum":
-      return "enum";
+      return ok<AmuItemKind, NotFound>("enum");
     case "union":
-      return "union";
+      return ok<AmuItemKind, NotFound>("union");
     case "interface":
-      return "interface";
+      return ok<AmuItemKind, NotFound>("interface");
     case "typeAlias":
-      return "typeAlias";
+      return ok<AmuItemKind, NotFound>("typeAlias");
     case "opaqueType":
-      return "opaqueType";
+      return ok<AmuItemKind, NotFound>("opaqueType");
     case "constant":
-      return "constant";
+      return ok<AmuItemKind, NotFound>("constant");
     case "static":
-      return "static";
+      return ok<AmuItemKind, NotFound>("static");
     case "ffiDecl":
-      return "ffiDecl";
+      return ok<AmuItemKind, NotFound>("ffiDecl");
     case "module":
     case "local":
     case "field":
@@ -8765,8 +8919,7 @@ function symbolKindToAmuItemKind(kind: SymbolKind): AmuItemKind | null {
     case "genericParam":
     case "associatedType":
     case "intrinsic": {
-      const absent: AmuItemKind | null = null;
-      return absent;
+      return notFound<AmuItemKind>();
     }
   }
 }
@@ -8918,9 +9071,10 @@ function mergeRawModules(modules: readonly RawModule[]): RawModule {
  * Extract the source name from a declaration's `DeclIdent`.
  *
  * @param decl - The declaration.
- * @returns The source name, or `null` if the declaration has no name.
+ * @returns `LookupResult<string>` — succeeds with the source name, or
+ *   fails with `NotFound` if the declaration has no name.
  */
-function extractDeclName(decl: Decl): string | null {
+function extractDeclName(decl: Decl): LookupResult<string> {
   if (
     decl.kind === "Module" ||
     decl.kind === "Import" ||
@@ -8932,8 +9086,7 @@ function extractDeclName(decl: Decl): string | null {
     decl.kind === "UnquoteDecl" ||
     decl.kind === "ErrorDecl"
   ) {
-    const absent: string | null = null;
-    return absent;
+    return notFound<string>();
   }
   if (
     decl.kind === "Const" ||
@@ -8946,11 +9099,10 @@ function extractDeclName(decl: Decl): string | null {
     decl.kind === "TypeAlias"
   ) {
     if (decl.name.kind === "Name") {
-      return decl.name.name;
+      return ok<string, NotFound>(decl.name.name);
     }
   }
-  const absent: string | null = null;
-  return absent;
+  return notFound<string>();
 }
 
 /**
@@ -8990,10 +9142,11 @@ function collectDeclsByDefId(
   nameToDefId: Map<string, DefId>,
   defTable: DefTable,
 ): void {
-  const name: string | null = extractDeclName(decl);
-  if (name === null) {
+  const nameRes: LookupResult<string> = extractDeclName(decl);
+  if (!nameRes.ok) {
     return;
   }
+  const name: string = nameRes.value;
   const typeBinding = resolved.moduleScope.lookupLocal("type", name);
   const valueBinding = resolved.moduleScope.lookupLocal("value", name);
   const macroBinding = resolved.moduleScope.lookupLocal("macro", name);
@@ -9002,15 +9155,16 @@ function collectDeclsByDefId(
   // `funDeclByDefId` from MIR Call DefIds whenever a same-named type
   // binding existed — `const fun` then looked like `runtime` to CTFE
   // (E0403 on recursive/`Fib10 = compute_fib(10)` evaluation).
-  const defId: DefId | null = resolveDeclBindingDefId(
+  const defIdRes: LookupResult<DefId> = resolveDeclBindingDefId(
     decl,
     typeBinding,
     valueBinding,
     macroBinding,
   );
-  if (defId === null) {
+  if (!defIdRes.ok) {
     return;
   }
+  const defId: DefId = defIdRes.value;
   nameToDefId.set(name, defId);
   if (decl.kind === "Fun") {
     // Do not overwrite an existing expanded FunDecl (Spec §11.7):
@@ -9034,15 +9188,15 @@ function collectDeclsByDefId(
  * @param typeBinding - Type-namespace binding, if any.
  * @param valueBinding - Value-namespace binding, if any.
  * @param macroBinding - Macro-namespace binding, if any.
- * @returns The DefId, or `null` if unbound.
+ * @returns `LookupResult<DefId>` — succeeds with the bound DefId, or
+ *   fails with `NotFound` if unbound.
  */
 function resolveDeclBindingDefId(
   decl: Decl,
   typeBinding: { readonly defId: DefId } | null,
   valueBinding: { readonly defId: DefId } | null,
   macroBinding: { readonly defId: DefId } | null,
-): DefId | null {
-  const absent: DefId | null = null;
+): LookupResult<DefId> {
   if (decl.kind === "Fun") {
     let isMeta: boolean = false;
     for (const mod of decl.modifiers) {
@@ -9053,46 +9207,46 @@ function resolveDeclBindingDefId(
     }
     if (isMeta) {
       if (macroBinding !== null) {
-        return macroBinding.defId;
+        return ok<DefId, NotFound>(macroBinding.defId);
       }
       if (valueBinding !== null) {
-        return valueBinding.defId;
+        return ok<DefId, NotFound>(valueBinding.defId);
       }
       if (typeBinding !== null) {
-        return typeBinding.defId;
+        return ok<DefId, NotFound>(typeBinding.defId);
       }
-      return absent;
+      return notFound<DefId>();
     }
     if (valueBinding !== null) {
-      return valueBinding.defId;
+      return ok<DefId, NotFound>(valueBinding.defId);
     }
     if (macroBinding !== null) {
-      return macroBinding.defId;
+      return ok<DefId, NotFound>(macroBinding.defId);
     }
     if (typeBinding !== null) {
-      return typeBinding.defId;
+      return ok<DefId, NotFound>(typeBinding.defId);
     }
-    return absent;
+    return notFound<DefId>();
   }
   if (decl.kind === "Const" || decl.kind === "Static") {
     if (valueBinding !== null) {
-      return valueBinding.defId;
+      return ok<DefId, NotFound>(valueBinding.defId);
     }
     if (typeBinding !== null) {
-      return typeBinding.defId;
+      return ok<DefId, NotFound>(typeBinding.defId);
     }
-    return absent;
+    return notFound<DefId>();
   }
   if (typeBinding !== null) {
-    return typeBinding.defId;
+    return ok<DefId, NotFound>(typeBinding.defId);
   }
   if (valueBinding !== null) {
-    return valueBinding.defId;
+    return ok<DefId, NotFound>(valueBinding.defId);
   }
   if (macroBinding !== null) {
-    return macroBinding.defId;
+    return ok<DefId, NotFound>(macroBinding.defId);
   }
-  return absent;
+  return notFound<DefId>();
 }
 
 /**
@@ -9100,31 +9254,32 @@ function resolveDeclBindingDefId(
  *
  * @param resolved - The resolved module.
  * @param defId    - The DefId to find the AST for.
- * @returns The declaration AST node, or `null` if not found.
+ * @returns `LookupResult<Decl>` — succeeds with the declaration AST node,
+ *   or fails with `NotFound` if not found.
  */
-function findDeclForDefId(resolved: ResolvedModule, defId: DefId): Decl | null {
+function findDeclForDefId(resolved: ResolvedModule, defId: DefId): LookupResult<Decl> {
   for (const rawMod of resolved.rawModules) {
     for (const decl of rawMod.decls) {
-      const declName: string | null = extractDeclName(decl);
-      if (declName === null) {
+      const declNameRes: LookupResult<string> = extractDeclName(decl);
+      if (!declNameRes.ok) {
         continue;
       }
+      const declName: string = declNameRes.value;
       const binding = resolved.moduleScope.lookupLocal("type", declName);
       if (binding !== null && binding.defId === defId) {
-        return decl;
+        return ok<Decl, NotFound>(decl);
       }
       const valueBinding = resolved.moduleScope.lookupLocal("value", declName);
       if (valueBinding !== null && valueBinding.defId === defId) {
-        return decl;
+        return ok<Decl, NotFound>(decl);
       }
       const macroBinding = resolved.moduleScope.lookupLocal("macro", declName);
       if (macroBinding !== null && macroBinding.defId === defId) {
-        return decl;
+        return ok<Decl, NotFound>(decl);
       }
     }
   }
-  const absent: Decl | null = null;
-  return absent;
+  return notFound<Decl>();
 }
 
 /**
@@ -9410,9 +9565,9 @@ function collectTypePositionUnquotesFromTypeAlias(decl: TypeAliasDecl, out: Expr
 
 function collectDecls(mv: MetaValue, ctfe: CtfeInterpreter): Decl[] {
   if (mv.kind === "DeclHandle") {
-    const entry = ctfe.derefAst(mv.id);
-    if (entry && entry.payload) {
-      return [entry.payload as Decl];
+    const entryRes = ctfe.derefAst(mv.id);
+    if (entryRes.ok && entryRes.value.payload) {
+      return [entryRes.value.payload as Decl];
     }
   } else if (mv.kind === "AstList") {
     const decls: Decl[] = [];
@@ -9446,8 +9601,13 @@ function collectExplicitArgFingerprints(
     v.kind === "PatHandle"
   ) {
     handles.add(v.id);
-    const entry = ctfe.derefAst(v.id);
-    if (entry !== null && entry.payload !== null && typeof entry.payload === "object") {
+    const entryRes = ctfe.derefAst(v.id);
+    if (
+      entryRes.ok &&
+      entryRes.value.payload !== null &&
+      typeof entryRes.value.payload === "object"
+    ) {
+      const entry = entryRes.value;
       const payload = entry.payload as { span?: SourceSpan };
       if (payload.span !== undefined) {
         spans.add(

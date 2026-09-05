@@ -160,6 +160,10 @@ export type TokenKind =
   | "_"
   // --- Statement terminators ---
   | "Newline"
+  // --- Lexer error sentinel (synthetic recovery token) ---
+  // Per §8.6, the lexer's unknown-character recovery skips the offending
+  // byte and emits an `Error` token so the parser can resynchronize.
+  | "Error"
   // --- End of input ---
   | "EOF";
 
@@ -401,6 +405,7 @@ export function isLiteralKind(kind: TokenKind): boolean {
     case "'":
     case "_":
     case "Newline":
+    case "Error":
     case "EOF":
       return false;
   }
@@ -547,6 +552,7 @@ export function isKeywordKind(kind: TokenKind): boolean {
     case "'":
     case "_":
     case "Newline":
+    case "Error":
     case "EOF":
       return false;
   }

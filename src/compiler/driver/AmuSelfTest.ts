@@ -455,7 +455,8 @@ export function runAmuSelfTest(): SelfTestResult {
   const sigPayloadOk: boolean =
     roundTripped.signatureBlobs.length === original.signatureBlobs.length &&
     reader.readSignaturePayloadAt(roundTripped.exports[0]?.signatureOffset ?? 0) !== null;
-  const findExportOk: boolean = reader.findExportByCanonicalId(42)?.canonicalId === 42;
+  const findExportRes = reader.findExportByCanonicalId(42);
+  const findExportOk: boolean = findExportRes.ok && findExportRes.value.canonicalId === 42;
   const findConfOk: boolean = reader.findConformance(5, 9) !== null;
   const conformancesOk: boolean = roundTripped.conformances.length === original.conformances.length;
   const irOk: boolean = roundTripped.irBlocks.length === original.irBlocks.length;

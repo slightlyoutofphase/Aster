@@ -66,6 +66,7 @@ import type {
   MirBody,
   MirInstr,
   BasicBlock,
+  BlockId,
   LocalDecl,
   Operand,
   Rvalue,
@@ -81,7 +82,7 @@ import { ERROR_WITNESS_STAMP, type WitnessStamp } from "./WitnessStamper";
 import type { CacheManager } from "../driver/CacheManager";
 import { AMU_IR_BLOCK_SENTINEL, type AmuExportEntry, type AmuTypeNode } from "../amu/AmuFormat";
 import type { AmuReader } from "../amu/AmuReader";
-import type { Result } from "../common/Result";
+import { ok, notFound, type Result, type NotFound, type LookupResult } from "../common/Result";
 import type { AmuReaderLookupError } from "../driver/CacheManager";
 
 /**
@@ -165,6 +166,14 @@ export interface MonoResult {
 /**
  * A single detected generic call site (a `Call` instruction whose callee
  * has generic parameters).
+ *
+ * The `blockId` and `instrIdx` fields uniquely identify the exact `Call`
+ * instruction within the caller's MIR body. This is critical for correctness:
+ * a single caller may invoke the same generic callee with different type
+ * arguments at multiple sites (e.g. `foo[i32]()` at one site and
+ * `foo[String]()` at another). Without a per-call-site locator,
+ * `inferSubstsFromCallSite` would bind every site's type arguments from the
+ * first matching call, producing wrong specializations.
  */
 export interface GenericCallSite {
   /** The DefId of the caller (the function containing the call site). */
@@ -175,6 +184,18 @@ export interface GenericCallSite {
   readonly calleeGenericParams: readonly DefId[];
   /** The source span of the call site (synthetic if not recoverable). */
   readonly span: SourceSpan;
+  /**
+   * The {@link BlockId} of the control-flow block within the caller's MIR body
+   * that contains this call site. Used together with {@link instrIdx} to
+   * locate the exact `Call` instruction when inferring type arguments.
+   */
+  readonly blockId: BlockId;
+  /**
+   * The index of the `Call` instruction within its control-flow block's
+   * `instructions` array. Used together with {@link blockId} to locate
+   * the exact call site when inferring type arguments.
+   */
+  readonly instrIdx: number;
 }
 
 /**
@@ -577,18 +598,27 @@ export class Monomorphizer {
     if (!readerResult.ok) {
       return false;
     }
-    const exportEntry =
-      this.exportFinder !== null
-        ? this.exportFinder(readerResult.value, defId)
+    const finder: ((reader: AmuReader, defId: DefId) => AmuExportEntry | null) | null =
+      this.exportFinder;
+    const exportEntryRes: LookupResult<AmuExportEntry> =
+      finder !== null
+        ? (() => {
+            const found: AmuExportEntry | null = finder(readerResult.value, defId);
+            return found !== null
+              ? ok<AmuExportEntry, NotFound>(found)
+              : notFound<AmuExportEntry>();
+          })()
         : readerResult.value.findExportByCanonicalId(defId);
-    if (exportEntry === null || exportEntry.irBlockOffset === AMU_IR_BLOCK_SENTINEL) {
+    if (!exportEntryRes.ok || exportEntryRes.value.irBlockOffset === AMU_IR_BLOCK_SENTINEL) {
       return false;
     }
-    const decoded: { mir: MirFunction; types: AmuTypeNode[] } | null =
+    const exportEntry: AmuExportEntry = exportEntryRes.value;
+    const decodedRes: LookupResult<{ mir: MirFunction; types: AmuTypeNode[] }> =
       readerResult.value.readIrBlockAt(exportEntry.irBlockOffset);
-    if (decoded === null) {
+    if (!decodedRes.ok) {
       return false;
     }
+    const decoded = decodedRes.value;
     const mir: MirFunction =
       this.typeRemapper !== null
         ? this.typeRemapper(decoded.mir, decoded.types, defId, readerResult.value)
@@ -856,23 +886,23 @@ export class Monomorphizer {
     // (e.g. `process_generic_stream[T]` binds `T = FileLogger` with no
     // Self param — Master Plan §15.4 / Spec §8.4 Tier 3).
     const concreteDefIds: DefId[] = [];
-    const selfTypeId: TypeId | null = this.selfTypeFromSubsts(sourceDefId, substs);
-    if (selfTypeId !== null) {
-      const selfDef: DefId | null = this.typeDefIdOf(selfTypeId);
-      if (selfDef !== null) {
-        concreteDefIds.push(selfDef);
+    const selfTypeId: LookupResult<TypeId> = this.selfTypeFromSubsts(sourceDefId, substs);
+    if (selfTypeId.ok) {
+      const selfDef: LookupResult<DefId> = this.typeDefIdOf(selfTypeId.value);
+      if (selfDef.ok) {
+        concreteDefIds.push(selfDef.value);
       }
     }
     for (const tid of substs.types.values()) {
-      const d: DefId | null = this.typeDefIdOf(tid);
-      if (d !== null && !concreteDefIds.includes(d)) {
-        concreteDefIds.push(d);
+      const d: LookupResult<DefId> = this.typeDefIdOf(tid);
+      if (d.ok && !concreteDefIds.includes(d.value)) {
+        concreteDefIds.push(d.value);
       }
     }
     for (const local of body.locals) {
-      const d: DefId | null = this.typeDefIdOf(local.type);
-      if (d !== null && !concreteDefIds.includes(d)) {
-        concreteDefIds.push(d);
+      const d: LookupResult<DefId> = this.typeDefIdOf(local.type);
+      if (d.ok && !concreteDefIds.includes(d.value)) {
+        concreteDefIds.push(d.value);
       }
     }
     if (concreteDefIds.length === 0) {
@@ -891,11 +921,15 @@ export class Monomorphizer {
         }
         let concreteCallee: DefId | null = null;
         for (const concreteDefId of concreteDefIds) {
-          concreteCallee = this.resolveWitnessMethod(calleeDefId, concreteDefId, extendMethods);
-          if (concreteCallee !== null && concreteCallee !== calleeDefId) {
+          const r: LookupResult<DefId> = this.resolveWitnessMethod(
+            calleeDefId,
+            concreteDefId,
+            extendMethods,
+          );
+          if (r.ok && r.value !== calleeDefId) {
+            concreteCallee = r.value;
             break;
           }
-          concreteCallee = null;
         }
         if (concreteCallee === null || concreteCallee === calleeDefId) {
           return instr;
@@ -927,28 +961,26 @@ export class Monomorphizer {
    * @param substs      - Substitutions.
    * @returns Concrete Self TypeId, or null.
    */
-  private selfTypeFromSubsts(sourceDefId: DefId, substs: Substs): TypeId | null {
+  private selfTypeFromSubsts(sourceDefId: DefId, substs: Substs): LookupResult<TypeId> {
     const sig: Signature = this.signatureChecker.signatureOf(sourceDefId);
     for (const gp of sig.genericParams) {
       const entry: SymbolEntry | undefined = this.signatureChecker.defTableRef.lookup(gp);
       if (entry !== undefined && entry.name === "Self") {
         const bound: TypeId | undefined = substs.types.get(gp);
         if (bound !== undefined) {
-          return bound;
+          return ok<TypeId, NotFound>(bound);
         }
-        const absent: TypeId | null = null;
-        return absent;
+        return notFound<TypeId>();
       }
     }
     // Fall back: first type substitution (common for single-param generics).
     if (substs.types.size === 1) {
       const only: TypeId | undefined = substs.types.values().next().value;
       if (only !== undefined) {
-        return only;
+        return ok<TypeId, NotFound>(only);
       }
     }
-    const absent: TypeId | null = null;
-    return absent;
+    return notFound<TypeId>();
   }
 
   /**
@@ -957,7 +989,7 @@ export class Monomorphizer {
    * @param typeId - Concrete type.
    * @returns DefId or null.
    */
-  private typeDefIdOf(typeId: TypeId): DefId | null {
+  private typeDefIdOf(typeId: TypeId): LookupResult<DefId> {
     let repr: TypeRepr = this.interner.resolve(typeId);
     while (repr.kind === "Ref" || repr.kind === "Ptr" || repr.kind === "MutBypass") {
       repr = this.interner.resolve(repr.inner);
@@ -968,10 +1000,9 @@ export class Monomorphizer {
       repr.kind === "Union" ||
       repr.kind === "Opaque"
     ) {
-      return repr.defId;
+      return ok<DefId, NotFound>(repr.defId);
     }
-    const absent: DefId | null = null;
-    return absent;
+    return notFound<DefId>();
   }
 
   /**
@@ -987,26 +1018,23 @@ export class Monomorphizer {
     calleeDefId: DefId,
     concreteDefId: DefId,
     extendMethods: ReadonlyMap<string, DefId>,
-  ): DefId | null {
+  ): LookupResult<DefId> {
     const entry: SymbolEntry | undefined = this.signatureChecker.defTableRef.lookup(calleeDefId);
     if (entry === undefined || entry.parentModule === null) {
-      const absent: DefId | null = null;
-      return absent;
+      return notFound<DefId>();
     }
     const parent: SymbolEntry | undefined = this.signatureChecker.defTableRef.lookup(
       entry.parentModule,
     );
     if (parent === undefined || parent.kind !== "interface") {
-      const absent: DefId | null = null;
-      return absent;
+      return notFound<DefId>();
     }
     const key: string = `${concreteDefId as number}::${entry.name}`;
     const concrete: DefId | undefined = extendMethods.get(key);
     if (concrete !== undefined) {
-      return concrete;
+      return ok<DefId, NotFound>(concrete);
     }
-    const absent: DefId | null = null;
-    return absent;
+    return notFound<DefId>();
   }
 
   /**
@@ -1219,14 +1247,10 @@ export class Monomorphizer {
       if (clause.kind !== "Bound") {
         continue;
       }
-      const lhsResolved: TypeRepr = this.interner.resolve(
-        this.interner.intern({ kind: "TypeVar", id: clause.lhs.kind === "Path" ? 0 : 0 }),
-      );
       // The where-clause's lhs/rhs are TypeNodes, not TypeIds. For stamping
       // purposes, we only need to know the interface's DefId (the rhs) and
       // the target type's DefId (the lhs). The LswrResolver is queried
       // against the conformance env to find the witness.
-      void lhsResolved;
       const targetDefId: DefId | null = this.resolveTypeNodeToDefId(clause.lhs);
       const ifaceDefId: DefId | null = this.resolveTypeNodeToDefId(clause.rhs);
       if (targetDefId === null || ifaceDefId === null) {
@@ -1332,7 +1356,8 @@ export class Monomorphizer {
   private detectNestedGenericCallSites(callerDefId: DefId, body: MirBody): number {
     let count: number = 0;
     for (const block of body.blocks) {
-      for (const instr of block.instructions) {
+      for (let instrIdx: number = 0; instrIdx < block.instructions.length; instrIdx += 1) {
+        const instr: MirInstr = block.instructions[instrIdx]!;
         if (instr.kind !== "Call") {
           continue;
         }
@@ -1350,6 +1375,8 @@ export class Monomorphizer {
           calleeDefId,
           calleeGenericParams: calleeSig.genericParams,
           span: instr.span ?? SYNTHETIC_SPAN,
+          blockId: block.id,
+          instrIdx,
         });
       }
     }
@@ -1452,22 +1479,45 @@ export class Monomorphizer {
       return emptySubsts();
     }
     const callerBody: MirBody = callerMir.mir.body;
+    // Locate the EXACT call site by (blockId, instrIdx) rather than scanning
+    // for the first matching callee. A single caller may invoke the same
+    // generic callee with different type arguments at multiple sites; the
+    // first-match scan would silently bind every site's type arguments
+    // from the first call, producing wrong specializations.
+    const block: BasicBlock | undefined = callerBody.blocks.find(
+      (b: BasicBlock) => b.id === site.blockId,
+    );
     let argTypes: TypeId[] = [];
-    for (const block of callerBody.blocks) {
-      let found: boolean = false;
-      for (const instr of block.instructions) {
-        if (instr.kind !== "Call") {
-          continue;
-        }
+    if (block !== undefined && site.instrIdx < block.instructions.length) {
+      const instr: MirInstr = block.instructions[site.instrIdx]!;
+      if (instr.kind === "Call") {
         const callee: DefId | null = this.extractCalleeDefId(instr.func);
         if (callee === site.calleeDefId) {
           argTypes = instr.args.map((op: Operand) => this.operandTypeId(op, callerBody));
-          found = true;
-          break;
         }
       }
-      if (found) {
-        break;
+    }
+    // Defensive fallback: if the recorded locator no longer resolves (e.g.
+    // the caller's MIR was re-lowered after the call site was detected),
+    // fall back to the first-match scan so we still produce SOME
+    // substitution rather than an empty one.
+    if (argTypes.length === 0) {
+      for (const fb of callerBody.blocks) {
+        let found: boolean = false;
+        for (const instr of fb.instructions) {
+          if (instr.kind !== "Call") {
+            continue;
+          }
+          const callee: DefId | null = this.extractCalleeDefId(instr.func);
+          if (callee === site.calleeDefId) {
+            argTypes = instr.args.map((op: Operand) => this.operandTypeId(op, callerBody));
+            found = true;
+            break;
+          }
+        }
+        if (found) {
+          break;
+        }
       }
     }
     return this.inferSubstsFromArgTypes(site.calleeDefId, argTypes, site.calleeGenericParams);
@@ -1546,10 +1596,10 @@ export class Monomorphizer {
           }
         }
         if (selfTid !== undefined) {
-          const concreteDefId: DefId | null = this.typeDefIdOf(selfTid);
-          if (concreteDefId !== null) {
+          const concreteDefId: LookupResult<DefId> = this.typeDefIdOf(selfTid);
+          if (concreteDefId.ok) {
             for (const w of this.conformanceEnv.all) {
-              if (w.targetType === concreteDefId && w.interfaceType === extendTarget) {
+              if (w.targetType === concreteDefId.value && w.interfaceType === extendTarget) {
                 witnesses.set(w.interfaceType, w.id);
                 break;
               }

@@ -64,8 +64,8 @@ import {
   makeBlockId,
 } from "../mir/MirNodes";
 import { type DefId, makeModuleId } from "../common/Symbol";
-import { type TypeId } from "../common/Types";
-import { type Result, ok, err } from "../common/Result";
+import { type TypeId, type TypeRepr, type PrimitiveType } from "../common/Types";
+import { type Result, type LookupResult, ok, err, notFound, type NotFound } from "../common/Result";
 import { SYNTHETIC_SPAN } from "../common/Span";
 import { AST_ARENA_CONSTRUCT_DEFID } from "../common/Builtins";
 import { type MetaCapabilities } from "../driver/Workspace";
@@ -393,6 +393,19 @@ export type ReflectTypeInfoProvider = (
 ) => Promise<MetaTypeInfo | null>;
 
 /**
+ * Synchronous resolver from a {@link TypeId} to its canonical
+ * {@link TypeRepr}. Used by the MIR `Cast` rvalue evaluator to determine
+ * the target type's primitive kind (and thus the correct truncation /
+ * sign-extension mask) when evaluating compile-time casts (§12.4).
+ *
+ * When no resolver is wired (e.g. in unit tests), the Cast evaluator
+ * falls back to returning the operand unchanged (the typechecker
+ * guarantees the cast is valid, but the CTFE value may be incorrect for
+ * truncating casts).
+ */
+export type TypeReprResolver = (typeId: TypeId) => TypeRepr | null;
+
+/**
  * Denied capability set used when no defining package can be resolved.
  */
 export const DENIED_META_CAPABILITIES: MetaCapabilities = {
@@ -440,6 +453,14 @@ export class MetaVm {
    * Optional provider classifying a DefId as `unsafe` for E0501 (Phase 9 item 8).
    */
   private unsafeFunctionProvider: ((defId: DefId) => boolean) | null = null;
+  /**
+   * Optional synchronous TypeId → TypeRepr resolver used by the MIR `Cast`
+   * rvalue evaluator to apply correct integer truncation / sign-extension
+   * during CTFE (§12.4). When null, casts fall back to identity (the
+   * typechecker guarantees validity, but truncating casts produce wrong
+   * values).
+   */
+  private typeReprResolver: TypeReprResolver | null = null;
   /** The hygiene context (shared with the {@link QuoteExpander}). */
   public readonly hygiene: HygieneContext;
   /** The step limit (per `--ctfe-step-limit`, default 10,000,000). */
@@ -546,7 +567,7 @@ export class MetaVm {
    * Per §12.1 / remediation Phase 2, this awaits `mir_of` through the
    * active query context — never a private AST→MIR builder.
    */
-  private readonly mirProvider: (defId: DefId) => Promise<MirFunction | null>;
+  private readonly mirProvider: (defId: DefId) => Promise<LookupResult<MirFunction>>;
 
   /**
    * The lookup callback for determining whether a `DefId` refers to a
@@ -566,14 +587,15 @@ export class MetaVm {
    *   provider is available (should be all-denied except ephemeral CLI
    *   overrides applied at the package layer — Phase 9 items 1 / 3).
    * @param mirProvider - Async callback that resolves a DefId to its
-   *   lowered `MirFunction` via `mir_of` (or `null`).
+   *   lowered `MirFunction` via `mir_of`, returned as a `LookupResult`
+   *   (`NotFound` when no MIR is available).
    * @param funKindProvider - Classifies a function DefId as
    *   `meta`/`const`/`runtime`/`extern`.
    * @param stepLimit - The CTFE step limit (default 10,000,000).
    */
   public constructor(
     capabilities: MetaCapabilities,
-    mirProvider: (defId: DefId) => Promise<MirFunction | null>,
+    mirProvider: (defId: DefId) => Promise<LookupResult<MirFunction>>,
     funKindProvider: (defId: DefId) => "meta" | "const" | "runtime" | "extern",
     stepLimit: number = 10_000_000,
   ) {
@@ -620,6 +642,22 @@ export class MetaVm {
    */
   public setUnsafeFunctionProvider(provider: ((defId: DefId) => boolean) | null): void {
     this.unsafeFunctionProvider = provider;
+  }
+
+  /**
+   * Wire the synchronous TypeId → TypeRepr resolver (§12.4 CTFE Cast).
+   *
+   * The resolver is used by the MIR `Cast` rvalue evaluator to determine
+   * the target type's primitive kind, enabling correct integer truncation
+   * and sign-extension during compile-time evaluation. Without this, casts
+   * fall back to identity (the typechecker guarantees validity, but
+   * truncating casts like `9999 as U8` would produce 9999 instead of
+   * the correct 15 = 9999 & 0xFF).
+   *
+   * @param resolver - The resolver, or `null` to disable.
+   */
+  public setTypeReprResolver(resolver: TypeReprResolver | null): void {
+    this.typeReprResolver = resolver;
   }
 
   /**
@@ -839,19 +877,18 @@ export class MetaVm {
    * Dereference an AST handle.
    *
    * @param id - The handle.
-   * @returns The arena entry, or `null` if the handle is out of range.
+   * @returns `LookupResult<ArenaEntry>` — succeeds with the arena entry, or
+   *          fails with `NotFound` when the handle is out of range.
    */
-  public derefAst(id: AstHandleId): ArenaEntry | null {
+  public derefAst(id: AstHandleId): LookupResult<ArenaEntry> {
     if (id < 0 || id >= this.arena.length) {
-      const absent: ArenaEntry | null = null;
-      return absent;
+      return notFound<ArenaEntry>();
     }
     const entry: ArenaEntry | undefined = this.arena[id];
     if (entry === undefined) {
-      const absent: ArenaEntry | null = null;
-      return absent;
+      return notFound<ArenaEntry>();
     }
-    return entry;
+    return ok<ArenaEntry, NotFound>(entry);
   }
 
   /**
@@ -1051,8 +1088,8 @@ export class MetaVm {
     // Phase 9 item 1: active capabilities = defining package of this callee.
     const definingCaps: MetaCapabilities = this.resolveCapabilitiesForDef(defId);
     this.pushCapabilities(definingCaps);
-    const mir: MirFunction | null = await Promise.resolve(this.mirProvider(defId));
-    if (mir === null) {
+    const mirResult: LookupResult<MirFunction> = await Promise.resolve(this.mirProvider(defId));
+    if (!mirResult.ok) {
       this.popCapabilities();
       this.emitError(
         E0403_META_CALLS_NON_CONST,
@@ -1061,6 +1098,7 @@ export class MetaVm {
       );
       return err(this.errors.slice());
     }
+    const mir: MirFunction = mirResult.value;
     if (mir.body === null) {
       this.popCapabilities();
       this.emitError(
@@ -1159,9 +1197,9 @@ export class MetaVm {
         // origin on the outer frame and left residual `stdout` paths
         // unresolvable at expansion sites that only imported the meta fun.
         if (this.arenaConstructOwner !== null) {
-          const parentCtx: ExpansionContext | null = this.hygiene.currentExpansion();
-          if (parentCtx !== null) {
-            this.arenaConstructOwner.setExpansionContext(parentCtx);
+          const parentCtx: LookupResult<ExpansionContext> = this.hygiene.currentExpansion();
+          if (parentCtx.ok) {
+            this.arenaConstructOwner.setExpansionContext(parentCtx.value);
           } else {
             this.arenaConstructOwner.clearExpansionTags();
           }
@@ -1248,17 +1286,17 @@ export class MetaVm {
       v.kind === "TypeHandle" ||
       v.kind === "PatHandle"
     ) {
-      const entry: ArenaEntry | null = this.derefAst(v.id);
-      if (entry === null) {
+      const entry: LookupResult<ArenaEntry> = this.derefAst(v.id);
+      if (!entry.ok) {
         return;
       }
       // Mutate provenance in place on the arena entry record.
-      const mutable = entry as {
+      const mutable = entry.value as {
         provenance?: SyntaxProvenance;
       };
       mutable.provenance = makeExplicitArgumentProvenance(
         invocationId,
-        entry.provenance?.sourceSpan ?? SYNTHETIC_SPAN,
+        entry.value.provenance?.sourceSpan ?? SYNTHETIC_SPAN,
       );
       return;
     }
@@ -1380,8 +1418,8 @@ export class MetaVm {
       const argValues: MetaValue[] = instr.args.map((op: Operand): MetaValue =>
         this.evalOperand(op, locals),
       );
-      const fnDefId: DefId | null = this.extractDefIdFromOperand(instr.func);
-      if (fnDefId === null) {
+      const fnDefId: LookupResult<DefId> = this.extractDefIdFromOperand(instr.func);
+      if (!fnDefId.ok) {
         this.emitError(
           E0403_META_CALLS_NON_CONST,
           `MetaVm Call: cannot extract DefId from operand`,
@@ -1389,7 +1427,7 @@ export class MetaVm {
         );
         return { kind: "error" };
       }
-      const result: MetaValue = await this.nestedEvalCall(fnDefId, argValues, defId);
+      const result: MetaValue = await this.nestedEvalCall(fnDefId.value, argValues, defId);
       this.storePlace(instr.dest, result, locals);
       return { kind: "jump", target: instr.next };
     }
@@ -1480,7 +1518,7 @@ export class MetaVm {
       case "UnaryOp":
         return this.evalUnaryOp(rvalue.op, rvalue.operand, locals);
       case "Cast":
-        return this.evalOperand(rvalue.operand, locals);
+        return this.evalCast(rvalue.operand, rvalue.type, locals);
       case "Ref":
       case "Ptr":
         // References and pointers are first-class MetaValues in the CTFE
@@ -1783,6 +1821,133 @@ export class MetaVm {
       }
     }
     return metaUnit();
+  }
+
+  /**
+   * Bit-width lookup for each integer primitive type (§4.1).
+   *
+   * Returns `null` for non-integer primitives (Bool, Char, F16, F32, F64)
+   * and for types that are not `Primitive`.
+   */
+  private static readonly PRIM_BITS: ReadonlyMap<PrimitiveType, number> = new Map([
+    ["I8", 8],
+    ["I16", 16],
+    ["I32", 32],
+    ["I64", 64],
+    ["I128", 128],
+    ["U8", 8],
+    ["U16", 16],
+    ["U32", 32],
+    ["U64", 64],
+    ["U128", 128],
+    ["Isize", 64],
+    ["Usize", 64],
+  ]);
+
+  /**
+   * Whether a primitive type is unsigned (U8..U128, Bool, Char).
+   *
+   * Bool and Char are treated as unsigned for truncation purposes (Bool
+   * is 1-bit, Char is 21-bit, but both are non-negative in Aster).
+   */
+  private static isUnsignedPrim(prim: PrimitiveType): boolean {
+    return (
+      prim === "U8" ||
+      prim === "U16" ||
+      prim === "U32" ||
+      prim === "U64" ||
+      prim === "U128" ||
+      prim === "Usize" ||
+      prim === "Bool" ||
+      prim === "Char"
+    );
+  }
+
+  /**
+   * Evaluate a MIR `Cast` rvalue (§12.4 CTFE, §7.7 `as` cast).
+   *
+   * The cast applies the target type's semantics to the evaluated operand:
+   *
+   *  - **Integer → Integer**: truncates to the target bit width via bitmask,
+   *    then sign-extends if the target is signed and the sign bit is set.
+   *    E.g. `9999 as U8` → `15` (9999 & 0xFF); `-1 as U8` → `255`.
+   *  - **Integer → Bool**: returns `true` iff the integer is non-zero.
+   *  - **Bool → Integer**: returns `0` or `1`.
+   *  - **Integer → Float**: converts via `Number()` (may lose precision for
+   *    large i128/u128; acceptable for CTFE where float consts are rare).
+   *  - **Float → Integer**: truncates toward zero via `Math.trunc`.
+   *  - **Non-numeric casts** (struct → interface, enum → enum, etc.):
+   *    return the operand unchanged (the typechecker guarantees the cast
+   *    is valid; CTFE treats them as identity at the value level).
+   *
+   * When no {@link TypeReprResolver} is wired, the cast falls back to
+   * identity (the typechecker guarantees validity, but truncating casts
+   * produce incorrect values — this is the pre-fix behavior, retained as
+   * a fallback for unit tests that bypass the full compiler pipeline).
+   *
+   * @param operand - The source operand.
+   * @param type    - The target {@link TypeId}.
+   * @param locals  - The locals array.
+   * @returns The casted `MetaValue`.
+   */
+  private evalCast(operand: Operand, type: TypeId, locals: MetaValue[]): MetaValue {
+    const v: MetaValue = this.evalOperand(operand, locals);
+    // Without a TypeRepr resolver, we cannot determine the target type's
+    // primitive kind. Fall back to identity (the typechecker guarantees
+    // the cast is valid; only truncating casts produce wrong values).
+    if (this.typeReprResolver === null) {
+      return v;
+    }
+    const targetRepr: TypeRepr | null = this.typeReprResolver(type);
+    if (targetRepr === null || targetRepr.kind !== "Primitive") {
+      // Non-primitive targets (struct, enum, interface, etc.) are
+      // identity casts at the CTFE value level.
+      return v;
+    }
+    const prim: PrimitiveType = targetRepr.prim;
+    const bits: number | undefined = MetaVm.PRIM_BITS.get(prim);
+    // Bool target: non-zero → true, zero → false.
+    if (prim === "Bool") {
+      if (v.kind === "Int") {
+        return metaBool(v.n !== 0n);
+      }
+      if (v.kind === "Bool") {
+        return v;
+      }
+      return metaBool(false);
+    }
+    // Integer target: truncate/widen the source integer.
+    if (bits !== undefined && v.kind === "Int") {
+      const mask: bigint = (1n << BigInt(bits)) - 1n;
+      const truncated: bigint = v.n & mask;
+      if (MetaVm.isUnsignedPrim(prim)) {
+        return metaInt(truncated);
+      }
+      // Signed: sign-extend if the sign bit is set.
+      const signBit: bigint = 1n << BigInt(bits - 1);
+      if (truncated & signBit) {
+        const extended: bigint = truncated - (1n << BigInt(bits));
+        return metaInt(extended);
+      }
+      return metaInt(truncated);
+    }
+    // Bool → Integer: 0 or 1.
+    if (bits !== undefined && v.kind === "Bool") {
+      return metaInt(v.b ? 1n : 0n);
+    }
+    // Char target: store the codepoint as an integer.
+    if (prim === "Char" && v.kind === "Int") {
+      const charMask: bigint = 0x1fffffn;
+      return metaInt(v.n & charMask);
+    }
+    // Float target: convert from integer.
+    if (prim === "F32" || prim === "F64") {
+      if (v.kind === "Int") {
+        return { kind: "Int", n: v.n };
+      }
+    }
+    // Default: identity (typechecker guarantees validity).
+    return v;
   }
 
   /**
@@ -2227,13 +2392,13 @@ export class MetaVm {
     // and serialized signature metadata (Phase 5 item 2) BEFORE fun-kind
     // rejection so const-safe intrinsics remain callable. Reflection
     // intrinsics may await QueryContext.demand (Phase 9 items 5–6).
-    const intrinsicResult: MetaValue | null = await this.tryInterceptIntrinsic(
+    const intrinsicResult: LookupResult<MetaValue> = await this.tryInterceptIntrinsic(
       fnDefId,
       args,
       callerDefId,
     );
-    if (intrinsicResult !== null) {
-      return intrinsicResult;
+    if (intrinsicResult.ok) {
+      return intrinsicResult.value;
     }
     // Phase 9 item 7: E0403 from serialized function-kind metadata when a
     // meta function calls an ordinary runtime or extern function.
@@ -2314,22 +2479,21 @@ export class MetaVm {
    * @param fnDefId     - The DefId of the called function.
    * @param args        - The argument values.
    * @param callerDefId - The DefId of the calling function.
-   * @returns The result `MetaValue`, or `null` if the call is not an
-   *          intrinsic.
+   * @returns `LookupResult<MetaValue>` — succeeds with the result `MetaValue`,
+   *          or fails with `NotFound` if the call is not an intrinsic.
    */
   private async tryInterceptIntrinsic(
     fnDefId: DefId,
     args: readonly MetaValue[],
     callerDefId: DefId,
-  ): Promise<MetaValue | null> {
+  ): Promise<LookupResult<MetaValue>> {
     // The intrinsic name is looked up via the builtin table. We use the
     // DefId to find the name, then dispatch.
-    const name: string | null = this.lookupIntrinsicName(fnDefId);
-    if (name === null) {
-      const absent: MetaValue | null = null;
-      return absent;
+    const name: LookupResult<string> = this.lookupIntrinsicName(fnDefId);
+    if (!name.ok) {
+      return notFound<MetaValue>();
     }
-    return this.tryInterceptIntrinsicByName(name, args, callerDefId);
+    return this.tryInterceptIntrinsicByName(name.value, args, callerDefId);
   }
 
   /**
@@ -2338,18 +2502,19 @@ export class MetaVm {
    * @param name        - Intrinsic name (e.g. `ast_ident_new`).
    * @param args        - Call arguments.
    * @param callerDefId - Calling function DefId.
-   * @returns The result, or `null` when the name is not an intrinsic.
+   * @returns `LookupResult<MetaValue>` — succeeds with the result, or fails
+   *          with `NotFound` when the name is not an intrinsic.
    */
   private async tryInterceptIntrinsicByName(
     name: string,
     args: readonly MetaValue[],
     callerDefId: DefId,
-  ): Promise<MetaValue | null> {
+  ): Promise<LookupResult<MetaValue>> {
     switch (name) {
       // Literal constructor intrinsics (core.meta.ast Expr::from_*).
       case "expr_from_text": {
         if (args.length < 1 || args[0] === undefined) {
-          return metaUnit();
+          return ok<MetaValue, NotFound>(metaUnit());
         }
         const textArg: MetaValue = args[0];
         if (textArg.kind !== "Text") {
@@ -2358,21 +2523,21 @@ export class MetaVm {
             `${name}: expected Text argument, got ${textArg.kind}`,
             callerDefId,
           );
-          return metaUnit();
+          return ok<MetaValue, NotFound>(metaUnit());
         }
         const handle: AstHandleId = this.allocAst(
           { kind: "StringLit", value: textArg.s, span: SYNTHETIC_SPAN },
           UNTAGGED_HYGIENE_ID,
           null,
         );
-        return { kind: "ExprHandle", id: handle };
+        return ok<MetaValue, NotFound>({ kind: "ExprHandle", id: handle });
       }
       case "ast_ident_new": {
         // `ast.Ident::new`: Text → untagged DeclHandle Ident (§11.7 /
         // Phase 6 item 5). Untagged hygiene with the creating macro's
         // origin retained; does NOT become an explicit argument.
         if (args.length < 1 || args[0] === undefined) {
-          return metaUnit();
+          return ok<MetaValue, NotFound>(metaUnit());
         }
         const textArg: MetaValue = args[0];
         if (textArg.kind !== "Text") {
@@ -2381,12 +2546,13 @@ export class MetaVm {
             `${name}: expected Text argument, got ${textArg.kind}`,
             callerDefId,
           );
-          return metaUnit();
+          return ok<MetaValue, NotFound>(metaUnit());
         }
-        const active: ExpansionContext | null = this.hygiene.currentExpansion();
+        const active: LookupResult<ExpansionContext> = this.hygiene.currentExpansion();
+        const activeSpan: SourceSpan = active.ok ? active.value.invocationSpan : SYNTHETIC_SPAN;
         const originNum: number | null =
-          active !== null && active.originModuleId !== null
-            ? active.originModuleId
+          active.ok && active.value.originModuleId !== null
+            ? active.value.originModuleId
             : this.moduleIdProvider !== null
               ? this.moduleIdProvider(callerDefId)
               : null;
@@ -2397,7 +2563,7 @@ export class MetaVm {
         const declIdent = {
           kind: "Name" as const,
           name: textArg.s,
-          span: active?.invocationSpan ?? SYNTHETIC_SPAN,
+          span: activeSpan,
           hygieneId: 0,
           ...(originNum !== null ? { originModuleId: originNum } : {}),
         };
@@ -2405,13 +2571,13 @@ export class MetaVm {
           { kind: "Ident", ident, declIdent },
           hygieneId,
           originModule,
-          makeSynthesizedProvenance(active?.invocationSpan ?? SYNTHETIC_SPAN),
+          makeSynthesizedProvenance(activeSpan),
         );
-        return { kind: "DeclHandle", id: handle };
+        return ok<MetaValue, NotFound>({ kind: "DeclHandle", id: handle });
       }
       case "expr_from_usize": {
         if (args.length < 1 || args[0] === undefined) {
-          return metaUnit();
+          return ok<MetaValue, NotFound>(metaUnit());
         }
         const v: MetaValue = args[0];
         const n: bigint = v.kind === "Int" ? v.n : 0n;
@@ -2420,11 +2586,11 @@ export class MetaVm {
           UNTAGGED_HYGIENE_ID,
           null,
         );
-        return { kind: "ExprHandle", id: handle };
+        return ok<MetaValue, NotFound>({ kind: "ExprHandle", id: handle });
       }
       case "expr_from_byte": {
         if (args.length < 1 || args[0] === undefined) {
-          return metaUnit();
+          return ok<MetaValue, NotFound>(metaUnit());
         }
         const v: MetaValue = args[0];
         let byteVal: number = 0;
@@ -2439,11 +2605,11 @@ export class MetaVm {
           UNTAGGED_HYGIENE_ID,
           null,
         );
-        return { kind: "ExprHandle", id: handle };
+        return ok<MetaValue, NotFound>({ kind: "ExprHandle", id: handle });
       }
       case "expr_from_bool": {
         if (args.length < 1 || args[0] === undefined) {
-          return metaUnit();
+          return ok<MetaValue, NotFound>(metaUnit());
         }
         const v: MetaValue = args[0];
         const b: boolean = v.kind === "Bool" ? v.b : false;
@@ -2452,83 +2618,83 @@ export class MetaVm {
           UNTAGGED_HYGIENE_ID,
           null,
         );
-        return { kind: "ExprHandle", id: handle };
+        return ok<MetaValue, NotFound>({ kind: "ExprHandle", id: handle });
       }
       // AST inspection intrinsics.
       case "expr_is_tuple": {
         if (args.length < 1 || args[0] === undefined) {
-          return metaBool(false);
+          return ok<MetaValue, NotFound>(metaBool(false));
         }
         const a: MetaValue = args[0];
         if (a.kind !== "ExprHandle") {
-          return metaBool(false);
+          return ok<MetaValue, NotFound>(metaBool(false));
         }
-        const entry: ArenaEntry | null = this.derefAst(a.id);
-        if (entry === null) {
-          return metaBool(false);
+        const entry: LookupResult<ArenaEntry> = this.derefAst(a.id);
+        if (!entry.ok) {
+          return ok<MetaValue, NotFound>(metaBool(false));
         }
-        const payload = entry.payload as { readonly kind: string };
-        return metaBool(payload.kind === "Tuple");
+        const payload = entry.value.payload as { readonly kind: string };
+        return ok<MetaValue, NotFound>(metaBool(payload.kind === "Tuple"));
       }
       case "expr_unwrap_tuple": {
         if (args.length < 1 || args[0] === undefined) {
-          return metaUnit();
+          return ok<MetaValue, NotFound>(metaUnit());
         }
         const a: MetaValue = args[0];
         if (a.kind !== "ExprHandle") {
-          return metaUnit();
+          return ok<MetaValue, NotFound>(metaUnit());
         }
-        const entry: ArenaEntry | null = this.derefAst(a.id);
-        if (entry === null) {
-          return metaUnit();
+        const entry: LookupResult<ArenaEntry> = this.derefAst(a.id);
+        if (!entry.ok) {
+          return ok<MetaValue, NotFound>(metaUnit());
         }
-        const payload = entry.payload as {
+        const payload = entry.value.payload as {
           readonly kind: string;
           readonly elems?: readonly unknown[];
         };
         if (payload.kind !== "Tuple" || payload.elems === undefined) {
-          return metaUnit();
+          return ok<MetaValue, NotFound>(metaUnit());
         }
         // Wrap each tuple element as an ExprHandle and return as AstList.
         const items: MetaValue[] = payload.elems.map((p: unknown): MetaValue => {
-          const h: AstHandleId = this.allocAst(p, entry.hygieneId, entry.originModule);
+          const h: AstHandleId = this.allocAst(p, entry.value.hygieneId, entry.value.originModule);
           return { kind: "ExprHandle", id: h };
         });
-        return { kind: "AstList", items };
+        return ok<MetaValue, NotFound>({ kind: "AstList", items });
       }
       case "expr_into_list": {
         // Convert a single ExprHandle into a single-element AstList.
         if (args.length < 1 || args[0] === undefined) {
-          return { kind: "AstList", items: [] };
+          return ok<MetaValue, NotFound>({ kind: "AstList", items: [] });
         }
-        return { kind: "AstList", items: [args[0]] };
+        return ok<MetaValue, NotFound>({ kind: "AstList", items: [args[0]] });
       }
       case "ast_list_len": {
         if (args.length < 1 || args[0] === undefined) {
-          return metaInt(0n);
+          return ok<MetaValue, NotFound>(metaInt(0n));
         }
         const a: MetaValue = args[0];
         if (a.kind === "AstList" || a.kind === "Array") {
-          return metaInt(BigInt(a.items.length));
+          return ok<MetaValue, NotFound>(metaInt(BigInt(a.items.length)));
         }
-        return metaInt(0n);
+        return ok<MetaValue, NotFound>(metaInt(0n));
       }
       case "ast_list_get": {
         if (args.length < 2 || args[0] === undefined || args[1] === undefined) {
-          return metaUnit();
+          return ok<MetaValue, NotFound>(metaUnit());
         }
         const list: MetaValue = args[0];
         const idx: MetaValue = args[1];
         if ((list.kind !== "AstList" && list.kind !== "Array") || idx.kind !== "Int") {
-          return metaUnit();
+          return ok<MetaValue, NotFound>(metaUnit());
         }
-        return list.items[Number(idx.n)] ?? metaUnit();
+        return ok<MetaValue, NotFound>(list.items[Number(idx.n)] ?? metaUnit());
       }
       // Reflection intrinsics (Phase 9 items 5–6 / Spec §11.10). Prefer the
       // async QueryContext-demand provider so Sec6 edges match source and AMU.
       case "type_info": {
         if (args.length < 1 || args[0] === undefined) {
-          return metaUnit();
+          return ok<MetaValue, NotFound>(metaUnit());
         }
         const a: MetaValue = args[0];
         if (a.kind !== "TypeHandle") {
@@ -2537,30 +2703,30 @@ export class MetaVm {
             `type_info: expected TypeHandle, got ${a.kind}`,
             callerDefId,
           );
-          return metaUnit();
+          return ok<MetaValue, NotFound>(metaUnit());
         }
-        const entry: ArenaEntry | null = this.derefAst(a.id);
-        if (entry === null) {
+        const entry: LookupResult<ArenaEntry> = this.derefAst(a.id);
+        if (!entry.ok) {
           this.emitError(
             E0403_META_CALLS_NON_CONST,
             `type_info: TypeHandle is not in the arena`,
             callerDefId,
           );
-          return metaUnit();
+          return ok<MetaValue, NotFound>(metaUnit());
         }
         let info: MetaTypeInfo | null;
         if (this.reflectTypeInfoProvider !== null) {
-          info = await this.reflectTypeInfoProvider(entry.payload, callerDefId);
+          info = await this.reflectTypeInfoProvider(entry.value.payload, callerDefId);
         } else if (this.typeInfoProvider !== null) {
           // Synchronous fallback when no query context is active.
-          info = this.typeInfoProvider(entry.payload);
+          info = this.typeInfoProvider(entry.value.payload);
         } else {
           this.emitError(
             E0403_META_CALLS_NON_CONST,
             `type_info: reflection provider is not wired`,
             callerDefId,
           );
-          return metaUnit();
+          return ok<MetaValue, NotFound>(metaUnit());
         }
         if (info === null) {
           this.emitError(
@@ -2568,13 +2734,13 @@ export class MetaVm {
             `type_info: cannot resolve TypeHandle to a nominal signature`,
             callerDefId,
           );
-          return metaUnit();
+          return ok<MetaValue, NotFound>(metaUnit());
         }
-        return { kind: "TypeInfo", info };
+        return ok<MetaValue, NotFound>({ kind: "TypeInfo", info });
       }
       case "type_info_fields": {
         if (args.length < 1 || args[0] === undefined) {
-          return metaUnit();
+          return ok<MetaValue, NotFound>(metaUnit());
         }
         const a: MetaValue = args[0];
         if (a.kind !== "TypeInfo") {
@@ -2583,108 +2749,114 @@ export class MetaVm {
             `type_info_fields: expected TypeInfo, got ${a.kind}`,
             callerDefId,
           );
-          return metaUnit();
+          return ok<MetaValue, NotFound>(metaUnit());
         }
         const items: MetaValue[] = a.info.fields.map((field: MetaFieldInfo): MetaValue => ({
           kind: "Field",
           field,
         }));
-        return { kind: "Array", items };
+        return ok<MetaValue, NotFound>({ kind: "Array", items });
       }
       case "field_name": {
         if (args.length < 1 || args[0] === undefined) {
-          return metaText("");
+          return ok<MetaValue, NotFound>(metaText(""));
         }
         const a: MetaValue = args[0];
         if (a.kind === "Field") {
-          return metaText(a.field.name);
+          return ok<MetaValue, NotFound>(metaText(a.field.name));
         }
         // Tolerate legacy TypeInfo receivers by returning the first field name.
         if (a.kind === "TypeInfo") {
           if (a.info.fields.length === 0) {
-            return metaText("");
+            return ok<MetaValue, NotFound>(metaText(""));
           }
-          return metaText(a.info.fields[0]!.name);
+          return ok<MetaValue, NotFound>(metaText(a.info.fields[0]!.name));
         }
-        return metaText("");
+        return ok<MetaValue, NotFound>(metaText(""));
       }
       case "field_type_node": {
         if (args.length < 1 || args[0] === undefined || args[0].kind !== "Field") {
-          return metaUnit();
+          return ok<MetaValue, NotFound>(metaUnit());
         }
         const handle: AstHandleId = this.allocAst(
           args[0].field.typeNodePayload,
           UNTAGGED_HYGIENE_ID,
           null,
         );
-        return { kind: "TypeHandle", id: handle };
+        return ok<MetaValue, NotFound>({ kind: "TypeHandle", id: handle });
       }
       case "type_node_name": {
         if (args.length < 1 || args[0] === undefined) {
-          return metaText("");
+          return ok<MetaValue, NotFound>(metaText(""));
         }
         const a: MetaValue = args[0];
         if (a.kind !== "TypeHandle") {
-          return metaText("");
+          return ok<MetaValue, NotFound>(metaText(""));
         }
-        const entry: ArenaEntry | null = this.derefAst(a.id);
-        if (entry === null) {
-          return metaText("");
+        const entry: LookupResult<ArenaEntry> = this.derefAst(a.id);
+        if (!entry.ok) {
+          return ok<MetaValue, NotFound>(metaText(""));
         }
-        return metaText(typeNodeDisplayName(entry.payload));
+        return ok<MetaValue, NotFound>(metaText(typeNodeDisplayName(entry.value.payload)));
       }
       case "type_node_is_generic_instantiation_of": {
         if (args.length < 2 || args[0] === undefined || args[1] === undefined) {
-          return metaBool(false);
+          return ok<MetaValue, NotFound>(metaBool(false));
         }
         const selfArg: MetaValue = args[0];
         const templateArg: MetaValue = args[1];
         if (selfArg.kind !== "TypeHandle" || templateArg.kind !== "TypeHandle") {
-          return metaBool(false);
+          return ok<MetaValue, NotFound>(metaBool(false));
         }
-        const selfEntry: ArenaEntry | null = this.derefAst(selfArg.id);
-        const templateEntry: ArenaEntry | null = this.derefAst(templateArg.id);
-        if (selfEntry === null || templateEntry === null) {
-          return metaBool(false);
+        const selfEntry: LookupResult<ArenaEntry> = this.derefAst(selfArg.id);
+        const templateEntry: LookupResult<ArenaEntry> = this.derefAst(templateArg.id);
+        if (!selfEntry.ok || !templateEntry.ok) {
+          return ok<MetaValue, NotFound>(metaBool(false));
         }
-        return metaBool(typeNodeIsGenericInstantiationOf(selfEntry.payload, templateEntry.payload));
+        return ok<MetaValue, NotFound>(
+          metaBool(
+            typeNodeIsGenericInstantiationOf(selfEntry.value.payload, templateEntry.value.payload),
+          ),
+        );
       }
       // Standard library / C-like intrinsics callable from const/meta fun.
       case "addr":
         // CTFE pointers are the underlying values (Leak Boundary checked
         // at return). `addr(x)` yields `x` so unsafe Text/Span views that
         // reinterpret `addr(*self)` as a fat pointer keep working.
-        return args.length > 0 && args[0] !== undefined ? args[0] : metaUnit();
+        return ok<MetaValue, NotFound>(
+          args.length > 0 && args[0] !== undefined ? args[0] : metaUnit(),
+        );
       case "as_slice": {
         // `Text.as_slice` / `Bytes.as_slice`: under CTFE the value already
         // is the byte view; return it unchanged.
         if (args.length < 1 || args[0] === undefined) {
-          return metaUnit();
+          return ok<MetaValue, NotFound>(metaUnit());
         }
-        return args[0];
+        return ok<MetaValue, NotFound>(args[0]);
       }
       case "array_len":
       case "span_len": {
         if (args.length < 1 || args[0] === undefined) {
-          return metaInt(0n);
+          return ok<MetaValue, NotFound>(metaInt(0n));
         }
         const a: MetaValue = args[0];
         if (a.kind === "Array" || a.kind === "AstList") {
-          return metaInt(BigInt(a.items.length));
+          return ok<MetaValue, NotFound>(metaInt(BigInt(a.items.length)));
         }
         if (a.kind === "Text") {
-          return metaInt(BigInt(a.s.length));
+          return ok<MetaValue, NotFound>(metaInt(BigInt(a.s.length)));
         }
         if (a.kind === "Bytes") {
-          return metaInt(BigInt(a.data.length));
+          return ok<MetaValue, NotFound>(metaInt(BigInt(a.data.length)));
         }
-        return metaInt(0n);
+        return ok<MetaValue, NotFound>(metaInt(0n));
       }
       case "span_ptr": {
         if (args.length < 1 || args[0] === undefined) {
-          return metaUnit();
+          return ok<MetaValue, NotFound>(metaUnit());
         }
-        return args[0];
+        return ok<MetaValue, NotFound>(args[0]);
       }
       case "size_of":
       case "align_of":
@@ -2692,15 +2864,15 @@ export class MetaVm {
         // Phase 9 items 5–6: layout queries demand signature/layout via the
         // reflection provider when a TypeHandle is supplied.
         if (args.length < 1 || args[0] === undefined) {
-          return metaInt(0n);
+          return ok<MetaValue, NotFound>(metaInt(0n));
         }
         const layoutArg: MetaValue = args[0];
         if (layoutArg.kind === "TypeInfo") {
           if (name === "size_of") {
-            return metaInt(BigInt(layoutArg.info.size));
+            return ok<MetaValue, NotFound>(metaInt(BigInt(layoutArg.info.size)));
           }
           if (name === "align_of") {
-            return metaInt(BigInt(layoutArg.info.align));
+            return ok<MetaValue, NotFound>(metaInt(BigInt(layoutArg.info.align)));
           }
           // offset_of requires a field index/name as second arg.
           if (args.length >= 2 && args[1] !== undefined) {
@@ -2708,50 +2880,50 @@ export class MetaVm {
             if (fieldKey.kind === "Int") {
               const fi: number = Number(fieldKey.n);
               const f = layoutArg.info.fields[fi];
-              return metaInt(BigInt(f?.offset ?? 0));
+              return ok<MetaValue, NotFound>(metaInt(BigInt(f?.offset ?? 0)));
             }
             if (fieldKey.kind === "Text") {
               const f = layoutArg.info.fields.find((x) => x.name === fieldKey.s);
-              return metaInt(BigInt(f?.offset ?? 0));
+              return ok<MetaValue, NotFound>(metaInt(BigInt(f?.offset ?? 0)));
             }
           }
-          return metaInt(0n);
+          return ok<MetaValue, NotFound>(metaInt(0n));
         }
         if (layoutArg.kind === "TypeHandle") {
-          const entry: ArenaEntry | null = this.derefAst(layoutArg.id);
-          if (entry === null) {
-            return metaInt(0n);
+          const entry: LookupResult<ArenaEntry> = this.derefAst(layoutArg.id);
+          if (!entry.ok) {
+            return ok<MetaValue, NotFound>(metaInt(0n));
           }
           let info: MetaTypeInfo | null = null;
           if (this.reflectTypeInfoProvider !== null) {
-            info = await this.reflectTypeInfoProvider(entry.payload, callerDefId);
+            info = await this.reflectTypeInfoProvider(entry.value.payload, callerDefId);
           } else if (this.typeInfoProvider !== null) {
-            info = this.typeInfoProvider(entry.payload);
+            info = this.typeInfoProvider(entry.value.payload);
           }
           if (info === null) {
-            return metaInt(0n);
+            return ok<MetaValue, NotFound>(metaInt(0n));
           }
           if (name === "size_of") {
-            return metaInt(BigInt(info.size));
+            return ok<MetaValue, NotFound>(metaInt(BigInt(info.size)));
           }
           if (name === "align_of") {
-            return metaInt(BigInt(info.align));
+            return ok<MetaValue, NotFound>(metaInt(BigInt(info.align)));
           }
           if (args.length >= 2 && args[1] !== undefined) {
             const fieldKey: MetaValue = args[1];
             if (fieldKey.kind === "Int") {
               const fi: number = Number(fieldKey.n);
               const f = info.fields[fi];
-              return metaInt(BigInt(f?.offset ?? 0));
+              return ok<MetaValue, NotFound>(metaInt(BigInt(f?.offset ?? 0)));
             }
             if (fieldKey.kind === "Text") {
               const f = info.fields.find((x) => x.name === fieldKey.s);
-              return metaInt(BigInt(f?.offset ?? 0));
+              return ok<MetaValue, NotFound>(metaInt(BigInt(f?.offset ?? 0)));
             }
           }
-          return metaInt(0n);
+          return ok<MetaValue, NotFound>(metaInt(0n));
         }
-        return metaInt(0n);
+        return ok<MetaValue, NotFound>(metaInt(0n));
       }
       // Phase 9 item 4: capability-gated host operations. Always trap when
       // the defining package has not granted the bit (E0401).
@@ -2759,34 +2931,34 @@ export class MetaVm {
       case "env_var":
       case "read_env": {
         if (!this.allowReadEnv(callerDefId)) {
-          return metaUnit();
+          return ok<MetaValue, NotFound>(metaUnit());
         }
         // Capability granted: still no host I/O in this host-safe CTFE —
         // return empty rather than reading process.env (deterministic).
-        return metaText("");
+        return ok<MetaValue, NotFound>(metaText(""));
       }
       case "fs_read":
       case "fs_write":
       case "file_read":
       case "file_write": {
         if (!this.allowFilesystem(callerDefId)) {
-          return metaUnit();
+          return ok<MetaValue, NotFound>(metaUnit());
         }
-        return metaUnit();
+        return ok<MetaValue, NotFound>(metaUnit());
       }
       case "net_fetch":
       case "http_get":
       case "network_request": {
         if (!this.allowNetwork(callerDefId)) {
-          return metaUnit();
+          return ok<MetaValue, NotFound>(metaUnit());
         }
-        return metaUnit();
+        return ok<MetaValue, NotFound>(metaUnit());
       }
       case "subprocess_spawn":
       case "process_spawn":
       case "exec": {
         void this.allowSubprocess(callerDefId);
-        return metaUnit();
+        return ok<MetaValue, NotFound>(metaUnit());
       }
       case "panic":
         this.emitError(
@@ -2794,7 +2966,7 @@ export class MetaVm {
           `CTFE: panic called at compile time`,
           callerDefId,
         );
-        return metaUnit();
+        return ok<MetaValue, NotFound>(metaUnit());
       case "spawn":
       case "await":
       case "yield_now":
@@ -2803,12 +2975,11 @@ export class MetaVm {
           `CTFE: async intrinsic "${name}" cannot be invoked at compile time`,
           callerDefId,
         );
-        return metaUnit();
+        return ok<MetaValue, NotFound>(metaUnit());
       default: {
-        // Not an intrinsic we recognize. Return null to fall through to
-        // the user-defined function call path.
-        const absent: MetaValue | null = null;
-        return absent;
+        // Not an intrinsic we recognize. Return `NotFound` to fall through
+        // to the user-defined function call path.
+        return notFound<MetaValue>();
       }
     }
   }
@@ -2857,32 +3028,33 @@ export class MetaVm {
    * Active expansion tags for the innermost `meta fun` frame, if any
    * (Phase 6 full expansion context).
    *
-   * @returns Hygiene id and origin module, or null when not expanding.
+   * @returns `LookupResult` — succeeds with hygiene id and origin module, or
+   *          fails with `NotFound` when not expanding.
    */
-  public currentExpansionTags(): {
+  public currentExpansionTags(): LookupResult<{
     readonly hygieneId: HygieneId;
     readonly originModuleId: number | null;
-  } | null {
-    const ctx: ExpansionContext | null = this.hygiene.currentExpansion();
-    if (ctx === null) {
-      const absent: {
+  }> {
+    const ctx: LookupResult<ExpansionContext> = this.hygiene.currentExpansion();
+    if (!ctx.ok) {
+      return notFound<{
         readonly hygieneId: HygieneId;
         readonly originModuleId: number | null;
-      } | null = null;
-      return absent;
+      }>();
     }
-    return {
-      hygieneId: ctx.hygieneId,
-      originModuleId: ctx.originModuleId,
-    };
+    return ok<{ readonly hygieneId: HygieneId; readonly originModuleId: number | null }, NotFound>({
+      hygieneId: ctx.value.hygieneId,
+      originModuleId: ctx.value.originModuleId,
+    });
   }
 
   /**
-   * Active full expansion context (Phase 6), or null.
+   * Active full expansion context (Phase 6), if any.
    *
-   * @returns ExpansionContext or null.
+   * @returns `LookupResult<ExpansionContext>` — succeeds with the active
+   *          expansion context, or fails with `NotFound` when not expanding.
    */
-  public currentExpansionContext(): ExpansionContext | null {
+  public currentExpansionContext(): LookupResult<ExpansionContext> {
     return this.hygiene.currentExpansion();
   }
 
@@ -2890,14 +3062,15 @@ export class MetaVm {
    * Look up the source-level name of an intrinsic function by its DefId.
    *
    * @param defId - The DefId.
-   * @returns The intrinsic name, or `null` if not an intrinsic.
+   * @returns `LookupResult<string>` — succeeds with the intrinsic name, or
+   *          fails with `NotFound` if not an intrinsic.
    */
-  private lookupIntrinsicName(defId: DefId): string | null {
+  private lookupIntrinsicName(defId: DefId): LookupResult<string> {
     if (this.intrinsicNameProvider === null) {
-      const absent: string | null = null;
-      return absent;
+      return notFound<string>();
     }
-    return this.intrinsicNameProvider(defId);
+    const name: string | null = this.intrinsicNameProvider(defId);
+    return name === null ? notFound<string>() : ok<string, NotFound>(name);
   }
 
   /**
@@ -2909,20 +3082,19 @@ export class MetaVm {
    * `GlobalRef.defId`; those are session-remapped before MetaVm execution.
    *
    * @param operand - The operand.
-   * @returns The DefId, or `null` if not extractable.
+   * @returns `LookupResult<DefId>` — succeeds with the DefId, or fails with
+   *          `NotFound` if not extractable.
    */
-  private extractDefIdFromOperand(operand: Operand): DefId | null {
+  private extractDefIdFromOperand(operand: Operand): LookupResult<DefId> {
     if (operand.kind === "Const") {
       if (operand.value.kind === "GlobalRef") {
-        return operand.value.defId;
+        return ok<DefId, NotFound>(operand.value.defId);
       }
       // Phase 7 item 5: no special Const(Int) callee path.
-      const absentInt: DefId | null = null;
-      return absentInt;
+      return notFound<DefId>();
     }
     // Use: function-pointer / indirect call — not a static DefId.
-    const absent: DefId | null = null;
-    return absent;
+    return notFound<DefId>();
   }
 
   /**

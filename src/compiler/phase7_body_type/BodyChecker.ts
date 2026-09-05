@@ -75,6 +75,7 @@ import { StmtChecker } from "./StmtChecker";
 import { LinearTypeChecker } from "./LinearTypeChecker";
 import { WhereSolver } from "./WhereSolver";
 import { isBuiltinDefId, BUILTINS_BY_NAME } from "../common/Builtins";
+import { type LookupResult, notFound, ok, type NotFound } from "../common/Result";
 import { resolveTypeNodeWithScope } from "./TypeNodeResolver";
 import {
   E0502_CONST_VALUE_LEAKS_CTFE_PTR,
@@ -385,16 +386,15 @@ export class BodyChecker {
     originModuleId: number,
     name: string,
     namespace: "value" | "type",
-  ) => DefId | null = (
+  ) => LookupResult<DefId> = (
     _originModuleId: number,
     _name: string,
     _namespace: "value" | "type",
-  ): DefId | null => {
+  ): LookupResult<DefId> => {
     void _originModuleId;
     void _name;
     void _namespace;
-    const absent: DefId | null = null;
-    return absent;
+    return notFound<DefId>();
   };
 
   /**
@@ -427,10 +427,17 @@ export class BodyChecker {
    * Install the origin-module free-name resolver used when expanded quote
    * paths carry `originModuleId` (Phase 6 item 8 / Spec §12.3.1).
    *
-   * @param resolver - Maps `(originModuleId, name, namespace)` → DefId.
+   * @param resolver - Maps `(originModuleId, name, namespace)` →
+   *                  `LookupResult<DefId>` (succeeds with the DefId when
+   *                  the name resolves in the origin module, fails with
+   *                  `NotFound` otherwise).
    */
   public setOriginModuleNameResolver(
-    resolver: (originModuleId: number, name: string, namespace: "value" | "type") => DefId | null,
+    resolver: (
+      originModuleId: number,
+      name: string,
+      namespace: "value" | "type",
+    ) => LookupResult<DefId>,
   ): void {
     this.originModuleNameResolver = resolver;
   }
@@ -439,28 +446,29 @@ export class BodyChecker {
    * Install Phase 6 item 10 diagnostic attribution from the active
    * expansion context (or clear when `ctx` is null).
    *
-   * @param ctx     - Active expansion context, or null.
+   * @param ctx     - Active expansion context, or `notFound` to clear.
    * @param hygiene - Optional HygieneContext for nested related traces.
    */
   public setExpansionDiagnosticContext(
-    ctx: ExpansionContext | null,
+    ctx: LookupResult<ExpansionContext>,
     hygiene: HygieneContext | null = null,
   ): void {
-    if (ctx === null) {
+    if (!ctx.ok) {
       this.diagnosticExpansion = null;
       return;
     }
+    const ctxValue: ExpansionContext = ctx.value;
     const related =
       hygiene !== null
         ? hygiene.expansionDiagnosticTraces()
         : [
             {
-              message: `macro invocation (origin module ${String(ctx.originModuleId)})`,
-              span: ctx.invocationSpan,
+              message: `macro invocation (origin module ${String(ctxValue.originModuleId)})`,
+              span: ctxValue.invocationSpan,
             },
           ];
     this.diagnosticExpansion = {
-      invocationSpan: ctx.invocationSpan,
+      invocationSpan: ctxValue.invocationSpan,
       related,
     };
   }
@@ -1098,10 +1106,21 @@ export class BodyChecker {
     // and unsafe_detach of tasks with captured borrows (E0612 / §12.5).
     // Consumption sites are matched by DefId (audit §10.7), not by name.
     const moduleScopeForLinear: Scope = moduleScope;
+    // Bridge the converted `LookupResult<DefId>`-returning resolvers to
+    // the legacy `DefId | null` LinearTypeChecker option contract. The
+    // const-initializer ternaries below are acceptable coercions per the
+    // conversion playbook; the bridges will be removed once
+    // LinearTypeChecker's option types are migrated to `LookupResult`.
+    const unsafeDetachResult: LookupResult<DefId> =
+      this.resolveUnsafeDetachDefId(moduleScopeForLinear);
+    const unsafeDetachId: DefId | null = unsafeDetachResult.ok ? unsafeDetachResult.value : null;
     const linearChecker: LinearTypeChecker = new LinearTypeChecker(this.interner, {
-      unsafeDetachDefId: this.resolveUnsafeDetachDefId(moduleScopeForLinear),
-      resolveValuePathDefId: (path: Path): DefId | null =>
-        this.resolveValuePathDefId(path, moduleScopeForLinear),
+      unsafeDetachDefId: unsafeDetachId,
+      resolveValuePathDefId: (path: Path): DefId | null => {
+        const r: LookupResult<DefId> = this.resolveValuePathDefId(path, moduleScopeForLinear);
+        const id: DefId | null = r.ok ? r.value : null;
+        return id;
+      },
     });
     linearChecker.checkFunction(decl, isAsync);
     for (const d of linearChecker.diagnosticsRef) {
@@ -1130,16 +1149,18 @@ export class BodyChecker {
    * scope (audit §10.7). Caches the first successful lookup.
    *
    * @param moduleScope - A module scope that may bind `unsafe_detach`.
-   * @returns The DefId, or `null` if not yet visible.
+   * @returns `LookupResult<DefId>` — succeeds with the DefId when
+   *          `unsafe_detach` is visible (cached or freshly discovered),
+   *          fails with `NotFound` otherwise.
    */
-  private resolveUnsafeDetachDefId(moduleScope: Scope): DefId | null {
+  private resolveUnsafeDetachDefId(moduleScope: Scope): LookupResult<DefId> {
     if (this.unsafeDetachDefId !== null) {
-      return this.unsafeDetachDefId;
+      return ok<DefId, NotFound>(this.unsafeDetachDefId);
     }
     const binding = moduleScope.lookupLocal("value", "unsafe_detach");
     if (binding !== null) {
       this.unsafeDetachDefId = binding.defId;
-      return binding.defId;
+      return ok<DefId, NotFound>(binding.defId);
     }
     // Also scan every registered function's module scope in case the
     // current module has not yet imported `core` into its local map
@@ -1148,11 +1169,10 @@ export class BodyChecker {
       const b = scope.lookupLocal("value", "unsafe_detach");
       if (b !== null) {
         this.unsafeDetachDefId = b.defId;
-        return b.defId;
+        return ok<DefId, NotFound>(b.defId);
       }
     }
-    const absent: DefId | null = null;
-    return absent;
+    return notFound<DefId>();
   }
 
   /**
@@ -1161,12 +1181,12 @@ export class BodyChecker {
    *
    * @param path        - The path to resolve.
    * @param moduleScope - The enclosing module scope.
-   * @returns The DefId, or `null` when unresolved.
+   * @returns `LookupResult<DefId>` — succeeds with the DefId when the
+   *          path resolves, fails with `NotFound` otherwise.
    */
-  private resolveValuePathDefId(path: Path, moduleScope: Scope): DefId | null {
+  private resolveValuePathDefId(path: Path, moduleScope: Scope): LookupResult<DefId> {
     if (path.segments.length === 0) {
-      const absent: DefId | null = null;
-      return absent;
+      return notFound<DefId>();
     }
     const name: string =
       path.segments.length === 1
@@ -1175,10 +1195,9 @@ export class BodyChecker {
     const binding =
       lookupInScopeChain(moduleScope, "value", name) ?? moduleScope.lookupLocal("value", name);
     if (binding === null) {
-      const absent: DefId | null = null;
-      return absent;
+      return notFound<DefId>();
     }
-    return binding.defId;
+    return ok<DefId, NotFound>(binding.defId);
   }
 
   /**
@@ -1308,13 +1327,15 @@ export interface BodyContext {
    * @param originModuleId - Defining module of the synthesizing macro.
    * @param name           - Unqualified identifier to look up.
    * @param namespace       - `"value"` or `"type"`.
-   * @returns DefId, or `null` when unresolved.
+   * @returns `LookupResult<DefId>` — succeeds with the DefId when the
+   *          name resolves in the origin module, fails with `NotFound`
+   *          otherwise.
    */
   resolveOriginModuleName(
     originModuleId: number,
     name: string,
     namespace: "value" | "type",
-  ): DefId | null;
+  ): LookupResult<DefId>;
   /**
    * Classify a function DefId for const-fun purity checks.
    *
@@ -1330,9 +1351,13 @@ export interface BodyContext {
   bindLocal(name: string, type: TypeId, mutable?: boolean): void;
   /**
    * Whether a currently-bound local is mutable (`var`).
-   * Returns `null` when `name` is not a local in the scope chain.
+   * Fails with `NotFound` when `name` is not a local in the scope chain.
+   *
+   * @param name - The local name.
+   * @returns `LookupResult<boolean>` — succeeds with `true`/`false` for
+   *          a known local, fails with `NotFound` otherwise.
    */
-  isLocalMutable(name: string): boolean | null;
+  isLocalMutable(name: string): LookupResult<boolean>;
   /**
    * Mark a local as holding a Unique-capture closure (audit §2.2).
    */
@@ -1373,8 +1398,14 @@ export interface BodyContext {
     handledErrors: readonly TypeId[],
     catchesAllErrors?: boolean,
   ): EffectContext;
-  /** Look up a builtin's DefId by source name. */
-  builtinDefId(name: string): DefId | null;
+  /**
+   * Look up a builtin's DefId by source name.
+   *
+   * @param name - The builtin name (e.g. `"Text"`, `"Maybe"`, `"I32"`).
+   * @returns `LookupResult<DefId>` — succeeds with the DefId when the
+   *          builtin exists, fails with `NotFound` otherwise.
+   */
+  builtinDefId(name: string): LookupResult<DefId>;
   /**
    * Look up the TypeId of an ephemeral local DefId (allocated by
    * `bindLocal`). Returns `null` if the DefId is not an ephemeral
@@ -1388,9 +1419,10 @@ export interface BodyContext {
    * `m.data` where `m` is a function parameter).
    *
    * @param defId - The ephemeral local DefId (negative).
-   * @returns The local's TypeId, or `null` if not recorded.
+   * @returns `LookupResult<TypeId>` — succeeds with the local's TypeId
+   *          when recorded, fails with `NotFound` otherwise.
    */
-  localTypeOf(defId: DefId): TypeId | null;
+  localTypeOf(defId: DefId): LookupResult<TypeId>;
   /** The statement-checker callback (set by BodyChecker). */
   readonly stmtCheckerCallback: ((s: Stmt, expected: TypeId | null) => TypeId) | null;
 }
@@ -1486,13 +1518,14 @@ class BodyContextImpl implements BodyContext {
   isMetaFun: boolean;
   /**
    * Origin-module name resolver for expanded quote free names
-   * (Phase 6 item 8). Defaults to always-null until wired by BodyChecker.
+   * (Phase 6 item 8). Defaults to `notFound<DefId>()` until wired by
+   * BodyChecker.
    */
   resolveOriginModuleName: (
     originModuleId: number,
     name: string,
     namespace: "value" | "type",
-  ) => DefId | null;
+  ) => LookupResult<DefId>;
   /**
    * Classify a callee DefId as `meta` / `const` / `runtime` / `extern`
    * for const-fun purity checks (audit §2.4).
@@ -1563,12 +1596,11 @@ class BodyContextImpl implements BodyContext {
       _originModuleId: number,
       _name: string,
       _namespace: "value" | "type",
-    ): DefId | null => {
+    ): LookupResult<DefId> => {
       void _originModuleId;
       void _name;
       void _namespace;
-      const absent: DefId | null = null;
-      return absent;
+      return notFound<DefId>();
     };
     this.extendStaticMethods = extendStaticMethods;
     this.crossModuleStaticMethodResolver = crossModuleStaticMethodResolver;
@@ -1649,15 +1681,15 @@ class BodyContextImpl implements BodyContext {
    * Whether a currently-bound local is mutable (`var`).
    *
    * @param name - The local name.
-   * @returns `true`/`false` when known; `null` when not a local.
+   * @returns `LookupResult<boolean>` — succeeds with `true`/`false`
+   *          when the local is known, fails with `NotFound` otherwise.
    */
-  public isLocalMutable(name: string): boolean | null {
+  public isLocalMutable(name: string): LookupResult<boolean> {
     const m: boolean | undefined = this.localMutability.get(name);
     if (m === undefined) {
-      const absent: boolean | null = null;
-      return absent;
+      return notFound<boolean>();
     }
-    return m;
+    return ok<boolean, NotFound>(m);
   }
 
   /**
@@ -1709,16 +1741,15 @@ class BodyContextImpl implements BodyContext {
    * {@inheritDoc BodyContext.localTypeOf}
    *
    * Looks up the recorded TypeId for an ephemeral local DefId in the
-   * side table populated by `bindLocal`. Returns `null` if the DefId
-   * was not recorded (e.g. a top-level decl or builtin DefId).
+   * side table populated by `bindLocal`. Fails with `NotFound` if the
+   * DefId was not recorded (e.g. a top-level decl or builtin DefId).
    */
-  public localTypeOf(defId: DefId): TypeId | null {
+  public localTypeOf(defId: DefId): LookupResult<TypeId> {
     const tid: TypeId | undefined = this.localTypes.get(defId);
     if (tid !== undefined) {
-      return tid;
+      return ok<TypeId, NotFound>(tid);
     }
-    const absent: TypeId | null = null;
-    return absent;
+    return notFound<TypeId>();
   }
 
   /** Push a `defer` expression onto the defer stack. */
@@ -1778,15 +1809,15 @@ class BodyContextImpl implements BodyContext {
    * Look up a builtin's DefId by source name.
    *
    * @param name - The builtin name (e.g. `"Text"`, `"Maybe"`, `"I32"`).
-   * @returns The DefId, or null if no such builtin exists.
+   * @returns `LookupResult<DefId>` — succeeds with the DefId when the
+   *          builtin exists, fails with `NotFound` otherwise.
    */
-  public builtinDefId(name: string): DefId | null {
+  public builtinDefId(name: string): LookupResult<DefId> {
     const entry = BUILTINS_BY_NAME.get(name);
     if (entry !== undefined) {
-      return entry.defId;
+      return ok<DefId, NotFound>(entry.defId);
     }
-    const absent: DefId | null = null;
-    return absent;
+    return notFound<DefId>();
   }
 }
 

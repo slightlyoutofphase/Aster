@@ -33,12 +33,17 @@ import type {
   BlockId,
   Rvalue,
   Projection,
+  LocalDecl,
 } from "../mir/MirNodes";
 import type { TypeInterner, TypeId, TypeRepr, PrimitiveType } from "../common/Types";
 import { primType } from "../common/Types";
 import type { DefId, SymbolEntry } from "../common/Symbol";
 import type { DefTable } from "../phase4_resolve/DefTable";
-import type { SignatureChecker, Signature } from "../phase5_signature_type/SignatureCheck";
+import type {
+  SignatureChecker,
+  Signature,
+  FieldInfo,
+} from "../phase5_signature_type/SignatureCheck";
 import type { MirFunction } from "../mir/MirNodes";
 import { CEmitter } from "./CEmitter";
 import { CTypeLayout } from "./CTypeLayout";
@@ -54,6 +59,7 @@ import type { CVtableBuilder } from "./CVtableBuilder";
 import { CClosureLowering, type ClosureSite, type ClosureCapture } from "./CClosureLowering";
 import type { ClosureSiteMetadata } from "../phase8_borrow/CfgBuilder";
 import { sanitizeCIdent } from "./CTypeLayout";
+import { ok, notFound, type NotFound, type LookupResult } from "../common/Result";
 
 /**
  * Sanitize a capture name into a valid C identifier suffix for the
@@ -96,9 +102,12 @@ export type FinalizerMethodMap = ReadonlyMap<DefId, FinalizerMethodEntry>;
  *
  * @param methodDefId - The `finalize` method DefId.
  * @param placeTypeId - The concrete place type being dropped.
- * @returns Mangled §19 C symbol, or `null` if unresolved.
+ * @returns Mangled §19 C symbol, or `NotFound` if unresolved.
  */
-export type FinalizerNameResolver = (methodDefId: DefId, placeTypeId: TypeId) => string | null;
+export type FinalizerNameResolver = (
+  methodDefId: DefId,
+  placeTypeId: TypeId,
+) => LookupResult<string>;
 
 /**
  * The MIR instruction → C statement lowering.
@@ -548,15 +557,67 @@ export class CStmtLowering {
   }
 
   /**
+   * Check whether the current function being lowered has a return type
+   * where `lowerReturn` does NOT read the `Return` instruction's value
+   * operand in the emitted C.
+   *
+   * Two cases:
+   *  1. Function WITHOUT `raises` and return type is `Void`/null:
+   *     `lowerReturn` emits bare `return;` and ignores the value.
+   *  2. Function WITH `raises` and the OK (success) return type is
+   *     `Void`/ZST: `lowerReturn` emits
+   *     `return ((result){ ._is_err = 0 });` and ignores the value.
+   *
+   * Note: a function WITHOUT `raises` that returns a non-Void ZST
+   * (e.g. `AsyncShield {}`) DOES read the Return value in C — the
+   * codegen emits `return _lN;` or `return ((type){...})` using the
+   * value operand. So this helper returns `false` for that case.
+   *
+   * Used by {@link collectReadLocalIds} to avoid counting unread
+   * Return values as reads (which would suppress the
+   * `__attribute__((unused))` annotation and trigger
+   * `-Wunused-but-set-variable` under `-Wall -Wextra`).
+   *
+   * @returns `true` if the Return value is NOT read in C.
+   */
+  private returnValueNotReadInC(): boolean {
+    const sig: Signature = this.checker.signatureOf(this.defId);
+    const okRepr: TypeRepr | null = sig.returnType;
+    // Case 1: no raises, return type is Void/null.
+    if (sig.raises.length === 0) {
+      return okRepr === null || okRepr.kind === "Void";
+    }
+    // Case 2: has raises, OK type is Void/ZST.
+    if (okRepr === null || okRepr.kind === "Void") {
+      return true;
+    }
+    const okTid: TypeId = this.interner.intern(okRepr);
+    const okLayout = this.layout.layoutOf(okTid);
+    return okLayout.isZst;
+  }
+
+  /**
    * Compute the set of local ids that are read or address-taken in the
    * body (operands, borrow places, projected bases, branch/return values).
    * Used to stamp `__attribute__((unused))` only on genuinely unread decls.
    *
+   * `Drop` instructions are only counted as a read when the dropped local's
+   * type has a registered `Finalizer::finalize` method — a trivial Drop
+   * (no finalizer) emits only a `// drop <place>` comment in C and does
+   * not actually read the local. Counting trivial drops as reads would
+   * suppress the `__attribute__((unused))` annotation for locals that
+   * are written but never read in C, triggering `-Wunused-but-set-variable`
+   * under `-Wall -Wextra` (P5.2).
+   *
    * @param body - The MIR body.
-   * @returns Set of raw local ids that are read.
+   * @returns Set of raw local ids that are read in C.
    */
   private collectReadLocalIds(body: MirBody): Set<number> {
     const reads: Set<number> = new Set();
+    // Pre-compute the set of locals whose Drop emits real C code (i.e.
+    // their type has a registered Finalizer method). Only these drops
+    // count as "reads" for the unused-attribute check.
+    const finalizerLocalIds: Set<number> = this.collectFinalizerDroppedLocalIds(body);
     const bumpPlace: (p: Place) => void = (p: Place): void => {
       reads.add(p.local);
       for (const proj of p.projections) {
@@ -638,10 +699,24 @@ export class CStmtLowering {
             bumpOperand(instr.cond);
             break;
           case "Return":
-            bumpOperand(instr.value);
+            // When the function's return type is ZST/Void (with or without
+            // `raises`), `lowerReturn` emits `return;` or
+            // `return ((result){ ._is_err = 0 });` and does NOT read the
+            // Return instruction's value operand in C. Skip bumping the
+            // value in that case so ZST locals that are only "used" as a
+            // Return value are properly marked unused.
+            if (!this.returnValueNotReadInC()) {
+              bumpOperand(instr.value);
+            }
             break;
           case "Drop":
-            bumpPlace(instr.place);
+            // Only count as a read if the local's type has a Finalizer
+            // (the drop emits a real `finalizer(&local)` call that
+            // reads the local). Trivial drops emit only a comment and
+            // do NOT count as a read for the unused-attribute check.
+            if (finalizerLocalIds.has(instr.place.local)) {
+              bumpPlace(instr.place);
+            }
             break;
           case "Goto":
           case "Suspend":
@@ -655,6 +730,108 @@ export class CStmtLowering {
       }
     }
     return reads;
+  }
+
+  /**
+   * Pre-compute the set of local ids whose `Drop` instruction emits real
+   * C code (i.e. their type has a registered `Finalizer::finalize`
+   * method or contains a Finalizer-bearing field). Used by
+   * {@link collectReadLocalIds} to distinguish real drops (which read
+   * the local in C) from trivial drops (which emit only a comment).
+   *
+   * @param body - The MIR body.
+   * @returns Set of local ids whose Drop emits real C code.
+   */
+  private collectFinalizerDroppedLocalIds(body: MirBody): Set<number> {
+    const finalizerLocalIds: Set<number> = new Set();
+    if (this.finalizerMethods.size === 0) {
+      // No finalizers registered anywhere — no drop can emit real code.
+      return finalizerLocalIds;
+    }
+    for (const block of body.blocks) {
+      for (const instr of block.instructions) {
+        if (instr.kind !== "Drop") {
+          continue;
+        }
+        if (finalizerLocalIds.has(instr.place.local)) {
+          continue;
+        }
+        const localDecl: LocalDecl | undefined = body.locals[instr.place.local];
+        if (localDecl === undefined) {
+          continue;
+        }
+        const repr: TypeRepr = this.interner.resolve(localDecl.type);
+        if (this.typeHasFinalizer(repr, 0)) {
+          finalizerLocalIds.add(instr.place.local);
+        }
+      }
+    }
+    return finalizerLocalIds;
+  }
+
+  /**
+   * Check whether a type (or any of its fields, recursively) has a
+   * registered `Finalizer::finalize` method. Used by
+   * {@link collectFinalizerDroppedLocalIds} to determine whether a
+   * `Drop` instruction emits real C code or just a comment.
+   *
+   * @param repr  - The type representation to check.
+   * @param depth - Recursion depth (guards against pathological nests).
+   * @returns `true` if the type or any nested field has a Finalizer.
+   */
+  private typeHasFinalizer(repr: TypeRepr, depth: number): boolean {
+    if (depth > 64) {
+      return false;
+    }
+    if (
+      repr.kind === "Error" ||
+      repr.kind === "Never" ||
+      repr.kind === "Void" ||
+      repr.kind === "Primitive" ||
+      repr.kind === "Fn" ||
+      repr.kind === "TypeVar"
+    ) {
+      return false;
+    }
+    // Nominal types: check for a direct Finalizer method.
+    const nominalDefIdRes: LookupResult<DefId> = this.nominalDefIdOf(repr);
+    if (nominalDefIdRes.ok) {
+      const nominalDefId: DefId = nominalDefIdRes.value;
+      if (this.finalizerMethods.has(nominalDefId)) {
+        return true;
+      }
+    }
+    // Composite types: recurse into fields via the signature lookup.
+    // `Struct`/`Enum`/`Union` types expose fields via `signatureOf(defId)`;
+    // `StructRecord` exposes fields directly; `Tuple` exposes elements.
+    let fieldTypeIdIter: Iterable<TypeId>;
+    if (repr.kind === "Struct" || repr.kind === "Enum" || repr.kind === "Union") {
+      const sig: Signature = this.checker.signatureOf(repr.defId);
+      fieldTypeIdIter = sig.fields.map((f: FieldInfo): TypeId => this.interner.intern(f.ty));
+    } else if (repr.kind === "EnumVariant") {
+      const sig: Signature = this.checker.signatureOf(repr.enumDefId);
+      fieldTypeIdIter = sig.fields.map((f: FieldInfo): TypeId => this.interner.intern(f.ty));
+    } else if (repr.kind === "StructRecord") {
+      fieldTypeIdIter = repr.fields.values();
+    } else if (repr.kind === "Tuple") {
+      fieldTypeIdIter = repr.elems;
+    } else if (repr.kind === "Array") {
+      // Array drops recurse into each element. Only emit a real drop
+      // if the element type has a finalizer.
+      fieldTypeIdIter = [repr.elem];
+    } else if (repr.kind === "Ref" || repr.kind === "Ptr") {
+      // Ref/Ptr drops don't recurse — the pointee is not owned.
+      return false;
+    } else {
+      return false;
+    }
+    for (const fieldTypeId of fieldTypeIdIter) {
+      const fieldRepr: TypeRepr = this.interner.resolve(fieldTypeId);
+      if (this.typeHasFinalizer(fieldRepr, depth + 1)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   /**
@@ -922,16 +1099,17 @@ export class CStmtLowering {
           // result type. Try to recover a concrete type from the
           // rvalue's operands (e.g. for `b0 & 0xE0`, the constant
           // operand `0xE0` carries its own type).
-          const recovered: TypeId | undefined = this.recoverTypeFromRvalue(rv);
-          if (recovered === undefined) {
+          const recovered: LookupResult<TypeId> = this.recoverTypeFromRvalue(rv);
+          if (!recovered.ok) {
             continue;
           }
-          const recoveredRepr: TypeRepr = this.interner.resolve(recovered);
+          const recoveredValue: TypeId = recovered.value;
+          const recoveredRepr: TypeRepr = this.interner.resolve(recoveredValue);
           if (recoveredRepr.kind === "Error" || recoveredRepr.kind === "Void") {
             continue;
           }
-          if (recovered !== currentType) {
-            this.localTypes.set(place.local, recovered);
+          if (recoveredValue !== currentType) {
+            this.localTypes.set(place.local, recoveredValue);
             changed = true;
           }
           continue;
@@ -998,10 +1176,11 @@ export class CStmtLowering {
    * @param func - The Call's callee operand.
    */
   private refineFromCall(dest: Place, func: Operand, unwind: number | null): void {
-    const calleeDefId: DefId | undefined = this.extractCalleeDefId(func);
-    if (calleeDefId === undefined) {
+    const calleeDefIdRes: LookupResult<DefId> = this.extractCalleeDefId(func);
+    if (!calleeDefIdRes.ok) {
       return;
     }
+    const calleeDefId: DefId = calleeDefIdRes.value;
     const sig: Signature = this.checker.signatureOf(calleeDefId);
 
     if (dest.projections.length === 0) {
@@ -1078,7 +1257,7 @@ export class CStmtLowering {
    * @returns The recovered `TypeId`, or `undefined` if no concrete
    *          type could be recovered from the operands.
    */
-  private recoverTypeFromRvalue(rv: Rvalue): TypeId | undefined {
+  private recoverTypeFromRvalue(rv: Rvalue): LookupResult<TypeId> {
     switch (rv.kind) {
       case "BinOp":
         return this.firstConcreteOperandType([rv.lhs, rv.rhs]);
@@ -1096,8 +1275,7 @@ export class CStmtLowering {
         // Casts carry an explicit target `.type` — but if it is Error,
         // there is nothing else to recover. The other variants listed
         // here do not carry a usable result-type field.
-        const notFound: TypeId | undefined = undefined;
-        return notFound;
+        return notFound<TypeId>();
       }
     }
   }
@@ -1110,22 +1288,21 @@ export class CStmtLowering {
    * refined) type.
    *
    * @param operands - The operands to scan.
-   * @returns The first concrete `TypeId`, or `undefined`.
+   * @returns The first concrete `TypeId`, or `NotFound` if none.
    */
-  private firstConcreteOperandType(operands: readonly Operand[]): TypeId | undefined {
+  private firstConcreteOperandType(operands: readonly Operand[]): LookupResult<TypeId> {
     for (const op of operands) {
-      const opType: TypeId | undefined = this.operandTypeId(op);
-      if (opType === undefined) {
+      const opType: LookupResult<TypeId> = this.operandTypeId(op);
+      if (!opType.ok) {
         continue;
       }
-      const opRepr: TypeRepr = this.interner.resolve(opType);
+      const opRepr: TypeRepr = this.interner.resolve(opType.value);
       if (opRepr.kind === "Error") {
         continue;
       }
-      return opType;
+      return ok<TypeId, NotFound>(opType.value);
     }
-    const notFound: TypeId | undefined = undefined;
-    return notFound;
+    return notFound<TypeId>();
   }
 
   /**
@@ -1136,27 +1313,28 @@ export class CStmtLowering {
    * @param op - The operand to inspect.
    * @returns The operand's `TypeId`, or `undefined` if not available.
    */
-  private operandTypeId(op: Operand): TypeId | undefined {
+  private operandTypeId(op: Operand): LookupResult<TypeId> {
     switch (op.kind) {
       case "Const": {
         const val = op.value;
         if (val.kind === "Int" || val.kind === "Float" || val.kind === "Null") {
-          return val.type;
+          return ok<TypeId, NotFound>(val.type);
         }
         if (val.kind === "Bool") {
-          return this.interner.intern(primType("Bool"));
+          return ok<TypeId, NotFound>(this.interner.intern(primType("Bool")));
         }
         if (val.kind === "Char") {
-          return this.interner.intern(primType("Char"));
+          return ok<TypeId, NotFound>(this.interner.intern(primType("Char")));
         }
         if (val.kind === "Str" || val.kind === "Bytes") {
-          return this.interner.intern({ kind: "Span", elem: this.interner.intern(primType("U8")) });
+          return ok<TypeId, NotFound>(
+            this.interner.intern({ kind: "Span", elem: this.interner.intern(primType("U8")) }),
+          );
         }
         if (val.kind === "GlobalRef") {
-          return val.type;
+          return ok<TypeId, NotFound>(val.type);
         }
-        const notFound: TypeId | undefined = undefined;
-        return notFound;
+        return notFound<TypeId>();
       }
       case "Use": {
         // Project through Field/Deref/Index so Error-typed BinOp recovery
@@ -1164,10 +1342,11 @@ export class CStmtLowering {
         // base local type (`FormatOptions*`). Matches {@link CExprLowering.operandTypeId}.
         const baseType: TypeId | undefined = this.localTypes.get(op.place.local);
         if (baseType === undefined) {
-          const absent: TypeId | undefined = undefined;
-          return absent;
+          return notFound<TypeId>();
         }
-        return this.projectTypeThroughProjections(baseType, op.place.projections);
+        return ok<TypeId, NotFound>(
+          this.projectTypeThroughProjections(baseType, op.place.projections),
+        );
       }
     }
   }
@@ -1244,12 +1423,12 @@ export class CStmtLowering {
    * @param place   - The place being dropped.
    */
   private lowerDrop(emitter: CEmitter, place: Place): void {
-    const typeId: TypeId | undefined = this.placeTypeId(place);
-    if (typeId === undefined) {
+    const typeIdRes: LookupResult<TypeId> = this.placeTypeId(place);
+    if (!typeIdRes.ok) {
       emitter.appendComment(`drop ${this.expr.lowerPlace(place)}`);
       return;
     }
-    const emitted: boolean = this.emitDropForType(emitter, place, typeId, 0);
+    const emitted: boolean = this.emitDropForType(emitter, place, typeIdRes.value, 0);
     if (!emitted) {
       emitter.appendComment(`drop ${this.expr.lowerPlace(place)}`);
     }
@@ -1275,18 +1454,21 @@ export class CStmtLowering {
     }
     // Nominal types (struct / enum / union / opaque): prefer a direct
     // Finalizer::finalize call when the type conforms.
-    const nominalDefId: DefId | null = this.nominalDefIdOf(repr);
-    if (nominalDefId !== null) {
+    const nominalDefIdRes: LookupResult<DefId> = this.nominalDefIdOf(repr);
+    if (nominalDefIdRes.ok) {
+      const nominalDefId: DefId = nominalDefIdRes.value;
       const entry: FinalizerMethodEntry | undefined = this.finalizerMethods.get(nominalDefId);
       if (entry !== undefined) {
-        let mangled: string | null = entry.mangled;
-        if (mangled === null && this.finalizerNameResolver !== null) {
+        let mangled: LookupResult<string> =
+          entry.mangled !== null ? ok<string, NotFound>(entry.mangled) : notFound<string>();
+        if (!mangled.ok && this.finalizerNameResolver !== null) {
           mangled = this.finalizerNameResolver(entry.methodDefId, typeId);
         }
-        if (mangled !== null) {
+        if (mangled.ok) {
+          const mangledSym: string = mangled.value;
           const placeExpr: string = this.expr.lowerPlace(place);
           // `self: mut Self` → pointer parameter; pass the place's address.
-          emitter.appendLine(`${mangled}(&(${placeExpr}));`);
+          emitter.appendLine(`${mangledSym}(&(${placeExpr}));`);
           // Per EVEN_NEWER_ISSUES.md Issue 5: The Finalizer::finalize
           // call handles the type's own resources, but we must ALSO
           // recurse into composite fields to drop any nested
@@ -1520,8 +1702,9 @@ export class CStmtLowering {
     }
     const dest: string = this.expr.lowerPlace(place);
     const value: string = this.expr.lowerRvalue(rvalue);
-    const destType: TypeId | undefined = this.placeTypeId(place);
-    if (destType !== undefined) {
+    const destTypeRes: LookupResult<TypeId> = this.placeTypeId(place);
+    if (destTypeRes.ok) {
+      const destType: TypeId = destTypeRes.value;
       const destRecord = this.layout.layoutOf(destType);
       // ZST destinations cannot accept an assignment — emit a no-op comment.
       if (destRecord.isZst) {
@@ -2189,6 +2372,7 @@ export class CStmtLowering {
     // enclosing-function signature-based parameter assignment.
     this.closureBodyMode = true;
     const readLocals: Set<number> = this.collectReadLocalIds(body);
+    const assignedLocals: Set<number> = this.collectAssignedLocalIds(body);
     for (const local of body.locals) {
       const localIdNum: number = local.id;
       if (local.globalDefId !== undefined) continue;
@@ -2201,10 +2385,24 @@ export class CStmtLowering {
       const effectiveType: TypeId = refinedType ?? local.type;
       const record = this.layout.layoutOf(effectiveType);
       this.localCTypes.set(localIdNum, record.cTypeName);
-      const unused: string =
-        localIdNum > 0 && !readLocals.has(localIdNum) ? " __attribute__((unused))" : "";
-      const init: string = record.isZst ? "{}" : "{0}";
-      emitter.appendLine(`${record.cTypeName} ${localName}${unused} = ${init};`);
+      // Skip declaring unread ZST / Void locals (P5.2: avoids
+      // `-Wunused-but-set-variable` under `-Wall -Wextra`). Locals
+      // that are still read (e.g. returned ZST structs) must keep
+      // a decl so the C return statement is well-formed.
+      let cTypeName: string = record.cTypeName;
+      let isZstDecl: boolean = record.isZst;
+      if (cTypeName === "void") {
+        cTypeName = "aster_void_t";
+        isZstDecl = true;
+      }
+      if (isZstDecl && !readLocals.has(localIdNum)) {
+        continue;
+      }
+      const zstMarker: string = isZstDecl ? " /* ZST */" : "";
+      const isAssignedBeforeRead: boolean = assignedLocals.has(localIdNum);
+      const initSuffix: string = isZstDecl ? " = {}" : isAssignedBeforeRead ? "" : " = {0}";
+      const unusedAttr: string = readLocals.has(localIdNum) ? "" : " __attribute__((unused))";
+      emitter.appendLine(`${cTypeName} ${localName}${unusedAttr}${initSuffix};${zstMarker}`);
     }
     // Emit parameter assignments from _argN to parameter locals.
     for (let i = 1; i <= body.argCount; i += 1) {
@@ -2287,10 +2485,11 @@ export class CStmtLowering {
     if (destRepr.kind !== "Sum") {
       return false;
     }
-    const srcType: TypeId | undefined = this.placeTypeId(srcPlace);
-    if (srcType === undefined) {
+    const srcTypeRes: LookupResult<TypeId> = this.placeTypeId(srcPlace);
+    if (!srcTypeRes.ok) {
       return false;
     }
+    const srcType: TypeId = srcTypeRes.value;
     if ((srcType as number) === (destType as number)) {
       return false;
     }
@@ -2323,8 +2522,9 @@ export class CStmtLowering {
   private lowerMove(emitter: CEmitter, dest: Place, src: Place): void {
     const destExpr: string = this.expr.lowerPlace(dest);
     const srcExpr: string = this.expr.lowerPlace(src);
-    const destType: TypeId | undefined = this.placeTypeId(dest);
-    if (destType !== undefined) {
+    const destTypeRes: LookupResult<TypeId> = this.placeTypeId(dest);
+    if (destTypeRes.ok) {
+      const destType: TypeId = destTypeRes.value;
       const destRecord = this.layout.layoutOf(destType);
       if (destRecord.isZst) {
         emitter.appendComment(`ZST move: ${destExpr} = ${srcExpr}`);
@@ -2367,8 +2567,9 @@ export class CStmtLowering {
   private lowerCopy(emitter: CEmitter, dest: Place, src: Place): void {
     const destExpr: string = this.expr.lowerPlace(dest);
     const srcExpr: string = this.expr.lowerPlace(src);
-    const destType: TypeId | undefined = this.placeTypeId(dest);
-    if (destType !== undefined) {
+    const destTypeRes: LookupResult<TypeId> = this.placeTypeId(dest);
+    if (destTypeRes.ok) {
+      const destType: TypeId = destTypeRes.value;
       const destRecord = this.layout.layoutOf(destType);
       if (destRecord.isZst) {
         emitter.appendComment(`ZST copy: ${destExpr} = ${srcExpr}`);
@@ -2429,7 +2630,8 @@ export class CStmtLowering {
     unwind: BlockId | null,
   ): void {
     const destExpr: string = this.expr.lowerPlace(dest);
-    const calleeDefId: DefId | undefined = this.extractCalleeDefId(func);
+    const calleeDefIdRes: LookupResult<DefId> = this.extractCalleeDefId(func);
+    const calleeDefId: DefId | undefined = calleeDefIdRes.ok ? calleeDefIdRes.value : undefined;
     // Per EVEN_NEWER_ISSUES.md Issue 3: collect temporary declarations
     // for compound literal arguments that are passed by pointer. A C
     // compound literal has automatic storage duration only until the
@@ -2467,16 +2669,17 @@ export class CStmtLowering {
       // coercion. Must run before the generic composite/pointer
       // mismatch fallbacks, which would otherwise emit NULL / `{0}`
       // and silently drop the witness.
-      const argTypeIdForExistential: TypeId | null = this.expr.operandTypeIdStrict(a);
-      if (argTypeIdForExistential !== null) {
-        const existentialCoerced: string | null = this.coerceToExistential(
+      const argTypeIdForExistentialRes: LookupResult<TypeId> = this.expr.operandTypeIdStrict(a);
+      if (argTypeIdForExistentialRes.ok) {
+        const argTypeIdForExistential: TypeId = argTypeIdForExistentialRes.value;
+        const existentialCoerced: LookupResult<string> = this.coerceToExistential(
           emitter,
           argExpr,
           argTypeIdForExistential,
           paramRepr,
         );
-        if (existentialCoerced !== null) {
-          return existentialCoerced;
+        if (existentialCoerced.ok) {
+          return existentialCoerced.value;
         }
       }
       // String-literal → Span[U8] coercion. Per Spec §3 (Literals):
@@ -2543,7 +2746,7 @@ export class CStmtLowering {
       // at the cost of the runtime value. The proper fix is in Phase 7/8
       // to propagate the correct argument types so the operand's TypeId
       // is always available here.
-      const argTypeIdStrict: TypeId | null = this.expr.operandTypeIdStrict(a);
+      const argTypeIdStrictRes: LookupResult<TypeId> = this.expr.operandTypeIdStrict(a);
       // Use BOTH the TypeRepr kind AND the C type name to detect
       // pointer-ness. Generic type parameters (TypeVar) and `Any`
       // lower to `void*` in C even though their TypeRepr.kind is
@@ -2559,7 +2762,7 @@ export class CStmtLowering {
       const paramIsPointer: boolean =
         paramRepr.kind === "Ref" || paramRepr.kind === "Ptr" || paramCTypeIsPointer;
       const paramIsComposite: boolean = this.expr.isCompositeType(paramTypeId);
-      if (argTypeIdStrict === null) {
+      if (!argTypeIdStrictRes.ok) {
         // Composite parameters expect a struct/enum value; a raw pointer
         // or scalar argument expression cannot satisfy that signature.
         // Coerce to the parameter's zero value. For pointer parameters,
@@ -2573,7 +2776,7 @@ export class CStmtLowering {
         }
         return argExpr;
       }
-      const argTypeId: TypeId = argTypeIdStrict;
+      const argTypeId: TypeId = argTypeIdStrictRes.value;
       const argLayout = this.layout.layoutOf(argTypeId);
       // If the argument's C type matches the parameter's C type, no
       // coercion needed.
@@ -2703,13 +2906,15 @@ export class CStmtLowering {
     // clang and gcc accept the call without `-Wincompatible-pointer-types`
     // / `-Wpointer-sign` (char may be signed; uint8_t is unsigned).
     const coercedArgs: string[] = this.coerceCStringLibcArgs(calleeDefId, argExprs);
-    const recvTypeId: TypeId | undefined =
-      args.length > 0 ? (this.expr.operandTypeIdStrict(args[0]!) ?? undefined) : undefined;
-    const argTypeIds: TypeId[] = args.map(
-      (op: Operand): TypeId =>
-        this.expr.operandTypeIdStrict(op) ?? this.interner.intern({ kind: "Error" }),
-    );
-    const resultTypeId: TypeId | undefined = this.placeTypeId(dest) ?? undefined;
+    const recvTypeRes: LookupResult<TypeId> =
+      args.length > 0 ? this.expr.operandTypeIdStrict(args[0]!) : notFound<TypeId>();
+    const recvTypeId: TypeId | undefined = recvTypeRes.ok ? recvTypeRes.value : undefined;
+    const argTypeIds: TypeId[] = args.map((op: Operand): TypeId => {
+      const r: LookupResult<TypeId> = this.expr.operandTypeIdStrict(op);
+      return r.ok ? r.value : this.interner.intern({ kind: "Error" });
+    });
+    const resultTypeIdRes: LookupResult<TypeId> = this.placeTypeId(dest);
+    const resultTypeId: TypeId | undefined = resultTypeIdRes.ok ? resultTypeIdRes.value : undefined;
     const callExpr: string = this.expr.lowerCall(
       calleeDefId,
       coercedArgs,
@@ -2783,8 +2988,9 @@ export class CStmtLowering {
       valExprToAssign = `${resTemp}._ok`;
     }
 
-    const destType: TypeId | undefined = this.placeTypeId(dest);
-    if (destType !== undefined) {
+    const destTypeRes: LookupResult<TypeId> = this.placeTypeId(dest);
+    if (destTypeRes.ok) {
+      const destType: TypeId = destTypeRes.value;
       const destRecord = this.layout.layoutOf(destType);
       if (destRecord.isZst) {
         // The destination local is a zero-sized type (e.g. `Void`),
@@ -3037,10 +3243,11 @@ export class CStmtLowering {
     if (destRepr.kind !== "Sum") {
       return false;
     }
-    const srcType: TypeId | undefined = this.rvalueSourceType(rvalue);
-    if (srcType === undefined) {
+    const srcTypeRes: LookupResult<TypeId> = this.rvalueSourceType(rvalue);
+    if (!srcTypeRes.ok) {
       return false;
     }
+    const srcType: TypeId = srcTypeRes.value;
     if ((srcType as number) === (destType as number)) {
       return false;
     }
@@ -3101,28 +3308,27 @@ export class CStmtLowering {
    * @param rvalue - MIR rvalue.
    * @returns Source TypeId when known.
    */
-  private rvalueSourceType(rvalue: Rvalue): TypeId | undefined {
+  private rvalueSourceType(rvalue: Rvalue): LookupResult<TypeId> {
     switch (rvalue.kind) {
       case "Use":
         return this.operandSourceType(rvalue.operand);
       case "Cast":
-        return rvalue.type;
+        return ok<TypeId, NotFound>(rvalue.type);
       case "BinOp":
-        return rvalue.type;
+        return ok<TypeId, NotFound>(rvalue.type);
       case "UnaryOp":
-        return rvalue.type;
+        return ok<TypeId, NotFound>(rvalue.type);
       case "Aggregate":
-        return rvalue.ty;
+        return ok<TypeId, NotFound>(rvalue.ty);
       case "Repeat":
-        return rvalue.type;
+        return ok<TypeId, NotFound>(rvalue.type);
       case "Null":
-        return rvalue.type;
+        return ok<TypeId, NotFound>(rvalue.type);
       case "Discriminant":
       case "Len":
       case "Ref":
       case "Ptr": {
-        const absent: TypeId | undefined = undefined;
-        return absent;
+        return notFound<TypeId>();
       }
     }
   }
@@ -3134,14 +3340,15 @@ export class CStmtLowering {
    * @param operand - MIR operand.
    * @returns TypeId when known.
    */
-  private operandSourceType(operand: Operand): TypeId | undefined {
+  private operandSourceType(operand: Operand): LookupResult<TypeId> {
     if (operand.kind === "Use") {
       const base: TypeId | undefined = this.localTypes.get(operand.place.local);
       if (base === undefined) {
-        const absent: TypeId | undefined = undefined;
-        return absent;
+        return notFound<TypeId>();
       }
-      return this.projectTypeThroughProjections(base, operand.place.projections);
+      return ok<TypeId, NotFound>(
+        this.projectTypeThroughProjections(base, operand.place.projections),
+      );
     }
     if (operand.kind === "Const") {
       const c = operand.value;
@@ -3150,21 +3357,22 @@ export class CStmtLowering {
         case "Float":
         case "Null":
         case "GlobalRef":
-          return c.type;
+          return ok<TypeId, NotFound>(c.type);
         case "Bool":
-          return this.interner.intern(primType("Bool"));
+          return ok<TypeId, NotFound>(this.interner.intern(primType("Bool")));
         case "Str":
         case "Bytes":
-          return this.interner.intern({
-            kind: "Span",
-            elem: this.interner.intern(primType("U8")),
-          });
+          return ok<TypeId, NotFound>(
+            this.interner.intern({
+              kind: "Span",
+              elem: this.interner.intern(primType("U8")),
+            }),
+          );
         case "Char":
-          return this.interner.intern(primType("Char"));
+          return ok<TypeId, NotFound>(this.interner.intern(primType("Char")));
       }
     }
-    const absent: TypeId | undefined = undefined;
-    return absent;
+    return notFound<TypeId>();
   }
 
   /**
@@ -3317,9 +3525,13 @@ export class CStmtLowering {
    * @param p - The place to inspect.
    * @returns The TypeId, or `undefined` if not resolvable.
    */
-  private placeTypeId(p: Place): TypeId | undefined {
+  private placeTypeId(p: Place): LookupResult<TypeId> {
     if (p.projections.length === 0) {
-      return this.localTypes.get(p.local);
+      const baseType: TypeId | undefined = this.localTypes.get(p.local);
+      if (baseType === undefined) {
+        return notFound<TypeId>();
+      }
+      return ok<TypeId, NotFound>(baseType);
     }
     // For projected places, walk the projection chain to compute the
     // actual projected type. This is critical for `lowerAssign` to
@@ -3334,10 +3546,9 @@ export class CStmtLowering {
     // the previous behavior for those cases.
     const baseType: TypeId | undefined = this.localTypes.get(p.local);
     if (baseType === undefined) {
-      const absent: TypeId | undefined = undefined;
-      return absent;
+      return notFound<TypeId>();
     }
-    return this.projectTypeThroughProjections(baseType, p.projections);
+    return ok<TypeId, NotFound>(this.projectTypeThroughProjections(baseType, p.projections));
   }
 
   /**
@@ -3363,10 +3574,9 @@ export class CStmtLowering {
     argExpr: string,
     argTypeId: TypeId,
     paramRepr: TypeRepr,
-  ): string | null {
+  ): LookupResult<string> {
     if (this.vtableBuilder === null) {
-      const absent: string | null = null;
-      return absent;
+      return notFound<string>();
     }
     // Unwrap `ref`/`mut` / `ptr` on the parameter to reach the
     // underlying `any Interface` (if any).
@@ -3377,8 +3587,7 @@ export class CStmtLowering {
       anyRepr = this.interner.resolve(paramRepr.inner);
     }
     if (anyRepr.kind !== "Any" || anyRepr.interfaces.length === 0) {
-      const absent: string | null = null;
-      return absent;
+      return notFound<string>();
     }
     // Strip ref/ptr wrappers on the argument to find the concrete
     // nominal type DefId.
@@ -3391,25 +3600,24 @@ export class CStmtLowering {
     }
     // Already an existential — leave to the ordinary cast path.
     if (argRepr.kind === "Any") {
-      const absent: string | null = null;
-      return absent;
+      return notFound<string>();
     }
-    const concreteDefId: DefId | null = this.nominalDefIdOf(argRepr);
-    if (concreteDefId === null) {
-      const absent: string | null = null;
-      return absent;
+    const concreteDefIdRes: LookupResult<DefId> = this.nominalDefIdOf(argRepr);
+    if (!concreteDefIdRes.ok) {
+      return notFound<string>();
     }
+    const concreteDefId: DefId = concreteDefIdRes.value;
     const vtInits: string[] = [];
     for (let i: number = 0; i < anyRepr.interfaces.length; i++) {
       const ifaceDefId: DefId = anyRepr.interfaces[i]!.defId;
-      const vtableName: string | null = this.vtableBuilder.vtableInstanceName(
+      const vtableNameRes: LookupResult<string> = this.vtableBuilder.vtableInstanceName(
         concreteDefId,
         ifaceDefId,
       );
-      if (vtableName === null) {
-        const absent: string | null = null;
-        return absent;
+      if (!vtableNameRes.ok) {
+        return notFound<string>();
       }
+      const vtableName: string = vtableNameRes.value;
       const fieldName: string = anyRepr.interfaces.length === 1 ? "_vtable" : `_vt_${i}`;
       vtInits.push(`.${fieldName} = &${vtableName}`);
     }
@@ -3427,9 +3635,9 @@ export class CStmtLowering {
       `${existLayout.cTypeName} ${tempName} = { ._data = (void*)(${dataExpr}), ${vtInits.join(", ")} };`,
     );
     if (wantsPointer) {
-      return `&${tempName}`;
+      return ok<string, NotFound>(`&${tempName}`);
     }
-    return tempName;
+    return ok<string, NotFound>(tempName);
   }
 
   /**
@@ -3439,17 +3647,16 @@ export class CStmtLowering {
    * @param repr - The type representation.
    * @returns The DefId, or `null`.
    */
-  private nominalDefIdOf(repr: TypeRepr): DefId | null {
+  private nominalDefIdOf(repr: TypeRepr): LookupResult<DefId> {
     if (
       repr.kind === "Struct" ||
       repr.kind === "Enum" ||
       repr.kind === "Union" ||
       repr.kind === "Opaque"
     ) {
-      return repr.defId;
+      return ok<DefId, NotFound>(repr.defId);
     }
-    const absent: DefId | null = null;
-    return absent;
+    return notFound<DefId>();
   }
 
   /**
@@ -3462,12 +3669,11 @@ export class CStmtLowering {
    * @param func - The Call instruction's `func` operand.
    * @returns The callee's DefId, or `undefined` if not directly resolvable.
    */
-  private extractCalleeDefId(func: Operand): DefId | undefined {
+  private extractCalleeDefId(func: Operand): LookupResult<DefId> {
     if (func.kind === "Const" && func.value.kind === "GlobalRef") {
-      return func.value.defId;
+      return ok<DefId, NotFound>(func.value.defId);
     }
-    const notResolvable: DefId | undefined = undefined;
-    return notResolvable;
+    return notFound<DefId>();
   }
 
   /**
@@ -3484,10 +3690,11 @@ export class CStmtLowering {
     if (calleeDefId === undefined || args.length === 0) {
       return [...args];
     }
-    const name: string | null = this.expr.lookupCalleeSourceName(calleeDefId);
-    if (name === null) {
+    const nameRes: LookupResult<string> = this.expr.lookupCalleeSourceName(calleeDefId);
+    if (!nameRes.ok) {
       return [...args];
     }
+    const name: string = nameRes.value;
     // Positions that are C string pointers (`char*` / `const char*`):
     //   printf(fmt, …)              → 0
     //   sprintf(buf, fmt, …)        → 0, 1
@@ -3625,10 +3832,10 @@ export class CStmtLowering {
         return;
       }
 
-      const valTypeId =
+      const valTypeIdRes: LookupResult<TypeId> =
         value.kind === "Use" ? this.placeTypeId(value.place) : this.operandTypeId(value);
 
-      const valLayout = valTypeId !== undefined ? this.layout.layoutOf(valTypeId) : null;
+      const valLayout = valTypeIdRes.ok ? this.layout.layoutOf(valTypeIdRes.value) : null;
       const errLayout = this.layout.layoutOf(errTid);
 
       let isErr = false;
@@ -3848,10 +4055,10 @@ export class CStmtLowering {
         return this.layout.layoutOf(valueType).cTypeName === "void*";
       })();
     const needsZeroValue: boolean = isNullValue || isCompositeToPrimitive || isVoidPtrToPrimitive;
-    const valueType: TypeId | undefined =
+    const valueTypeRes: LookupResult<TypeId> =
       value.kind === "Use" ? this.placeTypeId(value.place) : this.operandTypeId(value);
     const isValueComposite: boolean =
-      valueType !== undefined && this.expr.isCompositeType(valueType);
+      valueTypeRes.ok && this.expr.isCompositeType(valueTypeRes.value);
 
     const zstInit2 = returnTypeRecord.isZst ? "{}" : "{0}";
     const castedExpr: string = isComposite

@@ -209,9 +209,9 @@ export const E0611_TASK_INTO_MUTBYPASS: string = "E0611";
  */
 export class LoanTracker {
   /** The loan table: `LoanId -> Loan`. */
-  private readonly loans: Map<number, Loan> = new Map();
+  private readonly loans: Map<LoanId, Loan> = new Map();
   /** The set of currently-live loan IDs. */
-  private readonly liveLoans: Set<number> = new Set();
+  private readonly liveLoans: Set<LoanId> = new Set();
   /** The accumulated diagnostics. */
   private readonly diagnostics: LoanDiagnostic[] = [];
   /** The next loan ID to allocate (starts at 1; 0 reserved for "no loan"). */
@@ -235,7 +235,7 @@ export class LoanTracker {
    * set (loans whose holding reference is read in this block) and the
    * `kill` set (loans killed when the holding local is dropped).
    */
-  private readonly loansByHoldingLocal: Map<number, number[]> = new Map();
+  private readonly loansByHoldingLocal: Map<number, LoanId[]> = new Map();
   /**
    * Lookup from `LocalId` (as number) to the loan IDs whose borrowed
    * place's base local is that local. Populated by {@link issueLoan};
@@ -345,7 +345,7 @@ export class LoanTracker {
     // Index by holdingLocal for the RegionGraph's `use`/`kill` sets.
     if (holdingLocal !== null) {
       const localKey: number = holdingLocal;
-      let holdingList: number[] | undefined = this.loansByHoldingLocal.get(localKey);
+      let holdingList: LoanId[] | undefined = this.loansByHoldingLocal.get(localKey);
       if (holdingList === undefined) {
         holdingList = [];
         this.loansByHoldingLocal.set(localKey, holdingList);
@@ -376,7 +376,7 @@ export class LoanTracker {
    * @param id - The loan ID.
    * @returns The Loan record, or undefined if not found.
    */
-  public getLoan(id: LoanId | number): Loan | undefined {
+  public getLoan(id: LoanId): Loan | undefined {
     return this.loans.get(id);
   }
 
@@ -524,7 +524,7 @@ export class LoanTracker {
    * @param span         - Source span of the return.
    */
   public validateReturnLocalRef(holdingLocal: LocalId, span: SourceSpan): void {
-    const held: readonly number[] = this.loansForHoldingLocal(holdingLocal);
+    const held: readonly LoanId[] = this.loansForHoldingLocal(holdingLocal);
     for (const loanId of held) {
       const loan: Loan | undefined = this.loans.get(loanId);
       if (loan === undefined) {
@@ -568,7 +568,7 @@ export class LoanTracker {
       if (hasReceiver && i === 0) {
         continue;
       }
-      const held: readonly number[] = this.loansForHoldingLocal(local);
+      const held: readonly LoanId[] = this.loansForHoldingLocal(local);
       for (const loanId of held) {
         const loan: Loan | undefined = this.loans.get(loanId);
         if (loan === undefined || !loan.loopScoped) {
@@ -652,7 +652,7 @@ export class LoanTracker {
    * @param local - The base local whose loans should be killed.
    */
   public killLoansForLocal(local: number): void {
-    const toKill: number[] = [];
+    const toKill: LoanId[] = [];
     for (const loanId of this.liveLoans) {
       const loan: Loan | undefined = this.loans.get(loanId);
       if (loan === undefined) {
@@ -687,7 +687,7 @@ export class LoanTracker {
   /**
    * The set of currently-live loan IDs.
    */
-  public get liveLoanIds(): readonly number[] {
+  public get liveLoanIds(): readonly LoanId[] {
     return Array.from(this.liveLoans);
   }
 
@@ -1004,8 +1004,8 @@ export class LoanTracker {
    * @param local - The holding local's ID.
    * @returns The list of loan IDs held by that local (empty if none).
    */
-  public loansForHoldingLocal(local: number): readonly number[] {
-    const list: number[] | undefined = this.loansByHoldingLocal.get(local);
+  public loansForHoldingLocal(local: number): readonly LoanId[] {
+    const list: LoanId[] | undefined = this.loansByHoldingLocal.get(local);
     return list ?? [];
   }
 
@@ -1030,7 +1030,7 @@ export class LoanTracker {
    *
    * @param loanIds - The set of loan IDs that should be live.
    */
-  public setLiveSet(loanIds: ReadonlySet<number>): void {
+  public setLiveSet(loanIds: ReadonlySet<LoanId>): void {
     this.liveLoans.clear();
     for (const id of loanIds) {
       // Only mark loans that actually exist (skip stale / foreign IDs).

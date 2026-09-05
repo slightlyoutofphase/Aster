@@ -33,6 +33,7 @@ import {
   type AmuTypeNode,
 } from "./AmuFormat";
 import { AmuReader } from "./AmuReader";
+import { type LookupResult } from "../common/Result";
 import type {
   BasicBlock,
   Constant,
@@ -148,9 +149,11 @@ export function dumpAmuBytes(bytes: Uint8Array, sourceLabel: string): AmuDumpRes
     lines.push(
       `    signatureHash=0x${ex.signatureHash.toString(16).padStart(16, "0")} signatureOffset=${ex.signatureOffset} irBlockOffset=${ex.irBlockOffset === AMU_IR_BLOCK_SENTINEL ? "SENTINEL" : String(ex.irBlockOffset)}`,
     );
-    const contract: AmuSignatureContract | null = reader.readSignaturePayloadAt(ex.signatureOffset);
-    if (contract !== null) {
-      lines.push(...formatSignatureContract(contract, strings));
+    const contractRes: LookupResult<AmuSignatureContract> = reader.readSignaturePayloadAt(
+      ex.signatureOffset,
+    );
+    if (contractRes.ok) {
+      lines.push(...formatSignatureContract(contractRes.value, strings));
     } else {
       lines.push(`    signature: <unavailable>`);
     }
@@ -191,13 +194,14 @@ export function dumpAmuBytes(bytes: Uint8Array, sourceLabel: string): AmuDumpRes
     if (ex.irBlockOffset === AMU_IR_BLOCK_SENTINEL || ex.irBlockOffset === 0) {
       continue;
     }
-    const decoded = reader.readIrBlockAt(ex.irBlockOffset);
-    if (decoded === null) {
+    const decodedRes = reader.readIrBlockAt(ex.irBlockOffset);
+    if (!decodedRes.ok) {
       lines.push(
         `  [export 0x${(ex.canonicalId >>> 0).toString(16)}] irOffset=${ex.irBlockOffset}: <decode failed>`,
       );
       continue;
     }
+    const decoded = decodedRes.value;
     mirCount += 1;
     const name: string = reader.readStringAt(ex.nameStringIndex);
     lines.push(

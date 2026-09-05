@@ -34,7 +34,7 @@
  * manifest is treated identically to a disk-backed manifest downstream.
  */
 
-import { err, ok, type Result } from "../common/Result";
+import { err, ok, type Result, notFound, type NotFound, type LookupResult } from "../common/Result";
 import type { PackageManifest, MetaCapabilities } from "../driver/Workspace";
 
 /**
@@ -1017,15 +1017,115 @@ export function synthesizeEphemeralManifest(
  * field's own value to prevent recursive impossibility").
  *
  * Used by the {@link SriValidator} when computing the Package Identity Hash.
- * The replacement is byte-for-byte: only the value of the `hash` field is
- * blanked; all other bytes (including whitespace, comments, and field
- * ordering) are preserved verbatim.
+ * The replacement is byte-for-byte: only the value of the TOP-LEVEL `hash`
+ * field is blanked; all other bytes (including whitespace, comments, field
+ * ordering, AND nested dependency `hash` fields inside `dependencies: { ... }`)
+ * are preserved verbatim.
+ *
+ * Per §14.6.5, only the package's OWN `hash` field is excluded from the
+ * identity hash computation. Nested dependency hashes (which record the
+ * parent's recorded hash for each dependency) MUST be included so that a
+ * change to a dependency's hash contributes to the parent's identity.
  *
  * @param manifestRaw - The raw bytes of the `package.manifest` file.
- * @returns The structural bytes with the `hash` value blanked.
+ * @returns The structural bytes with the top-level `hash` value blanked.
  */
 export function stripHashValueForSri(manifestRaw: Uint8Array): Uint8Array {
   const text: string = Buffer.from(manifestRaw).toString("utf8");
-  const replaced: string = text.replace(/(\bhash\s*:\s*)"[^"]*"/g, '$1""');
-  return Buffer.from(replaced, "utf8");
+  const range: LookupResult<HashValueRange> = findTopLevelHashValueRange(text);
+  if (!range.ok) {
+    return manifestRaw;
+  }
+  const valueRange: HashValueRange = range.value;
+  // Blank only the value between the quotes, preserving the quotes and
+  // everything else verbatim.
+  const blanked: string =
+    text.slice(0, valueRange.valueStart) + "" + text.slice(valueRange.valueEnd);
+  return Buffer.from(blanked, "utf8");
+}
+
+/**
+ * The byte range of a `hash` field's string value (between the quotes),
+ * used by {@link stripHashValueForSri} and the CLI's hash updater.
+ */
+export interface HashValueRange {
+  /** The start index of the value content (just after the opening `"`). */
+  readonly valueStart: number;
+  /** The end index of the value content (just before the closing `"`). */
+  readonly valueEnd: number;
+}
+
+/**
+ * Find the byte range of the TOP-LEVEL `hash` field's string value in a
+ * manifest text. Only the `hash` field at brace depth 0 (the manifest's
+ * root object) is matched; nested `hash` fields inside `dependencies: { ... }`
+ * are skipped.
+ *
+ * The manifest format is JSON5-like: keys may be quoted (`"hash"`) or
+ * unquoted (`hash`), and the value is a double-quoted string. This scanner
+ * tracks brace depth to identify top-level fields, then matches the `hash`
+ * key followed by `:` and a quoted string value.
+ *
+ * @param text - The manifest text.
+ * @returns `LookupResult<HashValueRange>` — succeeds with the value range
+ *   if a top-level `hash` field exists, or fails with `NotFound` otherwise.
+ */
+export function findTopLevelHashValueRange(text: string): LookupResult<HashValueRange> {
+  let depth: number = 0;
+  let i: number = 0;
+  const len: number = text.length;
+  while (i < len) {
+    const ch: string = text[i]!;
+    // Track brace depth (skip strings so braces inside strings don't
+    // affect depth).
+    if (ch === '"') {
+      // Skip the string literal.
+      i += 1;
+      while (i < len) {
+        if (text[i] === "\\") {
+          i += 2;
+          continue;
+        }
+        if (text[i] === '"') {
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === "{") {
+      depth += 1;
+      i += 1;
+      continue;
+    }
+    if (ch === "}") {
+      depth -= 1;
+      i += 1;
+      continue;
+    }
+    // Only attempt to match `hash:` at depth 1 (the manifest root object's
+    // direct fields). Depth 0 is outside any object; depth > 1 is inside
+    // a nested block (e.g. a dependency entry).
+    if (depth === 1) {
+      // Match `hash` key (optionally quoted) followed by `:` and a quoted
+      // string value. The key must be a word-boundary-delimited token so
+      // we don't match `other_hash:` or `hashalgo:`.
+      const hashKeyMatch: RegExpMatchArray | null = text
+        .slice(i)
+        .match(/^"?hash"?\s*:\s*"([^"]*)"/);
+      if (hashKeyMatch !== null && hashKeyMatch[1] !== undefined) {
+        const fullMatch: string = hashKeyMatch[0];
+        const valueContent: string = hashKeyMatch[1];
+        // The value start is after the opening quote of the value.
+        // Find the opening quote position within the full match.
+        const firstQuoteAfterColon: number = fullMatch.indexOf('"', fullMatch.indexOf(":"));
+        const valueStart: number = i + firstQuoteAfterColon + 1;
+        const valueEnd: number = valueStart + valueContent.length;
+        return ok<HashValueRange, NotFound>({ valueStart, valueEnd });
+      }
+    }
+    i += 1;
+  }
+  return notFound<HashValueRange>();
 }

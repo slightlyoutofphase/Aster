@@ -77,7 +77,7 @@ import { AttributeEval } from "./phase5_signature_type/AttributeEval";
 import { TypeInterner } from "./common/Types";
 import type { DefId } from "./common/Symbol";
 import { makeModuleId } from "./common/Symbol";
-import { ok, type Result } from "./common/Result";
+import { ok, type Result, type LookupResult } from "./common/Result";
 import { ConformanceEnv, type WitnessId } from "./phase4_resolve/ConformanceEnv";
 import { parseArgs, DEFAULT_CONFIG, type CompilerConfig } from "./main";
 import {
@@ -87,6 +87,14 @@ import {
 } from "./phase9_mono/LswrResolver";
 import type { SourceSpan } from "./common/Span";
 import { makeFileId } from "./common/Span";
+import {
+  runLexerUnitTests,
+  runParserUnitTests,
+  runTypeCheckerUnitTests,
+  runBorrowCheckerUnitTests,
+  runLswrUnitTests,
+  runCodegenUnitTests,
+} from "./phase_unit_tests";
 import {
   readFileSync,
   writeFileSync,
@@ -925,8 +933,8 @@ function runLexParseTests(): TestResult[] {
       if (!lexResult.ok) {
         passed = pkg.expect === "fail";
         detail = passed
-          ? `lex error (expected for bad-code): ${lexResult.error.code}: ${lexResult.error.message} (line ${lexResult.error.line}, col ${lexResult.error.column})`
-          : `lex error: ${lexResult.error.code}: ${lexResult.error.message} (line ${lexResult.error.line}, col ${lexResult.error.column})`;
+          ? `lex error (expected for bad-code): ${lexResult.error[0]?.code}: ${lexResult.error[0]?.message} (line ${lexResult.error[0]?.line}, col ${lexResult.error[0]?.column})`
+          : `lex error: ${lexResult.error[0]?.code}: ${lexResult.error[0]?.message} (line ${lexResult.error[0]?.line}, col ${lexResult.error[0]?.column})`;
         results.push({ name: `lex_parse:${pkg.dir}`, passed, detail });
         continue;
       }
@@ -982,8 +990,8 @@ function runPackageCompileSuite(): TestResult[] {
       if (!lexResult.ok) {
         passed = pkg.expect === "fail";
         detail = passed
-          ? `lex error (expected for bad-code): ${lexResult.error.code}`
-          : `lex error: ${lexResult.error.code}: ${lexResult.error.message}`;
+          ? `lex error (expected for bad-code): ${lexResult.error[0]?.code}`
+          : `lex error: ${lexResult.error[0]?.code}: ${lexResult.error[0]?.message}`;
         results.push({ name: `compile:${pkg.dir}`, passed, detail });
         continue;
       }
@@ -1122,7 +1130,7 @@ function runNameBindingTests(): TestResult[] {
         results.push({
           name: `name_bind:upstream:${mod.namespace}`,
           passed: false,
-          detail: `lex error: ${lexResult.error.code}`,
+          detail: `lex error: ${lexResult.error[0]?.code}`,
         });
         continue;
       }
@@ -1194,8 +1202,8 @@ function runNameBindingTests(): TestResult[] {
       if (!lexResult.ok) {
         passed = pkg.expect === "fail";
         detail = passed
-          ? `lex error (expected for bad-code): ${lexResult.error.code}`
-          : `lex error: ${lexResult.error.code}: ${lexResult.error.message}`;
+          ? `lex error (expected for bad-code): ${lexResult.error[0]?.code}`
+          : `lex error: ${lexResult.error[0]?.code}: ${lexResult.error[0]?.message}`;
         results.push({ name: `name_bind:${pkg.dir}`, passed, detail });
         continue;
       }
@@ -1323,7 +1331,7 @@ function runSignatureTypecheckTests(): TestResult[] {
         results.push({
           name: `signature_check:upstream:${mod.namespace}`,
           passed: false,
-          detail: `lex error: ${lexResult.error.code}`,
+          detail: `lex error: ${lexResult.error[0]?.code}`,
         });
         continue;
       }
@@ -1421,8 +1429,8 @@ function runSignatureTypecheckTests(): TestResult[] {
       if (!lexResult.ok) {
         passed = pkg.expect === "fail";
         detail = passed
-          ? `lex error (expected for bad-code): ${lexResult.error.code}`
-          : `lex error: ${lexResult.error.code}: ${lexResult.error.message}`;
+          ? `lex error (expected for bad-code): ${lexResult.error[0]?.code}`
+          : `lex error: ${lexResult.error[0]?.code}: ${lexResult.error[0]?.message}`;
         results.push({ name: `signature_check:${pkg.dir}`, passed, detail });
         continue;
       }
@@ -1904,13 +1912,36 @@ function runLinkTests(): TestResult[] {
         continue;
       }
       // Step 3: compile each .c with gcc -c.
+      // Per P5.2: compile with -Wall -Wextra to surface more codegen
+      // defects at test time (sign-compare, uninitialized reads, missing
+      // returns, shadowing). Real-bug warning categories are made fatal
+      // via -Werror=<category>; warning classes that are legitimate
+      // false positives for compiler-generated C (unused-but-set-variable
+      // from Aggregate zero-init, unused-variable from ZST locals that
+      // are "read" in the MIR but not in C) remain non-fatal so they're
+      // visible for investigation without breaking the build.
+      //
+      // Fatal warning categories:
+      //  - incompatible-pointer-types: type-erasure errors at vtable
+      //    trampolines and existential dispatch sites.
+      //  - uninitialized: reading uninitialized memory (UB) — caught
+      //    the trampoline `*((void**)&_res)` UB in P5.2.
+      //  - return-type: missing return value in a non-void function.
+      //
+      // The codegen fixes in P5.2 (trampoline union conversion, ZST
+      // local elision, finalizer-aware Drop read tracking) eliminated
+      // the bulk of the -Wall -Wextra warnings. The remaining warnings
+      // are from MIR-level reads that don't translate to C reads (e.g.
+      // Aggregate field operands that are zero-init'd by the codegen
+      // instead of using the local value). These are documented
+      // transitional false positives, not codegen defects.
       let compileFailures: number = 0;
       const firstCompileError: string[] = [];
       for (const cf of cFiles) {
         const objPath: string = `${cf}.o`;
         try {
           execSync(
-            `gcc -fno-strict-aliasing -static -Werror=incompatible-pointer-types -c ${cf} -o ${objPath}`,
+            `gcc -fno-strict-aliasing -static -Wall -Wextra -Werror=incompatible-pointer-types -Werror=uninitialized -Werror=return-type -c ${cf} -o ${objPath}`,
             {
               encoding: "utf8",
               stdio: ["ignore", "pipe", "pipe"],
@@ -1967,10 +1998,13 @@ function runLinkTests(): TestResult[] {
         ].join("\n"),
       );
       try {
-        execSync(`gcc -fno-strict-aliasing -static -c ${stubsPath} -o ${stubsPath}.o`, {
-          encoding: "utf8",
-          stdio: ["ignore", "pipe", "pipe"],
-        });
+        execSync(
+          `gcc -fno-strict-aliasing -static -Wall -Wextra -Werror=incompatible-pointer-types -Werror=uninitialized -Werror=return-type -c ${stubsPath} -o ${stubsPath}.o`,
+          {
+            encoding: "utf8",
+            stdio: ["ignore", "pipe", "pipe"],
+          },
+        );
       } catch {
         // Stub compilation failures are not fatal: the link step
         // below will surface any real symbol-resolution errors.
@@ -2014,7 +2048,7 @@ function runLinkTests(): TestResult[] {
         // to the exact expected stdout string.
         const runGates: ReadonlyMap<string, string> = new Map([
           ["const_fun_quick_test", "42\n42\n"],
-          ["task_smoke_test", "96\n"],
+          ["task_smoke_test", "105\n"],
         ]);
         const expectedStdout: string | undefined = runGates.get(pkg.dir);
         if (expectedStdout === undefined) {
@@ -2295,7 +2329,7 @@ function runE0801SpanTest(): TestResult {
     const targetDefId = 1001 as DefId;
     const ifaceDefId = 2001 as DefId;
 
-    const mockDecl = {
+    const syntheticDecl = {
       targetType: {
         kind: "Path",
         path: { kind: "Path", segments: [{ kind: "Ident", name: "T" }] },
@@ -2310,7 +2344,7 @@ function runE0801SpanTest(): TestResult {
       module: makeModuleId(1),
       span: { file: makeFileId(1), line: 1, column: 1, length: 10 },
       whereClauses: [],
-      decl: mockDecl,
+      decl: syntheticDecl,
     });
     sigma.register({
       id: "0x22222222222222222222222222222222" as WitnessId,
@@ -2319,7 +2353,7 @@ function runE0801SpanTest(): TestResult {
       module: makeModuleId(1),
       span: { file: makeFileId(1), line: 5, column: 1, length: 10 },
       whereClauses: [],
-      decl: mockDecl,
+      decl: syntheticDecl,
     });
 
     const lswrResolver = new LswrResolver(sigma);
@@ -3510,10 +3544,11 @@ function runSection6InvalidationAssertion(cacheRoot: string, amuFiles: readonly 
     }
     if (demandedLocalCanon === null) {
       // No Local demanded item; fall back to the first export.
-      const firstExport: AmuExportEntry | null = nextReader.readExportAt(0);
-      if (firstExport === null) {
+      const firstExportRes: LookupResult<AmuExportEntry> = nextReader.readExportAt(0);
+      if (!firstExportRes.ok) {
         return "FAIL: no Sec3 exports in written AMU";
       }
+      const firstExport: AmuExportEntry = firstExportRes.value;
       demandedLocalCanon = firstExport.canonicalId >>> 0;
     }
     const demandedCanonFinal: number = demandedLocalCanon;
@@ -3726,23 +3761,24 @@ async function runAmuCanonicalIdSpaceConsistencyTest(): Promise<TestResult[]> {
       const reader = loaded.reader;
       reader.forEachExport((index, entry) => {
         checkedExports += 1;
-        const byIndex: AmuExportEntry | null = reader.readExportAt(index);
-        if (byIndex === null || byIndex.canonicalId !== entry.canonicalId) {
+        const byIndexRes: LookupResult<AmuExportEntry> = reader.readExportAt(index);
+        if (!byIndexRes.ok || byIndexRes.value.canonicalId !== entry.canonicalId) {
           mismatches += 1;
           return;
         }
-        const byCanon = reader.findExportByCanonicalId(entry.canonicalId >>> 0);
-        if (byCanon === null || byCanon.canonicalId !== entry.canonicalId) {
+        const byCanonRes = reader.findExportByCanonicalId(entry.canonicalId >>> 0);
+        if (!byCanonRes.ok || byCanonRes.value.canonicalId !== entry.canonicalId) {
           mismatches += 1;
         }
       });
       reader.forEachConformance((index, entry) => {
         checkedConformances += 1;
-        const byIndex = reader.readConformanceAt(index);
-        if (byIndex === null) {
+        const byIndexRes = reader.readConformanceAt(index);
+        if (!byIndexRes.ok) {
           conformanceMismatches += 1;
           return;
         }
+        const byIndex = byIndexRes.value;
         if (
           byIndex.targetTypeId !== entry.targetTypeId ||
           byIndex.interfaceId !== entry.interfaceId
@@ -3750,11 +3786,12 @@ async function runAmuCanonicalIdSpaceConsistencyTest(): Promise<TestResult[]> {
           conformanceMismatches += 1;
           return;
         }
-        const byCanon = reader.findConformance(entry.targetTypeId, entry.interfaceId);
-        if (byCanon === null) {
+        const byCanonRes = reader.findConformance(entry.targetTypeId, entry.interfaceId);
+        if (!byCanonRes.ok) {
           conformanceMismatches += 1;
           return;
         }
+        const byCanon = byCanonRes.value;
         if (
           byCanon.targetTypeId !== entry.targetTypeId ||
           byCanon.interfaceId !== entry.interfaceId
@@ -4383,6 +4420,27 @@ export async function runTests(): Promise<number> {
   // remediation issues plus the canonical-ID space-consistency fix.
   results.push(...(await runTranspilerRemediationTests()));
   progress("transpiler-remediation");
+
+  // Master Plan §20.4: per-phase unit tests. Dedicated, narrow tests
+  // covering each phase's specific rules and edge cases (lexer token
+  // kinds, escapes, newlines, UTF-8, NFC; parser grammar, recovery,
+  // precedence; type checker coercions, if-unification, linear; borrow
+  // checker invalidation, depends, async yield; LSWR single/ambiguity/
+  // using-conform; codegen spot-checks). These complement the
+  // integration-style milestone-gate tests above by localizing
+  // regressions to specific phase rules.
+  results.push(...runLexerUnitTests());
+  progress("phase-unit-lexer");
+  results.push(...runParserUnitTests());
+  progress("phase-unit-parser");
+  results.push(...runTypeCheckerUnitTests());
+  progress("phase-unit-typecheck");
+  results.push(...runBorrowCheckerUnitTests());
+  progress("phase-unit-borrow");
+  results.push(...runLswrUnitTests());
+  progress("phase-unit-lswr");
+  results.push(...runCodegenUnitTests());
+  progress("phase-unit-codegen");
 
   const passedCount: number = results.filter((r) => r.passed).length;
   const totalCount: number = results.length;

@@ -136,7 +136,7 @@ import {
   type SyntaxProvenance,
   fingerprintProvenanceSpan,
 } from "../phase6_meta_ctfe/HygieneContext";
-import { ok, err, type Result } from "../common/Result";
+import { ok, err, notFound, type NotFound, type LookupResult, type Result } from "../common/Result";
 import { ConfusableRegistry } from "../phase2_lexer/Unicode";
 import {
   DefTable,
@@ -751,7 +751,7 @@ export class NameBinder {
    * Optional active expansion context for E0404 / diagnostic attribution
    * (Phase 6 items 8–10). Wired when binding macro-expanded fragments.
    */
-  private activeExpansion: ExpansionContext | null = null;
+  private activeExpansion: LookupResult<ExpansionContext> = notFound<ExpansionContext>();
   /**
    * Optional HygieneContext shared with MetaVm for provenance checks.
    */
@@ -922,11 +922,11 @@ export class NameBinder {
    * Install the active macro expansion context for E0404 / diagnostic
    * attribution (Phase 6 items 8–10).
    *
-   * @param ctx - Expansion context from HygieneContext, or null to clear.
+   * @param ctx - Expansion context from HygieneContext, or `notFound` to clear.
    * @param hygiene - Optional shared HygieneContext for provenance checks.
    */
   public setExpansionContext(
-    ctx: ExpansionContext | null,
+    ctx: LookupResult<ExpansionContext>,
     hygiene: HygieneContext | null = null,
   ): void {
     this.activeExpansion = ctx;
@@ -2525,10 +2525,10 @@ export class NameBinder {
     //    `TypeNode`. For `core.MutBypass`, the prefix is `core` and the
     //    item is `MutBypass`.
     if (path.segments.length >= 2) {
-      const crossId: DefId | null = this.resolveCrossModulePath(path);
-      if (crossId !== null) {
+      const crossId: LookupResult<DefId> = this.resolveCrossModulePath(path);
+      if (crossId.ok) {
         const itemSeg: PathSegment = path.segments[path.segments.length - 1]!;
-        this.checkDeclSiteVisibility(itemSeg, crossId, itemSeg.name, span);
+        this.checkDeclSiteVisibility(itemSeg, crossId.value, itemSeg.name, span);
         return;
       }
     }
@@ -2586,9 +2586,9 @@ export class NameBinder {
     let allowed: boolean = false;
     if (this.hygieneContext !== null) {
       allowed = this.hygieneContext.allowsPrivateAccess(origin, span, prov, this.moduleId);
-    } else if (this.activeExpansion !== null) {
+    } else if (this.activeExpansion.ok) {
       const key: string = fingerprintProvenanceSpan(span);
-      allowed = this.activeExpansion.explicitArgSpanKeys.has(key);
+      allowed = this.activeExpansion.value.explicitArgSpanKeys.has(key);
     }
     if (allowed) {
       return;
@@ -2596,17 +2596,18 @@ export class NameBinder {
     const related =
       this.hygieneContext !== null
         ? this.hygieneContext.expansionDiagnosticTraces()
-        : this.activeExpansion !== null
+        : this.activeExpansion.ok
           ? [
               {
-                message: `macro invocation (origin module ${String(this.activeExpansion.originModuleId)})`,
-                span: this.activeExpansion.invocationSpan,
+                message: `macro invocation (origin module ${String(this.activeExpansion.value.originModuleId)})`,
+                span: this.activeExpansion.value.invocationSpan,
               },
             ]
           : [];
     // Phase 6 item 10: attribute to invocation span when available.
-    const primarySpan: SourceSpan =
-      this.activeExpansion !== null ? this.activeExpansion.invocationSpan : span;
+    const primarySpan: SourceSpan = this.activeExpansion.ok
+      ? this.activeExpansion.value.invocationSpan
+      : span;
     this.bindingErrors.push({
       code: E0404_DECL_SITE_VISIBILITY_VIOLATION,
       message:
@@ -2629,14 +2630,15 @@ export class NameBinder {
    * `core.MutBypass`, the prefix is `core` and the item is `MutBypass`.
    *
    * @param path - The path (must have at least 2 segments).
-   * @returns The resolved `DefId`, or `null` if no prefix matched.
+   * @returns `LookupResult<DefId>` — succeeds with the resolved `DefId`,
+   *          or fails with `NotFound` if no prefix matched.
    */
-  private resolveCrossModulePath(path: Path): DefId | null {
+  private resolveCrossModulePath(path: Path): LookupResult<DefId> {
     const segs: readonly PathSegment[] = path.segments;
     if (segs.length === 2 && segs[0]!.name === "core") {
       const builtinId: DefId | null = builtinDefIdByName(segs[1]!.name);
       if (builtinId !== null) {
-        return builtinId;
+        return ok<DefId, NotFound>(builtinId);
       }
     }
     // Try prefixes from longest (all but last segment) down to shortest
@@ -2655,20 +2657,19 @@ export class NameBinder {
       // Try type namespace first (most common for path-type resolution).
       const typeBinding: ScopeBinding | null = scope.lookupLocal("type", itemName);
       if (typeBinding !== null) {
-        return typeBinding.defId;
+        return ok<DefId, NotFound>(typeBinding.defId);
       }
       // Then value namespace (in case the path references a function/const).
       const valueBinding: ScopeBinding | null = scope.lookupLocal("value", itemName);
       if (valueBinding !== null) {
-        return valueBinding.defId;
+        return ok<DefId, NotFound>(valueBinding.defId);
       }
       const macroBinding: ScopeBinding | null = scope.lookupLocal("macro", itemName);
       if (macroBinding !== null) {
-        return macroBinding.defId;
+        return ok<DefId, NotFound>(macroBinding.defId);
       }
     }
-    const absent: DefId | null = null;
-    return absent;
+    return notFound<DefId>();
   }
 
   /**
@@ -3125,9 +3126,10 @@ export interface ImplicitUnquoteCallResolver {
    * namespace, or `null` when unresolved.
    *
    * @param call - The call expression.
-   * @returns The callee DefId, or `null`.
+   * @returns `LookupResult<DefId>` — succeeds with the callee DefId, or
+   *          fails with `NotFound` when unresolved.
    */
-  resolveCallCallee(call: Extract<Expr, { kind: "Call" }>): DefId | null;
+  resolveCallCallee(call: Extract<Expr, { kind: "Call" }>): LookupResult<DefId>;
   /**
    * Whether `defId` is a `meta fun` carrying `@implicit_unquote`.
    *
@@ -3181,8 +3183,8 @@ export function wrapImplicitUnquoteCallsInExpr(
           ? expr
           : { kind: "Call", callee, args, span: expr.span };
       if (!inQuote) {
-        const calleeDefId: DefId | null = resolver.resolveCallCallee(rewritten);
-        if (calleeDefId !== null && resolver.isImplicitUnquote(calleeDefId)) {
+        const calleeDefIdRes: LookupResult<DefId> = resolver.resolveCallCallee(rewritten);
+        if (calleeDefIdRes.ok && resolver.isImplicitUnquote(calleeDefIdRes.value)) {
           return { kind: "Unquote", expr: rewritten, span: rewritten.span };
         }
       }
@@ -3428,12 +3430,11 @@ export function bindExpandedExprFragment(
  *
  * @param scope - Module or nested scope.
  * @param path  - Call callee path.
- * @returns DefId or `null`.
+ * @returns `LookupResult<DefId>` — succeeds with the DefId, or fails with `NotFound`.
  */
-export function resolveValuePathInScope(scope: Scope, path: Path): DefId | null {
+export function resolveValuePathInScope(scope: Scope, path: Path): LookupResult<DefId> {
   if (path.segments.length === 0) {
-    const absent: DefId | null = null;
-    return absent;
+    return notFound<DefId>();
   }
   if (path.segments.length === 1) {
     const seg = path.segments[0]!;
@@ -3445,10 +3446,9 @@ export function resolveValuePathInScope(scope: Scope, path: Path): DefId | null 
       lookupInScopeChain(scope, "value", name) ??
       lookupInScopeChain(scope, "macro", name);
     if (binding === null) {
-      const absent: DefId | null = null;
-      return absent;
+      return notFound<DefId>();
     }
-    return binding.defId;
+    return ok<DefId, NotFound>(binding.defId);
   }
   const lastSeg = path.segments[path.segments.length - 1]!;
   const lastName: string = lastSeg.name;
@@ -3458,10 +3458,9 @@ export function resolveValuePathInScope(scope: Scope, path: Path): DefId | null 
     lookupInScopeChain(scope, "value", lastName) ??
     lookupInScopeChain(scope, "macro", lastName);
   if (last === null) {
-    const absent: DefId | null = null;
-    return absent;
+    return notFound<DefId>();
   }
-  return last.defId;
+  return ok<DefId, NotFound>(last.defId);
 }
 
 /**
@@ -4387,18 +4386,18 @@ export { makeDefId, makeModuleId };
  * @param typeDefId  - The DefId of the type on which the static method
  *                     is defined (e.g. the DefId of `FormatOptions`).
  * @param methodName - The unqualified method name (e.g. `"default"`).
- * @returns The method's DefId, or `null` if no match was found.
+ * @returns `LookupResult<DefId>` — succeeds with the method's DefId, or
+ *          fails with `NotFound` if no match was found.
  */
 export function lookupExtendStaticMethod(
   resolved: ResolvedModule,
   typeDefId: DefId,
   methodName: string,
-): DefId | null {
+): LookupResult<DefId> {
   const key: string = `${typeDefId as number}::${methodName}`;
   const result: DefId | undefined = resolved.extendStaticMethods.get(key);
   if (result === undefined) {
-    const absent: DefId | null = null;
-    return absent;
+    return notFound<DefId>();
   }
-  return result;
+  return ok<DefId, NotFound>(result);
 }

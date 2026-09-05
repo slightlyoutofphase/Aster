@@ -54,13 +54,18 @@
  */
 
 import type {
+  Arg,
   ConformDecl,
   DeclIdent,
   DelegateDecl,
+  Expr,
   ExtendDecl,
   FunDecl,
   FunBody,
   InterfaceDecl,
+  Param,
+  Path,
+  PathSegment,
 } from "../phase3_parser/AstNodes";
 import type { SourceSpan } from "../common/Span";
 import type { DefId } from "../common/Symbol";
@@ -389,14 +394,19 @@ export class DelegationExpander {
    * Synthesize a forwarding `FunDecl` for a conform-block delegate.
    *
    * The synthesized function inherits the exact signature of the
-   * interface method, with its body expanded to forward the call
-   * directly to `self.field.method()`.
+   * interface method. Its body forwards the call directly to
+   * `self.{fieldName}.{methodName}(...remainingArgs)` — i.e. it accesses
+   * the designated field on the receiver and invokes the target method,
+   * passing through every parameter except `self` (which is bound by the
+   * method-call receiver). The body is a real `= expr` form so that Phase 7
+   * body typechecking and Phase 8 MIR lowering handle it through the
+   * standard pipeline with no special-casing.
    *
    * @param methodName   - The name of the interface method.
    * @param interfaceFun - The interface method's `FunDecl` AST node.
    * @param fieldName    - The name of the field on the receiver.
    * @param span         - The span of the enclosing conform block.
-   * @returns A synthesized `FunDecl`.
+   * @returns A synthesized `FunDecl` with a real forwarding body.
    */
   private synthesizeForwardingMethod(
     methodName: string,
@@ -404,17 +414,12 @@ export class DelegationExpander {
     fieldName: string,
     span: SourceSpan,
   ): FunDecl {
-    // Construct the synthesized FunDecl. The body is a placeholder
-    // `Block` that will be expanded during body typechecking (Phase 7)
-    // to forward the call to `self.{fieldName}.{methodName}(...)`. The
-    // signature (params, retType, raises, generics) is inherited from
-    // the interface method.
-    void fieldName;
-    const body: FunBody = {
-      kind: "Block",
-      stmts: [],
+    const body: FunBody = this.buildForwardingBody(
+      methodName,
+      fieldName,
+      interfaceFun.params.params,
       span,
-    };
+    );
     return {
       kind: "Fun",
       name: { kind: "Name", name: methodName, span },
@@ -434,26 +439,23 @@ export class DelegationExpander {
   /**
    * Synthesize a forwarding `FunDecl` for an extend-block delegate.
    *
-   * The synthesized function has an empty parameter list (the precise
-   * signature is resolved during body typechecking, Phase 7) and a
-   * placeholder body.
+   * The synthesized function has an empty parameter list (the extend-block
+   * form does not carry a target interface to inherit a signature from;
+   * the precise signature is resolved during body typechecking, Phase 7).
+   * Its body forwards the call to `self.{fieldName}.{methodName}()` with no
+   * arguments — correct for zero-argument target methods.
    *
    * @param methodName - The name of the method to forward.
    * @param fieldName  - The name of the field on the receiver.
    * @param span       - The span of the enclosing extend block.
-   * @returns A synthesized `FunDecl`.
+   * @returns A synthesized `FunDecl` with a real forwarding body.
    */
   private synthesizeExtendForwardingMethod(
     methodName: string,
     fieldName: string,
     span: SourceSpan,
   ): FunDecl {
-    void fieldName;
-    const body: FunBody = {
-      kind: "Block",
-      stmts: [],
-      span,
-    };
+    const body: FunBody = this.buildForwardingBody(methodName, fieldName, [], span);
     return {
       kind: "Fun",
       name: { kind: "Name", name: methodName, span },
@@ -468,6 +470,77 @@ export class DelegationExpander {
       modifiers: [],
       span,
     };
+  }
+
+  /**
+   * Build a forwarding `FunBody` that calls
+   * `self.{fieldName}.{methodName}(...forwardedArgs)`.
+   *
+   * The receiver `self` and each forwarded argument are plain `Path`
+   * expressions. The first parameter named `self` is skipped (it is bound
+   * by the method-call receiver `self.field`); all remaining `Regular`
+   * parameters are forwarded positionally as call arguments.
+   *
+   * The result is a `FunBody` of kind `"Expr"` (`= expr` form) so that the
+   * standard Phase 7 typechecker and Phase 8 CfgBuilder lowering handle the
+   * forwarding call through the normal expression pipeline — no
+   * special-casing is required in downstream phases.
+   *
+   * @param methodName - The method to invoke on the field.
+   * @param fieldName  - The receiver field receiving the forwarded call.
+   * @param params     - The forwarding method's parameters (receiver first).
+   * @param span       - The span to attribute to all synthesized nodes.
+   * @returns A `FunBody` whose expression is the forwarding method call.
+   */
+  private buildForwardingBody(
+    methodName: string,
+    fieldName: string,
+    params: readonly Param[],
+    span: SourceSpan,
+  ): FunBody {
+    const selfSegment: PathSegment = { name: "self", generics: [], span };
+    const selfPath: Path = { segments: [selfSegment], span };
+    const selfExpr: Expr = { kind: "Path", path: selfPath, span };
+    const fieldAccess: Expr = {
+      kind: "FieldAccess",
+      base: selfExpr,
+      field: { kind: "Name", name: fieldName, span },
+      span,
+    };
+    const args: Arg[] = [];
+    for (let i: number = 0; i < params.length; i += 1) {
+      const p: Param = params[i]!;
+      if (p.kind !== "Regular") {
+        continue;
+      }
+      const pname: string | null = p.name.kind === "Name" ? p.name.name : null;
+      if (pname === null) {
+        continue;
+      }
+      // Skip the receiver parameter (`self`); it is bound implicitly by
+      // the method-call receiver `self.field`.
+      if (pname === "self" && i === 0) {
+        continue;
+      }
+      const argPath: Path = {
+        segments: [{ name: pname, generics: [], span }],
+        span,
+      };
+      args.push({
+        name: null,
+        expr: { kind: "Path", path: argPath, span },
+        span,
+      });
+    }
+    const methodCall: Expr = {
+      kind: "MethodCall",
+      receiver: fieldAccess,
+      method: { kind: "Name", name: methodName, span },
+      generics: null,
+      args,
+      span,
+    };
+    return { kind: "Expr", expr: methodCall, span };
   }
 
   /**

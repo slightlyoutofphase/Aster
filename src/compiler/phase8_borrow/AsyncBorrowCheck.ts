@@ -40,8 +40,11 @@
 
 import type { SourceSpan } from "../common/Span";
 import { SYNTHETIC_SPAN } from "../common/Span";
-import type { MirBody, MirInstr, Place } from "../mir/MirNodes";
+import type { MirBody, MirInstr, Place, Operand } from "../mir/MirNodes";
 import type { LoanTracker, LoanDiagnostic, LoanId } from "./LoanTracker";
+import type { RegionGraph } from "./RegionGraph";
+import type { TypeInterner, TypeRepr } from "../common/Types";
+import type { DefId } from "../common/Symbol";
 import { E0611_TASK_INTO_MUTBYPASS, E0701_BORROW_CONFLICT } from "./LoanTracker";
 
 /**
@@ -128,6 +131,12 @@ export class AsyncBorrowCheck {
   private readonly body: MirBody;
   /** The loan tracker (shared with the borrow checker). */
   private readonly loanTracker: LoanTracker;
+  /** The region graph (for per-instruction liveness queries). */
+  private readonly regionGraph: RegionGraph;
+  /** The type interner (for resolving dest-local types in the MutBypass scan). */
+  private readonly interner: TypeInterner;
+  /** Resolves a callee DefId to its source name (for spawn-intrinsic recognition). */
+  private readonly resolveDefIdName: (defId: DefId) => string | undefined;
   /** The async context. */
   private readonly asyncContext: AsyncContext;
   /** Per-block live-Unique-loan sets at each Suspend instruction. */
@@ -138,13 +147,26 @@ export class AsyncBorrowCheck {
   /**
    * Construct an `AsyncBorrowCheck`.
    *
-   * @param body         - The MIR body of the async function.
-   * @param loanTracker  - The loan tracker.
-   * @param asyncContext - The async context (captured parent locals).
+   * @param body            - The MIR body of the async function.
+   * @param loanTracker     - The loan tracker.
+   * @param regionGraph     - The solved region graph (provides per-instruction liveness).
+   * @param interner        - The type interner (for MutBypass dest-type gating).
+   * @param resolveDefIdName - Resolves a callee DefId to its source name.
+   * @param asyncContext    - The async context (captured parent locals).
    */
-  public constructor(body: MirBody, loanTracker: LoanTracker, asyncContext: AsyncContext) {
+  public constructor(
+    body: MirBody,
+    loanTracker: LoanTracker,
+    regionGraph: RegionGraph,
+    interner: TypeInterner,
+    resolveDefIdName: (defId: DefId) => string | undefined,
+    asyncContext: AsyncContext,
+  ) {
     this.body = body;
     this.loanTracker = loanTracker;
+    this.regionGraph = regionGraph;
+    this.interner = interner;
+    this.resolveDefIdName = resolveDefIdName;
     this.asyncContext = asyncContext;
   }
 
@@ -163,6 +185,7 @@ export class AsyncBorrowCheck {
    */
   public check(): void {
     this.scanTaskIntoMutBypassCalls();
+    this.scanSpawnCaptures();
     if (!this.asyncContext.isAsync) {
       return;
     }
@@ -173,7 +196,12 @@ export class AsyncBorrowCheck {
       for (let i: number = 0; i < block.instructions.length; i++) {
         const instr: MirInstr = block.instructions[i]!;
         if (instr.kind === "Suspend") {
-          const liveUnique: LoanId[] = this.collectLiveUniqueLoans();
+          // Recompute the live-Unique-loan set at THIS suspension point
+          // via the RegionGraph's per-instruction liveness, rather than
+          // reading the stale post-walk `loanTracker.liveLoanIds` (which
+          // holds whatever was live at the last instruction of the last
+          // block and would be identical for every Suspend).
+          const liveUnique: LoanId[] = this.collectLiveUniqueLoansAt(blockId, i);
           suspendMap.set(i, liveUnique);
           // Check each live Unique loan against the captured parent locals.
           for (const loanId of liveUnique) {
@@ -189,16 +217,19 @@ export class AsyncBorrowCheck {
    * Scan MIR `Call` sites for moves of Task-typed places that still carry
    * live borrowed regions into MutBypass construction (§12.2.1 / E0611).
    *
-   * When the first argument is a `Use` of a place that still has live loans
-   * rooted at that place, {@link verifyLinearAntiLeak} emits E0611. This
-   * covers the common `MutBypass.new(task)` / `MutBypass(task)` lowering
-   * shape; composite field stores are checked when they lower to the same
-   * call pattern.
+   * Gated on the destination local's type being `MutBypass[T]` so that
+   * ordinary calls passing borrowed values are not falsely flagged. When
+   * the first argument is a `Use` of a place that still has live loans
+   * rooted at that place, {@link verifyLinearAntiLeak} emits E0611.
    */
   private scanTaskIntoMutBypassCalls(): void {
     for (const block of this.body.blocks) {
       for (const instr of block.instructions) {
         if (instr.kind !== "Call" || instr.args.length === 0) {
+          continue;
+        }
+        // Gate on the destination local's type being MutBypass[T].
+        if (!this.isMutBypassDest(instr.dest)) {
           continue;
         }
         const arg0 = instr.args[0]!;
@@ -208,7 +239,7 @@ export class AsyncBorrowCheck {
         const taskPlace: Place = arg0.place;
         let hasLiveLoanOnTask: boolean = false;
         for (const loanId of this.loanTracker.liveLoanIds) {
-          const loan = this.loanTracker.lookup(loanId as unknown as import("./LoanTracker").LoanId);
+          const loan = this.loanTracker.lookup(loanId);
           if (loan !== undefined && loan.place.local === taskPlace.local) {
             hasLiveLoanOnTask = true;
             break;
@@ -223,20 +254,95 @@ export class AsyncBorrowCheck {
   }
 
   /**
-   * Collect the set of currently-live `Unique` loan IDs from the
-   * loan tracker.
+   * Determine whether a destination place's type is `MutBypass[T]`.
    *
-   * @returns The list of live Unique loan IDs.
+   * @param dest - The destination place of a Call instruction.
+   * @returns `true` iff the dest local's resolved type is `MutBypass`.
    */
-  private collectLiveUniqueLoans(): LoanId[] {
+  private isMutBypassDest(dest: Place): boolean {
+    if (dest.projections.length > 0) {
+      return false;
+    }
+    const localIdx: number = dest.local;
+    if (localIdx < 0 || localIdx >= this.body.locals.length) {
+      return false;
+    }
+    const decl = this.body.locals[localIdx]!;
+    const repr: TypeRepr = this.interner.resolve(decl.type);
+    return repr.kind === "MutBypass";
+  }
+
+  /**
+   * Scan `spawn` Call sites and record their captured places for the
+   * spawn-capture invalidation check (E0711). A `spawn expr` is lowered
+   * to a Call whose callee resolves to the `spawn` intrinsic; the
+   * spawned task's argument (if a `Use` place) is the captured value
+   * whose liveness region must not already be invalidated.
+   */
+  private scanSpawnCaptures(): void {
+    for (const block of this.body.blocks) {
+      for (const instr of block.instructions) {
+        if (instr.kind !== "Call" || instr.args.length === 0) {
+          continue;
+        }
+        if (!this.isSpawnCallee(instr.func)) {
+          continue;
+        }
+        const arg0: Operand = instr.args[0]!;
+        if (arg0.kind !== "Use") {
+          continue;
+        }
+        this.recordSpawnCapture(arg0.place, instr.span ?? this.asyncContext.span);
+      }
+    }
+  }
+
+  /**
+   * Determine whether a Call's `func` operand resolves to the `spawn`
+   * intrinsic (by name, since the spawn intrinsic is registered as
+   * `"spawn"` in {@link Builtins}).
+   *
+   * @param func - The Call's function operand.
+   * @returns `true` iff the callee is the `spawn` intrinsic.
+   */
+  private isSpawnCallee(func: Operand): boolean {
+    if (func.kind !== "Const" || func.value.kind !== "GlobalRef") {
+      return false;
+    }
+    // The spawn intrinsic's name is "spawn" (see Builtins.INTRINSIC_FUNCTIONS).
+    // Resolve the callee DefId to its source name via the constructor-supplied
+    // callback; if unresolved, conservatively return false (skip the
+    // spawn-capture check rather than risk a false positive).
+    const name: string | undefined = this.resolveDefIdName(func.value.defId);
+    return name === "spawn";
+  }
+
+  /**
+   * Collect the set of live `Unique` loans at a specific suspension point,
+   * using the RegionGraph's per-instruction liveness recomputation.
+   *
+   * This replaces the old `collectLiveUniqueLoans()` which read the stale
+   * post-walk `loanTracker.liveLoanIds` (identical for every Suspend). The
+   * per-instruction liveness is recomputed on demand from the solved
+   * `live_out` facts, yielding the precise live-loan set at each yield.
+   *
+   * @param blockId  - The block containing the Suspend.
+   * @param instrIdx - The Suspend's index in the block.
+   * @returns The list of live Unique loan IDs at that suspension point.
+   */
+  private collectLiveUniqueLoansAt(blockId: number, instrIdx: number): LoanId[] {
     const result: LoanId[] = [];
-    for (const loanId of this.loanTracker.liveLoanIds) {
-      const loan = this.loanTracker.lookup(loanId as unknown as import("./LoanTracker").LoanId);
+    const liveAtSuspend: ReadonlySet<LoanId> = this.regionGraph.liveLoansBeforeInstr(
+      blockId,
+      instrIdx,
+    );
+    for (const loanId of liveAtSuspend) {
+      const loan = this.loanTracker.lookup(loanId);
       if (loan === undefined) {
         continue;
       }
       if (loan.mode === "Unique") {
-        result.push(loanId as unknown as import("./LoanTracker").LoanId);
+        result.push(loanId);
       }
     }
     return result;
@@ -294,7 +400,7 @@ export class AsyncBorrowCheck {
   public recordSpawnCapture(capturedPlace: Place, span: SourceSpan): void {
     // Verify that no live loan over `capturedPlace` has been invalidated.
     for (const loanId of this.loanTracker.liveLoanIds) {
-      const loan = this.loanTracker.lookup(loanId as unknown as import("./LoanTracker").LoanId);
+      const loan = this.loanTracker.lookup(loanId);
       if (loan === undefined) {
         continue;
       }
@@ -364,7 +470,7 @@ export class AsyncBorrowCheck {
     // Walk the live-loan set; if any live loan's place is rooted at
     // the task's place, emit E0611.
     for (const loanId of this.loanTracker.liveLoanIds) {
-      const loan = this.loanTracker.lookup(loanId as unknown as import("./LoanTracker").LoanId);
+      const loan = this.loanTracker.lookup(loanId);
       if (loan === undefined) {
         continue;
       }

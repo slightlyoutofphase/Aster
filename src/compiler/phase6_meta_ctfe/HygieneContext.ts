@@ -28,6 +28,7 @@
 
 import { type ModuleId } from "../common/Symbol";
 import { type SourceSpan, SYNTHETIC_SPAN } from "../common/Span";
+import { notFound, type NotFound, type LookupResult, ok } from "../common/Result";
 
 /**
  * An opaque identifier for a single macro invocation's hygiene context.
@@ -438,27 +439,26 @@ export class HygieneContext {
    * Pop the innermost expansion context (Phase 6 item 3). Deterministic on
    * both success and failure paths.
    *
-   * @returns The popped context, or null if the stack was empty.
+   * @returns The popped context, or `NotFound` if the stack was empty.
    */
-  public popExpansion(): ExpansionContext | null {
+  public popExpansion(): LookupResult<ExpansionContext> {
     if (this.expansionStack.length === 0) {
-      const absent: ExpansionContext | null = null;
-      return absent;
+      return notFound<ExpansionContext>();
     }
-    return this.expansionStack.pop() ?? null;
+    return ok<ExpansionContext, NotFound>(this.expansionStack.pop()!);
   }
 
   /**
-   * The current (innermost) expansion context, or null when not expanding.
+   * The current (innermost) expansion context, or `NotFound` when not
+   * expanding.
    *
-   * @returns Active ExpansionContext or null.
+   * @returns Active ExpansionContext, or `NotFound` if not currently expanding.
    */
-  public currentExpansion(): ExpansionContext | null {
+  public currentExpansion(): LookupResult<ExpansionContext> {
     if (this.expansionStack.length === 0) {
-      const absent: ExpansionContext | null = null;
-      return absent;
+      return notFound<ExpansionContext>();
     }
-    return this.expansionStack[this.expansionStack.length - 1]!;
+    return ok<ExpansionContext, NotFound>(this.expansionStack[this.expansionStack.length - 1]!);
   }
 
   /**
@@ -512,24 +512,24 @@ export class HygieneContext {
     if (useOriginModuleId === targetModuleId) {
       return true;
     }
-    const active: ExpansionContext | null = this.currentExpansion();
+    const active: LookupResult<ExpansionContext> = this.currentExpansion();
     // Explicit-argument provenance for the active invocation.
     if (
       useProvenance !== undefined &&
       useProvenance.kind === "ExplicitArgument" &&
-      active !== null &&
-      useProvenance.invocationId === active.invocationId
+      active.ok &&
+      useProvenance.invocationId === active.value.invocationId
     ) {
       return true;
     }
     // Span parentage: argument span recorded at this invocation.
-    if (active !== null) {
+    if (active.ok) {
       const key: string = fingerprintProvenanceSpan(useSpan);
-      if (active.explicitArgSpanKeys.has(key)) {
+      if (active.value.explicitArgSpanKeys.has(key)) {
         return true;
       }
       const srcKey: string = fingerprintProvenanceSpan(useProvenance?.sourceSpan ?? useSpan);
-      if (active.explicitArgSpanKeys.has(srcKey)) {
+      if (active.value.explicitArgSpanKeys.has(srcKey)) {
         return true;
       }
     }

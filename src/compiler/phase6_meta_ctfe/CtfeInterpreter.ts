@@ -14,7 +14,7 @@
 
 import { type MirFunction } from "../mir/MirNodes";
 import { type DefId } from "../common/Symbol";
-import { type Result, err } from "../common/Result";
+import { type Result, err, notFound, type NotFound, type LookupResult, ok } from "../common/Result";
 import { type MetaCapabilities } from "../driver/Workspace";
 import { E0403_META_CALLS_NON_CONST, E0502_CONST_VALUE_LEAKS_CTFE_PTR } from "./HygieneContext";
 import { MetaVm, metaValueLeaksCtfePointer, type MetaValue, type MetaVmError } from "./MetaVm";
@@ -31,7 +31,7 @@ export type FunKindProvider = (defId: DefId) => "meta" | "const" | "runtime" | "
  * Async MIR demand callback: resolves a DefId to Phase-8 `mir_of` result
  * through the active query context (remediation Phase 2 item 9).
  */
-export type AsyncMirDemander = (defId: DefId) => Promise<MirFunction | null>;
+export type AsyncMirDemander = (defId: DefId) => Promise<LookupResult<MirFunction>>;
 
 /**
  * The CTFE interpreter: a MIR bytecode interpreter that inherits from
@@ -61,7 +61,11 @@ export class CtfeInterpreter extends MetaVm {
   ) {
     super(
       capabilities,
-      (defId: DefId): Promise<MirFunction | null> => this.provideMirAsync(defId),
+      // `provideMirAsync` returns `Promise<LookupResult<MirFunction>>` which
+      // matches `mirProvider`'s contract (also `Promise<LookupResult<MirFunction>>`).
+      // The arrow function defers `this` access until the callback is invoked
+      // (after super() has completed).
+      (defId: DefId): Promise<LookupResult<MirFunction>> => this.provideMirAsync(defId),
       funKindProvider,
       stepLimit,
     );
@@ -113,12 +117,13 @@ export class CtfeInterpreter extends MetaVm {
    * Demand Phase-8 MIR for `defId` via the wired async demander.
    *
    * @param defId - The DefId of the function to provide MIR for.
-   * @returns The lowered `MirFunction`, or `null` when unavailable.
+   * @returns `LookupResult<MirFunction>` — succeeds with the lowered `MirFunction`
+   *   when the wired async demander can supply MIR for `defId`, or fails with
+   *   `NotFound` when no demander is wired.
    */
-  private async provideMirAsync(defId: DefId): Promise<MirFunction | null> {
+  private async provideMirAsync(defId: DefId): Promise<LookupResult<MirFunction>> {
     if (this.asyncMirDemander === null) {
-      const absent: MirFunction | null = null;
-      return absent;
+      return notFound<MirFunction>();
     }
     return this.asyncMirDemander(defId);
   }
@@ -148,13 +153,12 @@ export class CtfeInterpreter extends MetaVm {
     // step/yield machinery, and --profile-meta counters stay uniform
     // (Phase 5 items 8 / 10). Supply MIR through a one-shot demander.
     const previousDemander = this.asyncMirDemander;
-    this.asyncMirDemander = async (requested: DefId): Promise<MirFunction | null> => {
+    this.asyncMirDemander = async (requested: DefId): Promise<LookupResult<MirFunction>> => {
       if (requested === defId) {
-        return mir;
+        return ok<MirFunction, NotFound>(mir);
       }
       if (previousDemander === null) {
-        const absent: MirFunction | null = null;
-        return absent;
+        return notFound<MirFunction>();
       }
       return previousDemander(requested);
     };

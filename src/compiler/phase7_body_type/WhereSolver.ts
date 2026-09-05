@@ -31,10 +31,11 @@
  *     to resolve associated types for method dispatch.
  */
 
-import { type WhereClause, type TypeNode } from "../phase3_parser/AstNodes";
+import { type WhereClause, type TypeNode, type Expr } from "../phase3_parser/AstNodes";
 import type { SourceSpan } from "../common/Span";
 import type { DefId } from "../common/Symbol";
 import type { TypeId, TypeRepr, TypeInterner } from "../common/Types";
+import { notFound, type NotFound, type LookupResult, ok } from "../common/Result";
 import type { BodyTypeError } from "./ExprChecker";
 import type { SignatureChecker, Signature } from "../phase5_signature_type/SignatureCheck";
 import type { Scope } from "../phase4_resolve/DefTable";
@@ -142,10 +143,11 @@ export class WhereSolver {
         // `T: Interface` — interface conformance check.
         // The lhs is a type (T), the rhs is an interface type.
         // Resolve both to TypeIds and check conformance.
-        const lhsId: TypeId | null = this.resolveTypeNode(clause.lhs, substs);
-        if (lhsId === null) {
+        const lhsIdR: LookupResult<TypeId> = this.resolveTypeNode(clause.lhs, substs);
+        if (!lhsIdR.ok) {
           return { ok: false, message: "where clause references unresolvable type" };
         }
+        const lhsId: TypeId = lhsIdR.value;
         // At declaration sites the substitution maps generics to abstract
         // TypeVars. Bounds like `K: Hash` are obligations on instantiations,
         // not proofs over the TypeVar itself (Spec §11.2) — accept them here
@@ -158,10 +160,11 @@ export class WhereSolver {
         // conformance to every arm.
         if (clause.rhs.kind === "Intersection") {
           for (const arm of clause.rhs.arms) {
-            const armId: TypeId | null = this.resolveTypeNode(arm, substs);
-            if (armId === null) {
+            const armIdR: LookupResult<TypeId> = this.resolveTypeNode(arm, substs);
+            if (!armIdR.ok) {
               return { ok: false, message: "where clause references unresolvable type" };
             }
+            const armId: TypeId = armIdR.value;
             if (!this.checkConformance(lhsId, armId)) {
               const lhsRepr: TypeRepr = this.interner.resolve(lhsId);
               const armRepr: TypeRepr = this.interner.resolve(armId);
@@ -173,10 +176,11 @@ export class WhereSolver {
           }
           return { ok: true };
         }
-        const rhsId: TypeId | null = this.resolveTypeNode(clause.rhs, substs);
-        if (rhsId === null) {
+        const rhsIdR: LookupResult<TypeId> = this.resolveTypeNode(clause.rhs, substs);
+        if (!rhsIdR.ok) {
           return { ok: false, message: "where clause references unresolvable type" };
         }
+        const rhsId: TypeId = rhsIdR.value;
         // Check conformance: does lhsId's type conform to rhsId's interface?
         if (!this.checkConformance(lhsId, rhsId)) {
           const lhsRepr: TypeRepr = this.interner.resolve(lhsId);
@@ -190,11 +194,13 @@ export class WhereSolver {
       }
       case "Equality": {
         // `T == U` — structural type equality.
-        const lhsId: TypeId | null = this.resolveTypeNode(clause.lhs, substs);
-        const rhsId: TypeId | null = this.resolveTypeNode(clause.rhs, substs);
-        if (lhsId === null || rhsId === null) {
+        const lhsIdR: LookupResult<TypeId> = this.resolveTypeNode(clause.lhs, substs);
+        const rhsIdR: LookupResult<TypeId> = this.resolveTypeNode(clause.rhs, substs);
+        if (!lhsIdR.ok || !rhsIdR.ok) {
           return { ok: false, message: "where clause references unresolvable type" };
         }
+        const lhsId: TypeId = lhsIdR.value;
+        const rhsId: TypeId = rhsIdR.value;
         if (lhsId !== rhsId) {
           const lhsRepr: TypeRepr = this.interner.resolve(lhsId);
           const rhsRepr: TypeRepr = this.interner.resolve(rhsId);
@@ -211,21 +217,15 @@ export class WhereSolver {
         return { ok: true };
       }
       case "Expr": {
-        // `where expr` — an expression-level predicate. The expression
-        // must evaluate to `true` at compile time via CTFE. The
-        // WhereSolver does not have direct access to the CtfeInterpreter;
-        // expression predicates that can be statically evaluated (e.g.
-        // `size_of(T) <= N`) are handled by the Bound/Equality clause
-        // types. Remaining expression predicates require CTFE evaluation
-        // which is performed by the ctfe_eval query. When the solver
-        // cannot evaluate an expression predicate, it emits E0613 so
-        // that invalid predicates are caught rather than silently
-        // accepted.
-        return {
-          ok: false,
-          message:
-            "where clause expression predicate could not be statically evaluated (requires CTFE)",
-        };
+        // `where expr` — an expression-level predicate (§11.2 / §13.7).
+        // The decidable predicates are:
+        //   - `size_of(T) <= N` / `align_of(T) <= N` — layout bounds.
+        //   - `N == M` — const numeric equality.
+        // Other expression predicates require CTFE evaluation (performed
+        // by the ctfe_eval query at instantiation sites); the solver
+        // emits E0613 for predicates it cannot statically evaluate so
+        // that invalid predicates are caught rather than silently accepted.
+        return this.evalExprPredicate(clause.expr, substs);
       }
     }
   }
@@ -235,9 +235,13 @@ export class WhereSolver {
    *
    * @param node   - The type node.
    * @param substs - The substitution map.
-   * @returns The resolved TypeId, or null on failure.
+   * @returns A `LookupResult<TypeId>` — succeeds with the resolved TypeId,
+   *          or fails with `NotFound` when the type cannot be resolved.
    */
-  private resolveTypeNode(node: TypeNode, substs: ReadonlyMap<DefId, TypeId>): TypeId | null {
+  private resolveTypeNode(
+    node: TypeNode,
+    substs: ReadonlyMap<DefId, TypeId>,
+  ): LookupResult<TypeId> {
     if (node.kind === "Path" && node.path.segments.length === 1) {
       const seg = node.path.segments[0]!;
       const binding = lookupInScopeChain(this.scope, "type", seg.name);
@@ -245,12 +249,12 @@ export class WhereSolver {
         // Check if this DefId is a generic param with a substitution.
         const subst: TypeId | undefined = substs.get(binding.defId);
         if (subst !== undefined) {
-          return subst;
+          return ok<TypeId, NotFound>(subst);
         }
         // Fall back to the signature checker's selfType.
         const sig: Signature = this.signatureChecker.signatureOf(binding.defId);
         if (sig.selfType.kind !== "Error") {
-          return this.interner.intern(sig.selfType);
+          return ok<TypeId, NotFound>(this.interner.intern(sig.selfType));
         }
       }
       // Call-site / declaration-site where checking often only has the
@@ -259,7 +263,7 @@ export class WhereSolver {
       for (const [gp, tid] of substs) {
         const sym = this.signatureChecker.defTableRef.lookup(gp);
         if (sym !== undefined && sym.name === seg.name) {
-          return tid;
+          return ok<TypeId, NotFound>(tid);
         }
       }
     }
@@ -268,13 +272,12 @@ export class WhereSolver {
     if (node.kind === "Intersection") {
       // Represent as Any of the resolved arms when every arm resolves.
       const ifaces: { defId: DefId; args: TypeId[] }[] = [];
-      const absent: TypeId | null = null;
       for (const arm of node.arms) {
-        const armId: TypeId | null = this.resolveTypeNode(arm, substs);
-        if (armId === absent) {
-          return absent;
+        const armId: LookupResult<TypeId> = this.resolveTypeNode(arm, substs);
+        if (!armId.ok) {
+          return notFound<TypeId>();
         }
-        const ar: TypeRepr = this.interner.resolve(armId);
+        const ar: TypeRepr = this.interner.resolve(armId.value);
         if (
           ar.kind === "Struct" ||
           ar.kind === "Enum" ||
@@ -283,13 +286,14 @@ export class WhereSolver {
         ) {
           ifaces.push({ defId: ar.defId, args: [...ar.args] });
         } else {
-          return absent;
+          return notFound<TypeId>();
         }
       }
-      return this.interner.intern({ kind: "Any", interfaces: ifaces, assocBounds: [] });
+      return ok<TypeId, NotFound>(
+        this.interner.intern({ kind: "Any", interfaces: ifaces, assocBounds: [] }),
+      );
     }
-    const absent: TypeId | null = null;
-    return absent;
+    return notFound<TypeId>();
   }
 
   /**
@@ -346,6 +350,149 @@ export class WhereSolver {
       ifaceDefId,
     );
     return witnesses.length > 0;
+  }
+
+  /**
+   * Evaluate an expression-level `where` predicate (§11.2 / §13.7).
+   *
+   * Supports the decidable predicates:
+   *  - `size_of(T) <= N` / `align_of(T) <= N` — layout bounds. The
+   *    `size_of` / `align_of` call is resolved to a concrete `LayoutInfo`
+   *    via the SignatureChecker, and the bound is compared against the
+   *    integer literal N.
+   *  - `N == M` — const numeric equality between two integer literals.
+   *
+   * Other expression predicates require CTFE evaluation (performed by
+   * the `ctfe_eval` query at instantiation sites); the solver emits
+   * E0613 for predicates it cannot statically evaluate.
+   *
+   * @param expr   - The predicate expression.
+   * @param substs - The substitution map.
+   * @returns The evaluation outcome.
+   */
+  private evalExprPredicate(expr: Expr, substs: ReadonlyMap<DefId, TypeId>): WhereEvalOutcome {
+    // Pattern 1: `size_of(T) <= N` or `align_of(T) <= N`.
+    // Parsed as: BinOp(Le | LeEq, Call(Path(size_of|align_of), [T]), IntLit(N))
+    if (expr.kind === "BinOp" && (expr.op === "<=" || expr.op === "<")) {
+      const lhs: Expr = expr.lhs;
+      const rhs: Expr = expr.rhs;
+      if (lhs.kind === "Call" && lhs.callee.kind === "Path" && lhs.args.length === 1) {
+        const calleeName: string =
+          lhs.callee.path.segments.length === 1 ? lhs.callee.path.segments[0]!.name : "";
+        if (calleeName === "size_of" || calleeName === "align_of") {
+          const typeArg: Expr = lhs.args[0]!.expr;
+          // The type argument is a type, not a value — but in the AST it's
+          // an Expr because GenericArg can be either Type or Expr. For
+          // where-clause predicates, the parser represents the type
+          // argument as a Path expression (e.g. `size_of(T)` where T is
+          // a type parameter). Resolve it as a TypeNode via a Path.
+          if (typeArg.kind === "Path") {
+            const typeNode: TypeNode = {
+              kind: "Path",
+              path: typeArg.path,
+              span: typeArg.span,
+            };
+            const typeIdR: LookupResult<TypeId> = this.resolveTypeNode(typeNode, substs);
+            if (!typeIdR.ok) {
+              return { ok: false, message: "size_of/align_of: unresolvable type argument" };
+            }
+            const typeId: TypeId = typeIdR.value;
+            const layout: import("../phase5_signature_type/SignatureCheck").LayoutInfo | null =
+              this.signatureChecker.layoutOfTypeId(typeId);
+            if (layout === null) {
+              return { ok: false, message: "size_of/align_of: type has no static layout" };
+            }
+            // Resolve the bound N (must be an integer literal).
+            const boundNR: LookupResult<number> = this.evalConstIntExpr(rhs);
+            if (!boundNR.ok) {
+              return { ok: false, message: "size_of/align_of: bound is not a const integer" };
+            }
+            const boundN: number = boundNR.value;
+            const actual: number = calleeName === "size_of" ? layout.size : layout.align;
+            const satisfied: boolean = expr.op === "<=" ? actual <= boundN : actual < boundN;
+            if (!satisfied) {
+              return {
+                ok: false,
+                message: `where clause violated: ${calleeName}(${this.formatType(this.interner.resolve(typeId))}) = ${actual}, expected ${expr.op} ${boundN}`,
+              };
+            }
+            return { ok: true };
+          }
+        }
+      }
+    }
+    // Pattern 2: `N == M` — const numeric equality.
+    if (expr.kind === "BinOp" && expr.op === "==") {
+      const lhsNR: LookupResult<number> = this.evalConstIntExpr(expr.lhs);
+      const rhsNR: LookupResult<number> = this.evalConstIntExpr(expr.rhs);
+      if (lhsNR.ok && rhsNR.ok) {
+        const lhsN: number = lhsNR.value;
+        const rhsN: number = rhsNR.value;
+        if (lhsN !== rhsN) {
+          return {
+            ok: false,
+            message: `where clause violated: ${lhsN} != ${rhsN}`,
+          };
+        }
+        return { ok: true };
+      }
+    }
+    // Pattern 3: `N != M` — const numeric inequality.
+    if (expr.kind === "BinOp" && expr.op === "!=") {
+      const lhsNR: LookupResult<number> = this.evalConstIntExpr(expr.lhs);
+      const rhsNR: LookupResult<number> = this.evalConstIntExpr(expr.rhs);
+      if (lhsNR.ok && rhsNR.ok) {
+        const lhsN: number = lhsNR.value;
+        const rhsN: number = rhsNR.value;
+        if (lhsN === rhsN) {
+          return {
+            ok: false,
+            message: `where clause violated: ${lhsN} == ${rhsN} (expected !=)`,
+          };
+        }
+        return { ok: true };
+      }
+    }
+    // Unrecognized expression predicate — requires CTFE.
+    return {
+      ok: false,
+      message:
+        "where clause expression predicate could not be statically evaluated (requires CTFE)",
+    };
+  }
+
+  /**
+   * Evaluate a constant integer expression to a JavaScript number.
+   *
+   * Handles integer literals (with optional suffixes) and straightforward
+   * binary arithmetic on integer literals (`+`, `-`, `*`). Returns a
+   * `NotFound` failure for non-constant or non-integer expressions.
+   *
+   * @param expr - The expression to evaluate.
+   * @returns A `LookupResult<number>` — succeeds with the integer value, or
+   *          fails with `NotFound` when the expression is not a constant integer.
+   */
+  private evalConstIntExpr(expr: Expr): LookupResult<number> {
+    if (expr.kind === "IntLit") {
+      return ok<number, NotFound>(Number(expr.value));
+    }
+    if (expr.kind === "BinOp" && (expr.op === "+" || expr.op === "-" || expr.op === "*")) {
+      const lhsR: LookupResult<number> = this.evalConstIntExpr(expr.lhs);
+      const rhsR: LookupResult<number> = this.evalConstIntExpr(expr.rhs);
+      if (!lhsR.ok || !rhsR.ok) {
+        return notFound<number>();
+      }
+      const lhs: number = lhsR.value;
+      const rhs: number = rhsR.value;
+      if (expr.op === "+") {
+        return ok<number, NotFound>(lhs + rhs);
+      }
+      if (expr.op === "-") {
+        return ok<number, NotFound>(lhs - rhs);
+      }
+      return ok<number, NotFound>(lhs * rhs);
+    }
+    return notFound<number>();
   }
 
   /**
