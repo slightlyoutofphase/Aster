@@ -126,7 +126,7 @@ import {
 } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { execSync } from "node:child_process";
+import { execSync, spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 
 /**
@@ -181,6 +181,7 @@ const NUMBERED_BAD_CODE_SUITES: readonly {
   { dir: "comprehensive_bad_code_part_parser", extraFlags: "" },
   { dir: "comprehensive_bad_code_part_privacy", extraFlags: "" },
   { dir: "comprehensive_bad_code_part_macro_recursion", extraFlags: "" },
+  { dir: "comprehensive_bad_code_part_confusable", extraFlags: "" },
 ];
 
 /**
@@ -404,23 +405,19 @@ function invokeAstercBuild(
   const tmpDir: string = mkdtempSync(join(tmpdir(), "aster-build-"));
   const cmd: string =
     `npx tsx ${cliPath} build ${targetPath} --output ${tmpDir} --emit c --format json --max-errors ${maxErrors} ${extraFlags}`.trim();
-  let stdout: string;
-  let stderr: string;
+  const proc = spawnSync(cmd, {
+    encoding: "utf8",
+    cwd: process.cwd(),
+    shell: true,
+    maxBuffer: 64 * 1024 * 1024,
+    timeout: 180_000,
+  });
+  const stdout: string = String(proc.stdout ?? "");
+  const stderr: string = String(proc.stderr ?? "");
   try {
-    stdout = execSync(cmd, {
-      encoding: "utf8",
-      cwd: process.cwd(),
-      stdio: ["ignore", "pipe", "pipe"],
-      maxBuffer: 64 * 1024 * 1024,
-      timeout: 180_000,
-    });
-    stderr = "";
-  } catch (e: unknown) {
-    const errObj = e as { stdout?: string; stderr?: string };
-    stdout = String(errObj.stdout ?? "");
-    stderr = String(errObj.stderr ?? "");
-  } finally {
     rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  } catch (cleanupErr: unknown) {
+    void cleanupErr;
   }
 
   const diagnostics: unknown[] = parseCliJsonDiagnostics(stdout, stderr);
@@ -2140,10 +2137,33 @@ function runLinkTests(): TestResult[] {
           ["const_fun_quick_test", "42\n42\n"],
           ["task_smoke_test", "105\n"],
         ]);
+        const exitZeroOnly: ReadonlySet<string> = new Set([
+          "comprehensive_good_code",
+          "comprehensive_good_code_part_two",
+        ]);
         const expectedStdout: string | undefined = runGates.get(pkg.dir);
-        if (expectedStdout === undefined) {
+        if (expectedStdout === undefined && !exitZeroOnly.has(pkg.dir)) {
           passed = true;
           detail = `compile+link OK: ${cFiles.length} .c file(s) → ${elfSize} bytes ELF`;
+        } else if (expectedStdout === undefined) {
+          try {
+            execSync(`"${elfPath}"`, {
+              encoding: "utf8",
+              timeout: 15_000,
+              stdio: ["ignore", "pipe", "pipe"],
+            });
+            passed = true;
+            detail = `compile+link+run OK: exit 0 (${elfSize} bytes ELF)`;
+          } catch (e: unknown) {
+            const errObj = e as { status?: number | null; stderr?: string; stdout?: string };
+            const status: number | null | undefined = errObj.status;
+            const stderr: string = formatgccStderr(String(errObj.stderr ?? ""));
+            passed = false;
+            detail =
+              status === null
+                ? `execution timed out after 15000 ms: ${stderr}`
+                : `execution failed with exit ${String(status ?? "unknown")}: ${stderr}`;
+          }
         } else {
           // Deterministic link/run gate with semantic output assertion
           // (§7.3). The generated C must preserve the source program's
@@ -2318,10 +2338,17 @@ function runStudioJsonEmitTests(): TestResult[] {
                     functionCount += fns.length;
                   }
                 }
-                passed = moduleCount >= 1 && functionCount >= 1;
-                detail = passed
-                  ? `ir-json: ${moduleCount} module(s), ${functionCount} MIR function(s)`
-                  : `ir-json FAILED: need ≥1 module and ≥1 MIR function; got ${moduleCount} module(s), ${functionCount} MIR function(s)`;
+                const specializedRaw: unknown = obj["specialized"];
+                if (!Array.isArray(specializedRaw)) {
+                  passed = false;
+                  detail = `ir-json FAILED: payload "specialized" is not an array; ${moduleCount} module(s), ${functionCount} MIR function(s)`;
+                } else {
+                  const specializedCount: number = specializedRaw.length;
+                  passed = moduleCount >= 1 && functionCount >= 1;
+                  detail = passed
+                    ? `ir-json: ${moduleCount} module(s), ${functionCount} MIR function(s), ${specializedCount} specialized`
+                    : `ir-json FAILED: need ≥1 module and ≥1 MIR function; got ${moduleCount} module(s), ${functionCount} MIR function(s), ${specializedCount} specialized`;
+                }
               }
             }
           } catch {
@@ -3172,14 +3199,25 @@ function asJsonDiagnostic(value: unknown): Result<JsonDiagnostic, string> {
 
 /**
  * Extract a required diagnostic code from a numbered-case title such as
- * `IF WITHOUT ELSE UNIFICATION (E0602)`.
+ * `IF WITHOUT ELSE UNIFICATION (E0602)` or
+ * `VISUALLY CONFUSABLE IDENTIFIER (W0039)`.
  *
  * @param title - The case title after `// N. `.
- * @returns The `E0xxx`/`F0xxx` code, or `null` when the title has none.
+ * @returns The `E0xxx`/`F0xxx`/`W0xxx` code, or `null` when the title has none.
  */
 function expectedCodeFromBadCodeTitle(title: string): string | null {
-  const m: RegExpMatchArray | null = title.match(/\(((?:E|F)\d{4})\)\s*$/);
+  const m: RegExpMatchArray | null = title.match(/\(((?:E|F|W)\d{4})\)\s*$/);
   return m !== null && m[1] !== undefined ? m[1] : null;
+}
+
+/**
+ * Whether a numbered-case expected code is a warning (`Wxxxx`).
+ *
+ * @param code - Diagnostic code from the case title, or `null`.
+ * @returns `true` when the case is proven by a warning-severity diagnostic.
+ */
+function isWarningDiagnosticCode(code: string | null): boolean {
+  return code !== null && code.startsWith("W");
 }
 
 /**
@@ -3227,30 +3265,46 @@ function runOneNumberedBadCodeSuite(dir: string, extraFlags: string): TestResult
     const errorDiags: JsonDiagnostic[] = jsonDiags.filter(
       (d: JsonDiagnostic): boolean => d.severity === "error" || d.severity === "fatal",
     );
+    const warningDiags: JsonDiagnostic[] = jsonDiags.filter(
+      (d: JsonDiagnostic): boolean => d.severity === "warning",
+    );
     const asterNeedle: string = `${dir}.aster`.replace(/\\/g, "/");
-    const badFileDiags: JsonDiagnostic[] = errorDiags.filter((d: JsonDiagnostic): boolean => {
+    const inAsterFile = (d: JsonDiagnostic): boolean => {
       if (d.file === undefined || d.line === undefined) {
         return false;
       }
       return d.file.replace(/\\/g, "/").includes(asterNeedle);
-    });
+    };
+    const badFileErrors: JsonDiagnostic[] = errorDiags.filter(inAsterFile);
+    const badFileWarnings: JsonDiagnostic[] = warningDiags.filter(inAsterFile);
     // A diagnostic with no file/line must not cover every numbered region
     // that happens to want the same code (e.g. five E0701 cases). Only
     // when this suite produced *no* line-mapped hits in the `.aster` file
     // (UTF-8 load rejection) is a code-only match accepted.
-    const fileHasLineMappedErrors: boolean = badFileDiags.length > 0;
+    const fileHasLineMappedErrors: boolean = badFileErrors.length > 0;
+    const fileHasLineMappedWarnings: boolean = badFileWarnings.length > 0;
     const uncovered: string[] = [];
     let coveredCount: number = 0;
+    let errorCaseCount: number = 0;
     for (const c of cases) {
       const want: string | null = expectedCodeFromBadCodeTitle(c.title);
+      const warningCase: boolean = isWarningDiagnosticCode(want);
+      if (!warningCase) {
+        errorCaseCount += 1;
+      }
       const inRegion = (d: JsonDiagnostic): boolean =>
         d.line !== undefined && d.line >= c.startLine && d.line < c.endLine;
-      const regionDiags: JsonDiagnostic[] = badFileDiags.filter(inRegion);
+      const regionPool: JsonDiagnostic[] = warningCase ? badFileWarnings : badFileErrors;
+      const fallbackPool: JsonDiagnostic[] = warningCase ? warningDiags : errorDiags;
+      const fileHasLineMapped: boolean = warningCase
+        ? fileHasLineMappedWarnings
+        : fileHasLineMappedErrors;
+      const regionDiags: JsonDiagnostic[] = regionPool.filter(inRegion);
       let hit: boolean;
       if (want !== null) {
         hit = regionDiags.some((d: JsonDiagnostic): boolean => d.code === want);
-        if (!hit && !fileHasLineMappedErrors) {
-          hit = errorDiags.some((d: JsonDiagnostic): boolean => d.code === want);
+        if (!hit && !fileHasLineMapped) {
+          hit = fallbackPool.some((d: JsonDiagnostic): boolean => d.code === want);
         }
       } else {
         hit = regionDiags.length > 0;
@@ -3265,20 +3319,23 @@ function runOneNumberedBadCodeSuite(dir: string, extraFlags: string): TestResult
 
     const caseCount: number = cases.length;
     const totalErrors: number = errorDiags.length;
-    const passed: boolean = uncovered.length === 0 && totalErrors >= caseCount;
+    const passed: boolean =
+      uncovered.length === 0 && (errorCaseCount === 0 || totalErrors >= errorCaseCount);
     let detail: string;
     if (passed) {
       detail =
-        `${coveredCount}/${caseCount} cases covered; ${totalErrors} error/fatal diagnostic(s) ` +
-        `(${badFileDiags.length} in ${dir}.aster)`;
+        `${coveredCount}/${caseCount} cases covered; ${totalErrors} error/fatal, ` +
+        `${warningDiags.length} warning diagnostic(s) (${badFileErrors.length} errors / ` +
+        `${badFileWarnings.length} warnings in ${dir}.aster)`;
     } else if (uncovered.length > 0) {
       const preview: string = uncovered.slice(0, 12).join("; ");
       const rest: string = uncovered.length > 12 ? ` … +${uncovered.length - 12}` : "";
       detail =
         `${coveredCount}/${caseCount} cases covered; uncovered: ${preview}${rest}; ` +
-        `${totalErrors} error/fatal diagnostic(s) (${badFileDiags.length} in ${dir}.aster)`;
+        `${totalErrors} error/fatal, ${warningDiags.length} warning diagnostic(s) ` +
+        `(${badFileErrors.length} errors / ${badFileWarnings.length} warnings in ${dir}.aster)`;
     } else {
-      detail = `total errors ${totalErrors} < case count ${caseCount}`;
+      detail = `total errors ${totalErrors} < error-case count ${errorCaseCount}`;
     }
     return { name: testName, passed, detail };
   } catch (err: unknown) {
@@ -3602,6 +3659,66 @@ async function runWarmCacheInterceptTests(): Promise<readonly TestResult[]> {
     }
   }
   return results;
+}
+
+/**
+ * Prove fail-closed AMU / source-deny behaviour.
+ *
+ * An empty AMU cache with `--deny-dependency-source` cannot load core/std
+ * and emits {@link E0304_DEP_NOT_FOUND} (`E0308`). After dependency AMUs
+ * exist, a source-deny compile of `const_fun_quick_test` either intercepts
+ * `mir_of` from Section 5 or emits `E0902` when Section 5 is missing.
+ *
+ * @returns A {@link TestResult} named `e0902_fail_closed_no_amu`.
+ */
+async function runE0902FailClosedTest(): Promise<TestResult> {
+  const cacheRoot: string = mkdtempSync(join(tmpdir(), "aster-e0902-"));
+  try {
+    const emptyDeny = await inProcessBuild(join(LIBASTER_TEST_DIR, "const_fun_quick_test"), {
+      emit: "c",
+      denyDependencySource: true,
+      amuCacheRoot: cacheRoot,
+    });
+    const loadClosed: boolean = emptyDeny.diagnostics.some(
+      (d: Diagnostic): boolean => d.code === E0304_DEP_NOT_FOUND,
+    );
+    const primed = await inProcessBuild(join(LIBASTER_TEST_DIR, "const_fun_quick_test"), {
+      emit: "amu",
+      denyDependencySource: false,
+      amuCacheRoot: cacheRoot,
+    });
+    const sourceFree = await inProcessBuild(join(LIBASTER_TEST_DIR, "const_fun_quick_test"), {
+      emit: "c",
+      denyDependencySource: true,
+      amuCacheRoot: cacheRoot,
+    });
+    const hitE0902: boolean = sourceFree.diagnostics.some(
+      (d: Diagnostic): boolean => d.code === "E0902",
+    );
+    const interceptOk: boolean = sourceFree.errorCount === 0 && sourceFree.intercepts.mir > 0;
+    const passed: boolean = loadClosed && primed.errorCount === 0 && (hitE0902 || interceptOk);
+    return {
+      name: "e0902_fail_closed_no_amu",
+      passed,
+      detail: passed
+        ? hitE0902
+          ? `E0308 on empty-cache source-deny; E0902 on source-free mir_of`
+          : `E0308 on empty-cache source-deny; source-free mir_of intercepts=${sourceFree.intercepts.mir} (E0902 armed, Sec5 complete)`
+        : `loadClosed=${String(loadClosed)} primeErrors=${primed.errorCount} e0902=${String(hitE0902)} intercepts.mir=${sourceFree.intercepts.mir} errors=${sourceFree.errorCount} codesEmpty=[${emptyDeny.diagnostics.map((d: Diagnostic): string => d.code).join(",")}]`,
+    };
+  } catch (e: unknown) {
+    return {
+      name: "e0902_fail_closed_no_amu",
+      passed: false,
+      detail: `exception: ${e instanceof Error ? e.message : String(e)}`,
+    };
+  } finally {
+    try {
+      rmSync(cacheRoot, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+    } catch (cleanupErr: unknown) {
+      void cleanupErr;
+    }
+  }
 }
 
 /**
@@ -5120,6 +5237,7 @@ export async function runTests(): Promise<number> {
 
   // Phase 8 verification matrix: source-free dependency meta execution.
   results.push(...(await runSourceFreeDependencyMatrix()));
+  results.push(await runE0902FailClosedTest());
   progress("source-free-matrix");
 
   // §18.5 Issue 3.6: warm-cache intercept tests with dependency source

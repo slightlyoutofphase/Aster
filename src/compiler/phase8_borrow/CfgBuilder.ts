@@ -5663,7 +5663,7 @@ export class CfgBuilder {
       const typedTypeId: TypeId | undefined = this.typedBody?.exprTyping.get(expr as Expr)?.typeId;
       if (typedTypeId !== undefined && this.interner.resolve(typedTypeId).kind !== "Error") {
         this.diagnostics.push({
-          code: "E0401",
+          code: "E0400",
           message: `internal compiler error: FieldAccess base did not lower to a place (Use operand) for a typechecker-accepted expression; base kind=${materializedBase.kind}`,
           span: expr.span,
           trace: `Fatal MIR lowering error: FieldAccess on non-Use base after successful typecheck`,

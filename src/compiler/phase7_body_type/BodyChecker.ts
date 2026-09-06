@@ -84,7 +84,7 @@ import {
 } from "../phase6_meta_ctfe/HygieneContext";
 
 /** E0410: `Nat` used as a runtime value type (audit §10.8). */
-const E0410_NAT_RUNTIME_TYPE: string = "E0410";
+const E0410_NAT_RUNTIME_TYPE: string = "E0424";
 
 /**
  * Whether a TypeRepr is the compile-time-only `Nat` intrinsic.

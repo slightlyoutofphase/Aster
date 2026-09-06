@@ -294,24 +294,33 @@ export function signatureHasDeriveRuntimeInfo(sig: Signature): boolean {
 /**
  * The diagnostic code emitted when a type-annotation position references
  * a name that cannot be resolved to a canonical `TypeRepr`.
+ *
+ * Numeric code is `E0417` so it does not collide with plan `E0401`
+ * (meta capability violation).
  */
-export const E0401_UNRESOLVED_TYPE: string = "E0401";
+export const E0401_UNRESOLVED_TYPE: string = "E0417";
 
 /**
  * The diagnostic code emitted when a type-level unquote (`#{...}`) is
  * encountered in a signature position. The signature checker records
  * this so the query engine can demand `ctfe_eval` from the MetaVM
  * (Phase 6) and re-resolve the signature with the synthesized type.
+ *
+ * Numeric code is `E0418` so it does not collide with plan `E0402`
+ * (CTFE step limit).
  */
-export const E0402_TYPE_LEVEL_UNQUOTE: string = "E0402";
+export const E0402_TYPE_LEVEL_UNQUOTE: string = "E0418";
 
 /**
  * The diagnostic code emitted when a recursive type cycle is detected
  * during signature resolution (e.g. `struct A do b: B end` /
  * `struct B do a: A end` with no indirection). Per Spec §6.5, recursive
  * types must be wrapped in indirection (`Heap[Self]`, `ptr Self`).
+ *
+ * Numeric code is `E0419` so it does not collide with plan `E0403`
+ * (`const`/`meta` calling a non-const function).
  */
-export const E0403_RECURSIVE_TYPE_CYCLE: string = "E0403";
+export const E0403_RECURSIVE_TYPE_CYCLE: string = "E0419";
 
 /**
  * The diagnostic code emitted when a generic argument count mismatch
@@ -325,8 +334,11 @@ export const E0409_GENERIC_ARITY_MISMATCH: string = "E0409";
 
 /**
  * The diagnostic code emitted when an interface is not object-safe (Spec §6.9).
+ *
+ * Numeric code is `E0612` (plan object-safety). Macro recursion keeps
+ * plan `E0405`.
  */
-export const E0405_NOT_OBJECT_SAFE: string = "E0405";
+export const E0405_NOT_OBJECT_SAFE: string = "E0612";
 
 /**
  * The diagnostic code emitted when a required interface method or
@@ -349,18 +361,24 @@ export const E0407_NON_NOMINAL_CONFORM_TARGET: string = "E0407";
 export const E0408_LOCKED_OPERATOR_OVERLOAD: string = "E0408";
 
 /**
- * E0619: a `conform` method's effect signature does not match the
- * required interface method (e.g. `async fun finalize` vs synchronous
+ * A `conform` method's effect signature does not match the required
+ * interface method (e.g. `async fun finalize` vs synchronous
  * `Finalizer::finalize` — Spec §5.5).
+ *
+ * Numeric code is `E0425` so it does not collide with plan `E0619`
+ * (expression type mismatch).
  */
-export const E0619_CONFORM_METHOD_MISMATCH: string = "E0619";
+export const E0619_CONFORM_METHOD_MISMATCH: string = "E0425";
 
 /**
  * The diagnostic code emitted when a `given` context parameter uses a
  * non-nominal type such as a primitive or structural record
  * (Spec §8.6 / audit §2.28).
+ *
+ * Numeric code is `E0423` so it does not collide with plan `E0409`
+ * (generic arity mismatch).
  */
-export const E0409_NON_NOMINAL_GIVEN_CONTEXT: string = "E0409";
+export const E0409_NON_NOMINAL_GIVEN_CONTEXT: string = "E0423";
 
 /**
  * The diagnostic code emitted when an `any Interface` existential

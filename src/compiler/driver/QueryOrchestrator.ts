@@ -62,7 +62,7 @@ function severityForCode(code: string): "error" | "warning" {
   return code.startsWith("W") ? "warning" : "error";
 }
 import type { Workspace, ModuleEntry } from "./Workspace";
-import { serializeAstJson, serializeMirJson } from "./JsonEmitter";
+import { serializeAstJson, serializeMirJson, type IrJsonFunctionEntry } from "./JsonEmitter";
 import { SYNTHETIC_SPAN, span, type SourceSpan } from "../common/Span";
 import {
   makeDefId,
@@ -546,10 +546,17 @@ export class QueryOrchestrator {
    */
   public async run(): Promise<BuildResult> {
     const target: string = this.config.target ?? "";
-    // `--emit amu` demands `update_amu_cache` and halts before mono/codegen
-    // (Master Plan §6.2 / §5).
-    const rootQuery: "codegen_c" | "update_amu_cache" =
-      this.config.emit === "amu" ? "update_amu_cache" : "codegen_c";
+    // Master Plan §6.2.1: each `--emit` mode demands its own root query.
+    // `codegen_c` covers `--emit c|obj|bin`; JSON/AMU modes are not
+    // routed through C emission.
+    const rootQuery: "codegen_c" | "update_amu_cache" | "emit_ast_json" | "emit_ir_json" =
+      this.config.emit === "amu"
+        ? "update_amu_cache"
+        : this.config.emit === "ast-json"
+          ? "emit_ast_json"
+          : this.config.emit === "ir-json"
+            ? "emit_ir_json"
+            : "codegen_c";
     const rootResult: Result<BuildResult, readonly Diagnostic[]> = await this.driver.demand<
       string,
       BuildResult
@@ -2196,10 +2203,11 @@ export class QueryOrchestrator {
       });
     }
 
-    // ── `--emit ir-json` short-circuits after Phase 8 ──
+    // ── Phase 9: monomorphization ──
+    await this.demandMonomorphize(ctx);
+
+    // `--emit ir-json` dumps generic MIR plus specialized MonoIr (§6.2.1).
     if (this.config.emit === "ir-json") {
-      // If there are error-level diagnostics, do not emit the JSON
-      // payload (same rationale as ast-json above).
       if (this.engine.hasErrors()) {
         return ok<BuildResult, readonly Diagnostic[]>({
           codegenOutput: null,
@@ -2208,13 +2216,15 @@ export class QueryOrchestrator {
           exitCode: 1,
         });
       }
+      const specialized: readonly IrJsonFunctionEntry[] = this.collectSpecializedIrJsonEntries();
       const json: string = serializeMirJson(
         target,
         this.borrowChecker!,
         this.resolvedModules,
         this.workspace,
+        specialized,
       );
-      const summary: string = `E9009: ir-json emitted for "${target}" (${this.mirFunctionCount} MIR function(s))`;
+      const summary: string = `E9009: ir-json emitted for "${target}" (${this.mirFunctionCount} MIR function(s), ${specialized.length} specialized)`;
       return ok<BuildResult, readonly Diagnostic[]>({
         codegenOutput: null,
         stdoutPayload: json,
@@ -2222,9 +2232,6 @@ export class QueryOrchestrator {
         exitCode: this.engine.hasErrors() ? 1 : 0,
       });
     }
-
-    // ── Phase 9: monomorphization ──
-    await this.demandMonomorphize(ctx);
 
     // ── Phase 10: C codegen ──
     // If there are error-level diagnostics, skip C codegen. Error
@@ -2302,6 +2309,14 @@ export class QueryOrchestrator {
         await ctx.demand<number, ResolvedModule>("parse_and_bind_module", moduleId);
       }
     }
+    if (this.engine.hasErrors()) {
+      return ok<BuildResult, readonly Diagnostic[]>({
+        codegenOutput: null,
+        stdoutPayload: null,
+        summary: `E9009: ast-json skipped for "${target}" (error-level diagnostics present)`,
+        exitCode: 1,
+      });
+    }
     const json: string = serializeAstJson(target, this.resolvedModules, this.workspace);
     const summary: string = `E9009: ast-json emitted for "${target}" (${this.resolvedModules.size} module(s))`;
     return ok<BuildResult, readonly Diagnostic[]>({
@@ -2313,10 +2328,37 @@ export class QueryOrchestrator {
   };
 
   /**
+   * Collect specialized MonoIr bodies from every module monomorphizer
+   * (Master Plan §6.2.1 `--emit ir-json` dumps complete `MonoIr`).
+   *
+   * @returns JSON function entries for specialized instantiations.
+   */
+  private collectSpecializedIrJsonEntries(): IrJsonFunctionEntry[] {
+    const entries: IrJsonFunctionEntry[] = [];
+    for (const monomorphizer of this.monomorphizerRegistry.values()) {
+      for (const result of monomorphizer.allResults) {
+        if (!Monomorphizer.isSpecialized(result.substs)) {
+          continue;
+        }
+        const body = result.mir.body;
+        entries.push({
+          defId: result.sourceDefId,
+          name: result.key,
+          signatureType: result.mir.signatureType,
+          body,
+          blockCount: result.blockCount,
+          instrCount: result.instrCount,
+        });
+      }
+    }
+    return entries;
+  }
+
+  /**
    * The `emit_ir_json` root query provider.
    *
-   * Demands through Phase 8 (MIR lowering), then serializes the MIR to
-   * JSON.
+   * Demands through Phase 9 monomorphization, then serializes generic MIR
+   * plus specialized {@link MonoResult} bodies (Master Plan §6.2.1).
    *
    * @param target - The target path.
    * @param ctx    - The query context.
@@ -2326,7 +2368,6 @@ export class QueryOrchestrator {
     target: string,
     ctx: QueryContext,
   ): Promise<Result<BuildResult, readonly Diagnostic[]>> => {
-    // Delegate to codegen_c, which short-circuits for ir-json.
     return this.codegenCProvider(target, ctx);
   };
 
@@ -3101,7 +3142,7 @@ export class QueryOrchestrator {
         this.engine.emit(
           makeDiagnostic(
             "error",
-            "E0402",
+            "E0418",
             `Type-level unquote #{...} must evaluate to a TypeHandle (got ${mv.kind})`,
             expr.span,
             this.defIdToModuleId.get(defId) ?? makeModuleId(0),
@@ -3210,7 +3251,7 @@ export class QueryOrchestrator {
         this.engine.emit(
           makeDiagnostic(
             "error",
-            "E0402",
+            "E0418",
             `Type-level unquote #{...} must evaluate to a TypeHandle (got ${mv.kind})`,
             entry.unquoteExpr.span,
             this.defIdToModuleId.get(structDefId) ?? makeModuleId(0),
@@ -3941,7 +3982,7 @@ export class QueryOrchestrator {
     // type-level unquotes (if any remain after cleanup).
     for (const se of checker.errorsRef) {
       this.engine.emit(makeDiagnostic("error", se.code, se.message, se.span, makeModuleId(0)));
-      if (se.code === "E0402") {
+      if (se.code === "E0418") {
         this.unquoteDeferralCount += 1;
       }
     }

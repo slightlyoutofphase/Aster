@@ -44,7 +44,7 @@ import type { PackageManifest, MetaCapabilities } from "../driver/Workspace";
  * 1-based line/column where the error was detected.
  */
 export interface ManifestParseError {
-  /** The Spec error code, e.g. `"E0303"` for malformed manifest syntax. */
+  /** The Spec error code, e.g. `"E0307"` for malformed manifest syntax. */
   readonly code: string;
   /** Human-readable error message. */
   readonly message: string;
@@ -239,7 +239,7 @@ class ManifestParser {
         });
       } else {
         return err<ManifestParseError, readonly ManifestToken[]>({
-          code: "E0303",
+          code: "E0307",
           message: `unexpected character ${JSON.stringify(ch)} in manifest`,
           line: startLine,
           column: startColumn,
@@ -286,7 +286,7 @@ class ManifestParser {
         }
         if (!closed) {
           return err<ManifestParseError, null>({
-            code: "E0303",
+            code: "E0307",
             message: "unterminated block comment in manifest",
             line: this.line,
             column: this.column,
@@ -355,7 +355,7 @@ class ManifestParser {
             const hex: string = this.src.slice(this.pos, this.pos + 4);
             if (hex.length !== 4 || !/^[0-9a-fA-F]{4}$/.test(hex)) {
               return err<ManifestParseError, string>({
-                code: "E0303",
+                code: "E0307",
                 message: `invalid \\u escape sequence in manifest string`,
                 line: this.line,
                 column: this.column,
@@ -370,7 +370,7 @@ class ManifestParser {
           }
           default:
             return err<ManifestParseError, string>({
-              code: "E0303",
+              code: "E0307",
               message: `invalid escape sequence \\${esc} in manifest string`,
               line: this.line,
               column: this.column,
@@ -378,7 +378,7 @@ class ManifestParser {
         }
       } else if (ch === "\n") {
         return err<ManifestParseError, string>({
-          code: "E0303",
+          code: "E0307",
           message: "unterminated string literal in manifest (newline before closing quote)",
           line: this.line,
           column: this.column,
@@ -389,7 +389,7 @@ class ManifestParser {
       }
     }
     return err<ManifestParseError, string>({
-      code: "E0303",
+      code: "E0307",
       message: "unterminated string literal in manifest",
       line: this.line,
       column: this.column,
@@ -470,7 +470,7 @@ class TokenStreamParser {
     }
     if (root.value.kind !== "object") {
       return err<ManifestParseError, PackageManifest>({
-        code: "E0303",
+        code: "E0307",
         message: "package.manifest root must be an object",
         line: 1,
         column: 1,
@@ -479,7 +479,7 @@ class TokenStreamParser {
     const eof: ManifestToken = this.peek();
     if (eof.kind !== "eof") {
       return err<ManifestParseError, PackageManifest>({
-        code: "E0303",
+        code: "E0307",
         message: `unexpected trailing content in manifest after line ${eof.line}`,
         line: eof.line,
         column: eof.column,
@@ -511,7 +511,7 @@ class TokenStreamParser {
           return ok<JsonValue, ManifestParseError>({ kind: "null" });
         }
         return err<ManifestParseError, JsonValue>({
-          code: "E0303",
+          code: "E0307",
           message: `unexpected identifier ${JSON.stringify(tok.text)} (expected string, true, false, or null)`,
           line: tok.line,
           column: tok.column,
@@ -527,14 +527,14 @@ class TokenStreamParser {
       case "comma":
       case "eof":
         return err<ManifestParseError, JsonValue>({
-          code: "E0303",
+          code: "E0307",
           message: `expected value, found ${tokenDescription(tok)}`,
           line: tok.line,
           column: tok.column,
         });
       default:
         return err<ManifestParseError, JsonValue>({
-          code: "E0303",
+          code: "E0307",
           message: `unhandled manifest token kind`,
           line: tok.line,
           column: tok.column,
@@ -558,7 +558,7 @@ class TokenStreamParser {
       }
       if (tok.kind === "eof") {
         return err<ManifestParseError, JsonValue>({
-          code: "E0303",
+          code: "E0307",
           message: "unterminated array in manifest (missing `]`)",
           line: open.line,
           column: open.column,
@@ -579,7 +579,7 @@ class TokenStreamParser {
         return ok<JsonValue, ManifestParseError>({ kind: "array", items });
       }
       return err<ManifestParseError, JsonValue>({
-        code: "E0303",
+        code: "E0307",
         message: `expected ',' or ']' in array, found ${tokenDescription(sep)}`,
         line: sep.line,
         column: sep.column,
@@ -604,7 +604,7 @@ class TokenStreamParser {
       }
       if (tok.kind === "eof") {
         return err<ManifestParseError, JsonValue>({
-          code: "E0303",
+          code: "E0307",
           message: "unterminated object in manifest (missing `}`)",
           line: open.line,
           column: open.column,
@@ -620,7 +620,7 @@ class TokenStreamParser {
         key = tok.text;
       } else {
         return err<ManifestParseError, JsonValue>({
-          code: "E0303",
+          code: "E0307",
           message: `expected object key, found ${tokenDescription(tok)}`,
           line: tok.line,
           column: tok.column,
@@ -629,7 +629,7 @@ class TokenStreamParser {
       const colon: ManifestToken = this.peek();
       if (colon.kind !== "colon") {
         return err<ManifestParseError, JsonValue>({
-          code: "E0303",
+          code: "E0307",
           message: `expected ':' after key ${JSON.stringify(key)}, found ${tokenDescription(colon)}`,
           line: colon.line,
           column: colon.column,
@@ -651,7 +651,7 @@ class TokenStreamParser {
         return ok<JsonValue, ManifestParseError>({ kind: "object", fields });
       }
       return err<ManifestParseError, JsonValue>({
-        code: "E0303",
+        code: "E0307",
         message: `expected ',' or '}' in object, found ${tokenDescription(sep)}`,
         line: sep.line,
         column: sep.column,
@@ -760,7 +760,7 @@ function validateManifestRecord(
   const nameValue: JsonValue | undefined = fields.get("name");
   if (nameValue === undefined || nameValue.kind !== "string") {
     return err<ManifestParseError, PackageManifest>({
-      code: "E0303",
+      code: "E0307",
       message: "manifest field `name` is missing or not a string",
       line: 1,
       column: 1,
@@ -773,7 +773,7 @@ function validateManifestRecord(
   if (hashValue !== undefined) {
     if (hashValue.kind !== "string") {
       return err<ManifestParseError, PackageManifest>({
-        code: "E0303",
+        code: "E0307",
         message: "manifest field `hash` must be a string",
         line: 1,
         column: 1,
@@ -785,7 +785,7 @@ function validateManifestRecord(
   const versionValue: JsonValue | undefined = fields.get("version");
   if (versionValue === undefined || versionValue.kind !== "string") {
     return err<ManifestParseError, PackageManifest>({
-      code: "E0303",
+      code: "E0307",
       message: "manifest field `version` is missing or not a string",
       line: 1,
       column: 1,
@@ -796,7 +796,7 @@ function validateManifestRecord(
   const targetValue: JsonValue | undefined = fields.get("target");
   if (targetValue === undefined || targetValue.kind !== "string") {
     return err<ManifestParseError, PackageManifest>({
-      code: "E0303",
+      code: "E0307",
       message: "manifest field `target` is missing or not a string",
       line: 1,
       column: 1,
@@ -804,7 +804,7 @@ function validateManifestRecord(
   }
   if (targetValue.value !== "library" && targetValue.value !== "executable") {
     return err<ManifestParseError, PackageManifest>({
-      code: "E0303",
+      code: "E0307",
       message: `manifest field \`target\` must be "library" or "executable", got ${JSON.stringify(targetValue.value)}`,
       line: 1,
       column: 1,
@@ -815,7 +815,7 @@ function validateManifestRecord(
   const modulesValue: JsonValue | undefined = fields.get("modules");
   if (modulesValue === undefined || modulesValue.kind !== "array") {
     return err<ManifestParseError, PackageManifest>({
-      code: "E0303",
+      code: "E0307",
       message: "manifest field `modules` is missing or not an array",
       line: 1,
       column: 1,
@@ -825,7 +825,7 @@ function validateManifestRecord(
   for (const item of modulesValue.items) {
     if (item.kind !== "string") {
       return err<ManifestParseError, PackageManifest>({
-        code: "E0303",
+        code: "E0307",
         message: "manifest field `modules` must be an array of strings",
         line: 1,
         column: 1,
@@ -837,7 +837,7 @@ function validateManifestRecord(
   const depsValue: JsonValue | undefined = fields.get("dependencies");
   if (depsValue === undefined || depsValue.kind !== "object") {
     return err<ManifestParseError, PackageManifest>({
-      code: "E0303",
+      code: "E0307",
       message: "manifest field `dependencies` is missing or not an object",
       line: 1,
       column: 1,
@@ -847,7 +847,7 @@ function validateManifestRecord(
   for (const depField of depsValue.fields) {
     if (depField.value.kind !== "object") {
       return err<ManifestParseError, PackageManifest>({
-        code: "E0303",
+        code: "E0307",
         message: `dependency ${JSON.stringify(depField.key)} must be an object`,
         line: 1,
         column: 1,
@@ -859,7 +859,7 @@ function validateManifestRecord(
       depObj.find((f) => f.key === "version");
     if (versionField === undefined || versionField.value.kind !== "string") {
       return err<ManifestParseError, PackageManifest>({
-        code: "E0303",
+        code: "E0307",
         message: `dependency ${JSON.stringify(depField.key)} is missing string field \`version\``,
         line: 1,
         column: 1,
@@ -870,7 +870,7 @@ function validateManifestRecord(
     );
     if (hashField === undefined || hashField.value.kind !== "string") {
       return err<ManifestParseError, PackageManifest>({
-        code: "E0303",
+        code: "E0307",
         message: `dependency ${JSON.stringify(depField.key)} is missing string field \`hash\``,
         line: 1,
         column: 1,
@@ -885,7 +885,7 @@ function validateManifestRecord(
   const capsValue: JsonValue | undefined = fields.get("meta_capabilities");
   if (capsValue === undefined || capsValue.kind !== "object") {
     return err<ManifestParseError, PackageManifest>({
-      code: "E0303",
+      code: "E0307",
       message: "manifest field `meta_capabilities` is missing or not an object",
       line: 1,
       column: 1,
@@ -897,7 +897,7 @@ function validateManifestRecord(
     capsObj.find((f) => f.key === "read_env");
   if (readEnvField === undefined || readEnvField.value.kind !== "boolean") {
     return err<ManifestParseError, PackageManifest>({
-      code: "E0303",
+      code: "E0307",
       message: "manifest field `meta_capabilities.read_env` is missing or not a boolean",
       line: 1,
       column: 1,
@@ -908,7 +908,7 @@ function validateManifestRecord(
   );
   if (fsField === undefined || fsField.value.kind !== "boolean") {
     return err<ManifestParseError, PackageManifest>({
-      code: "E0303",
+      code: "E0307",
       message: "manifest field `meta_capabilities.filesystem` is missing or not a boolean",
       line: 1,
       column: 1,
@@ -919,7 +919,7 @@ function validateManifestRecord(
   );
   if (netField === undefined || netField.value.kind !== "boolean") {
     return err<ManifestParseError, PackageManifest>({
-      code: "E0303",
+      code: "E0307",
       message: "manifest field `meta_capabilities.network` is missing or not a boolean",
       line: 1,
       column: 1,

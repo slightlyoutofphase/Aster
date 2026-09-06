@@ -77,14 +77,20 @@ export const E0302_CIRCULAR_DEP: string = "E0302";
 
 /**
  * The diagnostic code emitted when a manifest fails to parse (Master Plan §7.1).
+ *
+ * Numeric code is `E0307` so it does not collide with plan `E0303`
+ * (ambiguous import).
  */
-export const E0303_MANIFEST_PARSE: string = "E0303";
+export const E0303_MANIFEST_PARSE: string = "E0307";
 
 /**
  * The diagnostic code emitted when a declared dependency cannot be located
  * (Spec §14.6.5 #2 step 1: Resolution).
+ *
+ * Numeric code is `E0308` so it does not collide with plan `E0304`
+ * (unresolved name).
  */
-export const E0304_DEP_NOT_FOUND: string = "E0304";
+export const E0304_DEP_NOT_FOUND: string = "E0308";
 
 /**
  * The diagnostic code emitted when a dependency's computed Package Identity
@@ -96,8 +102,11 @@ export const E0305_HASH_MISMATCH: string = "E0305";
 /**
  * The diagnostic code emitted when the loader cannot read a file or stat a
  * directory (filesystem I/O failure).
+ *
+ * Numeric code is `E0309` so it does not collide with plan `E0306`
+ * (delegate method collision).
  */
-export const E0306_IO_FAILURE: string = "E0306";
+export const E0306_IO_FAILURE: string = "E0309";
 
 /**
  * The finalized output of Phase 1: a structural `WorkspaceDag` mapping each

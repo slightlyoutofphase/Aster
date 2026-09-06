@@ -97,8 +97,13 @@ export interface IrJsonPayload {
   readonly kind: "ir";
   /** The CLI target string. */
   readonly target: string;
-  /** The per-module MIR entries in DAG order. */
+  /** The per-module generic MIR entries in DAG order. */
   readonly modules: readonly IrJsonModuleEntry[];
+  /**
+   * Specialized MonoIr instantiations (Master Plan §6.2.1). Empty when
+   * the workspace has no generic call sites.
+   */
+  readonly specialized: readonly IrJsonFunctionEntry[];
 }
 
 /**
@@ -189,15 +194,14 @@ export function serializeAstJson(
  *
  * Walks the resolved modules in iteration order, collects each module's
  * file paths, and embeds the per-function `MirFunction` records (with
- * `bigint` literals stringified for JSON safety). The MIR body is the
- * lowered, pre-monomorphization form: the Studio UI can visualize the
- * CFG (control-flow blocks + instructions) without depending on Phase 9's
- * monomorphization cache.
+ * `bigint` literals stringified for JSON safety). Generic MIR comes from
+ * Phase 8; specialized MonoIr bodies are supplied by Phase 9.
  *
  * @param target          - The CLI target string.
  * @param borrowChecker   - The borrow checker (provides `mirOf(DefId)`).
  * @param resolvedModules - The map of `ModuleId` to `ResolvedModule`.
  * @param workspace       - The workspace (for file-path resolution).
+ * @param specialized     - Specialized MonoIr instantiations from Phase 9.
  * @returns A pretty-printed JSON string of the {@link IrJsonPayload}.
  */
 export function serializeMirJson(
@@ -205,6 +209,7 @@ export function serializeMirJson(
   borrowChecker: BorrowChecker,
   resolvedModules: ReadonlyMap<number, ResolvedModule>,
   workspace: Workspace,
+  specialized: readonly IrJsonFunctionEntry[] = [],
 ): string {
   const modules: IrJsonModuleEntry[] = [];
   for (const [moduleIdNum, resolved] of resolvedModules) {
@@ -263,6 +268,7 @@ export function serializeMirJson(
     kind: "ir",
     target,
     modules,
+    specialized,
   };
   return JSON.stringify(payload, bigintReplacer, 2);
 }

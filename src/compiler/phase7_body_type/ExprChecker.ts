@@ -128,11 +128,13 @@ export { E0611_TASK_INTO_MUTBYPASS } from "../phase8_borrow/LoanTracker";
 /** E0612: Interface is not object-safe. */
 export const E0612_NOT_OBJECT_SAFE: string = "E0612";
 /**
- * E0612: `unsafe_detach` requires a task with zero captured borrows
- * (Spec §12.5; audit §2.11). Shares the numeric code with
- * {@link E0612_NOT_OBJECT_SAFE} as specified by the audit report.
+ * `unsafe_detach` requires a task with zero captured borrows
+ * (Spec §12.5; audit §2.11).
+ *
+ * Numeric code is `E0641` so it does not collide with plan `E0612`
+ * (object-safety).
  */
-export const E0612_UNSAFE_DETACH_CAPTURES: string = "E0612";
+export const E0612_UNSAFE_DETACH_CAPTURES: string = "E0641";
 /** E0701: Conflicting borrow / unique loan conflict (Spec §9.7). */
 export const E0701_BORROW_CONFLICT: string = "E0701";
 /** E0613: Invalid where predicate. */
@@ -165,8 +167,13 @@ export const E0625_BREAK_VALUE_MISMATCH: string = "E0625";
 export const E0626_AMBIGUOUS_METHOD: string = "E0626";
 /** E0627: Non-exhaustive pattern match. */
 export const E0627_NON_EXHAUSTIVE_MATCH: string = "E0627";
-/** E0631: Cast type invalid. */
-export const E0631_INVALID_CAST: string = "E0631";
+/**
+ * Cast type is invalid.
+ *
+ * Numeric code is `E0640` so it does not collide with plan `E0631`
+ * (function body type mismatch).
+ */
+export const E0631_INVALID_CAST: string = "E0640";
 /** E0628: Index not supported on type. */
 export const E0628_INDEX_NOT_SUPPORTED: string = "E0628";
 /** E0629: Literal value out of range for target type. */
@@ -183,8 +190,13 @@ export const E0633_ASSIGN_TO_IMMUTABLE: string = "E0633";
 export const E0634_MUTABLE_CLOSURE_LET: string = "E0634";
 /** E0403: `const fun` / `meta fun` called a non-const runtime function. */
 export const E0403_CONST_CALLS_NON_CONST: string = "E0403";
-/** E0410: `Nat` used as a runtime value type (audit §10.8). */
-export const E0410_NAT_RUNTIME_TYPE: string = "E0410";
+/**
+ * `Nat` used as a runtime value type (audit §10.8).
+ *
+ * Numeric code is `E0424` so it does not collide with plan `E0410`
+ * (attribute on invalid target).
+ */
+export const E0410_NAT_RUNTIME_TYPE: string = "E0424";
 /** E0635: Static array index out of bounds (Spec §7.8 / audit §2.24). */
 export const E0635_ARRAY_INDEX_OOB: string = "E0635";
 /** E0636: Generic type arguments are invariant (Spec §11.2 / audit §2.14). */
@@ -9351,8 +9363,8 @@ export class ExprChecker {
    * subtracts those provided in `assocBounds`, and emits
    * {@link E0612_NOT_OBJECT_SAFE} when the remainder is non-empty.
    *
-   * Numeric code `E0612` is shared with {@link E0612_UNSAFE_DETACH_CAPTURES}
-   * (unsafe_detach capture errors) as assigned by the plan.
+   * Object-safety uses plan `E0612`. `unsafe_detach` capture errors use
+   * {@link E0612_UNSAFE_DETACH_CAPTURES} (`E0641`).
    *
    * @param typeId - Candidate existential (or Ref-wrapped) type.
    * @param span - Source location of the `any` form or coercion site.

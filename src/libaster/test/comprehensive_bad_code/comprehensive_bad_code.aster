@@ -182,7 +182,7 @@ fun fail_view_chain() do
     read_span(a)
 end
 
-// 17. UNSAFE DETACH WITH CAPTURED BORROWS (E0612)
+// 17. UNSAFE DETACH WITH CAPTURED BORROWS (E0641)
 // ----------------------------------------------------------------------------
 async fun fail_unsafe_detach() do
     var local_data = 100
@@ -212,7 +212,7 @@ fun fail_unsafe_leak(p: ptr U8) do
     let val = *p
 end
 
-// 21. EXISTENTIAL OBJECT SAFETY (E0405)
+// 21. EXISTENTIAL OBJECT SAFETY (E0612)
 // ----------------------------------------------------------------------------
 interface Cloneable do
     fun clone(self: ref Self) -> Self
@@ -276,7 +276,7 @@ fun fail_variadic(fmt: Text, ...) do
     fmt
 end
 
-// 27. RECURSIVE ENUM WITHOUT INDIRECTION (E0403)
+// 27. RECURSIVE ENUM WITHOUT INDIRECTION (E0419)
 // ----------------------------------------------------------------------------
 pub enum RecursiveList do
     empty
@@ -507,7 +507,7 @@ conform BadDelegate to Reader do
     delegate to file_path
 end
 
-// 53. ASYNC FINALIZE DOES NOT MATCH REQUIRED SIGNATURE (E0619)
+// 53. ASYNC FINALIZE DOES NOT MATCH REQUIRED SIGNATURE (E0425)
 // ----------------------------------------------------------------------------
 pub struct AsyncResource do
     pub id: U32
@@ -524,7 +524,7 @@ fun fail_opaque_access(h: FileHandle) do
     let FileHandle { fd, .. } = h
 end
 
-// 55. NON-NOMINAL GIVEN CONTEXT PARAMETER (E0409)
+// 55. NON-NOMINAL GIVEN CONTEXT PARAMETER (E0423)
 // ----------------------------------------------------------------------------
 fun fail_primitive_context() -> Void given timeout: U32 do
 end
@@ -812,7 +812,7 @@ end
 // ----------------------------------------------------------------------------
 use core.{DefinitelyNotAnExportedItem}
 
-// 89. UNRESOLVED TYPE IN SIGNATURE (E0401)
+// 89. UNRESOLVED TYPE IN SIGNATURE (E0417)
 // ----------------------------------------------------------------------------
 fun fail_unresolved_signature_type(x: DefinitelyNotAType) do
 end
@@ -822,12 +822,12 @@ end
 fun fail_generic_arity(x: List[U32, U32]) do
 end
 
-// 91. TYPE-LEVEL UNQUOTE DEFERRED (E0402)
+// 91. TYPE-LEVEL UNQUOTE DEFERRED (E0418)
 // ----------------------------------------------------------------------------
 fun fail_type_level_unquote(x: #{1}) do
 end
 
-// 92. NAT USED AS A RUNTIME VALUE TYPE (E0410)
+// 92. NAT USED AS A RUNTIME VALUE TYPE (E0424)
 // ----------------------------------------------------------------------------
 fun fail_nat_runtime(x: Nat) -> U32 do
     0

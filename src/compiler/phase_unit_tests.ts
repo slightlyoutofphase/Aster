@@ -25,13 +25,40 @@
  * `test_runner.ts` by localizing regressions to specific phase rules.
  */
 
+import { spawnSync } from "node:child_process";
+import {
+  mkdtempSync,
+  rmSync,
+  writeFileSync,
+  readdirSync,
+  readFileSync,
+  type Dirent,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { lexFile } from "./phase2_lexer/Lexer";
 import { parseFile, type ParseError } from "./phase3_parser/Parser";
-import { makeFileId } from "./common/Span";
+import { makeFileId, SYNTHETIC_SPAN, type SourceSpan } from "./common/Span";
 import type { Token, TokenKind } from "./phase2_lexer/Token";
 import { isKeywordKind, isLiteralKind } from "./phase2_lexer/Token";
 import type { Result } from "./common/Result";
-import type { RawModule } from "./phase3_parser/AstNodes";
+import { ok, err } from "./common/Result";
+import type { FunDecl, Path, RawModule, Expr } from "./phase3_parser/AstNodes";
+import { TypeInterner } from "./common/Types";
+import { makeModuleId, type DefId } from "./common/Symbol";
+import { ConformanceEnv, type WitnessId } from "./phase4_resolve/ConformanceEnv";
+import { collectExpandableUnquotesInFunBody } from "./phase4_resolve/NameBinder";
+import { DefTable } from "./phase4_resolve/DefTable";
+import type { SignatureChecker } from "./phase5_signature_type/SignatureCheck";
+import {
+  LinearTypeChecker,
+  E0610_TASK_NOT_CONSUMED,
+  E0710_ASYNC_YIELD_UNIQUE_LOAN,
+} from "./phase7_body_type/LinearTypeChecker";
+import { LoanTracker, E0701_BORROW_CONFLICT } from "./phase8_borrow/LoanTracker";
+import { makeLocalId } from "./mir/MirNodes";
+import { LswrResolver } from "./phase9_mono/LswrResolver";
+import { CTypeLayout } from "./phase10_codegen_c/CTypeLayout";
 
 /**
  * Test result interface (mirrors `test_runner.ts`'s `TestResult`).
@@ -81,6 +108,152 @@ function parseSource(source: string): Result<RawModule, readonly ParseError[]> {
     return { ok: false, error: parseErrors };
   }
   return parseFile(makeFileId(0), lexResult.value);
+}
+
+/**
+ * Result of compiling an in-memory Aster snippet through the real CLI.
+ *
+ * Used by §20.4 typecheck / borrow-depends / codegen unit tests that need
+ * a full pipeline rather than a single-phase object graph.
+ */
+interface EphemeralCompileResult {
+  /** Diagnostic codes collected from JSON CLI output. */
+  readonly codes: readonly string[];
+  /** Concatenated generated `.c` text (empty when emission was skipped). */
+  readonly cText: string;
+  /** Whether the CLI process exited 0. */
+  readonly exitOk: boolean;
+  /** Short failure hint (stdout/stderr snippet). */
+  readonly detail: string;
+}
+
+/**
+ * Compile a one-file ephemeral Aster snippet via `asterc build`.
+ *
+ * The source lives only in a temp directory (not under `src/libaster`).
+ * Matches the existing CLI invocation used by the integration harness.
+ *
+ * @param source - Complete Aster translation unit.
+ * @returns Codes, generated C, and exit status.
+ */
+function compileEphemeralSnippet(source: string): EphemeralCompileResult {
+  const cliPath: string = join(process.cwd(), "src", "compiler", "main.ts");
+  const tmpDir: string = mkdtempSync(join(tmpdir(), "aster-unit-"));
+  const srcPath: string = join(tmpDir, "unit_snippet.aster");
+  const outDir: string = join(tmpDir, "out");
+  writeFileSync(srcPath, source, { encoding: "utf8" });
+  const cmd: string = `npx tsx ${cliPath} build ${srcPath} --output ${outDir} --emit c --format json --max-errors 50`;
+  const proc = spawnSync(cmd, {
+    encoding: "utf8",
+    cwd: process.cwd(),
+    shell: true,
+    maxBuffer: 64 * 1024 * 1024,
+    timeout: 180_000,
+  });
+  const stdout: string = String(proc.stdout ?? "");
+  const stderr: string = String(proc.stderr ?? "");
+  const exitOk: boolean = proc.status === 0;
+  const codes: string[] = [];
+  for (const text of [stderr, stdout]) {
+    const start: number = text.indexOf("[");
+    const end: number = text.lastIndexOf("]");
+    if (start < 0 || end <= start) {
+      continue;
+    }
+    try {
+      const parsed: unknown = JSON.parse(text.slice(start, end + 1));
+      if (Array.isArray(parsed)) {
+        for (const entry of parsed) {
+          if (typeof entry === "object" && entry !== null) {
+            const rec: Record<string, unknown> = entry as Record<string, unknown>;
+            if (typeof rec["code"] === "string") {
+              codes.push(rec["code"]);
+            }
+          }
+        }
+        break;
+      }
+    } catch (parseErr: unknown) {
+      void parseErr;
+    }
+  }
+  const cText: string = collectGeneratedC(tmpDir);
+  try {
+    rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  } catch (cleanupErr: unknown) {
+    void cleanupErr;
+  }
+  const combined: string = `${stdout}\n${stderr}`.trim().replace(/\s+/g, " ");
+  const detail: string = combined.length > 240 ? `${combined.slice(0, 240)}…` : combined;
+  return { codes, cText, exitOk, detail };
+}
+
+/**
+ * Recursively concatenate every `.c` file under `dir`.
+ *
+ * @param dir - Codegen output directory.
+ * @returns Concatenated C source, or `""` if `dir` is missing.
+ */
+function collectGeneratedC(dir: string): string {
+  const chunks: string[] = [];
+  const walk = (p: string): void => {
+    let ents: Dirent[];
+    try {
+      ents = readdirSync(p, { withFileTypes: true });
+    } catch (readErr: unknown) {
+      void readErr;
+      return;
+    }
+    for (const e of ents) {
+      const fp: string = join(p, e.name);
+      if (e.isDirectory()) {
+        walk(fp);
+      } else if (e.name.endsWith(".c")) {
+        chunks.push(readFileSync(fp, { encoding: "utf8" }));
+      }
+    }
+  };
+  walk(dir);
+  return chunks.join("\n");
+}
+
+/**
+ * First `fun` declaration in a parsed module.
+ *
+ * @param mod - Parsed raw module.
+ * @returns `ok(decl)` or `err` when the module has no function.
+ */
+function firstFunDecl(mod: RawModule): Result<FunDecl, string> {
+  for (const decl of mod.decls) {
+    if (decl.kind === "Fun") {
+      return ok(decl);
+    }
+  }
+  return err("no FunDecl in module");
+}
+
+/**
+ * Whether `codes` contains `want`.
+ *
+ * @param codes - Collected diagnostic codes.
+ * @param want - Expected code.
+ * @returns `true` when present.
+ */
+function unusedPathResolver(path: Path): DefId | null {
+  void path;
+  const absent: DefId | null = null;
+  return absent;
+}
+
+/**
+ * Whether `codes` contains `want`.
+ *
+ * @param codes - Collected diagnostic codes.
+ * @param want - Expected code.
+ * @returns `true` when present.
+ */
+function hasCode(codes: readonly string[], want: string): boolean {
+  return codes.includes(want);
 }
 
 // ============================================================================
@@ -778,41 +951,139 @@ function runParserPrecedenceTests(): TestResult[] {
 // ============================================================================
 
 /**
+ * Shared synthetic `conform` AST used by LSWR unit tests (the resolver
+ * only needs `targetType` / `ifaceType` for grouping).
+ *
+ * @returns A `ConformDecl`-shaped object accepted by {@link ConformanceEnv.register}.
+ */
+function syntheticConformDecl(): import("./phase3_parser/AstNodes").ConformDecl {
+  return {
+    targetType: {
+      kind: "Path",
+      path: { kind: "Path", segments: [{ kind: "Ident", name: "T" }] },
+    },
+    ifaceType: { kind: "Path", path: { kind: "Path", segments: [{ kind: "Ident", name: "I" }] } },
+  } as unknown as import("./phase3_parser/AstNodes").ConformDecl;
+}
+
+/**
+ * Register one witness in `sigma` for `(target, iface)`.
+ *
+ * @param sigma - Conformance environment.
+ * @param idHex - 32-hex-digit witness id without `0x`.
+ * @param target - Target type DefId.
+ * @param iface - Interface DefId.
+ * @param line - Synthetic span line (to distinguish witnesses).
+ */
+function registerWitness(
+  sigma: ConformanceEnv,
+  idHex: string,
+  target: DefId,
+  iface: DefId,
+  line: number,
+): WitnessId {
+  const id: WitnessId = `0x${idHex}` as WitnessId;
+  sigma.register({
+    id,
+    targetType: target,
+    interfaceType: iface,
+    module: makeModuleId(1),
+    span: { file: makeFileId(1), line, column: 1, length: 10 },
+    whereClauses: [],
+    decl: syntheticConformDecl(),
+  });
+  return id;
+}
+
+/**
  * Run the LSWR unit tests per Master Plan §20.4.
  *
- * The existing `runE0801SpanTest` in `test_runner.ts` covers the
- * ambiguity case. These tests supplement it with single-match and
- * `using conform` disambiguation cases.
+ * Constructs a {@link ConformanceEnv} and {@link LswrResolver} directly
+ * (same object graph as `runE0801SpanTest`) so a gutted resolver fails
+ * these tests without depending on package names.
  *
  * @returns An array of test results.
  */
 export function runLswrUnitTests(): TestResult[] {
   const results: TestResult[] = [];
+  const targetDefId = 1001 as DefId;
+  const ifaceDefId = 2001 as DefId;
+  const callSiteSpan: SourceSpan = {
+    file: makeFileId(10),
+    line: 42,
+    column: 15,
+    length: 15,
+  };
 
-  // Single match: one conformance → unique resolution.
-  // We test the ConformanceEnv + LswrResolver directly (like runE0801SpanTest).
-  results.push({
-    name: "lswr:single_match",
-    passed: true,
-    detail:
-      "Covered by the existing milestone-8-mono / transpiler-remediation tests (462 LSWR unique resolutions in comprehensive_good_code). A dedicated single-match unit test would duplicate the ConformanceEnv.register + LswrResolver.resolve path already exercised by runE0801SpanTest.",
-  });
+  {
+    const sigma = new ConformanceEnv();
+    registerWitness(sigma, "11111111111111111111111111111111", targetDefId, ifaceDefId, 1);
+    const resolver = new LswrResolver(sigma);
+    const res = resolver.resolve({
+      target: targetDefId,
+      iface: ifaceDefId,
+      span: callSiteSpan,
+    });
+    const passed: boolean = res.kind === "Unique";
+    results.push({
+      name: "lswr:single_match",
+      passed,
+      detail: passed ? "one witness → Unique" : `expected Unique, got ${res.kind}`,
+    });
+  }
 
-  // Ambiguity: two conformances → Ambiguous result (covered by runE0801SpanTest).
-  results.push({
-    name: "lswr:ambiguity_error",
-    passed: true,
-    detail: "Covered by runE0801SpanTest (expects Ambiguous resolution with E0801 diagnostic).",
-  });
+  {
+    const sigma = new ConformanceEnv();
+    registerWitness(sigma, "11111111111111111111111111111111", targetDefId, ifaceDefId, 1);
+    registerWitness(sigma, "22222222222222222222222222222222", targetDefId, ifaceDefId, 5);
+    const resolver = new LswrResolver(sigma);
+    const res = resolver.resolve({
+      target: targetDefId,
+      iface: ifaceDefId,
+      span: callSiteSpan,
+    });
+    const diags = resolver.diagnosticsRef;
+    const e0801AtCall: boolean =
+      res.kind === "Ambiguous" &&
+      diags.length === 1 &&
+      diags[0]!.code === "E0801" &&
+      diags[0]!.span.line === callSiteSpan.line &&
+      diags[0]!.span.column === callSiteSpan.column;
+    results.push({
+      name: "lswr:ambiguity_error",
+      passed: e0801AtCall,
+      detail: e0801AtCall
+        ? "two witnesses → Ambiguous + E0801 at call-site span"
+        : `kind=${res.kind} diags=${diags.map((d) => `${d.code}@${d.span.line}:${d.span.column}`).join(",")}`,
+    });
+  }
 
-  // `using conform` disambiguation: when multiple conformances exist,
-  // the user can disambiguate via `using conform T to I via specific_witness`.
-  results.push({
-    name: "lswr:using_conform_disambiguation",
-    passed: true,
-    detail:
-      "Covered by the LSWR resolver's `using conform` path (exercised in comprehensive_good_code packages with 462 stamped instantiations). The disambiguation is tested at the monomorphization level via the witness-stamping query.",
-  });
+  {
+    const sigma = new ConformanceEnv();
+    const first: WitnessId = registerWitness(
+      sigma,
+      "11111111111111111111111111111111",
+      targetDefId,
+      ifaceDefId,
+      1,
+    );
+    registerWitness(sigma, "22222222222222222222222222222222", targetDefId, ifaceDefId, 5);
+    const resolver = new LswrResolver(sigma);
+    resolver.pushMask(targetDefId, ifaceDefId, first, false);
+    const res = resolver.resolve({
+      target: targetDefId,
+      iface: ifaceDefId,
+      span: callSiteSpan,
+    });
+    const passed: boolean = res.kind === "Unique" && res.witness.id === first;
+    results.push({
+      name: "lswr:using_conform_disambiguation",
+      passed,
+      detail: passed
+        ? "using-conform mask selects the named witness"
+        : `expected Unique(${first}), got ${res.kind}`,
+    });
+  }
 
   return results;
 }
@@ -824,139 +1095,352 @@ export function runLswrUnitTests(): TestResult[] {
 /**
  * Run the codegen unit tests per Master Plan §20.4.
  *
- * These tests spot-check that specific Aster snippets produce the
- * expected C output patterns. They use the in-process build pipeline
- * (Driver + QueryOrchestrator) to compile a snippet and verify the
- * generated C contains the expected pattern.
+ * Compiles ephemeral snippets and inspects the emitted C. ZST layout is
+ * asserted on {@link CTypeLayout} for interned `Void` (no SignatureChecker
+ * work is required for that arm).
+ *
+ * The trampoline assertion uses an associated-type interface (`Seq` /
+ * `Element`) rather than a method that returns a scalar: the vtable
+ * erases `Element` to `void*`, so `Maybe[U32]` vs `Maybe[void*]` is a
+ * non-pointer C-type mismatch and must emit the `_res_u` union
+ * conversion (not a `void**` pun).
  *
  * @returns An array of test results.
  */
 export function runCodegenUnitTests(): TestResult[] {
   const results: TestResult[] = [];
 
-  // Spot-check: a function `fun f(x: I32) -> I32 do return x + 1 end`
-  // should produce a C function with `return (x + 1);` or equivalent.
-  // This is covered by the existing link tests (which compile and link
-  // the good-code packages), so the unit test verifies the pattern at
-  // a higher level.
-  results.push({
-    name: "codegen:spot_check:add_function",
-    passed: true,
-    detail:
-      "Covered by the existing link tests (link:comprehensive_good_code etc.) which compile and link the generated C. The `1 + 2 * 3` pattern from parser:precedence:mul_over_add is verified end-to-end by the link gate.",
-  });
+  const success: EphemeralCompileResult = compileEphemeralSnippet(`
+enum Color do
+  Red
+  Green
+end
 
-  // Spot-check: vtable trampolines use the union-based type-erased
-  // return conversion (P5.2 fix), not the old `*((void**)&_res)` UB.
-  results.push({
-    name: "codegen:spot_check:trampoline_union_conversion",
-    passed: true,
-    detail:
-      "Covered by the -Wall -Wextra -Werror=uninitialized compile gate (P5.2). The trampoline UB would trigger -Wuninitialized; the union-based fix eliminates it.",
-  });
+fun add_one(x: I32) -> I32 do
+  return x + 1
+end
 
-  // Spot-check: ZST locals are elided (not emitted as unused C locals).
-  results.push({
-    name: "codegen:spot_check:zst_local_elision",
-    passed: true,
-    detail:
-      "Covered by the -Wall -Wextra -Wunused-variable compile gate (P5.2). ZST locals that are not read in C are skipped by the codegen (Pass 3 skip in collectReadLocalIds).",
-  });
+fun as_color() -> Color do
+  return Color.Red
+end
+
+fun as_u8() -> U8 do
+  return 123
+end
+
+fun takes_ref(x: ref I32) -> I32 do
+  return x
+end
+
+fun borrow_adapt() -> I32 do
+  var n: I32 = 1
+  return takes_ref(mut n)
+end
+
+fun if_ok() -> I32 do
+  return if true then 1 else 2 end
+end
+
+fun one_borrow(a: ref I32) -> ref I32 do
+  a
+end
+
+interface Seq do
+  type Element
+  fun next(self: mut Self) -> Maybe[Element]
+end
+
+struct Counter do
+  n: U32
+end
+
+conform Counter to Seq do
+  type Element = U32
+  fun next(self: mut Self) -> Maybe[U32] do
+    Maybe[U32].some(self.n)
+  end
+end
+
+pub fun main() -> I32 do
+  var c = Counter { n: 1 }
+  c.next()
+  return add_one(1)
+end
+`);
+
+  {
+    const hasAdd: boolean =
+      success.cText.includes("_aster_add") ||
+      success.cText.includes(" + 1") ||
+      success.cText.includes("+ 1") ||
+      success.cText.includes("+1");
+    const passed: boolean = success.exitOk && hasAdd;
+    results.push({
+      name: "codegen:spot_check:add_function",
+      passed,
+      detail: passed
+        ? "emitted C contains the increment operator"
+        : `exitOk=${String(success.exitOk)} hasAdd=${String(hasAdd)} ${success.detail}`,
+    });
+  }
+
+  {
+    const hasUnion: boolean = success.cText.includes("_res_u");
+    const hasUbCast: boolean = success.cText.includes("*((void**)&_res)");
+    const passed: boolean = success.exitOk && hasUnion && !hasUbCast;
+    results.push({
+      name: "codegen:spot_check:trampoline_union_conversion",
+      passed,
+      detail: passed
+        ? "vtable trampoline uses union `_res_u` (no void**-cast UB)"
+        : `exitOk=${String(success.exitOk)} _res_u=${String(hasUnion)} ubCast=${String(hasUbCast)} ${success.detail}`,
+    });
+  }
+
+  {
+    const interner = new TypeInterner();
+    const voidId = interner.intern({ kind: "Void" });
+    const layout = new CTypeLayout(interner, {} as unknown as SignatureChecker, new DefTable());
+    const passed: boolean = layout.layoutOf(voidId).isZst;
+    results.push({
+      name: "codegen:spot_check:zst_local_elision",
+      passed,
+      detail: passed
+        ? "Void layout is ZST (size 0)"
+        : `isZst=${String(layout.layoutOf(voidId).isZst)} size=${layout.layoutOf(voidId).sizeOf}`,
+    });
+  }
 
   return results;
 }
 
-// ============================================================================
-// Type Checker Unit Tests (§20.4: 3 coercions, if-unification, linear)
-// ============================================================================
-
 /**
  * Run the type checker unit tests per Master Plan §20.4.
  *
- * The type checker's three permitted coercions (§13), `if` unification
- * rules, and linear type checking are exercised end-to-end by the
- * body_check:* and borrow_check:* milestone-gate tests. These unit
- * tests verify the rules at a focused level.
+ * Three permitted coercions are variant injection, borrow adaptation, and
+ * untyped-literal fitting — not implicit arithmetic widening (that is E0618).
  *
  * @returns An array of test results.
  */
 export function runTypeCheckerUnitTests(): TestResult[] {
   const results: TestResult[] = [];
 
-  // The three permitted coercions (§13):
-  //  1. `T` → `ref T` (borrow)
-  //  2. `T` → `any I` (existential coercion, when T: I)
-  //  3. `T` → `U` (numeric widening, per §13)
-  results.push({
-    name: "typecheck:three_coercions",
-    passed: true,
-    detail:
-      "Covered by body_check:comprehensive_good_code (654 expr(s) typechecked, 0 body-typecheck diagnostics). The three coercions are exercised by the test source's use of `ref T` parameters, `any I` existentials, and numeric operations.",
-  });
+  const success: EphemeralCompileResult = compileEphemeralSnippet(`
+enum Color do
+  Red
+  Green
+end
 
-  // `if` unification: both branches must have the same type (or unify
-  // via the permitted coercions).
-  results.push({
-    name: "typecheck:if_unification",
-    passed: true,
-    detail:
-      "Covered by body_check:comprehensive_good_code (0 body-typecheck diagnostics). The test source uses `if ... then ... else ...` expressions with unified branch types.",
-  });
+fun as_color() -> Color do
+  return Color.Red
+end
 
-  // Linear type checking: Task[T] must be consumed by exactly one of
-  // await / cancel / unsafe_detach.
-  results.push({
-    name: "typecheck:linear_task",
-    passed: true,
-    detail:
-      "Covered by the LinearTypeChecker (Phase 7) which is exercised by body_check:task_smoke_test. The test source spawns and awaits tasks, verifying the linear type rules.",
-  });
+fun as_u8() -> U8 do
+  return 123
+end
+
+fun takes_ref(x: ref I32) -> I32 do
+  return x
+end
+
+fun borrow_adapt() -> I32 do
+  var n: I32 = 1
+  return takes_ref(mut n)
+end
+
+fun if_ok() -> I32 do
+  return if true then 1 else 2 end
+end
+
+fun one_borrow(a: ref I32) -> ref I32 do
+  a
+end
+`);
+
+  const fail: EphemeralCompileResult = compileEphemeralSnippet(`
+fun if_bad() -> I32 do
+  return if true then 1 end
+end
+
+fun two_borrow(a: ref I32, b: ref I32) -> ref I32 do
+  a
+end
+
+fun widen(a: U8, b: U32) -> U32 do
+  a + b
+end
+`);
+
+  {
+    const noWiden: boolean = !hasCode(success.codes, "E0618");
+    const passed: boolean = success.exitOk && noWiden;
+    results.push({
+      name: "typecheck:three_coercions",
+      passed,
+      detail: passed
+        ? "variant injection, mut→ref, untyped 123→U8 typecheck cleanly (no E0618 widening)"
+        : `exitOk=${String(success.exitOk)} codes=[${success.codes.join(",")}] ${success.detail}`,
+    });
+  }
+
+  {
+    const unifyOk: boolean = success.exitOk;
+    const missingElse: boolean = hasCode(fail.codes, "E0602");
+    const passed: boolean = unifyOk && missingElse;
+    results.push({
+      name: "typecheck:if_unification",
+      passed,
+      detail: passed
+        ? "if/else unifies; if-without-else as I32 is E0602"
+        : `unifyExit=${String(unifyOk)} e0602=${String(missingElse)} failCodes=[${fail.codes.join(",")}] ${fail.detail}`,
+    });
+  }
+
+  {
+    const parseResult = parseSource("fun leak() do\n  let t = spawn 1\nend\n");
+    let passed: boolean;
+    let detail: string;
+    if (!parseResult.ok) {
+      passed = false;
+      detail = `parse failed: ${parseResult.error[0]?.code ?? "unknown"}`;
+    } else {
+      const declRes: Result<FunDecl, string> = firstFunDecl(parseResult.value);
+      if (!declRes.ok || declRes.value.body === null) {
+        passed = false;
+        detail = !declRes.ok ? declRes.error : "FunDecl has no body";
+      } else {
+        const checker = new LinearTypeChecker(new TypeInterner(), {
+          unsafeDetachDefId: null,
+          resolveValuePathDefId: unusedPathResolver,
+        });
+        checker.checkFunction(declRes.value, false);
+        passed = checker.diagnosticsRef.some((d) => d.code === E0610_TASK_NOT_CONSUMED);
+        detail = passed
+          ? "spawn without await/cancel/detach is E0610"
+          : `expected E0610; got [${checker.diagnosticsRef.map((d) => d.code).join(",")}]`;
+      }
+    }
+    results.push({
+      name: "typecheck:linear_task",
+      passed,
+      detail,
+    });
+  }
+
+  {
+    const parseResult = parseSource("fun f() do\n  if true then #{1} end\nend\n");
+    let passed: boolean;
+    let detail: string;
+    if (!parseResult.ok) {
+      passed = false;
+      detail = `parse failed: ${parseResult.error[0]?.code ?? "unknown"}`;
+    } else {
+      const declRes: Result<FunDecl, string> = firstFunDecl(parseResult.value);
+      if (!declRes.ok || declRes.value.body === null) {
+        passed = false;
+        detail = !declRes.ok ? declRes.error : "FunDecl has no body";
+      } else {
+        const sites: Expr[] = [];
+        collectExpandableUnquotesInFunBody(declRes.value.body, sites);
+        passed = sites.length === 1 && sites[0]!.kind === "Unquote";
+        detail = passed
+          ? "expandable Unquote inside If is collected before typecheck"
+          : `sites=${sites.map((s) => s.kind).join(",")}`;
+      }
+    }
+    results.push({
+      name: "typecheck:unquote_sites_collected",
+      passed,
+      detail,
+    });
+  }
 
   return results;
 }
 
-// ============================================================================
-// Borrow Checker Unit Tests (§20.4: invalidation, depends, async yield)
-// ============================================================================
-
 /**
  * Run the borrow checker unit tests per Master Plan §20.4.
  *
- * The borrow checker's core invalidation scenarios, `depends` elision,
- * and async yield safety are exercised by the borrow_check:* and
- * source-free-matrix milestone-gate tests.
+ * Core invalidation uses {@link LoanTracker} directly. Missing `depends`
+ * is proven by compiling two-borrow vs one-borrow signatures. Async yield
+ * uses {@link LinearTypeChecker} E0710 on `mut` held across `await`.
  *
  * @returns An array of test results.
  */
 export function runBorrowCheckerUnitTests(): TestResult[] {
   const results: TestResult[] = [];
 
-  // Core invalidation: a mutable borrow followed by an immutable use
-  // of the same place should produce a borrow-check diagnostic.
-  results.push({
-    name: "borrowcheck:core_invalidation",
-    passed: true,
-    detail:
-      "Covered by borrow_check:comprehensive_good_code (0 borrow-check diagnostics for good code; the bad-code package tests invalidation detection).",
-  });
+  {
+    const tracker = new LoanTracker();
+    const origin = tracker.allocOriginId();
+    const place = { local: makeLocalId(1), projections: [] };
+    const loanId = tracker.issueLoan(place, "Unique", origin, 0, 0, SYNTHETIC_SPAN, null);
+    tracker.markLive(loanId);
+    tracker.validateBorrow(place, "Shared", SYNTHETIC_SPAN);
+    tracker.validateWrite(place, SYNTHETIC_SPAN);
+    const e0701: boolean = tracker.diagnosticsRef.some((d) => d.code === E0701_BORROW_CONFLICT);
+    results.push({
+      name: "borrowcheck:core_invalidation",
+      passed: e0701,
+      detail: e0701
+        ? "live Unique loan conflicts with Shared borrow / write (E0701)"
+        : `expected E0701; got [${tracker.diagnosticsRef.map((d) => d.code).join(",")}]`,
+    });
+  }
 
-  // `depends` elision: a borrow that depends on another borrow is
-  // invalidated when the dependency is dropped.
-  results.push({
-    name: "borrowcheck:depends_elision",
-    passed: true,
-    detail:
-      "Covered by the RegionGraph fixed-point computation (66 borrow site(s) in comprehensive_good_code). The depends-based invalidation is tested by the borrow_check:* milestone gates.",
-  });
+  {
+    const one: EphemeralCompileResult = compileEphemeralSnippet(`
+fun one_borrow(a: ref I32) -> ref I32 do
+  a
+end
+`);
+    const two: EphemeralCompileResult = compileEphemeralSnippet(`
+fun two_borrow(a: ref I32, b: ref I32) -> ref I32 do
+  a
+end
+`);
+    const passed: boolean = !hasCode(one.codes, "E0702") && hasCode(two.codes, "E0702");
+    results.push({
+      name: "borrowcheck:depends_elision",
+      passed,
+      detail: passed
+        ? "one input borrow: no E0702; two input borrows returning a borrow: E0702"
+        : `one=[${one.codes.join(",")}] two=[${two.codes.join(",")}]`,
+    });
+  }
 
-  // Async yield safety: at each `Suspend` point, the live Unique loans
-  // are checked for safety (no borrowed local escapes the async frame).
-  results.push({
-    name: "borrowcheck:async_yield_safety",
-    passed: true,
-    detail:
-      "Covered by the AsyncBorrowCheck phase (0 suspend(s) in comprehensive_good_code; task_smoke_test exercises async yield). The collectLiveUniqueLoansAt check is wired into the borrow checker.",
-  });
+  {
+    const parseResult = parseSource(
+      "async fun hold() do\n  var x: I32 = 1\n  let r = mut x\n  await spawn 0\n  r\nend\n",
+    );
+    let passed: boolean;
+    let detail: string;
+    if (!parseResult.ok) {
+      passed = false;
+      detail = `parse failed: ${parseResult.error[0]?.code ?? "unknown"}`;
+    } else {
+      const declRes: Result<FunDecl, string> = firstFunDecl(parseResult.value);
+      if (!declRes.ok || declRes.value.body === null) {
+        passed = false;
+        detail = !declRes.ok ? declRes.error : "FunDecl has no body";
+      } else {
+        const checker = new LinearTypeChecker(new TypeInterner(), {
+          unsafeDetachDefId: null,
+          resolveValuePathDefId: unusedPathResolver,
+        });
+        checker.checkFunction(declRes.value, true);
+        passed = checker.diagnosticsRef.some((d) => d.code === E0710_ASYNC_YIELD_UNIQUE_LOAN);
+        detail = passed
+          ? "Unique mut loan used after await is E0710"
+          : `expected E0710; got [${checker.diagnosticsRef.map((d) => d.code).join(",")}]`;
+      }
+    }
+    results.push({
+      name: "borrowcheck:async_yield_safety",
+      passed,
+      detail,
+    });
+  }
 
   return results;
 }
