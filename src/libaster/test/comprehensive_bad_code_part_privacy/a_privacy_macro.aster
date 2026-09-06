@@ -1,0 +1,12 @@
+// Macro defined in a sibling module so expanded quote paths carry a
+// foreign originModuleId (Master Plan §12.3.1 / E0404). The filename
+// sorts before the invocation module so the meta fun is in scope when
+// the invocation file binds its `use`.
+
+module test.comprehensive_bad_code_part_privacy.a_privacy_macro
+
+use core.meta.ast.{Expr}
+
+meta fun inject_secret_call() -> Expr = quote do
+    hidden_secret()
+end

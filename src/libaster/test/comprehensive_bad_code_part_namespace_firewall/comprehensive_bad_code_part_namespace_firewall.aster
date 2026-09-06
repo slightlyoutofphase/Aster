@@ -1,0 +1,5 @@
+// 1. NAMESPACE FIREWALL VIOLATION (E0301)
+// The filename derives a module path that is not in the manifest `modules`
+// array (`authorized_module`), so the loader must abort with E0301.
+
+module rogue_module

@@ -1,0 +1,17 @@
+{
+    name: "test_comprehensive_bad_part_dep_not_found",
+    hash: "0xdc4759bdc021afd65ff2a0d5e92915bd30874fa7f4c46177c9245e5433f0073e",
+    version: "1.0.0",
+    target: "executable",
+    modules: [
+        "test.comprehensive_bad_code_part_dep_not_found"
+    ],
+    dependencies: {
+        "this_package_does_not_exist": { version: "^1.0.0", hash: "0x0000000000000000000000000000000000000000000000000000000000000000" }
+    },
+    meta_capabilities: {
+        read_env: false,
+        filesystem: false,
+        network: false
+    }
+}

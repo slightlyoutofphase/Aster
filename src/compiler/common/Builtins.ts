@@ -65,6 +65,21 @@ export const CANONICAL_PAYLOAD_MASK: number = 0x3fff_ffff;
 export const INTRINSIC_SPACE_BIT: number = CANONICAL_FOREIGN;
 
 /**
+ * High-2-bit space tag of a Canonical ID as an unsigned 32-bit value.
+ *
+ * JavaScript's `&` operator converts operands to signed i32, so
+ * `x & 0xC000_0000` for a Foreign ID is `-2147483648`, which is not
+ * `===` {@link CANONICAL_FOREIGN} (`2147483648`). Always unsigned-shift
+ * the mask result before comparing to the space constants.
+ *
+ * @param canonicalId - Raw 32-bit ID.
+ * @returns `CANONICAL_INTRINSIC`, `CANONICAL_LOCAL`, or `CANONICAL_FOREIGN`.
+ */
+function canonicalSpaceTag(canonicalId: number): number {
+  return ((canonicalId >>> 0) & CANONICAL_SPACE_MASK) >>> 0;
+}
+
+/**
  * Determine whether a Canonical ID belongs to the Intrinsic Space
  * (Spec §14.3.1 high bits `00`).
  *
@@ -72,7 +87,7 @@ export const INTRINSIC_SPACE_BIT: number = CANONICAL_FOREIGN;
  * @returns `true` iff the ID is in Intrinsic Space.
  */
 export function isIntrinsicSpace(canonicalId: number): boolean {
-  return ((canonicalId >>> 0) & CANONICAL_SPACE_MASK) === CANONICAL_INTRINSIC;
+  return canonicalSpaceTag(canonicalId) === CANONICAL_INTRINSIC >>> 0;
 }
 
 /**
@@ -86,7 +101,7 @@ export function isIntrinsicSpace(canonicalId: number): boolean {
 export function isIntrinsicCanonicalId(canonicalId: number): boolean {
   const raw: number = canonicalId >>> 0;
   return (
-    (raw & CANONICAL_SPACE_MASK) === CANONICAL_INTRINSIC && (raw & CANONICAL_PAYLOAD_MASK) !== 0
+    canonicalSpaceTag(raw) === CANONICAL_INTRINSIC >>> 0 && (raw & CANONICAL_PAYLOAD_MASK) !== 0
   );
 }
 
@@ -97,7 +112,7 @@ export function isIntrinsicCanonicalId(canonicalId: number): boolean {
  * @returns `true` for Local Space.
  */
 export function isLocalCanonicalId(canonicalId: number): boolean {
-  return ((canonicalId >>> 0) & CANONICAL_SPACE_MASK) === CANONICAL_LOCAL;
+  return canonicalSpaceTag(canonicalId) === CANONICAL_LOCAL >>> 0;
 }
 
 /**
@@ -107,7 +122,7 @@ export function isLocalCanonicalId(canonicalId: number): boolean {
  * @returns `true` for Foreign Space.
  */
 export function isForeignCanonicalId(canonicalId: number): boolean {
-  return ((canonicalId >>> 0) & CANONICAL_SPACE_MASK) === CANONICAL_FOREIGN;
+  return canonicalSpaceTag(canonicalId) === CANONICAL_FOREIGN >>> 0;
 }
 
 /**

@@ -47,6 +47,20 @@ import { internKey } from "./Driver";
 import { makeCtfeEvalKey, type CtfeEvalKey } from "./CtfeEvalKey";
 import type { DiagnosticEngine, Diagnostic } from "./DiagnosticEngine";
 import { makeDiagnostic } from "./DiagnosticEngine";
+
+/**
+ * Map a diagnostic code's letter prefix onto engine severity.
+ *
+ * Binder/import diagnostics are stored as bare codes. Spec-mandated
+ * `Wxxxx` warnings (e.g. W0039 confusable identifiers) must not be
+ * upgraded to errors, or they taint the module and abort codegen.
+ *
+ * @param code - The diagnostic code (`E0312`, `W0039`, …).
+ * @returns `"warning"` for `W` codes, otherwise `"error"`.
+ */
+function severityForCode(code: string): "error" | "warning" {
+  return code.startsWith("W") ? "warning" : "error";
+}
 import type { Workspace, ModuleEntry } from "./Workspace";
 import { serializeAstJson, serializeMirJson } from "./JsonEmitter";
 import { SYNTHETIC_SPAN, span, type SourceSpan } from "../common/Span";
@@ -177,6 +191,7 @@ import {
   BUILTINS,
   BuiltinEntry,
   isBuiltinDefId,
+  FIRST_BUILTIN_DEF_ID,
   AST_ARENA_CONSTRUCT_DEFID,
   AST_ARENA_CONSTRUCT_INTRINSIC_INDEX,
   encodeBuiltinIntrinsicCanonicalId,
@@ -206,6 +221,9 @@ import type {
   LocalDecl,
   BasicBlock,
 } from "../mir/MirNodes";
+
+/** Low 64 bits of a Package Identity Hash (AMU Section 0 / Section 2). */
+const AMU_HASH_LOW64_MASK: bigint = 0xffff_ffff_ffff_ffffn;
 
 /**
  * The result of a full compilation run via the query orchestrator.
@@ -802,7 +820,7 @@ export class QueryOrchestrator {
     for (const be of surface.bindingErrors) {
       this.engine.emit(
         makeDiagnostic(
-          "error",
+          severityForCode(be.code),
           be.code,
           be.message,
           be.span,
@@ -1187,7 +1205,7 @@ export class QueryOrchestrator {
     for (const be of resolved.bindingErrors) {
       this.engine.emit(
         makeDiagnostic(
-          "error",
+          severityForCode(be.code),
           be.code,
           be.message,
           be.span,
@@ -1331,6 +1349,12 @@ export class QueryOrchestrator {
    */
   private readonly ctfeArgsByKey: Map<string, readonly MetaValue[]> = new Map();
   /**
+   * Call-site spans for in-flight `ctfe_eval` demands, keyed by the interned
+   * query key. Used so CTFE failures (including E0405) attribute to the
+   * `#{...}` / call site rather than a synthetic span.
+   */
+  private readonly ctfeCallSiteByKey: Map<string, SourceSpan> = new Map();
+  /**
    * Active query context while a `ctfe_eval` provider is running — used so
    * nested MetaVm calls can demand `mir_of` through the same path
    * (Phase 2 item 9).
@@ -1380,6 +1404,9 @@ export class QueryOrchestrator {
     );
     const interned: string = internKey("ctfe_eval", key);
     this.ctfeArgsByKey.set(interned, args);
+    if (callSite !== null) {
+      this.ctfeCallSiteByKey.set(interned, callSite);
+    }
     // Phase 6 items 1–2: seed MetaVm with deterministic invocation identity
     // derived from the interned ctfe_eval key before the provider runs.
     if (this.ctfe !== null) {
@@ -1470,7 +1497,11 @@ export class QueryOrchestrator {
       const mir: MirFunction | null = mirDemand.value.mir;
       if (mir === null) {
         const spanForDiag: SourceSpan =
-          unquoteExpr?.span ?? constDecl?.span ?? staticDecl?.span ?? SYNTHETIC_SPAN;
+          unquoteExpr?.span ??
+          constDecl?.span ??
+          staticDecl?.span ??
+          this.ctfeCallSiteByKey.get(interned) ??
+          SYNTHETIC_SPAN;
         const diag: Diagnostic = makeDiagnostic(
           "error",
           "E0403",
@@ -1495,7 +1526,11 @@ export class QueryOrchestrator {
       }
       this.constEvalFailures += 1;
       const spanForErr: SourceSpan =
-        unquoteExpr?.span ?? constDecl?.span ?? staticDecl?.span ?? SYNTHETIC_SPAN;
+        unquoteExpr?.span ??
+        constDecl?.span ??
+        staticDecl?.span ??
+        this.ctfeCallSiteByKey.get(interned) ??
+        SYNTHETIC_SPAN;
       for (const e of evalResult.error) {
         this.engine.emit(
           makeDiagnostic(
@@ -1584,6 +1619,7 @@ export class QueryOrchestrator {
       );
     }
     const typedBody = this.bodyChecker.typecheckBody(defId as DefId);
+    this.bodyChecker.setExpansionDiagnosticContext(notFound<ExpansionContext>(), null);
     return ok<{ exprCount: number; stmtCount: number }, readonly Diagnostic[]>({
       exprCount: typedBody.exprCount,
       stmtCount: typedBody.stmtCount,
@@ -2022,7 +2058,7 @@ export class QueryOrchestrator {
       }
     }
     for (const d of lswrResolver.diagnosticsRef) {
-      this.engine.emit(makeDiagnostic("warning", d.code, d.message, d.span, makeModuleId(0)));
+      this.engine.emit(makeDiagnostic("error", d.code, d.message, d.span, makeModuleId(moduleId)));
     }
     const stats: MonoModuleStats = {
       moduleId,
@@ -2743,9 +2779,17 @@ export class QueryOrchestrator {
     // Localized NameBinder: bind injected locals with QueryContext ephemeral IDs.
     // Phase 6 items 8–10: install active expansion context for hygienic
     // binding and E0404 / diagnostic attribution on the expanded fragment.
-    if (this.ctfe !== null && this.bodyChecker !== null) {
-      const expCtx = this.ctfe.currentExpansionContext();
-      this.bodyChecker.setExpansionDiagnosticContext(expCtx, this.ctfe.hygiene);
+    if (this.bodyChecker !== null) {
+      const expCtx =
+        this.ctfe !== null ? this.ctfe.currentExpansionContext() : notFound<ExpansionContext>();
+      if (expCtx.ok) {
+        this.bodyChecker.setExpansionDiagnosticContext(
+          expCtx,
+          this.ctfe !== null ? this.ctfe.hygiene : null,
+        );
+      } else {
+        this.bodyChecker.setInvocationDiagnosticSpan(unquote.span);
+      }
     }
     void bindExpandedExprFragment(convertedRes.value, moduleScope, allocEphemeral);
     return ok<Expr, readonly Diagnostic[]>(convertedRes.value);
@@ -3063,6 +3107,10 @@ export class QueryOrchestrator {
             this.defIdToModuleId.get(defId) ?? makeModuleId(0),
           ),
         );
+        this.typeUnquoteResults.set(this.unquoteExprKey(expr), {
+          kind: "ErrorType",
+          span: expr.span,
+        });
         continue;
       }
       const entryRes = this.ctfe.derefAst(mv.id);
@@ -3168,6 +3216,10 @@ export class QueryOrchestrator {
             this.defIdToModuleId.get(structDefId) ?? makeModuleId(0),
           ),
         );
+        this.typeUnquoteResults.set(this.unquoteExprKey(entry.unquoteExpr), {
+          kind: "ErrorType",
+          span: entry.unquoteExpr.span,
+        });
         continue;
       }
       const astEntryRes = this.ctfe.derefAst(mv.id);
@@ -3378,6 +3430,7 @@ export class QueryOrchestrator {
       // methods (e.g. Text.as_slice, Stdout.write) and the CfgBuilder emits
       // Const(Null) callee operands instead of GlobalRef, causing E0901.
       this.borrowChecker.mergeExtendInstanceMethods(resolved.extendInstanceMethods);
+      this.borrowChecker.mergeExtendStaticMethods(resolved.extendStaticMethods);
       for (const rawMod of resolved.rawModules) {
         for (const decl of rawMod.decls) {
           if (decl.kind !== "Fun") {
@@ -3932,6 +3985,9 @@ export class QueryOrchestrator {
       if (this.checker !== null) {
         if (this.checker.isMetaFunction(id)) {
           return "meta";
+        }
+        if (this.checker.isConstFunction(id)) {
+          return "const";
         }
         if (this.checker.isExternFunction(id)) {
           return "extern";
@@ -5639,7 +5695,61 @@ export class QueryOrchestrator {
    * @returns Map key string.
    */
   private amuLocalSessionKey(packageHash: bigint, localCanonicalId: number): string {
-    return `0x${packageHash.toString(16)}:${(localCanonicalId >>> 0).toString(16)}`;
+    const low: bigint = packageHash & AMU_HASH_LOW64_MASK;
+    return `0x${low.toString(16).padStart(16, "0")}:${(localCanonicalId >>> 0).toString(16)}`;
+  }
+
+  /**
+   * Obtain an AMU reader for a Section 2 / Section 0 identity hash.
+   *
+   * Tries {@link CacheManager.getReaderForPackage} first (low-64-bit cache
+   * key). On miss, matches the hash against the workspace DAG's full
+   * manifest identity hashes so a `uint64` Section 2 lock still opens the
+   * dependency AMU that was primed under the 256-bit manifest field.
+   *
+   * @param identityHash - Package identity from AMU Section 2 or the DAG.
+   * @returns `ok(reader)` when a validated AMU is available.
+   */
+  private readerForAmuIdentity(identityHash: bigint): Result<AmuReader, AmuReaderLookupError> {
+    const direct = this.driver.cacheManager.getReaderForPackage(identityHash);
+    if (direct.ok) {
+      return direct;
+    }
+    if (this.workspaceDag === null) {
+      return direct;
+    }
+    const want: bigint = identityHash & AMU_HASH_LOW64_MASK;
+    for (const pkg of this.workspaceDag.packages) {
+      const full: bigint = this.parsePackageHash(pkg);
+      if ((full & AMU_HASH_LOW64_MASK) !== want) {
+        continue;
+      }
+      const viaDag = this.driver.cacheManager.getReaderForPackage(full);
+      if (viaDag.ok) {
+        return viaDag;
+      }
+    }
+    return direct;
+  }
+
+  /**
+   * Full workspace identity hash matching an AMU `uint64` lock, when known.
+   *
+   * @param identityHash - Section 2 / header hash (64-bit or 256-bit).
+   * @returns The DAG package's manifest hash, or `identityHash` if unmatched.
+   */
+  private fullAmuIdentityHash(identityHash: bigint): bigint {
+    if (this.workspaceDag === null) {
+      return identityHash;
+    }
+    const want: bigint = identityHash & AMU_HASH_LOW64_MASK;
+    for (const pkg of this.workspaceDag.packages) {
+      const full: bigint = this.parsePackageHash(pkg);
+      if ((full & AMU_HASH_LOW64_MASK) === want) {
+        return full;
+      }
+    }
+    return identityHash;
   }
 
   /**
@@ -6218,7 +6328,8 @@ export class QueryOrchestrator {
             selfType: this.amuTypeNodeToTypeRepr(ifaceContract.selfType, this.interner, new Map()),
             fields: [],
             params: fnTyParams.map((p, i) => ({
-              name: `p${i}`,
+              // Interface methods always take `self` first (Spec §8.4).
+              name: i === 0 ? "self" : `p${i}`,
               ty: this.amuTypeNodeToTypeRepr(p, this.interner, new Map()),
               hasDefault: false,
               isTypeParam: false,
@@ -6233,6 +6344,7 @@ export class QueryOrchestrator {
             layout: null,
           };
           checker.primeSignature(methodSig, false, "ordinary");
+          checker.primeInterfaceMethod(ifaceDefId, field.name, methodSig);
         }
       });
     }
@@ -6669,7 +6781,7 @@ export class QueryOrchestrator {
     }
     const packageHash: bigint = packageHashRes.value;
     const readerResult: Result<AmuReader, AmuReaderLookupError> =
-      this.driver.cacheManager.getReaderForPackage(packageHash);
+      this.readerForAmuIdentity(packageHash);
     if (!readerResult.ok) {
       return notFound<MirOfResult>();
     }
@@ -6757,14 +6869,18 @@ export class QueryOrchestrator {
   }
 
   /**
-   * Whether MIR still contains poison Foreign Canonical IDs
-   * (`0xBFFFFFFF` = Foreign space + payload `0x3fff_ffff`).
+   * Whether remapped MIR still carries partitioned Local/Foreign Canonical
+   * IDs on Call `GlobalRef`s (Phase 7 item 9).
+   *
+   * After {@link remapPortableMir}, every callee must be a process-local
+   * handle DefId or an Intrinsic-space primitive. Remaining Local-space
+   * (`0x4…`) or Foreign-space (`0x8…`) IDs mean Section 2/2b/3 lookup
+   * failed and the AMU must not be executed.
    *
    * @param mir - Candidate MIR after Canonical-ID remapping.
-   * @returns `true` when any Call GlobalRef is an unresolved foreign ID.
+   * @returns `true` when any Call GlobalRef is still a portable Canonical ID.
    */
   private mirContainsUnresolvedCanonicalCallee(mir: MirFunction): boolean {
-    const poison: number = 0xbfff_ffff >>> 0;
     if (mir.body === null) {
       return false;
     }
@@ -6775,7 +6891,16 @@ export class QueryOrchestrator {
         }
         const func = instr.func;
         if (func.kind === "Const" && func.value.kind === "GlobalRef") {
-          if ((func.value.defId as number) >>> 0 === poison) {
+          const raw: number = (func.value.defId as number) >>> 0;
+          if (isForeignCanonicalId(raw)) {
+            return true;
+          }
+          // Portable Local-space IDs are `0x4xxx_xxxx` with a Section 3
+          // index payload. Session builtin DefIds start at
+          // `FIRST_BUILTIN_DEF_ID` (`0x7000_0000`), which sits in the
+          // same high-bit partition as Local space — do not treat those
+          // remapped intrinsic handles as unresolved.
+          if (isLocalCanonicalId(raw) && raw < (FIRST_BUILTIN_DEF_ID as number)) {
             return true;
           }
         }
@@ -7421,6 +7546,9 @@ export class QueryOrchestrator {
       if (this.checker.isMetaFunction(defId)) {
         return "meta";
       }
+      if (this.checker.isConstFunction(defId)) {
+        return "const";
+      }
       if (this.checker.isExternFunction(defId)) {
         return "extern";
       }
@@ -8010,12 +8138,30 @@ export class QueryOrchestrator {
       const idx: number = canonicalPayload(raw);
       // Phase 7 item 9: poison / out-of-range Foreign IDs are hard failures.
       if (reader === null || idx === 0x3fff_ffff) {
+        this.engine.emit(
+          makeDiagnostic(
+            "error",
+            "E0902",
+            `AMU Foreign Canonical ID 0x${raw.toString(16)}: ${reader === null ? "no AMU reader" : "poison payload"} (Phase 7 item 9)`,
+            SYNTHETIC_SPAN,
+            makeModuleId(0),
+          ),
+        );
         return canon;
       }
       // TRANSPILER_REMEDIATION_PLAN.md Issue 1: zero-allocation production
       // path. Read single Section 2b / Section 2 entries by index.
       const foreignEntryRes: LookupResult<AmuForeignSymbolEntry> = reader.readForeignSymbolAt(idx);
       if (!foreignEntryRes.ok) {
+        this.engine.emit(
+          makeDiagnostic(
+            "error",
+            "E0902",
+            `AMU Foreign Canonical ID 0x${raw.toString(16)}: Section 2b index ${idx} is missing (Phase 7 item 9)`,
+            SYNTHETIC_SPAN,
+            makeModuleId(0),
+          ),
+        );
         return canon;
       }
       const foreignEntry = foreignEntryRes.value;
@@ -8024,12 +8170,30 @@ export class QueryOrchestrator {
         foreignEntry.dependencyIndex,
       );
       if (!depRes.ok) {
+        this.engine.emit(
+          makeDiagnostic(
+            "error",
+            "E0902",
+            `AMU Foreign Canonical ID 0x${raw.toString(16)}: Section 2 dependency index ${foreignEntry.dependencyIndex} is missing (Phase 7 item 9)`,
+            SYNTHETIC_SPAN,
+            makeModuleId(0),
+          ),
+        );
         return canon;
       }
       const dep = depRes.value;
-      const depHash: bigint = dep.hash;
-      const depReaderResult = this.driver.cacheManager.getReaderForPackage(depHash);
+      const depHash: bigint = this.fullAmuIdentityHash(dep.hash);
+      const depReaderResult = this.readerForAmuIdentity(dep.hash);
       if (!depReaderResult.ok) {
+        this.engine.emit(
+          makeDiagnostic(
+            "error",
+            "E0902",
+            `AMU Foreign Canonical ID 0x${raw.toString(16)}: no reader for Section 2 hash 0x${dep.hash.toString(16)} (Phase 7 item 9)`,
+            SYNTHETIC_SPAN,
+            makeModuleId(0),
+          ),
+        );
         return canon;
       }
       const remote: number = foreignEntry.remoteCanonicalId >>> 0;
@@ -8042,7 +8206,15 @@ export class QueryOrchestrator {
           null,
         );
       }
-      // Malformed Foreign entry (Phase 7 item 9).
+      this.engine.emit(
+        makeDiagnostic(
+          "error",
+          "E0902",
+          `AMU Foreign Canonical ID 0x${raw.toString(16)}: remote 0x${remote.toString(16)} is not Local or Intrinsic (Phase 7 item 9)`,
+          SYNTHETIC_SPAN,
+          makeModuleId(0),
+        ),
+      );
       return canon;
     }
     // Non-partitioned IDs are not valid portable Canonical IDs.
@@ -9674,24 +9846,12 @@ function makeEphemeralExprFunDecl(
       }
     }
   }
-  // For type-position unquotes (`kind === "Meta"`), the body expression
-  // returns a `TypeNode` (§11.9). Set the return type annotation so the
-  // body typechecker knows the expected return type. `TypeNode` lives in
-  // `core, core.meta.ast` and is referenced by its unqualified name
-  // within the module scope (the NameBinder imports it automatically
-  // for meta function contexts). For `kind === "Const"`, the return
-  // type is left null (inferred as Void / the const's declared type).
-  const retType: TypeNode | null =
-    kind === "Meta"
-      ? {
-          kind: "Path",
-          path: {
-            segments: [{ name: "TypeNode", generics: [], span: expr.span }],
-            span: expr.span,
-          },
-          span: expr.span,
-        }
-      : null;
+  // Do not annotate an ephemeral unquote function with a `TypeNode`
+  // return path. That name lives in `core.meta.ast` and is not in the
+  // user's module scope; resolving it leaked `E0401 Cannot resolve type
+  // "TypeNode"` onto the unquote span. CTFE still classifies the result
+  // as a TypeHandle vs a value (E0402) after evaluation.
+  const retType: TypeNode | null = null;
   return {
     kind: "Fun",
     name: nameIdent,

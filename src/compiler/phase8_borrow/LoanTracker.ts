@@ -692,6 +692,16 @@ export class LoanTracker {
   }
 
   /**
+   * Every loan issued in this function, including loans that have been
+   * killed or invalidated. Used by spawn-capture checking (E0711): an
+   * invalidated loan is removed from the live set, so scanning only
+   * {@link liveLoanIds} can never observe `loan.invalidated === true`.
+   */
+  public get allLoans(): readonly Loan[] {
+    return Array.from(this.loans.values());
+  }
+
+  /**
    * Determine whether loan `a` covers place `b` — that is, whether
    * `a.place` is identical to `b`, an ancestor of `b`, or a child of
    * `b`. Used by the write-access rule (§9.7.2 #2).

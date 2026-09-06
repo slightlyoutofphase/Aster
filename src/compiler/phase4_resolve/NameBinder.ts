@@ -125,6 +125,7 @@ import type {
   Expr,
   FunBody,
 } from "../phase3_parser/AstNodes";
+import { keywordKindFromText } from "../phase2_lexer/Token";
 import { type SourceSpan, SYNTHETIC_SPAN } from "../common/Span";
 import type { DefId, ModuleId, SymbolKind, SymbolEntry } from "../common/Symbol";
 import { makeDefId, makeModuleId, makeIntrinsicSymbolEntry } from "../common/Symbol";
@@ -147,6 +148,7 @@ import {
   type ScopeBinding,
 } from "./DefTable";
 import {
+  E0310_UNRESOLVED_IMPORT,
   resolveFileImports,
   type FileLocalScope,
   type ImportBinding,
@@ -155,7 +157,6 @@ import {
 import {
   ConformanceEnv,
   computeWitnessId,
-  canonicalizeType,
   type WitnessEntry,
   type WitnessId,
 } from "./ConformanceEnv";
@@ -367,8 +368,8 @@ export interface BindingError {
 export const E0311_DUPLICATE_DECLARATION: string = "E0311";
 
 /**
- * The diagnostic code emitted when a type-annotation position references a
- * name that cannot be resolved in any enclosing scope or via imports.
+ * The diagnostic code emitted when a reserved word is used as a type name
+ * (Spec §3.2). Ordinary unresolved type paths are `E0401` in Phase 5.
  */
 export const E0312_UNRESOLVED_NAME: string = "E0312";
 
@@ -2484,7 +2485,8 @@ export class NameBinder {
    *     look up the next segment in that module's top-level scope.
    *  4. **Cross-module callback**: consult the {@link crossModuleResolver}
    *     callback (used for precompiled AMU packages, Phase 5+).
-   *  5. Otherwise, emit `E0312`.
+   *  5. Otherwise: reserved-word names emit `E0312`; ordinary unresolved
+   *     names are left for Phase 5 `E0401`.
    *
    * @param path - The path.
    * @param span - The span of the type node.
@@ -2541,12 +2543,15 @@ export class NameBinder {
         return;
       }
     }
-    // 5) Unresolved: emit E0312.
-    this.bindingErrors.push({
-      code: E0312_UNRESOLVED_NAME,
-      message: `Cannot find type "${first.name}" in this scope`,
-      span,
-    });
+    // 5) Unresolved. A reserved word in type position is E0312
+    // (Spec §3.2). Ordinary missing type names are E0401 in Phase 5.
+    if (keywordKindFromText(first.name) !== null) {
+      this.bindingErrors.push({
+        code: E0312_UNRESOLVED_NAME,
+        message: `reserved word "${first.name}" cannot be used as a type name`,
+        span,
+      });
+    }
   }
 
   /**
@@ -2710,24 +2715,6 @@ export class NameBinder {
       return;
     }
     const existing: readonly WitnessEntry[] = this.conformanceEnv.query(targetId, interfaceId);
-    const canonicalIface = canonicalizeType(decl.ifaceType);
-    const canonicalTarget = canonicalizeType(decl.targetType);
-    const inSameModule: readonly WitnessEntry[] = existing.filter((w) => {
-      if (w.module !== this.moduleId) {
-        return false;
-      }
-      return (
-        canonicalizeType(w.decl.ifaceType) === canonicalIface &&
-        canonicalizeType(w.decl.targetType) === canonicalTarget
-      );
-    });
-    if (inSameModule.length > 0) {
-      this.bindingErrors.push({
-        code: E0311_DUPLICATE_DECLARATION,
-        message: `Duplicate/overlapping conformance declaration for interface on type in scope`,
-        span: decl.span,
-      });
-    }
     const witnessId = computeWitnessId(
       this.namespace,
       targetId,
@@ -2736,6 +2723,20 @@ export class NameBinder {
       decl.ifaceType,
       decl.targetType,
     );
+    // Same-module duplicate is the same witness identity (target,
+    // interface, and where clauses). Distinct where clauses are
+    // overlapping LSWR candidates (E0801 at the use site, Spec §11.4.2),
+    // not E0311 inherent overloads.
+    const duplicateInModule: readonly WitnessEntry[] = existing.filter(
+      (w) => w.module === this.moduleId && w.id === witnessId,
+    );
+    if (duplicateInModule.length > 0) {
+      this.bindingErrors.push({
+        code: E0311_DUPLICATE_DECLARATION,
+        message: `Duplicate conformance declaration for interface on type in scope`,
+        span: decl.span,
+      });
+    }
     const entry: WitnessEntry = {
       id: witnessId,
       targetType: targetId,
@@ -2825,7 +2826,7 @@ export class NameBinder {
       // the module scope so that subsequent boundary resolution can find
       // it via the standard scope-chain lookup.
       for (const binding of r.scope.imports) {
-        this.resolveImportBinding(binding);
+        this.resolveImportBinding(binding, allErrors);
       }
     }
     return { fileScopes, errors: allErrors };
@@ -2841,13 +2842,14 @@ export class NameBinder {
    *  2. Otherwise, consult the cross-module resolver for the target DefId.
    *     If found, bind it into both the type and value namespaces (the
    *     imported item may be either).
-   *  3. If the resolver cannot find the target, the binding is silently
-   *     skipped; Phase 5's `signature_of` will emit a precise diagnostic
-   *     if the imported name is actually used in a signature position.
+   *  3. If the resolver cannot find the target in any namespace, emit
+   *     `E0310` (unresolved import). Empty names produced by parser
+   *     error recovery do not emit a second diagnostic.
    *
    * @param binding - The import binding.
+   * @param errors  - Accumulator for import-resolution diagnostics.
    */
-  private resolveImportBinding(binding: ImportBinding): void {
+  private resolveImportBinding(binding: ImportBinding, errors: ImportResolveError[]): void {
     const firstSeg: PathSegment | undefined = binding.path.segments[0];
     if (firstSeg === undefined) {
       return;
@@ -2928,8 +2930,15 @@ export class NameBinder {
     if (macroDefId !== null) {
       this.moduleScope.insert("macro", binding.localName, macroDefId, binding.span);
     }
-    // 3) If neither namespace resolved, the import is silently recorded
-    //    (Phase 5 will diagnose if it is actually used).
+    // 3) Nothing resolved: this is an unresolved import (E0310).
+    //    Empty names from parser recovery do not emit a second diagnostic.
+    if (typeDefId === null && valueDefId === null && macroDefId === null && itemName.length > 0) {
+      errors.push({
+        code: E0310_UNRESOLVED_IMPORT,
+        message: `Cannot resolve import "${itemName}" from package "${firstSeg.name}"`,
+        span: binding.span,
+      });
+    }
   }
 
   /**

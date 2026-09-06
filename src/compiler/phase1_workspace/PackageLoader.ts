@@ -49,7 +49,7 @@
 
 import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { join, resolve, dirname, basename, sep, relative } from "node:path";
-import { err, ok, type Result } from "../common/Result";
+import { err, ok, notFound, type Result, type LookupResult, type NotFound } from "../common/Result";
 import { SYNTHETIC_SPAN, makeFileId } from "../common/Span";
 import { makeModuleId, type ModuleId } from "../common/Symbol";
 import type { DiagnosticEngine, Diagnostic } from "../driver/DiagnosticEngine";
@@ -710,18 +710,23 @@ export class PackageLoader {
       this.diagnostics.emit(d);
       return err<readonly Diagnostic[], { identityHash: string }>([d]);
     }
-    // Match CacheManager.hashKey: `0x` + hex of packageHash (pad to ≥16).
-    const hashKey: string = `0x${packageHash.toString(16).padStart(16, "0")}`;
-    const amuPath: string = join(this.amuCacheRoot, hashKey, "module.amu");
-    if (!existsSync(amuPath)) {
+    // Match CacheManager.hashKey: AMU identity is the low 64 bits of the
+    // manifest SHA-256 (Spec §14.3.1 / §18.2 uint64 module_hash).
+    const amuPathRes: LookupResult<string> = findAmuPathForPackageHash(
+      this.amuCacheRoot,
+      packageHash,
+    );
+    if (!amuPathRes.ok) {
       const d: Diagnostic = makeLoadDiagnostic(
         E0304_DEP_NOT_FOUND,
-        `source-free load of dependency "${manifest.name}" failed: no validated AMU at ${amuPath} ` +
+        `source-free load of dependency "${manifest.name}" failed: no validated AMU under ${this.amuCacheRoot} ` +
+          `for identity ${expectedHash} ` +
           `(denyDependencySource=${String(this.denyDependencySource)}; package root ${pkgDir})`,
       );
       this.diagnostics.emit(d);
       return err<readonly Diagnostic[], { identityHash: string }>([d]);
     }
+    const amuPath: string = amuPathRes.value;
     let bytes: Uint8Array;
     try {
       bytes = new Uint8Array(readFileSync(amuPath));
@@ -1079,6 +1084,58 @@ function defaultSearchPaths(): readonly string[] {
   return paths;
 }
 
+/** Low 64 bits of a Package Identity Hash (AMU Section 0 / Section 2). */
+const HASH_LOW64_MASK: bigint = 0xffff_ffff_ffff_ffffn;
+
+/**
+ * Locate `module.amu` for a package identity under `cacheRoot`.
+ *
+ * Prefers the canonical `0x` + 16-hex-digit directory (low 64 bits). If
+ * that path is absent, scans sibling `0x…` directories whose names match
+ * the same low 64 bits so a 256-bit manifest hash used as a directory
+ * name still identifies the AMU required by Section 2.
+ *
+ * @param cacheRoot - AMU cache root.
+ * @param packageHash - Package identity hash (64-bit or 256-bit).
+ * @returns `ok(path)` when `module.amu` exists; `notFound` otherwise.
+ */
+function findAmuPathForPackageHash(cacheRoot: string, packageHash: bigint): LookupResult<string> {
+  const low: bigint = packageHash & HASH_LOW64_MASK;
+  const canonicalKey: string = `0x${low.toString(16).padStart(16, "0")}`;
+  const canonical: string = join(cacheRoot, canonicalKey, "module.amu");
+  if (existsSync(canonical)) {
+    return ok<string, NotFound>(canonical);
+  }
+  if (!existsSync(cacheRoot)) {
+    return notFound<string>();
+  }
+  let entries: string[];
+  try {
+    entries = readdirSync(cacheRoot);
+  } catch {
+    return notFound<string>();
+  }
+  for (const entry of entries) {
+    if (!entry.startsWith("0x")) {
+      continue;
+    }
+    let dirHash: bigint;
+    try {
+      dirHash = BigInt(entry);
+    } catch {
+      continue;
+    }
+    if ((dirHash & HASH_LOW64_MASK) !== low) {
+      continue;
+    }
+    const candidate: string = join(cacheRoot, entry, "module.amu");
+    if (existsSync(candidate)) {
+      return ok<string, NotFound>(candidate);
+    }
+  }
+  return notFound<string>();
+}
+
 /**
  * Validate an AMU reader's Section 0 header against an expected package hash.
  *
@@ -1103,7 +1160,6 @@ function validateAmuHeaderForPackageHash(reader: AmuReader, packageHash: bigint)
   if (header.version !== AMU_CURRENT_VERSION) {
     return false;
   }
-  const HASH_LOW64_MASK: bigint = 0xffff_ffff_ffff_ffffn;
   const moduleLow: bigint = header.moduleHash & HASH_LOW64_MASK;
   const packageLow: bigint = packageHash & HASH_LOW64_MASK;
   return moduleLow === packageLow;

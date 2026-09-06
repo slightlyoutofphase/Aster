@@ -83,6 +83,13 @@ export interface LswrQuery {
   readonly span: SourceSpan;
   /** Optional specific interface type node (e.g. `Subscript[Range]`). */
   readonly ifaceTypeNode?: TypeNode;
+  /**
+   * When `false`, Unique/Ambiguous/None are still counted but E0801/E0802
+   * are not emitted. Proactive Σ walks use this so overlapping witnesses
+   * are not reported at {@link SYNTHETIC_SPAN} (Spec §11.4.2: E0801 is a
+   * use-site error).
+   */
+  readonly emitDiagnostics?: boolean;
 }
 
 /**
@@ -255,26 +262,30 @@ export class LswrResolver {
           return `module#${w.module}::${targetStr} as ${ifaceStr}`;
         })
         .join(", ");
-      this.diagnostics.push({
-        code: E0801_AMBIGUOUS_CONFORMANCE,
-        message: `Ambiguous conformance for interface on type — ${candidates.length} candidate(s): ${candidatePaths}; use 'using conform' to disambiguate`,
-        span: query.span,
-        target: query.target,
-        iface: query.iface,
-        related: candidates,
-      });
+      if (query.emitDiagnostics !== false) {
+        this.diagnostics.push({
+          code: E0801_AMBIGUOUS_CONFORMANCE,
+          message: `Ambiguous conformance for interface on type — ${candidates.length} candidate(s): ${candidatePaths}; use 'using conform' to disambiguate`,
+          span: query.span,
+          target: query.target,
+          iface: query.iface,
+          related: candidates,
+        });
+      }
       return { kind: "Ambiguous", candidates };
     }
     // filtered.length === 0
     this.noneCount += 1;
-    this.diagnostics.push({
-      code: E0802_NO_CONFORMANCE,
-      message: `No conformance for interface on type in scope; the compiler does not search parent modules or external packages`,
-      span: query.span,
-      target: query.target,
-      iface: query.iface,
-      related: [],
-    });
+    if (query.emitDiagnostics !== false) {
+      this.diagnostics.push({
+        code: E0802_NO_CONFORMANCE,
+        message: `No conformance for interface on type in scope; the compiler does not search parent modules or external packages`,
+        span: query.span,
+        target: query.target,
+        iface: query.iface,
+        related: [],
+      });
+    }
     return { kind: "None" };
   }
 
@@ -402,8 +413,8 @@ export function makeProactiveLswrQuery(
   ifaceTypeNode?: TypeNode,
 ): LswrQuery {
   return ifaceTypeNode !== undefined
-    ? { target, iface, span: SYNTHETIC_SPAN, ifaceTypeNode }
-    : { target, iface, span: SYNTHETIC_SPAN };
+    ? { target, iface, span: SYNTHETIC_SPAN, ifaceTypeNode, emitDiagnostics: false }
+    : { target, iface, span: SYNTHETIC_SPAN, emitDiagnostics: false };
 }
 
 /**

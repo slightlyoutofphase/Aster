@@ -135,7 +135,7 @@ export class CacheManager {
   private readonly hotReaders: Map<number, AmuReader> = new Map();
   /**
    * In-memory AMU readers keyed by the hex package-hash path segment
-   * (`0x${packageHash.toString(16).padStart(16, "0")}`).
+   * (`0x` + 16 hex digits of the low-64-bit AMU identity).
    */
   private readonly hotReadersByHash: Map<string, AmuReader> = new Map();
   /**
@@ -662,11 +662,11 @@ export class CacheManager {
       return { reader: hotByHash, hit: true };
     }
 
-    const path: string = this.amuPathFor(packageHash);
-    if (!existsSync(path)) {
+    const pathRes: LookupResult<string> = this.findAmuFileForHash(packageHash);
+    if (!pathRes.ok) {
       return { reader: null, hit: false };
     }
-    const bytes: Buffer = readFileSync(path);
+    const bytes: Buffer = readFileSync(pathRes.value);
     const reader: AmuReader = new AmuReader(new Uint8Array(bytes));
     if (!this.validateHeader(reader, packageHash)) {
       return { reader: null, hit: false };
@@ -697,11 +697,11 @@ export class CacheManager {
       }
       return ok<AmuReader, AmuReaderLookupError>(hot);
     }
-    const path: string = this.amuPathFor(packageHash);
-    if (!existsSync(path)) {
+    const pathRes: LookupResult<string> = this.findAmuFileForHash(packageHash);
+    if (!pathRes.ok) {
       return err<AmuReaderLookupError, AmuReader>("missing");
     }
-    const bytes: Buffer = readFileSync(path);
+    const bytes: Buffer = readFileSync(pathRes.value);
     const reader: AmuReader = new AmuReader(new Uint8Array(bytes));
     if (!this.validateHeader(reader, packageHash)) {
       return err<AmuReaderLookupError, AmuReader>("invalid_header");
@@ -758,7 +758,7 @@ export class CacheManager {
       if (!this.validateHeader(reader, packageHash)) {
         continue;
       }
-      this.hotReadersByHash.set(entry, reader);
+      this.hotReadersByHash.set(this.hashKey(packageHash), reader);
       // TRANSPILER_REMEDIATION_PLAN.md Issue 1: zero-allocation production
       // path. Walk Section 6 via `forEachQueryEdge` instead of
       // materializing `readQueryEdges()`.
@@ -890,14 +890,67 @@ export class CacheManager {
   }
 
   /**
-   * Format the hex path segment for a package hash:
-   * `0x${packageHash.toString(16).padStart(16, "0")}`.
+   * Format the hex path segment for a package hash.
    *
-   * @param packageHash - The package identity hash.
-   * @returns The directory name under `.aster-cache`.
+   * AMU Section 0 `module_hash` and Section 2 dependency hashes are
+   * `uint64` (Spec §14.3.1 / Master Plan §18.2). Cache directories are
+   * therefore keyed by the low 64 bits of the manifest SHA-256 identity
+   * hash so a Foreign-Symbol remap that reads a Section 2 `U64` can
+   * open the same AMU that was written from the 256-bit manifest field.
+   *
+   * @param packageHash - The package identity hash (64-bit or 256-bit).
+   * @returns The directory name under the cache root (`0x` + 16 hex digits).
    */
   private hashKey(packageHash: bigint): string {
-    return `0x${packageHash.toString(16).padStart(16, "0")}`;
+    const low: bigint = packageHash & HASH_LOW64_MASK;
+    return `0x${low.toString(16).padStart(16, "0")}`;
+  }
+
+  /**
+   * Locate `module.amu` for a package identity on disk.
+   *
+   * Prefers the canonical low-64-bit directory from {@link hashKey}. If
+   * that path is absent, scans sibling `0x…` directories whose names
+   * match the same low 64 bits (full 256-bit manifest hashes used as
+   * directory names still identify the AMU required by Section 2).
+   *
+   * @param packageHash - Package identity hash (64-bit or 256-bit).
+   * @returns `ok(path)` when `module.amu` exists; `notFound` otherwise.
+   */
+  private findAmuFileForHash(packageHash: bigint): LookupResult<string> {
+    const canonical: string = this.amuPathFor(packageHash);
+    if (existsSync(canonical)) {
+      return ok<string, NotFound>(canonical);
+    }
+    if (!existsSync(this.cacheRoot)) {
+      return notFound<string>();
+    }
+    const want: bigint = packageHash & HASH_LOW64_MASK;
+    let entries: string[];
+    try {
+      entries = readdirSync(this.cacheRoot);
+    } catch {
+      return notFound<string>();
+    }
+    for (const entry of entries) {
+      if (!entry.startsWith("0x")) {
+        continue;
+      }
+      let dirHash: bigint;
+      try {
+        dirHash = BigInt(entry);
+      } catch {
+        continue;
+      }
+      if ((dirHash & HASH_LOW64_MASK) !== want) {
+        continue;
+      }
+      const candidate: string = join(this.cacheRoot, entry, "module.amu");
+      if (existsSync(candidate)) {
+        return ok<string, NotFound>(candidate);
+      }
+    }
+    return notFound<string>();
   }
 
   /**

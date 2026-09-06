@@ -145,6 +145,11 @@ export class WhereSolver {
         // Resolve both to TypeIds and check conformance.
         const lhsIdR: LookupResult<TypeId> = this.resolveTypeNode(clause.lhs, substs);
         if (!lhsIdR.ok) {
+          // Non-path LHS (`{ x: U32 }: I`) is E0414 at signature check.
+          // Do not also claim the type is unresolvable.
+          if (clause.lhs.kind !== "Path") {
+            return { ok: true };
+          }
           return { ok: false, message: "where clause references unresolvable type" };
         }
         const lhsId: TypeId = lhsIdR.value;

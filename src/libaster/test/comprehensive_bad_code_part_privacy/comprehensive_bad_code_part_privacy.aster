@@ -1,0 +1,15 @@
+// Isolated declaration-site visibility case: a macro from another module
+// expands a call to this module's private `hidden_secret` without that
+// name being passed as an explicit argument.
+
+module test.comprehensive_bad_code_part_privacy
+
+use test.comprehensive_bad_code_part_privacy.a_privacy_macro.{inject_secret_call}
+
+fun hidden_secret() do
+end
+
+// 1. DECLARATION-SITE VISIBILITY (E0404)
+fun fail_decl_site_visibility() do
+    #{inject_secret_call()}
+end

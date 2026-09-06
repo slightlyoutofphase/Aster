@@ -25,9 +25,9 @@
  * {@link LoanTracker} for the set of live `Unique` loans and verifies
  * that none of them are accessible from the parent task.
  *
- * "Accessible from the parent" means the loaned place's base local
- * was captured by the async block's environment struct (recorded in
- * the {@link AsyncContext}).
+ * "Accessible after resume" means the Unique loan is still live at the
+ * `Suspend` (the holding `mut` is used on the far side of the `await`).
+ * That is a Yield Invalidation Theorem violation for this async frame.
  *
  * ## Spawned-Task Borrow Capture (§12.6, §14.8)
  *
@@ -371,20 +371,25 @@ export class AsyncBorrowCheck {
       return;
     }
     const baseLocal: number = loan.place.local;
-    if (!this.asyncContext.capturedParentLocals.has(baseLocal)) {
-      return;
-    }
+    // Master Plan §14.8: any Unique loan live at an `await` suspension
+    // is held across the yield. The loaned place remains accessible in
+    // this function's CFG after resume, which is a Yield Invalidation
+    // Theorem violation regardless of whether the place originated as a
+    // captured parent local or as a local of this async frame.
+    const suspendSpan: SourceSpan =
+      suspend.kind === "Suspend" && suspend.span !== undefined
+        ? suspend.span
+        : this.asyncContext.span;
     const trace: string = [
       `  yield invalidation trace:`,
       `    suspend point: block ${blockId} (resumes at block ${suspend.kind === "Suspend" ? (suspend.resumeBlock as number) : -1})`,
       `    live unique loan: id=L${loanId as number} origin=O${loan.origin as number}`,
       `    loaned place: ${this.formatPlace(loan.place)} (base local _${baseLocal})`,
-      `    captured by: async environment struct`,
     ].join("\n");
     this.diagnostics.push({
       code: E0710_ASYNC_YIELD_UNIQUE_LOAN,
       message: `unique loan held across await suspension point (Yield Invalidation Theorem violation)`,
-      span: this.asyncContext.span,
+      span: suspendSpan,
       trace,
     });
   }
@@ -398,16 +403,14 @@ export class AsyncBorrowCheck {
    * @param span          - The source span of the spawn expression.
    */
   public recordSpawnCapture(capturedPlace: Place, span: SourceSpan): void {
-    // Verify that no live loan over `capturedPlace` has been invalidated.
-    for (const loanId of this.loanTracker.liveLoanIds) {
-      const loan = this.loanTracker.lookup(loanId);
-      if (loan === undefined) {
-        continue;
-      }
+    // Invalidated loans are removed from the live set; scan every issued
+    // loan so an already-invalidated capture still reports E0711.
+    for (const loan of this.loanTracker.allLoans) {
       if (loan.place.local !== capturedPlace.local) {
         continue;
       }
       if (loan.invalidated) {
+        const loanId: LoanId = loan.id;
         const trace: string = [
           `  spawn capture trace:`,
           `    captured place: ${this.formatPlace(capturedPlace)}`,

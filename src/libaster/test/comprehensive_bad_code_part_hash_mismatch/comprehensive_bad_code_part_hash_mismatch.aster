@@ -1,0 +1,4 @@
+// 1. DEPENDENCY INTEGRITY HASH MISMATCH (E0305)
+// The manifest records a deliberately wrong SRI hash for `core`.
+
+module test.comprehensive_bad_code_part_hash_mismatch

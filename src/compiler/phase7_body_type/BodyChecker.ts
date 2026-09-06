@@ -474,6 +474,16 @@ export class BodyChecker {
   }
 
   /**
+   * Attribute subsequent body diagnostics to `span` (the `#{...}` site)
+   * when the MetaVm expansion context has already been popped.
+   *
+   * @param span - Unquote / invocation source span.
+   */
+  public setInvocationDiagnosticSpan(span: SourceSpan): void {
+    this.diagnosticExpansion = { invocationSpan: span, related: [] };
+  }
+
+  /**
    * Attribute a body diagnostic to the active macro invocation when
    * expansion context is installed (Phase 6 item 10).
    *
@@ -1031,6 +1041,7 @@ export class BodyChecker {
     const body: FunBody = decl.body as FunBody;
     if (body.kind === "Expr") {
       bodyType = exprChecker.checkExpr(body.expr, returnType);
+      exprChecker.diagnoseEscapingBorrowClosure(body.expr, body.expr.span);
       exprCount += 1;
     } else {
       const stmts: readonly Stmt[] = body.stmts;
@@ -1072,6 +1083,7 @@ export class BodyChecker {
           exprCount += 1;
           bodyType = t;
           if (isLast && returnType !== null) {
+            exprChecker.diagnoseEscapingBorrowClosure(s.expr, s.span);
             // The trailing expression must match the return type.
             if (!exprChecker.typesCompatible(t, returnType)) {
               this.diagnostics.push({
@@ -1079,6 +1091,8 @@ export class BodyChecker {
                 message: `function body's last expression type ${this.formatTypeForDiag(t)} does not match declared return type ${this.formatTypeForDiag(returnType)}`,
                 span: s.span,
               });
+              exprChecker.suppressTypeMismatchAt(s.span);
+              exprChecker.suppressTypeMismatchAt(s.expr.span);
             }
           }
           // Detect divergence: if the trailing expression is a
@@ -1102,8 +1116,9 @@ export class BodyChecker {
     // Run the linear type checker (Phase 7, §13.5). The linear checker
     // verifies that every `Task[T]` binding is consumed by `await`,
     // `cancel`, or `unsafe_detach` before scope exit (E0610). It also
-    // detects Task-with-borrowed-regions moved into MutBypass (E0611)
-    // and unsafe_detach of tasks with captured borrows (E0612 / §12.5).
+    // detects Task-with-borrowed-regions moved into MutBypass (E0611),
+    // unsafe_detach of tasks with captured borrows (E0612 / §12.5),
+    // and Unique loans held across `await` (E0710 / Yield Invalidation).
     // Consumption sites are matched by DefId (audit §10.7), not by name.
     const moduleScopeForLinear: Scope = moduleScope;
     // Bridge the converted `LookupResult<DefId>`-returning resolvers to
@@ -1366,6 +1381,29 @@ export interface BodyContext {
    * Whether a local holds a Unique-capture closure.
    */
   isUniqueCaptureLocal(name: string): boolean;
+  /**
+   * Mark a local as holding a closure that captured a local borrow
+   * (Master Plan §13.4.1 item 4 / `E0615`).
+   *
+   * @param name - The local name.
+   */
+  markBorrowCapturingClosureLocal(name: string): void;
+  /**
+   * Whether a local holds a borrow-capturing closure.
+   *
+   * @param name - The local name.
+   * @returns `true` if marked by {@link markBorrowCapturingClosureLocal}.
+   */
+  isBorrowCapturingClosureLocal(name: string): boolean;
+  /**
+   * Update the recorded TypeId of an already-bound local (used when a
+   * named closure is pre-bound so its body can see `self`, then the
+   * inferred function type replaces the placeholder).
+   *
+   * @param name - The local name.
+   * @param type - The TypeId to record.
+   */
+  rebindLocalType(name: string, type: TypeId): void;
   /** Allocate a fresh ephemeral DefId. */
   allocEphemeralDefId(kind?: SymbolKind, name?: string, span?: SourceSpan): DefId;
   /**
@@ -1453,6 +1491,11 @@ class BodyContextImpl implements BodyContext {
    * through a `let`-bound name in this set is forbidden.
    */
   private readonly uniqueCaptureLocals: Set<string> = new Set();
+  /**
+   * Locals that hold a closure which captured a local `ref`/`mut` loan
+   * (Master Plan §13.4.1). Returning these locals is `E0615`.
+   */
+  private readonly borrowCapturingClosureLocals: Set<string> = new Set();
   /**
    * Monotonic counter for ephemeral local DefIds. Each `bindLocal`
    * call consumes the current value and decrements by 1, guaranteeing
@@ -1709,6 +1752,30 @@ class BodyContextImpl implements BodyContext {
    */
   public isUniqueCaptureLocal(name: string): boolean {
     return this.uniqueCaptureLocals.has(name);
+  }
+
+  /**
+   * {@inheritDoc BodyContext.markBorrowCapturingClosureLocal}
+   */
+  public markBorrowCapturingClosureLocal(name: string): void {
+    this.borrowCapturingClosureLocals.add(name);
+  }
+
+  /**
+   * {@inheritDoc BodyContext.isBorrowCapturingClosureLocal}
+   */
+  public isBorrowCapturingClosureLocal(name: string): boolean {
+    return this.borrowCapturingClosureLocals.has(name);
+  }
+
+  /**
+   * {@inheritDoc BodyContext.rebindLocalType}
+   */
+  public rebindLocalType(name: string, type: TypeId): void {
+    const binding = lookupInScopeChain(this.currentScope, "value", name);
+    if (binding !== null) {
+      this.localTypes.set(binding.defId, type);
+    }
   }
 
   /**

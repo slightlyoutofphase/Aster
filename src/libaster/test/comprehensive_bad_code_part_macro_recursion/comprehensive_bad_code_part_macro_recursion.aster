@@ -1,0 +1,13 @@
+// Isolated macro-synthesis recursion. Nested `meta fun` evaluations
+// exceed HygieneContext's depth cap (Spec §12.2.3 / E0405).
+
+module test.comprehensive_bad_code_part_macro_recursion
+
+use core.meta.ast.{Decl}
+
+// 1. MACRO AST SYNTHESIS RECURSION LIMIT (E0405)
+meta fun fail_macro_recursion() -> Decl do
+    fail_macro_recursion()
+end
+
+#{fail_macro_recursion()}

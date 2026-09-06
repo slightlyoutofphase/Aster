@@ -828,7 +828,9 @@ function scanNumericSuffix(s: LexState): string {
  *
  * Per §8.5: escapes `\\` `\"` `\n` `\r` `\t` `\0` `\u{XXXXXX}`. The `\u{...}`
  * sequence must be a Unicode scalar value (not a surrogate, not > U+10FFFF);
- * otherwise emit `E0002`.
+ * otherwise emit `E0002`. An invalid escape is consumed by
+ * {@link decodeEscape}; the scanner then continues so a following `"` still
+ * closes the literal (it must not also emit `E0006`).
  *
  * @param s - The lexer state.
  */
@@ -847,11 +849,7 @@ function scanString(s: LexState): void {
     }
     if (ch === "\\") {
       const decoded: string = decodeEscape(s);
-      if (decoded.length === 0) {
-        // The escape was invalid; `decodeEscape` already recorded the error.
-        // Skip the backslash and continue.
-        s.pos += 1;
-      } else {
+      if (decoded.length !== 0) {
         value += decoded;
       }
       continue;
@@ -901,9 +899,7 @@ function scanByteString(s: LexState): void {
     }
     if (ch === "\\") {
       const decoded: string = decodeEscape(s);
-      if (decoded.length === 0) {
-        s.pos += 1;
-      } else {
+      if (decoded.length !== 0) {
         for (const c of decoded) {
           const cp: number = c.codePointAt(0) ?? 0;
           bytes.push(cp & 0xff);
@@ -1008,9 +1004,6 @@ function scanChar(s: LexState): void {
   if (s.src.charAt(s.pos) === "\\") {
     const decoded: string = decodeEscape(s);
     if (decoded.length === 0) {
-      // The escape was invalid; `decodeEscape` already recorded an error
-      // (or it decoded to empty, which is also an error). Skip and continue.
-      s.pos += 1;
       recordError(s, "E0007", "Char literal escape decoded to empty", startPos);
     } else {
       codePoint = decoded.codePointAt(0) ?? 0;

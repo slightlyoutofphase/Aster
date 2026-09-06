@@ -1,0 +1,17 @@
+{
+    name: "test_comprehensive_bad_part_hash_mismatch",
+    hash: "0x881b836d2d312ce89ce09fc57adc2b9d8af620dca111096a237207fab313eceb",
+    version: "1.0.0",
+    target: "executable",
+    modules: [
+        "test.comprehensive_bad_code_part_hash_mismatch"
+    ],
+    dependencies: {
+        "core": { version: "^1.0.0", hash: "0xfcd8db8fbd4b02ce858c17c699e4727bb8bf983750a18de5bd786fc75e5477c0" }
+    },
+    meta_capabilities: {
+        read_env: false,
+        filesystem: false,
+        network: false
+    }
+}

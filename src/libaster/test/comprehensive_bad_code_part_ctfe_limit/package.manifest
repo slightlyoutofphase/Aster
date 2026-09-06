@@ -1,0 +1,17 @@
+{
+    name: "test_comprehensive_bad_part_ctfe_limit",
+    hash: "0xa07174c5997051eb7148dc76df38a8015db7f96743f2ab689cabb5fcb6a48a63",
+    version: "1.0.0",
+    target: "executable",
+    modules: [
+        "test.comprehensive_bad_code_part_ctfe_limit"
+    ],
+    dependencies: {
+        "core": { version: "^1.0.0", hash: "0xfcd8db8fbd4b02ce858c17c699e4727bb8bf983750a18de5bd786fc75e5477cf" }
+    },
+    meta_capabilities: {
+        read_env: false,
+        filesystem: false,
+        network: false
+    }
+}

@@ -50,6 +50,13 @@
  * At the function's scope exit, any unconsumed Task-typed binding emits
  * E0610.
  *
+ * Async functions additionally get a Yield Invalidation scan (Master
+ * Plan §14.8 / Spec §12.6): a Unique (`mut`) loan whose holding
+ * binding is used after an `await` emits `E0710`. Phase 8
+ * `AsyncBorrowCheck` repeats the same check on MIR `Suspend` points;
+ * this AST pass fires during `typecheck_body` so the diagnostic is
+ * not lost when MIR lowering is skipped for a tainted function.
+ *
  * The checker is intentionally conservative: if it cannot prove a binding
  * is consumed, it emits E0610. This matches the spec's requirement that
  * Task[T] consumption be "statically verified along ALL paths."
@@ -68,6 +75,7 @@ import { notFound, type NotFound, type LookupResult, ok } from "../common/Result
 import type { DefId } from "../common/Symbol";
 import type { TypeInterner } from "../common/Types";
 import { type BodyTypeError, E0612_UNSAFE_DETACH_CAPTURES } from "./ExprChecker";
+import { E0611_TASK_INTO_MUTBYPASS } from "../phase8_borrow/LoanTracker";
 
 /**
  * E0610: Task must be awaited, cancelled, or detached.
@@ -78,11 +86,19 @@ import { type BodyTypeError, E0612_UNSAFE_DETACH_CAPTURES } from "./ExprChecker"
 export const E0610_TASK_NOT_CONSUMED: string = "E0610";
 
 /**
+ * E0710: a Unique (`mut`) loan is still live at an `await` and the
+ * holding reference is used after resume (Master Plan §14.8 / Yield
+ * Invalidation Theorem).
+ */
+export const E0710_ASYNC_YIELD_UNIQUE_LOAN: string = "E0710";
+
+/**
  * E0611: Task with borrowed regions cannot be moved into MutBypass.
  *
- * Emission is owned exclusively by Phase 8 `AsyncBorrowCheck`; this
- * re-export exists so Phase 7 documentation can reference the same code
- * string without a second emitter (Master Plan §13.5).
+ * Emitted by this checker at `MutBypass.new` sites when the argument is
+ * a Task that captured local borrow regions, and by Phase 8
+ * `AsyncBorrowCheck` for the corresponding MIR anti-leak scan
+ * (Master Plan §13.5 / Spec §12.2.1).
  */
 export { E0611_TASK_INTO_MUTBYPASS } from "../phase8_borrow/LoanTracker";
 
@@ -198,8 +214,7 @@ export class LinearTypeChecker {
    * @param decl - The function declaration (with body).
    * @param isAsync - Whether the function is `async` (affects Task scoping).
    */
-  public checkFunction(decl: FunDecl, _isAsync: boolean): void {
-    void _isAsync;
+  public checkFunction(decl: FunDecl, isAsync: boolean): void {
     this.bindings.clear();
     this.nameToBindingId.clear();
     this.nextBindingId = 0;
@@ -244,6 +259,297 @@ export class LinearTypeChecker {
         });
       }
     }
+    if (isAsync) {
+      if (body.kind === "Expr") {
+        this.checkUniqueLoansAcrossAwaitFromExpr(body.expr);
+      } else {
+        this.checkUniqueLoansAcrossAwait(body.stmts);
+      }
+    }
+  }
+
+  /**
+   * Yield Invalidation Theorem (Master Plan §14.8): a Unique (`mut`)
+   * loan that remains live across an `await` and is used after resume
+   * is E0710.
+   *
+   * @param stmts - Function body statements.
+   */
+  private checkUniqueLoansAcrossAwait(stmts: readonly Stmt[]): void {
+    const uniqueLoans: Map<string, SourceSpan | null> = new Map();
+    const emitted: Set<string> = new Set();
+    const noteAwait = (span: SourceSpan): void => {
+      for (const [name, awaitSpan] of uniqueLoans) {
+        if (awaitSpan === null) {
+          uniqueLoans.set(name, span);
+        }
+      }
+    };
+    const noteUse = (name: string): void => {
+      const awaitSpan: SourceSpan | null | undefined = uniqueLoans.get(name);
+      if (awaitSpan === undefined || awaitSpan === null) {
+        return;
+      }
+      if (emitted.has(name)) {
+        return;
+      }
+      emitted.add(name);
+      this.diagnostics.push({
+        code: E0710_ASYNC_YIELD_UNIQUE_LOAN,
+        message:
+          "unique loan held across await suspension point (Yield Invalidation Theorem violation)",
+        span: awaitSpan,
+      });
+    };
+    const walkExpr = (e: Expr): void => {
+      if (e.kind === "Await") {
+        noteAwait(e.span);
+        walkExpr(e.expr);
+        return;
+      }
+      if (e.kind === "UnaryOp") {
+        if (e.op === "await") {
+          noteAwait(e.span);
+        }
+        walkExpr(e.operand);
+        return;
+      }
+      if (e.kind === "Path") {
+        if (e.path.segments.length === 1) {
+          noteUse(e.path.segments[0]!.name);
+        }
+        return;
+      }
+      if (e.kind === "Assign") {
+        walkExpr(e.target);
+        walkExpr(e.value);
+        return;
+      }
+      if (e.kind === "Deref") {
+        walkExpr(e.expr);
+        return;
+      }
+      if (e.kind === "Call") {
+        walkExpr(e.callee);
+        for (const arg of e.args) {
+          walkExpr(arg.expr);
+        }
+        return;
+      }
+      if (e.kind === "Spawn") {
+        walkExpr(e.expr);
+        return;
+      }
+      if (e.kind === "If") {
+        this.walkUniqueAwaitCondition(e.condition, walkExpr);
+        for (const s of e.thenBody) {
+          walkStmt(s);
+        }
+        for (const ei of e.elseIfs) {
+          this.walkUniqueAwaitCondition(ei.condition, walkExpr);
+          for (const s of ei.thenBody) {
+            walkStmt(s);
+          }
+        }
+        if (e.elseBody !== null) {
+          for (const s of e.elseBody) {
+            walkStmt(s);
+          }
+        }
+        return;
+      }
+      if (e.kind === "While") {
+        this.walkUniqueAwaitCondition(e.condition, walkExpr);
+        for (const s of e.body) {
+          walkStmt(s);
+        }
+        if (e.elseBody !== null) {
+          for (const s of e.elseBody) {
+            walkStmt(s);
+          }
+        }
+        return;
+      }
+      if (e.kind === "For") {
+        walkExpr(e.iterable);
+        for (const s of e.body) {
+          walkStmt(s);
+        }
+        if (e.elseBody !== null) {
+          for (const s of e.elseBody) {
+            walkStmt(s);
+          }
+        }
+        return;
+      }
+      if (
+        e.kind === "Loop" ||
+        e.kind === "Unsafe" ||
+        e.kind === "AsyncBlock" ||
+        e.kind === "Quote"
+      ) {
+        for (const s of e.body) {
+          walkStmt(s);
+        }
+        return;
+      }
+      if (e.kind === "Block") {
+        for (const s of e.stmts) {
+          walkStmt(s);
+        }
+        return;
+      }
+      if (e.kind === "Match" || e.kind === "Handle") {
+        if (e.kind === "Match") {
+          walkExpr(e.scrutinee);
+        } else {
+          walkExpr(e.expr);
+        }
+        for (const c of e.cases) {
+          if (c.guard !== null) {
+            walkExpr(c.guard);
+          }
+          for (const s of c.body) {
+            walkStmt(s);
+          }
+        }
+        if (e.kind === "Match" && e.elseBody !== null) {
+          for (const s of e.elseBody) {
+            walkStmt(s);
+          }
+        }
+        return;
+      }
+      if (e.kind === "With") {
+        for (const inner of e.exprs) {
+          walkExpr(inner);
+        }
+        for (const s of e.body) {
+          walkStmt(s);
+        }
+        return;
+      }
+      this.walkUniqueAwaitChildren(e, walkExpr, walkStmt);
+    };
+    const walkStmt = (s: Stmt): void => {
+      switch (s.kind) {
+        case "Let":
+        case "Var": {
+          walkExpr(s.init);
+          if (s.pattern.kind === "Ident" && this.exprIsUniqueBorrow(s.init)) {
+            uniqueLoans.set(s.pattern.name, null);
+          }
+          return;
+        }
+        case "Expr":
+        case "Defer":
+          walkExpr(s.expr);
+          return;
+        case "Decl":
+        case "ErrorStmt":
+          return;
+      }
+    };
+    for (const stmt of stmts) {
+      walkStmt(stmt);
+    }
+  }
+
+  /**
+   * Expression-bodied async function entry for {@link checkUniqueLoansAcrossAwait}.
+   *
+   * @param expr - The function body expression.
+   */
+  private checkUniqueLoansAcrossAwaitFromExpr(expr: Expr): void {
+    this.checkUniqueLoansAcrossAwait([{ kind: "Expr", expr, attributes: [], span: expr.span }]);
+  }
+
+  /**
+   * Whether an initializer is a Unique (`mut`) borrow of a place.
+   *
+   * @param init - Binding initializer.
+   * @returns `true` iff the initializer is `mut <place>`.
+   */
+  private exprIsUniqueBorrow(init: Expr): boolean {
+    return init.kind === "UnaryOp" && init.op === "mut";
+  }
+
+  /**
+   * Walk an `if`/`while` condition for the E0710 scan.
+   *
+   * @param cond     - The condition node.
+   * @param walkExpr - Expression visitor.
+   */
+  private walkUniqueAwaitCondition(cond: Condition, walkExpr: (inner: Expr) => void): void {
+    if (cond.kind === "Expr") {
+      walkExpr(cond.expr);
+      return;
+    }
+    walkExpr(cond.init);
+  }
+
+  /**
+   * Recurse into remaining expression kinds for the E0710 scan.
+   *
+   * @param e        - Expression whose children to visit.
+   * @param walkExpr - Child visitor.
+   * @param walkStmt - Statement visitor for nested statement lists.
+   */
+  private walkUniqueAwaitChildren(
+    e: Expr,
+    walkExpr: (inner: Expr) => void,
+    walkStmt: (s: Stmt) => void,
+  ): void {
+    const exprField: unknown = (e as { expr?: unknown }).expr;
+    if (isExpr(exprField)) {
+      walkExpr(exprField);
+    }
+    const lhsField: unknown = (e as { lhs?: unknown }).lhs;
+    if (isExpr(lhsField)) {
+      walkExpr(lhsField);
+    }
+    const rhsField: unknown = (e as { rhs?: unknown }).rhs;
+    if (isExpr(rhsField)) {
+      walkExpr(rhsField);
+    }
+    const operandField: unknown = (e as { operand?: unknown }).operand;
+    if (isExpr(operandField)) {
+      walkExpr(operandField);
+    }
+    const receiverField: unknown = (e as { receiver?: unknown }).receiver;
+    if (isExpr(receiverField)) {
+      walkExpr(receiverField);
+    }
+    const valueField: unknown = (e as { value?: unknown }).value;
+    if (isExpr(valueField)) {
+      walkExpr(valueField);
+    }
+    const baseField: unknown = (e as { base?: unknown }).base;
+    if (isExpr(baseField)) {
+      walkExpr(baseField);
+    }
+    const indexField: unknown = (e as { index?: unknown }).index;
+    if (isExpr(indexField)) {
+      walkExpr(indexField);
+    }
+    const stmtsField: unknown = (e as { stmts?: unknown }).stmts;
+    if (Array.isArray(stmtsField)) {
+      for (const s of stmtsField) {
+        if (isStmt(s)) {
+          walkStmt(s);
+        }
+      }
+    }
+    const bodyField: unknown = (e as { body?: unknown }).body;
+    if (isExpr(bodyField)) {
+      walkExpr(bodyField);
+    } else if (Array.isArray(bodyField)) {
+      for (const s of bodyField) {
+        if (isStmt(s)) {
+          walkStmt(s);
+        }
+      }
+    }
   }
 
   /**
@@ -261,7 +567,7 @@ export class LinearTypeChecker {
         // Track the binding if its initializer produces a Task[T].
         const initIsTask: boolean = this.exprProducesTask(stmt.init);
         if (initIsTask && stmt.pattern.kind === "Ident") {
-          const hasCapturedBorrows: boolean = this.spawnBodyCapturesMutLocals(stmt.init);
+          const hasCapturedBorrows: boolean = this.spawnBodyCapturesLocalBorrows(stmt.init);
           const id: number = this.nextBindingId;
           this.nextBindingId += 1;
           this.bindings.set(id, {
@@ -325,6 +631,10 @@ export class LinearTypeChecker {
             calleeDefId === this.unsafeDetachDefId
           ) {
             this.validateUnsafeDetach(expr.args[0]!.expr, expr.span);
+            this.markConsumed(expr.args[0]!.expr, expr.span);
+          }
+          if (this.isMutBypassNewPath(expr.callee.path)) {
+            this.rejectTaskIntoMutBypass(expr.args[0]!.expr, expr.span);
             this.markConsumed(expr.args[0]!.expr, expr.span);
           }
         }
@@ -619,15 +929,63 @@ export class LinearTypeChecker {
   }
 
   /**
-   * Determine whether a spawn initializer's body mutates any outer
-   * `var` locals (Unique capture / Spec §12.5).
+   * Determine whether a spawn initializer captures local `ref`/`mut`
+   * regions or mutates outer `var` locals (Spec §12.2.1 / §12.5).
    *
    * @param init - The spawn (or spawn-wrapped) initializer expression.
-   * @returns `true` if the spawn body uniquely captures outer mut locals.
+   * @returns `true` if the spawn body uniquely captures outer locals.
    */
-  private spawnBodyCapturesMutLocals(init: Expr): boolean {
+  private spawnBodyCapturesLocalBorrows(init: Expr): boolean {
     const bodyExpr: Expr = this.spawnBodyExpr(init);
     return this.exprMutatesOuterMutLocals(bodyExpr, new Set());
+  }
+
+  /**
+   * Whether a callee path is `MutBypass.new` (any package prefix).
+   *
+   * @param path - The callee path.
+   * @returns `true` iff the last two segments are `MutBypass` and `new`.
+   */
+  private isMutBypassNewPath(path: Path): boolean {
+    if (path.segments.length < 2) {
+      return false;
+    }
+    const method: string = path.segments[path.segments.length - 1]!.name;
+    const typeName: string = path.segments[path.segments.length - 2]!.name;
+    return method === "new" && typeName === "MutBypass";
+  }
+
+  /**
+   * Emit E0611 when a Task with captured local borrow regions is moved
+   * into `MutBypass.new` (Spec §12.2.1).
+   *
+   * @param arg  - The constructor argument.
+   * @param span - The call span.
+   */
+  private rejectTaskIntoMutBypass(arg: Expr, span: SourceSpan): void {
+    if (arg.kind === "Path" && arg.path.segments.length === 1) {
+      const name: string = arg.path.segments[0]!.name;
+      const bindingId: number | undefined = this.nameToBindingId.get(name);
+      if (bindingId === undefined) {
+        return;
+      }
+      const binding = this.bindings.get(bindingId);
+      if (binding !== undefined && binding.hasCapturedBorrows) {
+        this.diagnostics.push({
+          code: E0611_TASK_INTO_MUTBYPASS,
+          message: "Task with borrowed regions cannot be moved into MutBypass",
+          span,
+        });
+      }
+      return;
+    }
+    if (this.exprProducesTask(arg) && this.spawnBodyCapturesLocalBorrows(arg)) {
+      this.diagnostics.push({
+        code: E0611_TASK_INTO_MUTBYPASS,
+        message: "Task with borrowed regions cannot be moved into MutBypass",
+        span,
+      });
+    }
   }
 
   /**
@@ -652,8 +1010,8 @@ export class LinearTypeChecker {
 
   /**
    * Walk an expression tree looking for Assign targets that name an
-   * outer `var` local (not shadowed by a binding introduced in
-   * `localBound`).
+   * outer `var` local, or `ref`/`mut` of an outer local (not shadowed
+   * by a binding introduced in `localBound`).
    *
    * @param expr      - Expression to scan.
    * @param localBound - Names bound inside the spawn body (shadows).
@@ -690,8 +1048,17 @@ export class LinearTypeChecker {
         }
         case "BinOp":
           return walkExpr(e.lhs) || walkExpr(e.rhs);
-        case "UnaryOp":
+        case "UnaryOp": {
+          if ((e.op === "ref" || e.op === "mut") && e.operand.kind === "Path") {
+            if (e.operand.path.segments.length === 1) {
+              const name: string = e.operand.path.segments[0]!.name;
+              if (!bound.has(name)) {
+                return true;
+              }
+            }
+          }
           return walkExpr(e.operand);
+        }
         case "Call": {
           if (walkExpr(e.callee)) {
             return true;

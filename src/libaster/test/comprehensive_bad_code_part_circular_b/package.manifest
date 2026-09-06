@@ -1,0 +1,17 @@
+{
+    name: "comprehensive_bad_code_part_circular_b",
+    hash: "0x9fe2db38d0dea884065334385303c5dd95dcc5b9d3280d62edb24c6bf776a78f",
+    version: "1.0.0",
+    target: "library",
+    modules: [
+        "comprehensive_bad_code_part_circular_b"
+    ],
+    dependencies: {
+        "comprehensive_bad_code_part_circular_a": { version: "^1.0.0", hash: "0x0000000000000000000000000000000000000000000000000000000000000002" }
+    },
+    meta_capabilities: {
+        read_env: false,
+        filesystem: false,
+        network: false
+    }
+}

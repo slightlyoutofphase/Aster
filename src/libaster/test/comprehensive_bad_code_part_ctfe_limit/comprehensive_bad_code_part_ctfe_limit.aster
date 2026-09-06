@@ -1,0 +1,15 @@
+// Isolated CTFE step-limit case. Compiled with `--ctfe-step-limit 200000`
+// so core can finish, then this non-terminating const loop exceeds the cap.
+
+module test.comprehensive_bad_code_part_ctfe_limit
+
+// 1. CTFE STEP LIMIT EXCEEDED (E0402)
+pub const fun fail_ctfe_loop() -> U32 do
+    var i: U32 = 0
+    while true do
+        i += 1
+    end
+    i
+end
+
+pub const BadConstVal: U32 = fail_ctfe_loop()

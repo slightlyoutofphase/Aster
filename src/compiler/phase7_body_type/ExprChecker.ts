@@ -88,6 +88,9 @@ import type { EffectChecker } from "./EffectChecker";
 import type { BodyContext } from "./BodyChecker";
 import { resolveTypeNodeWithScope } from "./TypeNodeResolver";
 import { WhereSolver } from "./WhereSolver";
+import { E0611_TASK_INTO_MUTBYPASS } from "../phase8_borrow/LoanTracker";
+import { E0801_AMBIGUOUS_CONFORMANCE } from "../phase9_mono/LswrResolver";
+import { E0404_DECL_SITE_VISIBILITY_VIOLATION } from "../phase6_meta_ctfe/HygieneContext";
 
 /**
  * A diagnostic emitted by the Phase 7 body typechecker.
@@ -120,7 +123,7 @@ export const E0602_IF_WITHOUT_ELSE_NON_VOID: string = "E0602";
 export const E0609_FINALIZER_PARTIAL_MOVE: string = "E0609";
 /** E0610: Task must be awaited, cancelled, or detached. */
 export const E0610_TASK_NOT_CONSUMED: string = "E0610";
-/** E0611: Task with borrowed regions cannot be moved into MutBypass (Phase 8 emits). */
+/** E0611: Task with borrowed regions cannot be moved into MutBypass (Spec §12.2.1). */
 export { E0611_TASK_INTO_MUTBYPASS } from "../phase8_borrow/LoanTracker";
 /** E0612: Interface is not object-safe. */
 export const E0612_NOT_OBJECT_SAFE: string = "E0612";
@@ -244,6 +247,17 @@ type NarrowingSkipReason =
 type ComplementSkipReason = "OriginalIsNotSum" | "ComplementIsEmpty";
 
 /**
+ * Loop-stack entry recording the unified type of `break` values
+ * (Master Plan §13.3 / {@link E0625_BREAK_VALUE_MISMATCH}).
+ */
+interface LoopFrame {
+  /** Loop label, or `null` for an unlabeled loop. */
+  label: string | null;
+  /** Unified break-value TypeId, or `null` if no value-carrying break yet. */
+  breakType: TypeId | null;
+}
+
+/**
  * Reason why {@link ExprChecker.tryTier3GenericBounds} declined to
  * resolve a method via the enclosing function's generic bounds. None
  * of these are compiler errors; they merely signal "Tier 3 does not
@@ -293,6 +307,29 @@ export class ExprChecker {
    * by {@link StmtChecker} when binding the closure to a local.
    */
   private lastClosureRequiresUnique: boolean = false;
+  /**
+   * Locals bound to `Task[T]` values that captured a local `ref`/`mut`
+   * region (Spec §12.2.1 Linear Anti-Leak). Used when `MutBypass.new`
+   * wraps such a task.
+   */
+  private readonly borrowedRegionTaskLocals: Set<string> = new Set();
+  /**
+   * Set by {@link checkClosure} when the most recently checked closure
+   * captured a local `ref`/`mut` loan (Master Plan §13.4.1 / E0615).
+   */
+  private lastClosureCapturedBorrow: boolean = false;
+  /**
+   * Names of named closures currently being typechecked (innermost last).
+   * Used to emit {@link E0614_CLOSURE_DIRECT_RECURSION} when the body
+   * accesses the closure's own binding without pointer/Heap/existential
+   * indirection.
+   */
+  private readonly closureSelfNames: string[] = [];
+  /**
+   * Closure expression nodes that captured a local borrow. Used by
+   * {@link diagnoseEscapingBorrowClosure} to detect E0615 on return.
+   */
+  private readonly borrowCapturingClosures: Set<Expr> = new Set();
   /** The cached Error TypeId. */
   private readonly errorTypeId: TypeId;
   /** The cached Void TypeId. */
@@ -300,16 +337,16 @@ export class ExprChecker {
   /** The cached Never TypeId. */
   private readonly neverTypeId: TypeId;
   /**
-   * A stack of labeled loop contexts, tracking the unified type of
-   * `break 'label value` expressions for each enclosing labeled loop.
-   * Used to compute a labeled loop's result type when it's exited via
-   * a value-carrying break (Spec §7.1: "`break 'label value` exits
-   * the labeled loop, evaluating the loop expression to `value`").
+   * A stack of loop contexts, tracking the unified type of
+   * `break` / `break 'label value` expressions for each enclosing loop.
+   * Used to compute a labeled loop's result type and to emit
+   * {@link E0625_BREAK_VALUE_MISMATCH} when break values do not unify
+   * (Master Plan §13.3 / Spec §7.1).
    *
-   * Each entry is `{ label, breakType }` where `breakType` starts as
-   * `null` and is unified with each `break 'label value`'s type.
+   * Each entry is `{ label, breakType }` where `label` is `null` for
+   * unlabeled loops and `breakType` starts as `null`.
    */
-  private readonly labeledLoopStack: { label: string; breakType: TypeId | null }[] = [];
+  private readonly loopFrameStack: LoopFrame[] = [];
 
   /**
    * Per-expression typing facts for {@link TypedBody.exprTyping}
@@ -674,8 +711,11 @@ export class ExprChecker {
         return this.checkBinOp(expr, expected);
       case "UnaryOp":
         return this.checkUnaryOp(expr);
-      case "Call":
-        return this.checkCall(expr, expected);
+      case "Call": {
+        const callType: TypeId = this.checkCall(expr, expected);
+        this.rejectMutBypassNonCyclicBound(expr, callType);
+        return callType;
+      }
       case "MethodCall":
         return this.checkMethodCall(expr);
       case "FieldAccess":
@@ -1263,10 +1303,47 @@ export class ExprChecker {
         }
       }
     }
-    // Try local scope chain first (value namespace).
     const first: string = path.segments[0]!.name;
+    // Origin-tagged quote paths (Phase 6 item 8 / §12.3.1): resolve in the
+    // synthesizing macro's module first. A fallback onto a private name of
+    // the expansion-site module is E0404 unless that name was an explicit
+    // argument (untagged Ident::new paths have no originModuleId).
+    if (path.segments.length === 1) {
+      const originId: number | undefined = path.segments[0]!.originModuleId;
+      if (originId !== undefined) {
+        const originValue: LookupResult<DefId> = this.bodyContext.resolveOriginModuleName(
+          originId,
+          first,
+          "value",
+        );
+        if (originValue.ok) {
+          return this.typeIdOfDefId(originValue.value);
+        }
+        const originType: LookupResult<DefId> = this.bodyContext.resolveOriginModuleName(
+          originId,
+          first,
+          "type",
+        );
+        if (originType.ok) {
+          return this.typeIdOfDefId(originType.value);
+        }
+        const siteBinding = this.bodyContext.moduleScope.lookupLocal("value", first);
+        if (siteBinding !== null && this.defIsPrivate(siteBinding.defId)) {
+          this.emitBodyDiag(
+            E0404_DECL_SITE_VISIBILITY_VIOLATION,
+            `Declaration-site visibility violation. Macro from module [${originId}] ` +
+              `cannot access private member [${first}] of the expansion-site module ` +
+              `unless explicitly passed as an argument.`,
+            expr.span,
+          );
+          return this.errorTypeId;
+        }
+      }
+    }
+    // Try local scope chain first (value namespace).
     const localBinding = lookupInScopeChain(this.bodyContext.currentScope, "value", first);
     if (localBinding !== null && path.segments.length === 1) {
+      this.maybeEmitClosureSelfRecursion(first, localBinding.defId, expr.span);
       return this.typeIdOfDefId(localBinding.defId);
     }
     // Try module-level value namespace.
@@ -1364,9 +1441,13 @@ export class ExprChecker {
         if (fieldType.ok) {
           return fieldType.value;
         }
-        // Field not found on the value's type; fall through to other
-        // handlers (the type-namespace handler may recognize it as a
-        // static method or enum variant).
+        // Spec §6.5: a value-rooted `.ident` is a field projection.
+        this.diagnostics.push({
+          code: E0621_NO_SUCH_FIELD,
+          message: `type has no field "${fieldName}"`,
+          span: expr.span,
+        });
+        return this.errorTypeId;
       }
     }
     // Try enum variant: `EnumName.variantName` resolves to the variant
@@ -1580,6 +1661,9 @@ export class ExprChecker {
     const fields: Map<string, TypeId> = new Map();
     for (const f of expr.fields) {
       const name: string = this.declIdentName(f.name);
+      if (name.length === 0) {
+        continue;
+      }
       const fieldType: TypeId = this.checkExpr(f.value ?? this.pathToExpr(f.name, f.span), null);
       fields.set(name, fieldType);
     }
@@ -1695,6 +1779,9 @@ export class ExprChecker {
     const providedNames: Set<string> = new Set();
     for (const f of expr.fields) {
       const fieldName: string = this.declIdentName(f.name);
+      if (fieldName.length === 0) {
+        continue;
+      }
       providedNames.add(fieldName);
       const fieldInfo = sig.fields.find((fi) => fi.name === fieldName);
       if (fieldInfo === undefined) {
@@ -1708,8 +1795,8 @@ export class ExprChecker {
       const fieldTypeTid: TypeId = this.interner.intern(substFieldTy(fieldInfo.ty));
       void this.checkExpr(f.value ?? this.pathToExpr(f.name, f.span), fieldTypeTid);
     }
-    // Spec §6.5 / audit §2.21: every field without a default must appear
-    // in the struct literal.
+    // Spec §6.5: every field without a default must appear in the
+    // struct literal.
     for (const fi of sig.fields) {
       if (!fi.hasDefault && !providedNames.has(fi.name)) {
         this.diagnostics.push({
@@ -2839,7 +2926,577 @@ export class ExprChecker {
     if (argRepr.kind === "Error") {
       return this.errorTypeId;
     }
-    return this.interner.intern({ kind: "MutBypass", inner: argType });
+    const mutBypassType: TypeId = this.interner.intern({ kind: "MutBypass", inner: argType });
+    this.rejectMutBypassNonCyclicBound(expr, mutBypassType);
+    return mutBypassType;
+  }
+
+  /**
+   * Record that `name` is a `Task[T]` local whose spawn captured a
+   * local borrow region (Spec §12.2.1). Subsequent `MutBypass.new`
+   * wrapping of this local emits {@link E0611_TASK_INTO_MUTBYPASS}.
+   *
+   * @param name - The local binding name.
+   */
+  public noteBorrowedRegionTaskLocal(name: string): void {
+    this.borrowedRegionTaskLocals.add(name);
+  }
+
+  /**
+   * Whether `expr` (typically a `spawn` initializer) captures a local
+   * `ref`/`mut` of an outer place.
+   *
+   * @param expr - Expression to scan.
+   * @returns `true` when a local borrow region is captured.
+   */
+  public exprCapturesLocalBorrowRegions(expr: Expr): boolean {
+    return this.scanLocalBorrowCapture(expr);
+  }
+
+  /**
+   * Reject `MutBypass[T]` construction when `T` carries a Non-Cyclic
+   * Bound (stack `ref` origin) or a `Task` that still depends on a
+   * local borrow region (Spec §9.7.5 / §12.2.1, E0611).
+   *
+   * @param expr       - The constructor call (`MutBypass.new` / `mut_bypass_new`).
+   * @param resultType - The call's result type.
+   */
+  private rejectMutBypassNonCyclicBound(
+    expr: Extract<Expr, { kind: "Call" }>,
+    resultType: TypeId,
+  ): void {
+    const resultRepr: TypeRepr = this.interner.resolve(resultType);
+    if (resultRepr.kind !== "MutBypass") {
+      return;
+    }
+    if (expr.args.length < 1) {
+      return;
+    }
+    const argExpr: Expr = expr.args[0]!.expr;
+    const inner: TypeId = resultRepr.inner;
+    if (this.typeCarriesStackOrigin(inner, new Set<number>())) {
+      this.diagnostics.push({
+        code: E0611_TASK_INTO_MUTBYPASS,
+        message:
+          "Task with borrowed regions cannot be moved into MutBypass (type carries a non-cyclic stack-origin bound)",
+        span: expr.span,
+      });
+      return;
+    }
+    if (this.typeContainsTask(inner, new Set<number>()) && this.exprCarriesBorrowedTask(argExpr)) {
+      this.diagnostics.push({
+        code: E0611_TASK_INTO_MUTBYPASS,
+        message: "Task with borrowed regions cannot be moved into MutBypass",
+        span: expr.span,
+      });
+    }
+  }
+
+  /**
+   * Whether `expr` is a Task value that captured a local borrow, or a
+   * `spawn` that captures local `ref`/`mut` arguments.
+   *
+   * @param expr - The value being wrapped in `MutBypass`.
+   * @returns `true` when the anti-leak bound applies.
+   */
+  private exprCarriesBorrowedTask(expr: Expr): boolean {
+    if (expr.kind === "Path" && expr.path.segments.length === 1) {
+      const name: string = expr.path.segments[0]!.name;
+      if (this.borrowedRegionTaskLocals.has(name)) {
+        return true;
+      }
+    }
+    return this.scanLocalBorrowCapture(expr);
+  }
+
+  /**
+   * Walk a type for a stack-origin `ref`/`mut` (Cyclic Evasion Theorem).
+   *
+   * @param tid      - Type to inspect.
+   * @param visiting - Nominal DefIds already walking (cycle guard).
+   * @returns `true` when a `Ref` appears in the type.
+   */
+  private typeCarriesStackOrigin(tid: TypeId, visiting: Set<number>): boolean {
+    const repr: TypeRepr = this.interner.resolve(tid);
+    switch (repr.kind) {
+      case "Ref":
+        return true;
+      case "MutBypass":
+      case "Maybe":
+      case "Ptr":
+        return this.typeCarriesStackOrigin(repr.inner, visiting);
+      case "Task":
+        return this.typeCarriesStackOrigin(repr.result, visiting);
+      case "Tuple":
+        for (const elem of repr.elems) {
+          if (this.typeCarriesStackOrigin(elem, visiting)) {
+            return true;
+          }
+        }
+        return false;
+      case "Array":
+      case "Span":
+        return this.typeCarriesStackOrigin(repr.elem, visiting);
+      case "Fn": {
+        for (const param of repr.params) {
+          if (this.typeCarriesStackOrigin(param, visiting)) {
+            return true;
+          }
+        }
+        return this.typeCarriesStackOrigin(repr.ret, visiting);
+      }
+      case "Sum":
+        for (const arm of repr.arms) {
+          if (this.typeCarriesStackOrigin(arm, visiting)) {
+            return true;
+          }
+        }
+        return false;
+      case "StructRecord":
+        for (const fieldTy of repr.fields.values()) {
+          if (this.typeCarriesStackOrigin(fieldTy, visiting)) {
+            return true;
+          }
+        }
+        return false;
+      case "EnumVariant":
+        for (const arg of repr.args) {
+          if (this.typeCarriesStackOrigin(arg, visiting)) {
+            return true;
+          }
+        }
+        return false;
+      case "Struct":
+      case "Enum":
+      case "Union":
+      case "Opaque": {
+        if (visiting.has(repr.defId)) {
+          return false;
+        }
+        visiting.add(repr.defId);
+        for (const arg of repr.args) {
+          if (this.typeCarriesStackOrigin(arg, visiting)) {
+            return true;
+          }
+        }
+        const sig: Signature = this.signatureChecker.signatureOf(repr.defId);
+        for (const field of sig.fields) {
+          const fieldTid: TypeId = this.interner.intern(field.ty);
+          if (this.typeCarriesStackOrigin(fieldTid, visiting)) {
+            return true;
+          }
+        }
+        return false;
+      }
+      case "Primitive":
+      case "Never":
+      case "Void":
+      case "TypeVar":
+      case "Error":
+      case "Any":
+        return false;
+    }
+  }
+
+  /**
+   * Walk a type for a nested `Task[T]`.
+   *
+   * @param tid      - Type to inspect.
+   * @param visiting - Nominal DefIds already walking (cycle guard).
+   * @returns `true` when a `Task` appears in the type.
+   */
+  private typeContainsTask(tid: TypeId, visiting: Set<number>): boolean {
+    const repr: TypeRepr = this.interner.resolve(tid);
+    switch (repr.kind) {
+      case "Task":
+        return true;
+      case "MutBypass":
+      case "Maybe":
+      case "Ptr":
+      case "Ref":
+        return this.typeContainsTask(repr.inner, visiting);
+      case "Tuple":
+        for (const elem of repr.elems) {
+          if (this.typeContainsTask(elem, visiting)) {
+            return true;
+          }
+        }
+        return false;
+      case "Array":
+      case "Span":
+        return this.typeContainsTask(repr.elem, visiting);
+      case "Fn": {
+        for (const param of repr.params) {
+          if (this.typeContainsTask(param, visiting)) {
+            return true;
+          }
+        }
+        return this.typeContainsTask(repr.ret, visiting);
+      }
+      case "Sum":
+        for (const arm of repr.arms) {
+          if (this.typeContainsTask(arm, visiting)) {
+            return true;
+          }
+        }
+        return false;
+      case "StructRecord":
+        for (const fieldTy of repr.fields.values()) {
+          if (this.typeContainsTask(fieldTy, visiting)) {
+            return true;
+          }
+        }
+        return false;
+      case "EnumVariant":
+        for (const arg of repr.args) {
+          if (this.typeContainsTask(arg, visiting)) {
+            return true;
+          }
+        }
+        return false;
+      case "Struct":
+      case "Enum":
+      case "Union":
+      case "Opaque": {
+        if (visiting.has(repr.defId)) {
+          return false;
+        }
+        visiting.add(repr.defId);
+        for (const arg of repr.args) {
+          if (this.typeContainsTask(arg, visiting)) {
+            return true;
+          }
+        }
+        const sig: Signature = this.signatureChecker.signatureOf(repr.defId);
+        for (const field of sig.fields) {
+          const fieldTid: TypeId = this.interner.intern(field.ty);
+          if (this.typeContainsTask(fieldTid, visiting)) {
+            return true;
+          }
+        }
+        return false;
+      }
+      case "Primitive":
+      case "Never":
+      case "Void":
+      case "TypeVar":
+      case "Error":
+      case "Any":
+        return false;
+    }
+  }
+
+  /**
+   * Scan an expression tree for `ref`/`mut` of a local path (spawn
+   * capture of a stack region).
+   *
+   * @param expr - Expression to scan.
+   * @returns `true` when a local borrow is present.
+   */
+  private scanLocalBorrowCapture(expr: Expr): boolean {
+    switch (expr.kind) {
+      case "UnaryOp": {
+        if ((expr.op === "ref" || expr.op === "mut") && expr.operand.kind === "Path") {
+          if (expr.operand.path.segments.length === 1) {
+            return true;
+          }
+        }
+        return this.scanLocalBorrowCapture(expr.operand);
+      }
+      case "Spawn":
+        return this.scanLocalBorrowCapture(expr.expr);
+      case "Call": {
+        if (this.scanLocalBorrowCapture(expr.callee)) {
+          return true;
+        }
+        for (const arg of expr.args) {
+          if (this.scanLocalBorrowCapture(arg.expr)) {
+            return true;
+          }
+        }
+        return false;
+      }
+      case "MethodCall": {
+        if (this.scanLocalBorrowCapture(expr.receiver)) {
+          return true;
+        }
+        for (const arg of expr.args) {
+          if (this.scanLocalBorrowCapture(arg.expr)) {
+            return true;
+          }
+        }
+        return false;
+      }
+      case "AsyncBlock": {
+        for (const stmt of expr.body) {
+          if (this.scanStmtLocalBorrowCapture(stmt)) {
+            return true;
+          }
+        }
+        return false;
+      }
+      case "Block": {
+        for (const stmt of expr.stmts) {
+          if (this.scanStmtLocalBorrowCapture(stmt)) {
+            return true;
+          }
+        }
+        return false;
+      }
+      case "StructExpr": {
+        for (const field of expr.fields) {
+          if (field.value !== null && this.scanLocalBorrowCapture(field.value)) {
+            return true;
+          }
+        }
+        return false;
+      }
+      case "BinOp":
+        return this.scanLocalBorrowCapture(expr.lhs) || this.scanLocalBorrowCapture(expr.rhs);
+      case "Assign":
+        return this.scanLocalBorrowCapture(expr.target) || this.scanLocalBorrowCapture(expr.value);
+      case "Move":
+      case "Deref":
+      case "Cast":
+      case "Unquote":
+      case "Await":
+      case "Try":
+        return this.scanLocalBorrowCapture(expr.expr);
+      case "Raise":
+        return this.scanLocalBorrowCapture(expr.value);
+      case "Return":
+        return expr.value !== null && this.scanLocalBorrowCapture(expr.value);
+      case "Panic":
+        return expr.value !== null && this.scanLocalBorrowCapture(expr.value);
+      case "Index":
+        return this.scanLocalBorrowCapture(expr.base) || this.scanLocalBorrowCapture(expr.index);
+      case "FieldAccess":
+        return this.scanLocalBorrowCapture(expr.base);
+      case "TypeCheck":
+        return this.scanLocalBorrowCapture(expr.expr);
+      case "Pipeline":
+        return this.scanLocalBorrowCapture(expr.lhs) || this.scanLocalBorrowCapture(expr.rhs);
+      case "Range":
+        return this.scanLocalBorrowCapture(expr.start) || this.scanLocalBorrowCapture(expr.finish);
+      case "Ref":
+        return this.scanLocalBorrowCapture(expr.expr);
+      case "Tuple": {
+        for (const elem of expr.elems) {
+          if (this.scanLocalBorrowCapture(elem)) {
+            return true;
+          }
+        }
+        return false;
+      }
+      case "Array": {
+        for (const elem of expr.elems) {
+          if (this.scanLocalBorrowCapture(elem)) {
+            return true;
+          }
+        }
+        return false;
+      }
+      case "ArrayComprehension":
+        return this.scanLocalBorrowCapture(expr.body) || this.scanLocalBorrowCapture(expr.iterable);
+      case "AnonStruct": {
+        for (const field of expr.fields) {
+          if (field.value !== null && this.scanLocalBorrowCapture(field.value)) {
+            return true;
+          }
+        }
+        return false;
+      }
+      case "If": {
+        if (this.scanConditionLocalBorrowCapture(expr.condition)) {
+          return true;
+        }
+        for (const stmt of expr.thenBody) {
+          if (this.scanStmtLocalBorrowCapture(stmt)) {
+            return true;
+          }
+        }
+        for (const elif of expr.elseIfs) {
+          if (this.scanConditionLocalBorrowCapture(elif.condition)) {
+            return true;
+          }
+          for (const stmt of elif.thenBody) {
+            if (this.scanStmtLocalBorrowCapture(stmt)) {
+              return true;
+            }
+          }
+        }
+        if (expr.elseBody !== null) {
+          for (const stmt of expr.elseBody) {
+            if (this.scanStmtLocalBorrowCapture(stmt)) {
+              return true;
+            }
+          }
+        }
+        return false;
+      }
+      case "While": {
+        if (this.scanConditionLocalBorrowCapture(expr.condition)) {
+          return true;
+        }
+        for (const stmt of expr.body) {
+          if (this.scanStmtLocalBorrowCapture(stmt)) {
+            return true;
+          }
+        }
+        if (expr.elseBody !== null) {
+          for (const stmt of expr.elseBody) {
+            if (this.scanStmtLocalBorrowCapture(stmt)) {
+              return true;
+            }
+          }
+        }
+        return false;
+      }
+      case "For": {
+        if (this.scanLocalBorrowCapture(expr.iterable)) {
+          return true;
+        }
+        for (const stmt of expr.body) {
+          if (this.scanStmtLocalBorrowCapture(stmt)) {
+            return true;
+          }
+        }
+        if (expr.elseBody !== null) {
+          for (const stmt of expr.elseBody) {
+            if (this.scanStmtLocalBorrowCapture(stmt)) {
+              return true;
+            }
+          }
+        }
+        return false;
+      }
+      case "Loop": {
+        for (const stmt of expr.body) {
+          if (this.scanStmtLocalBorrowCapture(stmt)) {
+            return true;
+          }
+        }
+        return false;
+      }
+      case "Match": {
+        if (this.scanLocalBorrowCapture(expr.scrutinee)) {
+          return true;
+        }
+        for (const arm of expr.cases) {
+          if (arm.guard !== null && this.scanLocalBorrowCapture(arm.guard)) {
+            return true;
+          }
+          for (const stmt of arm.body) {
+            if (this.scanStmtLocalBorrowCapture(stmt)) {
+              return true;
+            }
+          }
+        }
+        if (expr.elseBody !== null) {
+          for (const stmt of expr.elseBody) {
+            if (this.scanStmtLocalBorrowCapture(stmt)) {
+              return true;
+            }
+          }
+        }
+        return false;
+      }
+      case "Handle": {
+        if (this.scanLocalBorrowCapture(expr.expr)) {
+          return true;
+        }
+        for (const arm of expr.cases) {
+          if (arm.guard !== null && this.scanLocalBorrowCapture(arm.guard)) {
+            return true;
+          }
+          for (const stmt of arm.body) {
+            if (this.scanStmtLocalBorrowCapture(stmt)) {
+              return true;
+            }
+          }
+        }
+        return false;
+      }
+      case "Unsafe":
+      case "Quote": {
+        for (const stmt of expr.body) {
+          if (this.scanStmtLocalBorrowCapture(stmt)) {
+            return true;
+          }
+        }
+        return false;
+      }
+      case "With": {
+        for (const inner of expr.exprs) {
+          if (this.scanLocalBorrowCapture(inner)) {
+            return true;
+          }
+        }
+        for (const stmt of expr.body) {
+          if (this.scanStmtLocalBorrowCapture(stmt)) {
+            return true;
+          }
+        }
+        return false;
+      }
+      case "Closure": {
+        if (expr.body.kind === "Expr") {
+          return this.scanLocalBorrowCapture(expr.body.expr);
+        }
+        for (const stmt of expr.body.stmts) {
+          if (this.scanStmtLocalBorrowCapture(stmt)) {
+            return true;
+          }
+        }
+        return false;
+      }
+      case "Break":
+        return expr.value !== null && this.scanLocalBorrowCapture(expr.value);
+      case "Continue":
+      case "IntLit":
+      case "FloatLit":
+      case "StringLit":
+      case "ByteLit":
+      case "CharLit":
+      case "BoolLit":
+      case "Path":
+      case "ErrorExpr":
+        return false;
+    }
+  }
+
+  /**
+   * Scan a statement for local `ref`/`mut` captures (spawn/async bodies).
+   *
+   * @param stmt - Statement to scan.
+   * @returns `true` when a local borrow is present.
+   */
+  private scanStmtLocalBorrowCapture(stmt: Stmt): boolean {
+    switch (stmt.kind) {
+      case "Let":
+      case "Var":
+        return this.scanLocalBorrowCapture(stmt.init);
+      case "Expr":
+        return this.scanLocalBorrowCapture(stmt.expr);
+      case "Defer":
+        return this.scanLocalBorrowCapture(stmt.expr);
+      case "Decl":
+      case "ErrorStmt":
+        return false;
+    }
+  }
+
+  /**
+   * Scan an `if`/`while` condition for local `ref`/`mut` captures.
+   *
+   * @param cond - Condition to scan.
+   * @returns `true` when a local borrow is present.
+   */
+  private scanConditionLocalBorrowCapture(cond: Condition): boolean {
+    if (cond.kind === "Let") {
+      return this.scanLocalBorrowCapture(cond.init);
+    }
+    return this.scanLocalBorrowCapture(cond.expr);
   }
 
   /**
@@ -3917,6 +4574,58 @@ export class ExprChecker {
   }
 
   /**
+   * Emit {@link E0801_AMBIGUOUS_CONFORMANCE} at a method-call site when
+   * two or more same-interface witnesses for the receiver type provide
+   * the method (Spec §11.4.2). Overlapping `conform` declarations are
+   * legal; the use site must disambiguate with `using conform`.
+   *
+   * @param targetTypeDefId - Receiver type DefId.
+   * @param methodName - Method being invoked.
+   * @param span - Call-site span.
+   */
+  private diagnoseLswrAmbiguousMethod(
+    targetTypeDefId: DefId,
+    methodName: string,
+    span: SourceSpan,
+  ): void {
+    const env = this.bodyContext.conformanceEnv;
+    if (env === null) {
+      return;
+    }
+    const byIface: Map<number, WitnessEntry[]> = new Map();
+    for (const w of env.all) {
+      if (w.targetType !== targetTypeDefId) {
+        continue;
+      }
+      let provides: boolean = false;
+      for (const member of w.decl.members) {
+        if (member.kind === "Fun" && this.declIdentName(member.name) === methodName) {
+          provides = true;
+          break;
+        }
+      }
+      if (!provides) {
+        continue;
+      }
+      const ifaceKey: number = w.interfaceType;
+      const list: WitnessEntry[] = byIface.get(ifaceKey) ?? [];
+      list.push(w);
+      byIface.set(ifaceKey, list);
+    }
+    for (const witnesses of byIface.values()) {
+      if (witnesses.length <= 1) {
+        continue;
+      }
+      this.diagnostics.push({
+        code: E0801_AMBIGUOUS_CONFORMANCE,
+        message: `Ambiguous conformance for interface on type — ${String(witnesses.length)} candidate(s); use 'using conform' to disambiguate`,
+        span,
+      });
+      return;
+    }
+  }
+
+  /**
    * Typecheck a method call `receiver.method(args)`.
    */
   private checkMethodCall(expr: Extract<Expr, { kind: "MethodCall" }>): TypeId {
@@ -3980,6 +4689,9 @@ export class ExprChecker {
     // `extend Maybe do pub fun is_some(self: ref Maybe[T]) -> Bool`
     // block's `is_some` method (Spec §6.5).
     const targetTypeDefIdRes: LookupResult<DefId> = this.typeDefIdOfRepr(targetType);
+    if (targetTypeDefIdRes.ok) {
+      this.diagnoseLswrAmbiguousMethod(targetTypeDefIdRes.value, methodName, expr.span);
+    }
     if (targetTypeDefIdRes.ok && this.bodyContext.extendStaticMethods !== null) {
       const targetTypeDefId: DefId = targetTypeDefIdRes.value;
       const key: string = `${targetTypeDefId as number}::${methodName}`;
@@ -4554,6 +5266,7 @@ export class ExprChecker {
           substitutedParam = this.substituteBuiltinSelf(
             substitutedParam,
             this.interner.resolve(selfTypeId),
+            this.interfaceSelfDefIds(methodSig),
           );
         }
         const expectedParam: TypeId = this.interner.intern(substitutedParam);
@@ -4578,7 +5291,11 @@ export class ExprChecker {
       );
     }
     if (returnType !== null && selfTypeId !== null) {
-      returnType = this.substituteBuiltinSelf(returnType, this.interner.resolve(selfTypeId));
+      returnType = this.substituteBuiltinSelf(
+        returnType,
+        this.interner.resolve(selfTypeId),
+        this.interfaceSelfDefIds(methodSig),
+      );
     }
     this.effectChecker.propagateCallRaises(
       methodSig.raises.map((r): TypeId => this.interner.intern(r)),
@@ -4609,19 +5326,55 @@ export class ExprChecker {
   }
 
   /**
-   * Replace every occurrence of the builtin `Self` Opaque type in
-   * {@link repr} with {@link concreteSelf}.
+   * Replace every occurrence of the builtin `Self` Opaque type — and,
+   * for AMU-primed interface methods, the interface type constructor
+   * that contracts use in place of `Self` — in {@link repr} with
+   * {@link concreteSelf}.
+   *
+   * Source-resolved interface methods keep `Self` as the builtin
+   * placeholder (Phase 5). AMU signature contracts encode `Self` as
+   * the interface's own Opaque/Struct DefId because AMU never stores
+   * AST scope bindings.
    *
    * @param repr         - TypeRepr that may mention Self.
    * @param concreteSelf - The implementing / receiver type.
+   * @param extraSelfDefIds - Additional DefIds treated as Self (the
+   *   enclosing interface, when known).
    * @returns A TypeRepr with Self rewritten.
    */
-  private substituteBuiltinSelf(repr: TypeRepr, concreteSelf: TypeRepr): TypeRepr {
+  private substituteBuiltinSelf(
+    repr: TypeRepr,
+    concreteSelf: TypeRepr,
+    extraSelfDefIds: readonly DefId[] = [],
+  ): TypeRepr {
     const selfDefId: DefId | null = builtinDefIdByName("Self");
-    if (selfDefId === null) {
+    const selfDefIds: DefId[] = extraSelfDefIds.slice();
+    if (selfDefId !== null) {
+      selfDefIds.push(selfDefId);
+    }
+    if (selfDefIds.length === 0) {
       return repr;
     }
-    return this.substituteBuiltinSelfRec(repr, concreteSelf, selfDefId);
+    return this.substituteBuiltinSelfRec(repr, concreteSelf, selfDefIds);
+  }
+
+  /**
+   * Interface DefId that owns an interface-method signature, if the
+   * method handle's {@link SymbolEntry.parentModule} is an interface.
+   *
+   * @param methodSig - Method signature from {@link lookupInterfaceMethod}.
+   * @returns Zero or one interface DefId to treat as `Self`.
+   */
+  private interfaceSelfDefIds(methodSig: Signature): readonly DefId[] {
+    const methodSym = this.signatureChecker.defTableRef.lookup(methodSig.defId);
+    if (methodSym === undefined || methodSym.parentModule === null) {
+      return [];
+    }
+    const parentSig: Signature = this.signatureChecker.signatureOf(methodSym.parentModule);
+    if (parentSig.kind !== "interface") {
+      return [];
+    }
+    return [methodSym.parentModule];
   }
 
   /**
@@ -4629,15 +5382,21 @@ export class ExprChecker {
    *
    * @param repr         - Current TypeRepr node.
    * @param concreteSelf - Replacement for builtin Self.
-   * @param selfDefId    - Builtin Self DefId.
+   * @param selfDefIds   - DefIds that stand for Self.
    * @returns Rewritten TypeRepr.
    */
   private substituteBuiltinSelfRec(
     repr: TypeRepr,
     concreteSelf: TypeRepr,
-    selfDefId: DefId,
+    selfDefIds: readonly DefId[],
   ): TypeRepr {
-    if (repr.kind === "Opaque" && repr.defId === selfDefId) {
+    if (
+      (repr.kind === "Opaque" ||
+        repr.kind === "Struct" ||
+        repr.kind === "Enum" ||
+        repr.kind === "Union") &&
+      selfDefIds.includes(repr.defId)
+    ) {
       return concreteSelf;
     }
     switch (repr.kind) {
@@ -4645,7 +5404,7 @@ export class ExprChecker {
         const inner: TypeRepr = this.substituteBuiltinSelfRec(
           this.interner.resolve(repr.inner),
           concreteSelf,
-          selfDefId,
+          selfDefIds,
         );
         return { kind: "Ref", inner: this.interner.intern(inner), mutable: repr.mutable };
       }
@@ -4653,14 +5412,14 @@ export class ExprChecker {
         const inner: TypeRepr = this.substituteBuiltinSelfRec(
           this.interner.resolve(repr.inner),
           concreteSelf,
-          selfDefId,
+          selfDefIds,
         );
         return { kind: "Ptr", inner: this.interner.intern(inner) };
       }
       case "Tuple": {
         const elems: TypeId[] = repr.elems.map((t) =>
           this.interner.intern(
-            this.substituteBuiltinSelfRec(this.interner.resolve(t), concreteSelf, selfDefId),
+            this.substituteBuiltinSelfRec(this.interner.resolve(t), concreteSelf, selfDefIds),
           ),
         );
         return { kind: "Tuple", elems };
@@ -4669,7 +5428,7 @@ export class ExprChecker {
         const elem: TypeRepr = this.substituteBuiltinSelfRec(
           this.interner.resolve(repr.elem),
           concreteSelf,
-          selfDefId,
+          selfDefIds,
         );
         return { kind: "Array", elem: this.interner.intern(elem), length: repr.length };
       }
@@ -4677,24 +5436,24 @@ export class ExprChecker {
         const elem: TypeRepr = this.substituteBuiltinSelfRec(
           this.interner.resolve(repr.elem),
           concreteSelf,
-          selfDefId,
+          selfDefIds,
         );
         return { kind: "Span", elem: this.interner.intern(elem) };
       }
       case "Fn": {
         const params: TypeId[] = repr.params.map((t) =>
           this.interner.intern(
-            this.substituteBuiltinSelfRec(this.interner.resolve(t), concreteSelf, selfDefId),
+            this.substituteBuiltinSelfRec(this.interner.resolve(t), concreteSelf, selfDefIds),
           ),
         );
         const ret: TypeRepr = this.substituteBuiltinSelfRec(
           this.interner.resolve(repr.ret),
           concreteSelf,
-          selfDefId,
+          selfDefIds,
         );
         const raises: TypeId[] = repr.raises.map((t) =>
           this.interner.intern(
-            this.substituteBuiltinSelfRec(this.interner.resolve(t), concreteSelf, selfDefId),
+            this.substituteBuiltinSelfRec(this.interner.resolve(t), concreteSelf, selfDefIds),
           ),
         );
         return { kind: "Fn", params, ret: this.interner.intern(ret), raises };
@@ -4702,7 +5461,7 @@ export class ExprChecker {
       case "Sum": {
         const arms: TypeId[] = repr.arms.map((t) =>
           this.interner.intern(
-            this.substituteBuiltinSelfRec(this.interner.resolve(t), concreteSelf, selfDefId),
+            this.substituteBuiltinSelfRec(this.interner.resolve(t), concreteSelf, selfDefIds),
           ),
         );
         return { kind: "Sum", arms };
@@ -4711,7 +5470,7 @@ export class ExprChecker {
         const result: TypeRepr = this.substituteBuiltinSelfRec(
           this.interner.resolve(repr.result),
           concreteSelf,
-          selfDefId,
+          selfDefIds,
         );
         return { kind: "Task", result: this.interner.intern(result) };
       }
@@ -4719,7 +5478,7 @@ export class ExprChecker {
         const inner: TypeRepr = this.substituteBuiltinSelfRec(
           this.interner.resolve(repr.inner),
           concreteSelf,
-          selfDefId,
+          selfDefIds,
         );
         return { kind: "MutBypass", inner: this.interner.intern(inner) };
       }
@@ -4727,7 +5486,7 @@ export class ExprChecker {
         const inner: TypeRepr = this.substituteBuiltinSelfRec(
           this.interner.resolve(repr.inner),
           concreteSelf,
-          selfDefId,
+          selfDefIds,
         );
         return { kind: "Maybe", inner: this.interner.intern(inner) };
       }
@@ -4740,7 +5499,7 @@ export class ExprChecker {
         }
         const args: TypeId[] = repr.args.map((t) =>
           this.interner.intern(
-            this.substituteBuiltinSelfRec(this.interner.resolve(t), concreteSelf, selfDefId),
+            this.substituteBuiltinSelfRec(this.interner.resolve(t), concreteSelf, selfDefIds),
           ),
         );
         return { ...repr, args };
@@ -4751,7 +5510,7 @@ export class ExprChecker {
         }
         const args: TypeId[] = repr.args.map((t) =>
           this.interner.intern(
-            this.substituteBuiltinSelfRec(this.interner.resolve(t), concreteSelf, selfDefId),
+            this.substituteBuiltinSelfRec(this.interner.resolve(t), concreteSelf, selfDefIds),
           ),
         );
         return { ...repr, args };
@@ -4762,7 +5521,7 @@ export class ExprChecker {
           fields.set(
             name,
             this.interner.intern(
-              this.substituteBuiltinSelfRec(this.interner.resolve(tid), concreteSelf, selfDefId),
+              this.substituteBuiltinSelfRec(this.interner.resolve(tid), concreteSelf, selfDefIds),
             ),
           );
         }
@@ -4923,6 +5682,39 @@ export class ExprChecker {
       );
       return;
     }
+    const paramTask: LookupResult<TypeId> = this.intrinsicElemTypeId(paramRepr, "Task");
+    const argTask: LookupResult<TypeId> = this.intrinsicElemTypeId(argRepr, "Task");
+    if (paramTask.ok && argTask.ok) {
+      this.unifyForInference(
+        this.interner.resolve(paramTask.value),
+        argTask.value,
+        genericParams,
+        bindings,
+      );
+      return;
+    }
+    const paramMaybe: LookupResult<TypeId> = this.intrinsicElemTypeId(paramRepr, "Maybe");
+    const argMaybe: LookupResult<TypeId> = this.intrinsicElemTypeId(argRepr, "Maybe");
+    if (paramMaybe.ok && argMaybe.ok) {
+      this.unifyForInference(
+        this.interner.resolve(paramMaybe.value),
+        argMaybe.value,
+        genericParams,
+        bindings,
+      );
+      return;
+    }
+    const paramBypass: LookupResult<TypeId> = this.intrinsicElemTypeId(paramRepr, "MutBypass");
+    const argBypass: LookupResult<TypeId> = this.intrinsicElemTypeId(argRepr, "MutBypass");
+    if (paramBypass.ok && argBypass.ok) {
+      this.unifyForInference(
+        this.interner.resolve(paramBypass.value),
+        argBypass.value,
+        genericParams,
+        bindings,
+      );
+      return;
+    }
     if (paramRepr.kind === "Maybe" && argRepr.kind === "Maybe") {
       this.unifyForInference(
         this.interner.resolve(paramRepr.inner),
@@ -4998,6 +5790,109 @@ export class ExprChecker {
     }
     // Primitive types and mismatched composite kinds: nothing to
     // unify. The TypeVars in the parameter type remain unbound.
+  }
+
+  /**
+   * Element type of a builtin wrapper (`Task[T]`, `Maybe[T]`, `MutBypass[T]`)
+   * whether encoded as a dedicated TypeRepr or as a Struct with that name.
+   *
+   * @param repr        - The type to inspect.
+   * @param builtinName - Wrapper name.
+   * @returns `ok(inner)` when `repr` is that wrapper; `notFound` otherwise.
+   */
+  private intrinsicElemTypeId(
+    repr: TypeRepr,
+    builtinName: "Task" | "Maybe" | "MutBypass",
+  ): LookupResult<TypeId> {
+    if (builtinName === "Task" && repr.kind === "Task") {
+      return ok<TypeId, NotFound>(repr.result);
+    }
+    if (builtinName === "Maybe" && repr.kind === "Maybe") {
+      return ok<TypeId, NotFound>(repr.inner);
+    }
+    if (builtinName === "MutBypass" && repr.kind === "MutBypass") {
+      return ok<TypeId, NotFound>(repr.inner);
+    }
+    if (repr.kind === "Struct") {
+      const entry: BuiltinEntry | undefined = BUILTINS_BY_NAME.get(builtinName);
+      if (entry !== undefined && repr.defId === entry.defId && repr.args.length >= 1) {
+        return ok<TypeId, NotFound>(repr.args[0]!);
+      }
+      const nom: string | undefined = this.signatureChecker.defTableRef.lookup(repr.defId)?.name;
+      if (nom === builtinName && repr.args.length >= 1) {
+        return ok<TypeId, NotFound>(repr.args[0]!);
+      }
+    }
+    return notFound<TypeId>();
+  }
+
+  /**
+   * Whether `tid` is an error type or a wrapper whose payload is an error
+   * type. Used so recovery types do not produce user-facing mismatches.
+   *
+   * @param tid - The type to inspect.
+   * @returns `true` when the type is (or contains) `Error`.
+   */
+  private typeContainsError(tid: TypeId): boolean {
+    const repr: TypeRepr = this.interner.resolve(tid);
+    if (repr.kind === "Error") {
+      return true;
+    }
+    if (repr.kind === "Task") {
+      return this.typeContainsError(repr.result);
+    }
+    if (
+      repr.kind === "Maybe" ||
+      repr.kind === "MutBypass" ||
+      repr.kind === "Ref" ||
+      repr.kind === "Ptr"
+    ) {
+      return this.typeContainsError(repr.inner);
+    }
+    if (
+      repr.kind === "Struct" ||
+      repr.kind === "Enum" ||
+      repr.kind === "Union" ||
+      repr.kind === "Opaque"
+    ) {
+      for (const arg of repr.args) {
+        if (this.typeContainsError(arg)) {
+          return true;
+        }
+      }
+      return false;
+    }
+    if (repr.kind === "Tuple") {
+      for (const elem of repr.elems) {
+        if (this.typeContainsError(elem)) {
+          return true;
+        }
+      }
+      return false;
+    }
+    if (repr.kind === "Array" || repr.kind === "Span") {
+      return this.typeContainsError(repr.elem);
+    }
+    if (repr.kind === "Sum") {
+      for (const arm of repr.arms) {
+        if (this.typeContainsError(arm)) {
+          return true;
+        }
+      }
+      return false;
+    }
+    if (repr.kind === "Fn") {
+      if (this.typeContainsError(repr.ret)) {
+        return true;
+      }
+      for (const p of repr.params) {
+        if (this.typeContainsError(p)) {
+          return true;
+        }
+      }
+      return false;
+    }
+    return false;
   }
 
   /**
@@ -5768,6 +6663,13 @@ export class ExprChecker {
    */
   private checkMatch(expr: Extract<Expr, { kind: "Match" }>, expected: TypeId | null): TypeId {
     const scrutineeType: TypeId = this.checkExpr(expr.scrutinee, null);
+    if (!this.isMatchableScrutinee(scrutineeType)) {
+      this.diagnostics.push({
+        code: E0623_MATCH_NON_MATCHABLE,
+        message: `match scrutinee type ${this.formatType(this.interner.resolve(scrutineeType))} does not support pattern matching`,
+        span: expr.scrutinee.span,
+      });
+    }
     let resultType: TypeId = this.voidTypeId;
     let firstArm: boolean = true;
     for (const c of expr.cases) {
@@ -5918,19 +6820,14 @@ export class ExprChecker {
     // is re-bound on each dynamic iteration at runtime.
     this.bodyContext.pushScope();
     this.checkCondition(expr.condition);
-    // For labeled while loops, push a context entry to track the
-    // unified type of `break 'label value` expressions (Spec §7.1).
+    // Track break-value types for E0625 (all loops, labeled or not).
     const hasLabelWhile: boolean = expr.label !== null;
-    if (hasLabelWhile) {
-      this.labeledLoopStack.push({ label: expr.label!, breakType: null });
-    }
+    this.loopFrameStack.push({ label: expr.label, breakType: null });
     void this.checkStmtList(expr.body, null);
     let whileResultType: TypeId = this.voidTypeId;
-    if (hasLabelWhile) {
-      const entry = this.labeledLoopStack.pop();
-      if (entry !== undefined && entry.breakType !== null) {
-        whileResultType = entry.breakType;
-      }
+    const whileFrame = this.loopFrameStack.pop();
+    if (hasLabelWhile && whileFrame !== undefined && whileFrame.breakType !== null) {
+      whileResultType = whileFrame.breakType;
     }
     this.bodyContext.popScope();
     this.effectChecker.popContext();
@@ -5972,19 +6869,13 @@ export class ExprChecker {
     const bindType: TypeId = this.iterModeBindType(expr.iterMode, elemType);
     this.bodyContext.pushScope();
     this.bindPattern(expr.pattern, bindType);
-    // For labeled for loops, push a context entry to track the
-    // unified type of `break 'label value` expressions (Spec §7.1).
     const hasLabelFor: boolean = expr.label !== null;
-    if (hasLabelFor) {
-      this.labeledLoopStack.push({ label: expr.label!, breakType: null });
-    }
+    this.loopFrameStack.push({ label: expr.label, breakType: null });
     void this.checkStmtList(expr.body, null);
     let forResultType: TypeId = this.voidTypeId;
-    if (hasLabelFor) {
-      const entry = this.labeledLoopStack.pop();
-      if (entry !== undefined && entry.breakType !== null) {
-        forResultType = entry.breakType;
-      }
+    const forFrame = this.loopFrameStack.pop();
+    if (hasLabelFor && forFrame !== undefined && forFrame.breakType !== null) {
+      forResultType = forFrame.breakType;
     }
     this.bodyContext.popScope();
     this.effectChecker.popContext();
@@ -6094,24 +6985,16 @@ export class ExprChecker {
    */
   private checkLoop(expr: Extract<Expr, { kind: "Loop" }>): TypeId {
     this.effectChecker.pushContext(this.bodyContext.enterLoop(this.effectChecker.current));
-    // For labeled loops, push a context entry to track the unified
-    // type of `break 'label value` expressions. The loop's result
-    // type is the unified break type (or Void if no value-carrying
-    // break is encountered). Per Spec §7.1, `break 'label value`
-    // exits the labeled loop, evaluating the loop expression to
-    // `value`.
-    const hasLabel: boolean = expr.label !== null;
-    if (hasLabel) {
-      this.labeledLoopStack.push({ label: expr.label!, breakType: null });
-    }
+    // Spec §7.1: `loop` returns via `break value`. Track every break
+    // (labeled or not) so mismatched values emit E0625 and the loop
+    // expression's type is the unified break type.
+    this.loopFrameStack.push({ label: expr.label, breakType: null });
     void this.checkStmtList(expr.body, null);
-    let resultType: TypeId = this.voidTypeId;
-    if (hasLabel) {
-      const entry = this.labeledLoopStack.pop();
-      if (entry !== undefined && entry.breakType !== null) {
-        resultType = entry.breakType;
-      }
-    }
+    const loopFrame = this.loopFrameStack.pop();
+    const resultType: TypeId =
+      loopFrame !== undefined && loopFrame.breakType !== null
+        ? loopFrame.breakType
+        : this.voidTypeId;
     this.effectChecker.popContext();
     return resultType;
   }
@@ -6130,6 +7013,7 @@ export class ExprChecker {
     const expected: TypeId | null = this.bodyContext.returnType;
     if (expr.value !== null) {
       const valueType: TypeId = this.checkExpr(expr.value, expected);
+      this.diagnoseEscapingBorrowClosure(expr.value, expr.span);
       if (expected !== null && !this.typesCompatible(valueType, expected)) {
         this.diagnostics.push({
           code: E0624_RETURN_TYPE_MISMATCH,
@@ -6145,29 +7029,76 @@ export class ExprChecker {
    * Typecheck a `break` statement. Returns Never.
    */
   private checkBreak(expr: Extract<Expr, { kind: "Break" }>): TypeId {
+    const targetRes: LookupResult<LoopFrame> = this.findBreakTarget(expr.label);
     if (expr.value !== null) {
-      const valueType: TypeId = this.checkExpr(expr.value, null);
-      // If this is a labeled break, record the value's type in the
-      // matching labeled loop context. The loop's result type is the
-      // unified type of all its `break 'label value` expressions
-      // (Spec §7.1).
-      if (expr.label !== null) {
-        // Search the stack from innermost to outermost for the
-        // matching label.
-        for (let i = this.labeledLoopStack.length - 1; i >= 0; i--) {
-          const entry = this.labeledLoopStack[i]!;
-          if (entry.label === expr.label) {
-            if (entry.breakType === null) {
-              entry.breakType = valueType;
-            } else {
-              entry.breakType = this.unifyBranchTypes(entry.breakType, valueType, null, expr.span);
-            }
-            break;
-          }
-        }
+      const expectedBreak: TypeId | null = targetRes.ok ? targetRes.value.breakType : null;
+      const valueType: TypeId = this.checkExpr(expr.value, expectedBreak);
+      if (targetRes.ok) {
+        this.recordBreakValue(targetRes.value, valueType, expr.span);
       }
     }
     return this.neverTypeId;
+  }
+
+  /**
+   * Locate the loop frame a `break` targets: a matching label, or the
+   * innermost frame when `label` is absent.
+   *
+   * @param label - Optional loop label from the `break` expression.
+   * @returns `ok` with the target frame, or `NotFound` if no enclosing loop exists.
+   */
+  private findBreakTarget(label: string | null): LookupResult<LoopFrame> {
+    if (this.loopFrameStack.length === 0) {
+      return notFound<LoopFrame>();
+    }
+    if (label === null) {
+      return ok<LoopFrame, NotFound>(this.loopFrameStack[this.loopFrameStack.length - 1]!);
+    }
+    for (let i: number = this.loopFrameStack.length - 1; i >= 0; i--) {
+      const entry = this.loopFrameStack[i]!;
+      if (entry.label === label) {
+        return ok<LoopFrame, NotFound>(entry);
+      }
+    }
+    return notFound<LoopFrame>();
+  }
+
+  /**
+   * Unify a `break` value into a loop frame, emitting
+   * {@link E0625_BREAK_VALUE_MISMATCH} when the value does not unify
+   * with previously seen break types (Master Plan §13.3).
+   *
+   * @param target    - The loop frame.
+   * @param valueType - The break value's TypeId.
+   * @param span      - Diagnostic span of the `break`.
+   */
+  private recordBreakValue(target: LoopFrame, valueType: TypeId, span: SourceSpan): void {
+    if (target.breakType === null) {
+      target.breakType = valueType;
+      return;
+    }
+    if (this.typesCompatible(target.breakType, valueType)) {
+      return;
+    }
+    const existingRepr: TypeRepr = this.interner.resolve(target.breakType);
+    const valueRepr: TypeRepr = this.interner.resolve(valueType);
+    if (existingRepr.kind === "Error" || valueRepr.kind === "Error") {
+      return;
+    }
+    if (existingRepr.kind === "Never") {
+      target.breakType = valueType;
+      return;
+    }
+    if (valueRepr.kind === "Never") {
+      return;
+    }
+    this.diagnostics.push({
+      code: E0625_BREAK_VALUE_MISMATCH,
+      message:
+        `break value type ${this.formatType(valueRepr)} does not match ` +
+        `loop break type ${this.formatType(existingRepr)}`,
+      span,
+    });
   }
 
   /**
@@ -6502,6 +7433,15 @@ export class ExprChecker {
     // Spec §8.2 / audit §2.2: Unique-capture closures require a `var`
     // binding and Unique call loan. Record for the enclosing let/var.
     this.lastClosureRequiresUnique = uniqueCaptures.size > 0;
+    const capturedBorrow: boolean = this.closureCapturesLocalBorrow(
+      expr,
+      paramNames,
+      uniqueCaptures,
+    );
+    this.lastClosureCapturedBorrow = capturedBorrow;
+    if (capturedBorrow) {
+      this.borrowCapturingClosures.add(expr);
+    }
     // If no explicit return type, infer from body.
     if (expr.retType === null) {
       retType = bodyType;
@@ -6846,6 +7786,243 @@ export class ExprChecker {
     const requires: boolean = this.lastClosureRequiresUnique;
     this.lastClosureRequiresUnique = false;
     return requires;
+  }
+
+  /**
+   * Whether the most recently typechecked closure captured a local
+   * borrow (Master Plan §13.4.1 / E0615). Clears the flag after reading.
+   *
+   * @returns `true` if the last closure captured a local `ref`/`mut` loan.
+   */
+  public consumeLastClosureCapturedBorrow(): boolean {
+    const captured: boolean = this.lastClosureCapturedBorrow;
+    this.lastClosureCapturedBorrow = false;
+    return captured;
+  }
+
+  /**
+   * Pre-bind a named closure so its body can resolve the closure's own
+   * name, then typecheck the closure expression (E0614).
+   *
+   * @param name          - The binding name.
+   * @param init          - The closure expression.
+   * @param annotatedType - Type annotation, or `null`.
+   * @param expected      - Contextual expected type, or `null`.
+   * @param mutable       - Whether the binding is `var`.
+   * @returns The closure's TypeId (annotation, if present).
+   */
+  public bindNamedClosureThenCheck(
+    name: string,
+    init: Extract<Expr, { kind: "Closure" }>,
+    annotatedType: TypeId | null,
+    expected: TypeId | null,
+    mutable: boolean,
+  ): TypeId {
+    const selfType: TypeId =
+      annotatedType !== null ? annotatedType : this.fnTypeFromClosureSignature(init);
+    this.bodyContext.bindLocal(name, selfType, mutable);
+    this.closureSelfNames.push(name);
+    const inferred: TypeId = this.checkExpr(init, annotatedType ?? expected);
+    this.closureSelfNames.pop();
+    const bindType: TypeId = annotatedType !== null ? annotatedType : inferred;
+    if (annotatedType === null) {
+      this.bodyContext.rebindLocalType(name, bindType);
+    }
+    return bindType;
+  }
+
+  /**
+   * Synthesize a function TypeId from a closure's declared parameter and
+   * return type annotations (used as a self-type placeholder before the
+   * body is checked).
+   *
+   * @param expr - The closure expression.
+   * @returns A `Fn` TypeId matching the closure's signature.
+   */
+  private fnTypeFromClosureSignature(expr: Extract<Expr, { kind: "Closure" }>): TypeId {
+    const paramTypes: TypeId[] = [];
+    for (const p of expr.params.params) {
+      if (p.kind === "Regular") {
+        paramTypes.push(this.resolveTypeNode(p.ty));
+      }
+    }
+    const retType: TypeId =
+      expr.retType !== null ? this.resolveTypeNode(expr.retType) : this.voidTypeId;
+    return this.interner.intern({
+      kind: "Fn",
+      params: paramTypes,
+      ret: retType,
+      raises: [],
+    });
+  }
+
+  /**
+   * If `name` is a currently-checked named closure and `defId`'s type is
+   * not pointer/Heap/existential indirection, emit E0614.
+   *
+   * @param name  - The resolved path name.
+   * @param defId - The bound DefId.
+   * @param span  - Diagnostic span.
+   */
+  private maybeEmitClosureSelfRecursion(name: string, defId: DefId, span: SourceSpan): void {
+    if (!this.closureSelfNames.includes(name)) {
+      return;
+    }
+    const tid: TypeId = this.typeIdOfDefId(defId);
+    if (this.isIndirectClosureHolder(tid)) {
+      return;
+    }
+    if (
+      this.diagnostics.some(
+        (d) => d.code === E0614_CLOSURE_DIRECT_RECURSION && this.spanEquals(d.span, span),
+      )
+    ) {
+      return;
+    }
+    this.diagnostics.push({
+      code: E0614_CLOSURE_DIRECT_RECURSION,
+      message: "Direct recursion in closure is forbidden without pointer or heap indirection.",
+      span,
+    });
+  }
+
+  /**
+   * Whether a type is pointer, Heap, or existential indirection that
+   * permits recursive closure access (Master Plan §13.4.1 item 2).
+   *
+   * @param tid - The binding's TypeId.
+   * @returns `true` if the type is an allowed indirection.
+   */
+  private isIndirectClosureHolder(tid: TypeId): boolean {
+    let repr: TypeRepr = this.interner.resolve(tid);
+    while (repr.kind === "MutBypass") {
+      repr = this.interner.resolve(repr.inner);
+    }
+    if (repr.kind === "Ptr" || repr.kind === "Any") {
+      return true;
+    }
+    if (repr.kind === "Struct") {
+      const structName: string | undefined = this.signatureChecker.defTableRef.lookup(
+        repr.defId,
+      )?.name;
+      if (structName === "Heap") {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Diagnose E0615 when a returned expression is (or contains) a closure
+   * that captured a local borrow, or a local bound to such a closure.
+   *
+   * @param expr - The returned (or tail) expression.
+   * @param span - Diagnostic span.
+   */
+  public diagnoseEscapingBorrowClosure(expr: Expr, span: SourceSpan): void {
+    if (this.exprEscapesBorrowedClosure(expr)) {
+      if (
+        this.diagnostics.some(
+          (d) => d.code === E0615_CAPTURED_BORROW_ESCAPES && this.spanEquals(d.span, span),
+        )
+      ) {
+        return;
+      }
+      this.diagnostics.push({
+        code: E0615_CAPTURED_BORROW_ESCAPES,
+        message: "Captured borrow outlives closure scope (closure escapes capture site).",
+        span,
+      });
+    }
+  }
+
+  /**
+   * Whether `expr` is a borrow-capturing closure or names a local that
+   * holds one (shallow structural walk of return-position constructors).
+   *
+   * @param expr - The expression to inspect.
+   * @returns `true` if returning it would leak a captured local borrow.
+   */
+  private exprEscapesBorrowedClosure(expr: Expr): boolean {
+    switch (expr.kind) {
+      case "Closure":
+        return this.borrowCapturingClosures.has(expr);
+      case "Path":
+        if (expr.path.segments.length === 1) {
+          return this.bodyContext.isBorrowCapturingClosureLocal(expr.path.segments[0]!.name);
+        }
+        return false;
+      case "Block": {
+        for (let i: number = expr.stmts.length - 1; i >= 0; i--) {
+          const s: Stmt = expr.stmts[i]!;
+          if (s.kind === "Expr") {
+            return this.exprEscapesBorrowedClosure(s.expr);
+          }
+        }
+        return false;
+      }
+      case "Tuple":
+        return expr.elems.some((e) => this.exprEscapesBorrowedClosure(e));
+      case "Array":
+        return expr.elems.some((e) => this.exprEscapesBorrowedClosure(e));
+      case "Return":
+        return expr.value !== null && this.exprEscapesBorrowedClosure(expr.value);
+      case "Ref":
+      case "Move":
+      case "Deref":
+      case "Spawn":
+      case "Await":
+      case "Try":
+        return this.exprEscapesBorrowedClosure(expr.expr);
+      case "Unsafe": {
+        for (let i: number = expr.body.length - 1; i >= 0; i--) {
+          const s: Stmt = expr.body[i]!;
+          if (s.kind === "Expr") {
+            return this.exprEscapesBorrowedClosure(s.expr);
+          }
+        }
+        return false;
+      }
+      case "AnonStruct":
+      case "StructExpr":
+        return expr.fields.some(
+          (f) => f.value !== null && this.exprEscapesBorrowedClosure(f.value),
+        );
+      case "Assign":
+      case "Call":
+      case "Index":
+      case "BinOp":
+      case "UnaryOp":
+      case "Cast":
+      case "Unquote":
+      case "IntLit":
+      case "FloatLit":
+      case "StringLit":
+      case "ByteLit":
+      case "CharLit":
+      case "BoolLit":
+      case "ArrayComprehension":
+      case "MethodCall":
+      case "FieldAccess":
+      case "TypeCheck":
+      case "Pipeline":
+      case "Range":
+      case "If":
+      case "While":
+      case "For":
+      case "Loop":
+      case "Break":
+      case "Continue":
+      case "Raise":
+      case "Panic":
+      case "Match":
+      case "Handle":
+      case "AsyncBlock":
+      case "With":
+      case "Quote":
+      case "ErrorExpr":
+        return false;
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -7240,9 +8417,438 @@ export class ExprChecker {
    * Check a pattern against a scrutinee type for compatibility.
    */
   private checkPatternAgainstType(pat: Pattern, scrutineeType: TypeId): void {
-    // Bind names from the pattern (same as bindPattern — the
-    // scrutinee type is the pattern's expected type).
+    this.checkPatternShape(pat, scrutineeType);
     this.bindPattern(pat, scrutineeType);
+  }
+
+  /**
+   * Emit {@link E0630_PATTERN_TYPE_MISMATCH} when `pat` is not a legal
+   * shape for `scrutineeType` (Ident/Wildcard always succeed).
+   *
+   * @param pat            - The pattern.
+   * @param scrutineeType  - The matched value's type.
+   */
+  private checkPatternShape(pat: Pattern, scrutineeType: TypeId): void {
+    if (
+      pat.kind === "Wildcard" ||
+      pat.kind === "Ident" ||
+      pat.kind === "Unquote" ||
+      pat.kind === "ErrorPattern"
+    ) {
+      return;
+    }
+    if (!this.isMatchableScrutinee(scrutineeType)) {
+      // E0623 already reported on the match scrutinee.
+      return;
+    }
+    let core: TypeId = scrutineeType;
+    let repr: TypeRepr = this.interner.resolve(core);
+    while (repr.kind === "Ref" || repr.kind === "MutBypass") {
+      core = repr.inner;
+      repr = this.interner.resolve(core);
+    }
+    if (repr.kind === "Error") {
+      return;
+    }
+    switch (pat.kind) {
+      case "Literal": {
+        // A Range expression inside a Literal pattern is a range
+        // pattern whose `..` was consumed as an expression operator.
+        if (pat.value.kind === "Range") {
+          this.checkIntegerOrCharRangePattern(repr, pat.span);
+          void this.checkExpr(pat.value.start, core);
+          void this.checkExpr(pat.value.finish, core);
+          return;
+        }
+        const litType: TypeId = this.checkExpr(pat.value, core);
+        if (
+          !this.typesCompatible(litType, core) &&
+          this.interner.resolve(litType).kind !== "Error"
+        ) {
+          this.diagnostics.push({
+            code: E0630_PATTERN_TYPE_MISMATCH,
+            message:
+              `pattern type ${this.formatType(this.interner.resolve(litType))} does not match ` +
+              `scrutinee type ${this.formatType(repr)}`,
+            span: pat.span,
+          });
+        }
+        return;
+      }
+      case "Range": {
+        this.checkIntegerOrCharRangePattern(repr, pat.span);
+        void this.checkExpr(pat.start, core);
+        void this.checkExpr(pat.finish, core);
+        return;
+      }
+      case "Tuple": {
+        if (repr.kind !== "Tuple") {
+          this.diagnostics.push({
+            code: E0630_PATTERN_TYPE_MISMATCH,
+            message: `tuple pattern does not match scrutinee type ${this.formatType(repr)}`,
+            span: pat.span,
+          });
+          return;
+        }
+        if (pat.elems.length !== repr.elems.length) {
+          this.diagnostics.push({
+            code: E0630_PATTERN_TYPE_MISMATCH,
+            message: `tuple pattern has ${pat.elems.length} element(s) but scrutinee has ${repr.elems.length}`,
+            span: pat.span,
+          });
+        }
+        return;
+      }
+      case "Struct": {
+        if (repr.kind === "Opaque") {
+          return;
+        }
+        if (
+          repr.kind !== "Struct" &&
+          repr.kind !== "Enum" &&
+          repr.kind !== "Union" &&
+          repr.kind !== "StructRecord"
+        ) {
+          this.diagnostics.push({
+            code: E0630_PATTERN_TYPE_MISMATCH,
+            message: `struct pattern does not match scrutinee type ${this.formatType(repr)}`,
+            span: pat.span,
+          });
+        }
+        return;
+      }
+      case "Enum": {
+        if (repr.kind !== "Enum" && repr.kind !== "Maybe" && repr.kind !== "Struct") {
+          this.diagnostics.push({
+            code: E0630_PATTERN_TYPE_MISMATCH,
+            message: `enum/variant pattern does not match scrutinee type ${this.formatType(repr)}`,
+            span: pat.span,
+          });
+        }
+        return;
+      }
+    }
+  }
+
+  /**
+   * Range patterns (`1..10`, `'a'..='z'`) are legal only on integer
+   * and `Char` scrutinees (Spec §7.2 / §18 `Literal (".." | "..=") Literal`).
+   *
+   * @param repr - Core (deref'd) scrutinee type representation.
+   * @param span - Pattern span for diagnostics.
+   */
+  private checkIntegerOrCharRangePattern(repr: TypeRepr, span: SourceSpan): void {
+    if (repr.kind !== "Primitive" || (!isIntegerPrimitive(repr.prim) && repr.prim !== "Char")) {
+      this.diagnostics.push({
+        code: E0630_PATTERN_TYPE_MISMATCH,
+        message: `range pattern requires an integer or Char scrutinee, got ${this.formatType(repr)}`,
+        span,
+      });
+    }
+  }
+
+  /**
+   * Whether `tid` may be the scrutinee of a `match` expression.
+   * Function, task, pointer, void, never, and existential types are
+   * not matchable ({@link E0623_MATCH_NON_MATCHABLE}).
+   *
+   * @param tid - The scrutinee TypeId.
+   * @returns `true` if pattern matching is supported.
+   */
+  private isMatchableScrutinee(tid: TypeId): boolean {
+    let repr: TypeRepr = this.interner.resolve(tid);
+    while (repr.kind === "Ref" || repr.kind === "MutBypass") {
+      repr = this.interner.resolve(repr.inner);
+    }
+    switch (repr.kind) {
+      case "Error":
+      case "Primitive":
+      case "Enum":
+      case "EnumVariant":
+      case "Maybe":
+      case "Union":
+      case "Struct":
+      case "Opaque":
+      case "Tuple":
+      case "Array":
+      case "Span":
+      case "Sum":
+      case "StructRecord":
+      case "TypeVar":
+        return true;
+      case "Fn":
+      case "Task":
+      case "Ptr":
+      case "Void":
+      case "Never":
+      case "Any":
+        return false;
+      default:
+        return true;
+    }
+  }
+
+  /**
+   * Whether a closure body captures a local borrow (a `ref`/`mut` local,
+   * a unique capture of an outer local, or an explicit `ref`/`mut` of
+   * an outer local).
+   *
+   * @param expr           - The closure expression.
+   * @param paramNames     - Closure parameter names.
+   * @param uniqueCaptures - Unique free captures already collected.
+   * @returns `true` if a local borrow is captured.
+   */
+  private closureCapturesLocalBorrow(
+    expr: Extract<Expr, { kind: "Closure" }>,
+    paramNames: ReadonlySet<string>,
+    uniqueCaptures: ReadonlySet<string>,
+  ): boolean {
+    if (uniqueCaptures.size > 0) {
+      return true;
+    }
+    const shared: ReadonlySet<string> = this.collectSharedFreeCaptures(
+      expr.body,
+      paramNames,
+      uniqueCaptures,
+    );
+    for (const name of shared) {
+      const binding = lookupInScopeChain(this.bodyContext.currentScope, "value", name);
+      if (binding === null) {
+        continue;
+      }
+      const repr: TypeRepr = this.interner.resolve(this.typeIdOfDefId(binding.defId));
+      if (repr.kind === "Ref") {
+        return true;
+      }
+    }
+    return this.bodyTakesRefOfFreeLocal(expr.body, paramNames);
+  }
+
+  /**
+   * Whether the closure body contains `ref x` / `mut x` of a free local.
+   *
+   * @param body       - Closure body.
+   * @param paramNames - Parameter names (not free).
+   * @returns `true` if an explicit borrow of a free local exists.
+   */
+  private bodyTakesRefOfFreeLocal(body: ClosureBody, paramNames: ReadonlySet<string>): boolean {
+    const localBound: Set<string> = new Set(paramNames);
+    let found: boolean = false;
+    const considerRef = (e: Expr): void => {
+      if (e.kind === "Path" && e.path.segments.length === 1) {
+        const name: string = e.path.segments[0]!.name;
+        if (!localBound.has(name)) {
+          found = true;
+        }
+      }
+    };
+    const walkExpr = (e: Expr): void => {
+      if (found) {
+        return;
+      }
+      switch (e.kind) {
+        case "Ref":
+          considerRef(e.expr);
+          walkExpr(e.expr);
+          break;
+        case "Block":
+          for (const s of e.stmts) {
+            walkStmt(s);
+          }
+          break;
+        case "Assign":
+          walkExpr(e.target);
+          walkExpr(e.value);
+          break;
+        case "BinOp":
+          walkExpr(e.lhs);
+          walkExpr(e.rhs);
+          break;
+        case "UnaryOp":
+        case "Await":
+        case "Spawn":
+        case "Try":
+        case "Deref":
+        case "Cast":
+        case "TypeCheck":
+        case "FieldAccess":
+          if (e.kind === "FieldAccess") {
+            walkExpr(e.base);
+          } else if (e.kind === "UnaryOp") {
+            walkExpr(e.operand);
+          } else if (e.kind === "Cast" || e.kind === "TypeCheck") {
+            walkExpr(e.expr);
+          } else {
+            walkExpr(e.expr);
+          }
+          break;
+        case "Call":
+          walkExpr(e.callee);
+          for (const arg of e.args) {
+            walkExpr(arg.expr);
+          }
+          break;
+        case "MethodCall":
+          walkExpr(e.receiver);
+          for (const arg of e.args) {
+            walkExpr(arg.expr);
+          }
+          break;
+        case "Return":
+          if (e.value !== null) {
+            walkExpr(e.value);
+          }
+          break;
+        case "If":
+          if (e.condition.kind === "Expr") {
+            walkExpr(e.condition.expr);
+          }
+          for (const s of e.thenBody) {
+            walkStmt(s);
+          }
+          for (const elif of e.elseIfs) {
+            if (elif.condition.kind === "Expr") {
+              walkExpr(elif.condition.expr);
+            }
+            for (const s of elif.thenBody) {
+              walkStmt(s);
+            }
+          }
+          if (e.elseBody !== null) {
+            for (const s of e.elseBody) {
+              walkStmt(s);
+            }
+          }
+          break;
+        case "While":
+          if (e.condition.kind === "Expr") {
+            walkExpr(e.condition.expr);
+          }
+          for (const s of e.body) {
+            walkStmt(s);
+          }
+          break;
+        case "For":
+          walkExpr(e.iterable);
+          for (const s of e.body) {
+            walkStmt(s);
+          }
+          break;
+        case "Loop":
+          for (const s of e.body) {
+            walkStmt(s);
+          }
+          break;
+        case "Match":
+          walkExpr(e.scrutinee);
+          for (const c of e.cases) {
+            for (const s of c.body) {
+              walkStmt(s);
+            }
+          }
+          break;
+        case "Handle":
+          walkExpr(e.expr);
+          for (const c of e.cases) {
+            for (const s of c.body) {
+              walkStmt(s);
+            }
+          }
+          break;
+        case "Index":
+          walkExpr(e.base);
+          walkExpr(e.index);
+          break;
+        case "Tuple":
+        case "Array":
+          for (const el of e.elems) {
+            walkExpr(el);
+          }
+          break;
+        case "AnonStruct":
+        case "StructExpr":
+          for (const f of e.fields) {
+            if (f.value !== null) {
+              walkExpr(f.value);
+            }
+          }
+          break;
+        case "Unsafe":
+        case "With":
+        case "Quote":
+          for (const s of e.body) {
+            walkStmt(s);
+          }
+          break;
+        case "Move":
+        case "Unquote":
+          walkExpr(e.expr);
+          break;
+        case "Raise":
+          walkExpr(e.value);
+          break;
+        case "Break":
+          if (e.value !== null) {
+            walkExpr(e.value);
+          }
+          break;
+        case "Pipeline":
+          walkExpr(e.lhs);
+          walkExpr(e.rhs);
+          break;
+        case "Range":
+          walkExpr(e.start);
+          walkExpr(e.finish);
+          break;
+        case "ArrayComprehension":
+          walkExpr(e.body);
+          walkExpr(e.iterable);
+          break;
+        case "Closure":
+        case "AsyncBlock":
+        case "IntLit":
+        case "FloatLit":
+        case "StringLit":
+        case "ByteLit":
+        case "CharLit":
+        case "BoolLit":
+        case "Path":
+        case "Continue":
+        case "Panic":
+        case "ErrorExpr":
+          break;
+      }
+    };
+    const walkStmt = (s: Stmt): void => {
+      if (s.kind === "Expr") {
+        walkExpr(s.expr);
+      } else if (s.kind === "Let" || s.kind === "Var") {
+        if (s.pattern.kind === "Ident") {
+          localBound.add(s.pattern.name);
+        }
+        walkExpr(s.init);
+      }
+    };
+    if (body.kind === "Expr") {
+      walkExpr(body.expr);
+    } else {
+      for (const s of body.stmts) {
+        walkStmt(s);
+      }
+    }
+    return found;
+  }
+
+  /**
+   * Drop E0619 diagnostics recorded for `span`.
+   *
+   * Used when a more specific diagnostic (function last-expression vs
+   * return type, `E0631`) already covers the same site.
+   *
+   * @param span - Diagnostic span to suppress.
+   */
+  public suppressTypeMismatchAt(span: SourceSpan): void {
+    this.suppressMismatchDiagnosticsSince(0, span);
   }
 
   /**
@@ -7467,6 +9073,9 @@ export class ExprChecker {
     if (fromRepr.kind === "Error" || toRepr.kind === "Error") {
       return from;
     }
+    if (this.typeContainsError(from) || this.typeContainsError(to)) {
+      return from;
+    }
     // Variant injection: Enum variant → Enum.
     if (fromRepr.kind === "Enum" && toRepr.kind === "Enum" && fromRepr.defId === toRepr.defId) {
       return to;
@@ -7569,6 +9178,21 @@ export class ExprChecker {
     const bRepr: TypeRepr = this.interner.resolve(b);
     if (aRepr.kind === "Error" || bRepr.kind === "Error") {
       return true;
+    }
+    const aTask: LookupResult<TypeId> = this.intrinsicElemTypeId(aRepr, "Task");
+    const bTask: LookupResult<TypeId> = this.intrinsicElemTypeId(bRepr, "Task");
+    if (aTask.ok && bTask.ok) {
+      return this.typesCompatible(aTask.value, bTask.value);
+    }
+    const aMaybe: LookupResult<TypeId> = this.intrinsicElemTypeId(aRepr, "Maybe");
+    const bMaybe: LookupResult<TypeId> = this.intrinsicElemTypeId(bRepr, "Maybe");
+    if (aMaybe.ok && bMaybe.ok) {
+      return this.typesCompatible(aMaybe.value, bMaybe.value);
+    }
+    const aBypass: LookupResult<TypeId> = this.intrinsicElemTypeId(aRepr, "MutBypass");
+    const bBypass: LookupResult<TypeId> = this.intrinsicElemTypeId(bRepr, "MutBypass");
+    if (aBypass.ok && bBypass.ok) {
+      return this.typesCompatible(aBypass.value, bBypass.value);
     }
     if (aRepr.kind === "Never" || bRepr.kind === "Never") {
       return true;
@@ -7999,6 +9623,38 @@ export class ExprChecker {
       r = this.interner.resolve(r.inner);
     }
     return (r.kind === "Primitive" && r.prim === "Bool") || r.kind === "Error";
+  }
+
+  /**
+   * Whether a module-level declaration is private (no `pub` / `pub(scope)`
+   * modifier). Used by declaration-site visibility (E0404).
+   *
+   * @param defId - The candidate DefId.
+   * @returns `true` when the declaration is known and not public.
+   */
+  private defIsPrivate(defId: DefId): boolean {
+    const entry = this.signatureChecker.modulesByDefId.get(defId);
+    if (entry === undefined) {
+      return false;
+    }
+    const decl: Decl = entry.decl;
+    if (
+      decl.kind !== "Fun" &&
+      decl.kind !== "Struct" &&
+      decl.kind !== "Enum" &&
+      decl.kind !== "Union" &&
+      decl.kind !== "Interface" &&
+      decl.kind !== "TypeAlias" &&
+      decl.kind !== "Const" &&
+      decl.kind !== "Static"
+    ) {
+      return false;
+    }
+    return !decl.modifiers.some(
+      (modifier) =>
+        modifier.kind === "Visibility" &&
+        (modifier.visibility.kind === "Public" || modifier.visibility.kind === "PublicScoped"),
+    );
   }
 
   /**

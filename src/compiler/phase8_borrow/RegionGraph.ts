@@ -260,8 +260,9 @@ export class RegionGraph {
       case "Branch":
         return [terminator.then, terminator.else];
       case "Return":
-      case "Suspend":
         return [];
+      case "Suspend":
+        return [terminator.resumeBlock];
       case "Call":
         return terminator.unwind === null
           ? [terminator.next]
@@ -582,16 +583,23 @@ export class RegionGraph {
    */
   private buildLoanAliases(block: BasicBlock): void {
     for (const instr of block.instructions) {
-      if (instr.kind !== "Assign") {
+      // `Ref` is a Copy type, so `let r = ref x` lowers to `Copy`
+      // rather than `Assign`. Both forms copy a reference value and
+      // must propagate loan holdings to `dest` (otherwise
+      // move-whilst-borrowed / E0701 is missed: the Borrow's
+      // `holdingLocal` is the temporary, not the `let` binding).
+      if (instr.kind !== "Assign" && instr.kind !== "Copy") {
         continue;
       }
-      const destLocal: number = instr.place.local;
+      const destLocal: number = instr.kind === "Copy" ? instr.dest.local : instr.place.local;
       // Collect source locals whose held loans should alias onto dest.
-      // Plain `Use(src)` copies (let bindings of refs) and Aggregate
-      // fields (closure Unique-capture environments, audit §2.19) both
-      // propagate loan holdings to the destination local.
+      // Plain `Use(src)` / `Copy(src)` (let bindings of refs) and
+      // Aggregate fields (closure Unique-capture environments,
+      // audit §2.19) both propagate loan holdings to the destination.
       const srcLocals: number[] = [];
-      if (instr.rvalue.kind === "Use" && instr.rvalue.operand.kind === "Use") {
+      if (instr.kind === "Copy") {
+        srcLocals.push(instr.src.local);
+      } else if (instr.rvalue.kind === "Use" && instr.rvalue.operand.kind === "Use") {
         srcLocals.push(instr.rvalue.operand.place.local);
       } else if (instr.rvalue.kind === "Aggregate") {
         for (const field of instr.rvalue.fields) {

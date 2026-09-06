@@ -1094,12 +1094,14 @@ export class Parser {
   /**
    * Parse a `Type`. Never returns `null`; on error, returns an `ErrorType`.
    *
-   * Per §18 `Type ::= UnionType ("where" WhereClause)?`.
+   * This is the committed type parse (Spec §18 `Type ::= UnionType
+   * ("where" WhereClause)?`). Unlike {@link tryParseType}, errors such as
+   * E0012 / E0013 are recorded rather than suppressed.
    *
    * @returns The parsed `TypeNode`.
    */
   private parseType(): TypeNode {
-    const ty: TypeNode | null = this.tryParseType();
+    const ty: TypeNode | null = this.parseUnionType();
     if (ty === null) {
       const t: Token = this.peek();
       this.recordError("E0012", `Expected type, got "${t.kind}" "${t.text}"`, t.span);
@@ -2493,24 +2495,25 @@ export class Parser {
   private parseExternDecl(attrs: Attribute[], mods: DeclModifier[]): ExternDecl {
     const start: Token = this.advance(); // consume `extern`
     const abiTok: Token = this.peek();
+    let abi: string = "";
     if (abiTok.kind !== "StringLit") {
       this.recordError(
         "E0018",
         `Expected string literal after "extern", got "${abiTok.kind}"`,
         abiTok.span,
       );
-      this.synchronize();
-      return {
-        kind: "Extern",
-        abi: "",
-        decls: [],
-        attributes: attrs,
-        modifiers: mods,
-        span: start.span,
-      };
+      // Keep the `do` … `end` body so the closing `end` is not parsed as
+      // a following declaration (which would invent E0014).
+      if (abiTok.kind !== "do" && abiTok.kind !== "end" && abiTok.kind !== "EOF") {
+        this.advance();
+      }
+    } else {
+      this.advance();
+      const lit = abiTok.value;
+      if (lit !== undefined && lit.kind === "string") {
+        abi = lit.value;
+      }
     }
-    this.advance();
-    const abi: string = (abiTok.value as { kind: "string"; value: string }).value;
     this.expect("do", "expected `do` to open extern body");
     this.externDepth += 1;
     const decls: Decl[] = [];
@@ -3444,13 +3447,19 @@ export class Parser {
       this.skipNewlines();
       const fields: FieldInit[] = [];
       if (this.peekKind() !== "}") {
-        fields.push(this.parseFieldInit());
+        const first: FieldInit | null = this.parseFieldInit();
+        if (first !== null) {
+          fields.push(first);
+        }
         while (this.consume(",")) {
           this.skipNewlines();
           if (this.peekKind() === "}") {
             break;
           }
-          fields.push(this.parseFieldInit());
+          const next: FieldInit | null = this.parseFieldInit();
+          if (next !== null) {
+            fields.push(next);
+          }
         }
       }
       this.skipNewlines();
@@ -3465,15 +3474,16 @@ export class Parser {
    *
    * Per §18 `FieldInit ::= DeclIdent ":" Expr | DeclIdent`.
    *
-   * Spec §4.5 (line 357 of `AsterLanguageSpecificationFinal.md`) strictly
-   * forbids `...` in value positions: "Open records cannot be instantiated;
-   * they are exclusively generic constraints for parameter types or `where`
-   * clauses." When the parser encounters a `...` token where a `FieldInit`
-   * is expected, it emits a spec-faithful `E0011` diagnostic that explains
-   * the type-level vs value-level distinction (Spec §4.5 line 355) instead
-   * of the generic "Expected identifier or unquote" message.
+   * Spec §4.5 forbids `...` in value positions: "Open records cannot be
+   * instantiated; they are exclusively generic constraints for parameter
+   * types or `where` clauses." That token is not a `FieldInit`, so after
+   * emitting `E0011` this method returns {@link absent} and the caller
+   * omits the production from the struct expression.
+   *
+   * @returns The field initializer, or {@link absent} when `...` was
+   *          diagnosed and consumed.
    */
-  private parseFieldInit(): FieldInit {
+  private parseFieldInit(): FieldInit | null {
     const start: Token = this.peek();
     if (start.kind === "...") {
       this.recordError(
@@ -3483,11 +3493,7 @@ export class Parser {
         start.span,
       );
       this.advance();
-      return {
-        name: { kind: "Name", name: "", span: start.span },
-        value: null,
-        span: this.spanFrom(start.span),
-      };
+      return absent<FieldInit>();
     }
     const name: DeclIdent = this.parseDeclIdent();
     if (this.consume(":")) {
@@ -3586,13 +3592,19 @@ export class Parser {
     this.skipNewlines();
     const fields: FieldInit[] = [];
     if (this.peekKind() !== "}") {
-      fields.push(this.parseFieldInit());
+      const first: FieldInit | null = this.parseFieldInit();
+      if (first !== null) {
+        fields.push(first);
+      }
       while (this.consume(",")) {
         this.skipNewlines();
         if (this.peekKind() === "}") {
           break;
         }
-        fields.push(this.parseFieldInit());
+        const next: FieldInit | null = this.parseFieldInit();
+        if (next !== null) {
+          fields.push(next);
+        }
       }
     }
     this.skipNewlines();
@@ -4191,15 +4203,32 @@ export class Parser {
       this.expect("}", "expected `}` to close unquote pattern");
       return { kind: "Unquote", expr, span: this.spanFrom(start.span) };
     }
-    // Literal pattern (int, float, string, char, bool) or a range pattern
-    // (`Literal .. Literal`).
+    // Literal pattern (int, float, string, char, bool) or a range
+    // pattern. Spec §18: `Pattern ::= Literal | Literal (".." | "..=") Literal`.
+    // `parseExpr` would consume `1..10` as a Range *expression*, which is
+    // not a pattern form; endpoints must be parsed as literals so the
+    // `..` remains available for the range-pattern production.
     if (this.isLiteralStart(k)) {
       const start: Token = this.peek();
-      const first: Expr = this.parseExpr();
+      const first: Expr = this.parsePatternLiteral();
       const nextKind: TokenKind = this.peekKind();
       if (nextKind === ".." || nextKind === "..=") {
         this.advance();
-        const finish: Expr = this.parseExpr();
+        if (!this.isLiteralStart(this.peekKind())) {
+          this.recordError(
+            "E0022",
+            `expected literal on the right-hand side of a range pattern`,
+            this.peek().span,
+          );
+          return {
+            kind: "Range",
+            start: first,
+            finish: { kind: "ErrorExpr", span: this.peek().span },
+            inclusive: nextKind === "..=",
+            span: this.spanFrom(start.span),
+          };
+        }
+        const finish: Expr = this.parsePatternLiteral();
         return {
           kind: "Range",
           start: first,
@@ -4213,6 +4242,18 @@ export class Parser {
     this.recordError("E0022", `Expected pattern, got "${t.kind}" "${t.text}"`, t.span);
     this.advance();
     return { kind: "ErrorPattern", span: t.span };
+  }
+
+  /**
+   * Parse a single literal expression for use as a pattern atom or as a
+   * range-pattern endpoint (Spec §18 `Literal` in `Pattern`).
+   *
+   * Does not parse range, arithmetic, or other operators.
+   *
+   * @returns The literal `Expr`.
+   */
+  private parsePatternLiteral(): Expr {
+    return this.parsePrimaryExpr();
   }
 
   /**

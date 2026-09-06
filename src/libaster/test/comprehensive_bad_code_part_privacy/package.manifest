@@ -1,0 +1,19 @@
+{
+    name: "test_comprehensive_bad_part_privacy",
+    hash: "0xa936f177c1c704eba742281fc635a08d36693eea59e63235a23c2f0c5cdaeda3",
+    version: "1.0.0",
+    target: "executable",
+    modules: [
+        "test.comprehensive_bad_code_part_privacy.a_privacy_macro",
+        "test.comprehensive_bad_code_part_privacy"
+    ],
+    dependencies: {
+        "core": { version: "^1.0.0", hash: "0xfcd8db8fbd4b02ce858c17c699e4727bb8bf983750a18de5bd786fc75e5477cf" },
+        "std": { version: "^1.0.0", hash: "0xcf41f58e3ce64b052e163790fadaab406701b0ff1ae0cc53b50ebeb5ff474727" }
+    },
+    meta_capabilities: {
+        read_env: false,
+        filesystem: false,
+        network: false
+    }
+}

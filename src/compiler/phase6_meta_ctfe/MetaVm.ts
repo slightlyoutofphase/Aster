@@ -414,6 +414,16 @@ export const DENIED_META_CAPABILITIES: MetaCapabilities = {
   network: false,
 };
 
+/**
+ * Maximum nested `evalCall` depth for const/meta evaluation.
+ *
+ * Direct JS recursion of `evalCall` would overflow the V8 stack long
+ * before a multi-million `--ctfe-step-limit` could fire. Exceeding this
+ * depth is reported as {@link E0402_CTFE_STEP_LIMIT} (runaway CTFE),
+ * matching the step-limit diagnostic mandated by Master Plan §12.4.
+ */
+const MAX_CTFE_CALL_DEPTH: number = 256;
+
 export class MetaVm {
   /** The AST arena (handles assigned monotonically). */
   private readonly arena: ArenaEntry[] = [];
@@ -1085,6 +1095,18 @@ export class MetaVm {
       );
       return err(this.errors.slice());
     }
+    const errorCountAtEntry: number = this.errors.length;
+    if (this.evalDefIdStack.length >= MAX_CTFE_CALL_DEPTH) {
+      this.emitError(
+        E0402_CTFE_STEP_LIMIT,
+        `CTFE step limit (${this.stepLimit}) exceeded in meta function`,
+        defId,
+      );
+      return err(this.errors.slice());
+    }
+    if (!this.tick()) {
+      return err(this.errors.slice());
+    }
     // Phase 9 item 1: active capabilities = defining package of this callee.
     const definingCaps: MetaCapabilities = this.resolveCapabilitiesForDef(defId);
     this.pushCapabilities(definingCaps);
@@ -1110,7 +1132,6 @@ export class MetaVm {
     }
 
     let pushedExpansion = false;
-    let pushedConstFrame = false;
     if (targetKind === "meta") {
       const pending = this.pendingExpansionIdentity;
       this.pendingExpansionIdentity = null;
@@ -1146,19 +1167,6 @@ export class MetaVm {
       if (this.arenaConstructOwner !== null) {
         this.arenaConstructOwner.setExpansionContext(ctx);
       }
-    } else {
-      this.hygiene.pushFrame();
-      pushedConstFrame = true;
-      if (this.hygiene.isDepthExceeded()) {
-        this.emitError(
-          E0405_MACRO_RECURSION_LIMIT,
-          `Infinite recursion in macro AST synthesis (depth > 100)`,
-          defId,
-        );
-        this.hygiene.popFrame();
-        this.popCapabilities();
-        return err(this.errors.slice());
-      }
     }
 
     // Phase 10 item 1: nested source and AMU-loaded frames share this stack
@@ -1168,6 +1176,9 @@ export class MetaVm {
     const profileStartSteps: number = this.profileMetaEnabled ? this.steps : 0;
     try {
       const result: MetaValue = await this.execBody(mir.body, args, defId);
+      if (this.errors.length > errorCountAtEntry) {
+        return err(this.errors.slice());
+      }
       // Phase 9 item 8: E0502 at the CTFE→runtime value boundary for every
       // successful meta/const return that would leak CTFE heap state.
       if (metaValueLeaksCtfePointer(result)) {
@@ -1204,9 +1215,6 @@ export class MetaVm {
             this.arenaConstructOwner.clearExpansionTags();
           }
         }
-      }
-      if (pushedConstFrame) {
-        this.hygiene.popFrame();
       }
       this.popCapabilities();
     }
@@ -1427,7 +1435,11 @@ export class MetaVm {
         );
         return { kind: "error" };
       }
+      const errorsBeforeCall: number = this.errors.length;
       const result: MetaValue = await this.nestedEvalCall(fnDefId.value, argValues, defId);
+      if (this.errors.length > errorsBeforeCall) {
+        return { kind: "error" };
+      }
       this.storePlace(instr.dest, result, locals);
       return { kind: "jump", target: instr.next };
     }

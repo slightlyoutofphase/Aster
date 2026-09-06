@@ -1,0 +1,68 @@
+// Parser-recovery mandated-failure cases. These are isolated from the
+// main semantic suite so a recovery cascade cannot starve later type
+// errors in comprehensive_bad_code.aster.
+
+module test.comprehensive_bad_code_part_parser
+
+// 1. EXPECTED TOKEN (E0010)
+const MissingColon U32 = 1
+
+// 2. EXPECTED TYPE (E0012)
+fun fail_expected_type(x: ) do
+end
+
+// 3. EXPECTED INNER TYPE (E0013)
+fun fail_expected_inner_type(x: ref ) do
+end
+
+// 4. EXPECTED DECLARATION KEYWORD (E0014)
+42
+
+// 5. EXPECTED INTERFACE MEMBER (E0015)
+interface FailIfaceMember do
+    42
+end
+
+// 6. EXPECTED CONFORM MEMBER (E0016)
+pub struct FailConformHost do end
+
+interface EmptyIface do end
+
+conform FailConformHost to EmptyIface do
+    42
+end
+
+// 7. EXPECTED EXTERN ABI STRING (E0018)
+extern 42 do
+end
+
+// 8. LABEL NOT FOLLOWED BY LOOP (E0019)
+fun fail_bare_label() do
+    'not_a_loop
+end
+
+// 9. UNEXPECTED TOKEN IN EXPRESSION (E0020)
+fun fail_unexpected_expr() do
+    let x = )
+end
+
+// 10. REF/MUT/MOVE ON NON-IDENT PATTERN (E0021)
+fun fail_ref_on_literal(x: U32) -> U32 do
+    match x do
+        case ref 1 => 0
+        else => 1
+    end
+end
+
+// 11. EXPECTED PATTERN (E0022)
+fun fail_expected_pattern(x: U32) -> U32 do
+    match x do
+        case ) => 0
+        else => 1
+    end
+end
+
+// 12. MISSING STATEMENT TERMINATOR (E0098)
+fun fail_missing_terminator() do
+    let x = 1 let y = 2
+end

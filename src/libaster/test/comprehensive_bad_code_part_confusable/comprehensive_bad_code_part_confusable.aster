@@ -1,0 +1,11 @@
+// Isolated UTS #39 confusable-identifier warning. Latin `a` and Cyrillic
+// `а` (U+0430) share a confusable skeleton and must emit W0039.
+
+module test.comprehensive_bad_code_part_confusable
+
+// 1. VISUALLY CONFUSABLE IDENTIFIER (W0039)
+fun a() do
+end
+
+fun а() do
+end

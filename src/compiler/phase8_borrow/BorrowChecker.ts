@@ -399,6 +399,21 @@ export class BorrowChecker {
   }
 
   /**
+   * Merge AMU-primed type-associated static methods into the global table
+   * so {@link CfgBuilder} can resolve `Ident::new` / `Expr::from_text`
+   * when the defining package has no source FunDecl (Spec §6.6 / §18.5).
+   *
+   * @param extendStaticMethods - `${typeDefId}::${methodName}` → method DefId.
+   */
+  public mergeExtendStaticMethods(extendStaticMethods: ReadonlyMap<string, DefId>): void {
+    for (const [key, methodDefId] of extendStaticMethods) {
+      if (!this.globalExtendStaticMethods.has(key)) {
+        this.globalExtendStaticMethods.set(key, methodDefId);
+      }
+    }
+  }
+
+  /**
    * The number of lowered functions in the cache.
    */
   public get cachedCount(): number {
@@ -634,13 +649,10 @@ export class BorrowChecker {
     // check (E0710) runs only for async functions.
     let asyncContext;
     if (this.isAsyncFun(decl)) {
-      // For an `async fun`, the function's own frame is self-contained —
-      // it does not capture parent locals from a lexical scope (unlike an
-      // `async do` block, which captures outer locals into an environment
-      // struct). The captured-parent-local set is therefore legitimately
-      // empty for async funs; E0710 fires only when an async block's
-      // captured set is populated (a future enhancement that will derive
-      // the set from CfgBuilder's closure-capture metadata).
+      // Unique loans live at each `Suspend` are checked against this
+      // function's own frame (Master Plan §14.8). Nested `async do`
+      // captures are additionally recorded in `capturedParentLocals`
+      // when CfgBuilder populates that set.
       const captured: Set<number> = new Set();
       asyncContext = makeAsyncContext(captured, decl.span);
     } else {

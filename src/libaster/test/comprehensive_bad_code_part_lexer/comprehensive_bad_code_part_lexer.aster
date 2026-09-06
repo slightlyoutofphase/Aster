@@ -1,0 +1,44 @@
+// Numbered lexer-only mandated-failure cases. Lex errors abort parse of
+// this file, so they cannot live in comprehensive_bad_code.aster.
+
+module test.comprehensive_bad_code_part_lexer
+
+// 1. INVALID UNICODE SCALAR VALUE (E0002)
+fun fail_bad_unicode_escape() do
+    let t = "\u{D800}"
+end
+
+// 2. HEX LITERAL WITH NO DIGITS (E0004)
+fun fail_hex_no_digits() do
+    let n = 0x
+end
+
+// 3. FLOAT EXPONENT WITH NO DIGITS (E0005)
+fun fail_float_exp_no_digits() do
+    let n = 1e
+end
+
+// 4. EMPTY CHAR LITERAL (E0007)
+fun fail_empty_char() do
+    let c = ''
+end
+
+// 5. UNKNOWN ESCAPE SEQUENCE (E0008)
+fun fail_unknown_escape() do
+    let t = "\q"
+end
+
+// 6. UNEXPECTED CHARACTER (E0009)
+fun fail_unexpected_char() do
+    let t = `
+end
+
+// 7. UNTERMINATED STRING LITERAL (E0006)
+fun fail_unterminated_string() do
+    let t = "unterminated
+end
+
+// 8. UNTERMINATED BLOCK COMMENT (E0003)
+fun fail_unterminated_comment() do
+    /* this comment never closes
+end

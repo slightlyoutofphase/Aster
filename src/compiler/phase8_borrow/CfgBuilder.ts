@@ -1574,6 +1574,7 @@ export class CfgBuilder {
         kind: "Move",
         dest: place(localId),
         src: initOperand.place,
+        span: stmt.init.span,
       });
       this.removeLocalFromCurrentScopeDrops(initOperand);
     } else {
@@ -1707,6 +1708,7 @@ export class CfgBuilder {
         kind: "Move",
         dest: place(localId),
         src: initOperand.place,
+        span: stmt.init.span,
       });
       this.removeLocalFromCurrentScopeDrops(initOperand);
     } else {
@@ -4185,10 +4187,41 @@ export class CfgBuilder {
         }
       }
     }
-    const funcOperand: Operand =
-      calleeDefId !== null
-        ? this.makeGlobalRefOperand(calleeDefId, this.interner.intern(voidType()))
-        : this.lowerExpr(expr.callee);
+    const funcOperand: Operand = ((): Operand => {
+      if (calleeDefId !== null) {
+        return this.makeGlobalRefOperand(calleeDefId, this.interner.intern(voidType()));
+      }
+      // Instance-method path calls (`receiver.method`) parse as
+      // `Call(Path(receiver, method), args)`. The first segment is the
+      // receiver local, not a function value. Using `lowerExpr(callee)`
+      // here would emit `Call(Use(receiver))` or a bogus Field
+      // projection when method resolution failed, which MetaVm cannot
+      // (and must not) treat as a callee DefId.
+      //
+      // Function-pointer field calls (`(self.wake_fn)(self)`) parse
+      // identically, but the Path is a Fn-typed value (Spec §6.6 /
+      // §8.5). Those must lower as indirect calls — Const(Null) here
+      // produces E0901 in C codegen for `Waker.wake`.
+      if (
+        expr.callee.kind === "Path" &&
+        expr.callee.path.segments.length >= 2 &&
+        this.lookupLocal(expr.callee.path.segments[0]!.name) !== undefined
+      ) {
+        const calleeTypeId: TypeId = this.inferExprType(expr.callee);
+        let calleeRepr: TypeRepr = this.interner.resolve(calleeTypeId);
+        while (calleeRepr.kind === "Ref" || calleeRepr.kind === "Ptr") {
+          calleeRepr = this.interner.resolve(calleeRepr.inner);
+        }
+        if (calleeRepr.kind === "Fn") {
+          return this.lowerExpr(expr.callee);
+        }
+        return this.makeConstOperand({
+          kind: "Null",
+          type: this.interner.intern(errorType()),
+        });
+      }
+      return this.lowerExpr(expr.callee);
+    })();
     // Allocate a destination local for the call's result. The local's
     // type is the callee's declared return type, looked up via the
     // signature checker. This prevents `Error` (poison) from
@@ -4483,6 +4516,65 @@ export class CfgBuilder {
   }
 
   /**
+   * Resolve `${typeDefId}::${methodName}` when the receiver's interned
+   * DefId does not match the AMU-primed type-export DefId, by comparing
+   * source type names (Spec §8.4 Tier 1).
+   *
+   * @param targetTypeDefId - Receiver type DefId from the interned TypeRepr.
+   * @param methodName - Inherent method name.
+   * @returns The method DefId when exactly one same-named owner matches.
+   */
+  private lookupInstanceMethodByTypeName(
+    targetTypeDefId: DefId,
+    methodName: string,
+  ): LookupResult<DefId> {
+    const typeSym = this.signatureChecker.defTableRef.lookup(targetTypeDefId);
+    if (typeSym === undefined || typeSym.name.length === 0) {
+      return notFound<DefId>();
+    }
+    return this.lookupMethodByOwnerTypeName(this.extendInstanceMethods, typeSym.name, methodName);
+  }
+
+  /**
+   * Find `${ownerDefId}::${methodName}` whose owner type's source name
+   * matches {@link typeName} (AMU-primed vs source-imported DefId split).
+   *
+   * @param methods - Static or instance method map.
+   * @param typeName - Owner type source name (e.g. `Ident`, `Expr`).
+   * @param methodName - Method name (`new`, `is_tuple`, …).
+   * @returns The method DefId when exactly one owner name matches.
+   */
+  private lookupMethodByOwnerTypeName(
+    methods: ReadonlyMap<string, DefId>,
+    typeName: string,
+    methodName: string,
+  ): LookupResult<DefId> {
+    const suffix: string = `::${methodName}`;
+    let found: DefId | null = null;
+    for (const [key, methodDefId] of methods) {
+      if (!key.endsWith(suffix)) {
+        continue;
+      }
+      const ownerRaw: number = Number(key.slice(0, key.length - suffix.length));
+      if (!Number.isInteger(ownerRaw)) {
+        continue;
+      }
+      const ownerSym = this.signatureChecker.defTableRef.lookup(ownerRaw as DefId);
+      if (ownerSym === undefined || ownerSym.name !== typeName) {
+        continue;
+      }
+      if (found !== null && found !== methodDefId) {
+        return notFound<DefId>();
+      }
+      found = methodDefId;
+    }
+    if (found === null) {
+      return notFound<DefId>();
+    }
+    return ok<DefId, NotFound>(found);
+  }
+
+  /**
    * Resolve a Tier 1 inherent instance-method call of the form
    * `recv.method(args...)` (Spec §8.4 Tier 1, §8.5) by looking up
    * the method in the enclosing module's `extendInstanceMethods` map,
@@ -4605,6 +4697,18 @@ export class CfgBuilder {
     const methodDefId: DefId | undefined = this.extendInstanceMethods.get(key);
     if (methodDefId !== undefined) {
       return ok<DefId, NotFound>(methodDefId);
+    }
+    // AMU-primed inherent methods are keyed by the Sec3 type-export
+    // DefId. Source-imported uses of the same type (e.g. `Expr` on
+    // `print`'s `args_expr`) may intern a distinct Opaque DefId. When
+    // the exact-key lookup misses, match `${owner}::${methodName}`
+    // whose owner type has the same source name (Spec §8.4 Tier 1).
+    const byName: LookupResult<DefId> = this.lookupInstanceMethodByTypeName(
+      targetTypeDefId,
+      methodName,
+    );
+    if (byName.ok) {
+      return byName;
     }
     // Inside `extend Iface` template MIR (Self may still be the
     // interface Opaque before/without TypeVar binding), resolve
@@ -5288,6 +5392,23 @@ export class CfgBuilder {
         const staticMethodDefId: DefId | undefined = this.extendStaticMethods.get(key);
         if (staticMethodDefId !== undefined) {
           return ok<DefId, NotFound>(staticMethodDefId);
+        }
+        const byOwnerName: LookupResult<DefId> = this.lookupMethodByOwnerTypeName(
+          this.extendStaticMethods,
+          typeName,
+          methodName,
+        );
+        if (byOwnerName.ok) {
+          return byOwnerName;
+        }
+      } else {
+        const byOwnerName: LookupResult<DefId> = this.lookupMethodByOwnerTypeName(
+          this.extendStaticMethods,
+          typeName,
+          methodName,
+        );
+        if (byOwnerName.ok) {
+          return byOwnerName;
         }
       }
       // Fallback: try the value namespace (top-level functions /
@@ -8337,9 +8458,22 @@ export class CfgBuilder {
     // Store the task in a local that survives across the Suspend yield.
     const taskLocal: LocalId = this.allocLocal(innerTypeId);
     this.emitAssign(place(taskLocal), { kind: "Use", operand: innerOperand });
-    // Emit a Call to the `await` intrinsic. The C codegen recognizes this
-    // intrinsic and emits the proper poll-and-extract sequence.
     const resultLocal: LocalId = this.allocLocal(resultTypeId);
+    // Emit a `Suspend` terminator at the await point so Phase 8
+    // `AsyncBorrowCheck` can enforce the Yield Invalidation Theorem
+    // (E0710) against Unique loans live across the yield. The
+    // subsequent `Call` to the `await` intrinsic (on the resume block)
+    // is what C codegen lowers to the poll-and-extract sequence.
+    const resumeBlock: number = this.allocBlockId();
+    this.suspendCount += 1;
+    this.pushInstr({
+      kind: "Suspend",
+      resumeBlock: makeBlockId(resumeBlock),
+      span: expr.span,
+    });
+    this.finishBlock();
+    this.currentBlockId = resumeBlock;
+    this.currentInstrs = [];
     if (this.awaitIntrinsicDefId !== null) {
       const nextBlock: number = this.allocBlockId();
       this.callCount += 1;

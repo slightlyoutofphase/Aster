@@ -324,7 +324,7 @@ export function amuEncodeIntrinsicCanonicalId(intrinsicPayload: number): number 
  * @returns One of {@link AMU_CANONICAL_INTRINSIC} / LOCAL / FOREIGN.
  */
 export function amuCanonicalSpace(canonicalId: number): number {
-  return (canonicalId >>> 0) & AMU_CANONICAL_SPACE_MASK;
+  return ((canonicalId >>> 0) & AMU_CANONICAL_SPACE_MASK) >>> 0;
 }
 
 /**

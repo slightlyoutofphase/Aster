@@ -198,6 +198,30 @@ export class StmtChecker {
     if (moveMode) {
       this.exprChecker.checkFinalizerPartialMove(init, span);
     }
+    // Named closure bindings are pre-bound so the body can resolve the
+    // closure's own name (Master Plan §13.4.1: E0614 direct recursion).
+    if (init.kind === "Closure" && pattern.kind === "Ident") {
+      let annotated: TypeId | null = null;
+      if (typeAnn !== null) {
+        annotated = this.exprChecker.resolveTypeNode(typeAnn);
+        this.exprChecker.rejectRuntimeNat(annotated, typeAnn.span);
+      }
+      const bindType: TypeId = this.exprChecker.bindNamedClosureThenCheck(
+        pattern.name,
+        init,
+        annotated,
+        expected,
+        mutable,
+      );
+      if (this.exprChecker.consumeLastClosureRequiresUnique()) {
+        this.bodyContext.markUniqueCaptureLocal(pattern.name);
+      }
+      if (this.exprChecker.consumeLastClosureCapturedBorrow()) {
+        this.bodyContext.markBorrowCapturingClosureLocal(pattern.name);
+      }
+      void bindType;
+      return this.exprChecker.voidType;
+    }
     let bindType: TypeId;
     if (typeAnn !== null) {
       // Resolve the annotation type via the TYPE namespace (where
@@ -226,6 +250,9 @@ export class StmtChecker {
     // Bind the pattern (allocates ephemeral DefIds and records each
     // name's TypeId and mutability in the BodyContext).
     this.exprChecker.bindPattern(pattern, bindType, mutable);
+    if (pattern.kind === "Ident" && this.exprChecker.exprCapturesLocalBorrowRegions(init)) {
+      this.exprChecker.noteBorrowedRegionTaskLocal(pattern.name);
+    }
     // Spec §8.2 / audit §2.2: Unique-capture closures assigned to a
     // local must be tracked so call sites can require `var`.
     if (init.kind === "Closure" && this.exprChecker.consumeLastClosureRequiresUnique()) {
@@ -236,6 +263,13 @@ export class StmtChecker {
       // Clear the flag when the init was not a Unique-capture closure
       // (checkClosure may have set it on a nested expression).
       void this.exprChecker.consumeLastClosureRequiresUnique();
+    }
+    if (init.kind === "Closure" && this.exprChecker.consumeLastClosureCapturedBorrow()) {
+      if (pattern.kind === "Ident") {
+        this.bodyContext.markBorrowCapturingClosureLocal(pattern.name);
+      }
+    } else {
+      void this.exprChecker.consumeLastClosureCapturedBorrow();
     }
     return this.exprChecker.voidType;
   }

@@ -1,0 +1,27 @@
+// Isolated LSWR ambiguity: two complete overlapping witnesses so Phase 9
+// can emit E0801 without being starved by unrelated type errors.
+
+module test.comprehensive_bad_code_part_lswr
+
+use core.{Bool}
+
+interface IsolatedLog do
+    fun log(self: ref Self)
+end
+
+pub struct IsolatedTarget do
+    pub n: U32
+end
+
+// 1. OVERLAPPING LSWR WITNESSES (E0801)
+conform IsolatedTarget to IsolatedLog do
+    fun log(self: ref IsolatedTarget) do end
+end
+
+conform IsolatedTarget to IsolatedLog where IsolatedTarget == IsolatedTarget do
+    fun log(self: ref IsolatedTarget) do end
+end
+
+fun fail_isolated_lswr(t: IsolatedTarget) do
+    t.log()
+end

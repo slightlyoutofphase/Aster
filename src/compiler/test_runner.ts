@@ -43,7 +43,7 @@ import { platform } from "node:os";
 import { DiagnosticEngine, type Diagnostic } from "./driver/DiagnosticEngine";
 import { Workspace } from "./driver/Workspace";
 import { CacheManager } from "./driver/CacheManager";
-import { Driver } from "./driver/Driver";
+import { Driver, CYCLE_DIAGNOSTIC_CODE, type QueryContext } from "./driver/Driver";
 import { QueryOrchestrator, type BuildResult } from "./driver/QueryOrchestrator";
 import { AmuReader } from "./amu/AmuReader";
 import {
@@ -59,34 +59,53 @@ import {
   PackageLoader,
   E0301_NAMESPACE_FIREWALL,
   E0302_CIRCULAR_DEP,
+  E0303_MANIFEST_PARSE,
+  E0304_DEP_NOT_FOUND,
   E0305_HASH_MISMATCH,
   type WorkspaceDag,
 } from "./phase1_workspace/PackageLoader";
 import { lexFile } from "./phase2_lexer/Lexer";
-import { parseFile, type ParseError } from "./phase3_parser/Parser";
+import { parseFile, parseFileWithRecovery, type ParseError } from "./phase3_parser/Parser";
 import {
   bindModule,
+  NameBinder,
   registerIntrinsics,
+  makeNullCrossModuleResolver,
   type CrossModuleResolver,
   type BindingError,
   type ResolvedModule,
+  W0039_CONFUSABLE_IDENTIFIER,
 } from "./phase4_resolve/NameBinder";
 import { DefTable, type Scope, type Namespace } from "./phase4_resolve/DefTable";
 import { SignatureChecker, type SignatureError } from "./phase5_signature_type/SignatureCheck";
+import { CTypeLayout } from "./phase10_codegen_c/CTypeLayout";
+import { CExprLowering } from "./phase10_codegen_c/CExprLowering";
 import { AttributeEval } from "./phase5_signature_type/AttributeEval";
-import { TypeInterner } from "./common/Types";
+import { TypeInterner, voidType } from "./common/Types";
+import { makeLocalId, type MirFunction, type Operand } from "./mir/MirNodes";
+import { LoanTracker } from "./phase8_borrow/LoanTracker";
+import { RegionGraph } from "./phase8_borrow/RegionGraph";
+import {
+  AsyncBorrowCheck,
+  emptyAsyncContext,
+  E0711_SPAWN_INVALIDATED_CAPTURE,
+} from "./phase8_borrow/AsyncBorrowCheck";
+import { MetaVm, DENIED_META_CAPABILITIES } from "./phase6_meta_ctfe/MetaVm";
+import { E0401_META_CAPABILITY_VIOLATION } from "./phase6_meta_ctfe/HygieneContext";
+import { canonicalPayload, isForeignCanonicalId, isLocalCanonicalId } from "./common/Builtins";
 import type { DefId } from "./common/Symbol";
 import { makeModuleId } from "./common/Symbol";
-import { ok, type Result, type LookupResult } from "./common/Result";
+import { ok, type Result, type LookupResult, notFound } from "./common/Result";
 import { ConformanceEnv, type WitnessId } from "./phase4_resolve/ConformanceEnv";
 import { parseArgs, DEFAULT_CONFIG, type CompilerConfig } from "./main";
 import {
   LswrResolver,
   makeProactiveLswrQuery,
+  E0802_NO_CONFORMANCE,
   type LswrDiagnostic,
 } from "./phase9_mono/LswrResolver";
 import type { SourceSpan } from "./common/Span";
-import { makeFileId } from "./common/Span";
+import { makeFileId, SYNTHETIC_SPAN } from "./common/Span";
 import {
   runLexerUnitTests,
   runParserUnitTests,
@@ -139,6 +158,43 @@ export const TEST_PACKAGES: readonly {
   { dir: "const_fun_quick_test", expect: "compile" },
   { dir: "task_smoke_test", expect: "compile" },
   { dir: "comprehensive_bad_code", expect: "fail" },
+];
+
+/**
+ * Numbered mandated-failure Aster packages compiled by {@link runBadCodeFullTests}.
+ *
+ * These suites cannot all live in `TEST_PACKAGES`: lexer/UTF-8 packages
+ * abort lex of their file, CTFE-limit needs `--ctfe-step-limit`, and
+ * load-level packages fail before parse. Each entry is a directory under
+ * `src/libaster/test/` containing `<dir>.aster` with `// N. TITLE (E0xxx)`
+ * case headers.
+ */
+const NUMBERED_BAD_CODE_SUITES: readonly {
+  readonly dir: string;
+  readonly extraFlags: string;
+}[] = [
+  { dir: "comprehensive_bad_code", extraFlags: "" },
+  { dir: "comprehensive_bad_code_part_lexer", extraFlags: "" },
+  { dir: "comprehensive_bad_code_part_lswr", extraFlags: "" },
+  { dir: "comprehensive_bad_code_part_ctfe_limit", extraFlags: "--ctfe-step-limit 200000" },
+  { dir: "comprehensive_bad_code_part_utf8", extraFlags: "" },
+  { dir: "comprehensive_bad_code_part_parser", extraFlags: "" },
+  { dir: "comprehensive_bad_code_part_privacy", extraFlags: "" },
+  { dir: "comprehensive_bad_code_part_macro_recursion", extraFlags: "" },
+];
+
+/**
+ * Workspace/loader bad-code packages that fail with a specific diagnostic
+ * whose span is typically synthetic (no numbered source region).
+ */
+const LOAD_BAD_CODE_SUITES: readonly {
+  readonly dir: string;
+  readonly expectedCode: string;
+}[] = [
+  { dir: "comprehensive_bad_code_part_namespace_firewall", expectedCode: E0301_NAMESPACE_FIREWALL },
+  { dir: "comprehensive_bad_code_part_hash_mismatch", expectedCode: E0305_HASH_MISMATCH },
+  { dir: "comprehensive_bad_code_part_dep_not_found", expectedCode: E0304_DEP_NOT_FOUND },
+  { dir: "comprehensive_bad_code_part_manifest_parse", expectedCode: E0303_MANIFEST_PARSE },
 ];
 
 /**
@@ -369,6 +425,40 @@ function invokeAstercBuild(
 
   const diagnostics: unknown[] = parseCliJsonDiagnostics(stdout, stderr);
 
+  return {
+    stdout,
+    stderr,
+    output: stdout + stderr,
+    diagnostics,
+  };
+}
+
+/**
+ * Invoke `asterc` with an arbitrary argument string (dump / pkg lock / etc.).
+ *
+ * @param argString - Arguments after `main.ts`, e.g. `dump file.amu --format json`.
+ * @returns Captured streams and parsed `--format json` diagnostics.
+ */
+function invokeAstercCli(argString: string): AstercBuildResult {
+  const cliPath: string = join(process.cwd(), "src", "compiler", "main.ts");
+  const cmd: string = `npx tsx "${cliPath}" ${argString}`.trim();
+  let stdout: string;
+  let stderr: string;
+  try {
+    stdout = execSync(cmd, {
+      encoding: "utf8",
+      cwd: process.cwd(),
+      stdio: ["ignore", "pipe", "pipe"],
+      maxBuffer: 16 * 1024 * 1024,
+      timeout: 60_000,
+    });
+    stderr = "";
+  } catch (e: unknown) {
+    const errObj = e as { stdout?: string; stderr?: string };
+    stdout = String(errObj.stdout ?? "");
+    stderr = String(errObj.stderr ?? "");
+  }
+  const diagnostics: unknown[] = parseCliJsonDiagnostics(stdout, stderr);
   return {
     stdout,
     stderr,
@@ -2423,6 +2513,509 @@ function runE0801SpanTest(): TestResult {
 }
 
 /**
+ * Prove {@link E0802_NO_CONFORMANCE} is emitted when LSWR finds no witness.
+ *
+ * @returns A {@link TestResult} for the E0802 emit path.
+ */
+function runE0802NoneTest(): TestResult {
+  try {
+    const sigma = new ConformanceEnv();
+    const lswrResolver = new LswrResolver(sigma);
+    const callSiteSpan: SourceSpan = {
+      file: makeFileId(10),
+      line: 7,
+      column: 1,
+      length: 8,
+    };
+    const res = lswrResolver.resolve({
+      target: 1001 as DefId,
+      iface: 2001 as DefId,
+      span: callSiteSpan,
+    });
+    if (res.kind !== "None") {
+      return {
+        name: "e0802_none_test",
+        passed: false,
+        detail: `expected None resolution, got ${res.kind}`,
+      };
+    }
+    const diags: readonly LswrDiagnostic[] = lswrResolver.diagnosticsRef;
+    const hit: boolean = diags.some((d) => d.code === E0802_NO_CONFORMANCE);
+    return {
+      name: "e0802_none_test",
+      passed: hit,
+      detail: hit
+        ? "E0802 emitted for empty witness set"
+        : `expected E0802; got [${diags.map((d) => d.code).join(", ")}]`,
+    };
+  } catch (caught: unknown) {
+    return {
+      name: "e0802_none_test",
+      passed: false,
+      detail: `exception in e0802_none_test: ${caught instanceof Error ? caught.message : String(caught)}`,
+    };
+  }
+}
+
+/**
+ * Prove MetaVm capability traps emit E0401 when filesystem is denied.
+ *
+ * @returns A {@link TestResult} for the E0401 capability emit path.
+ */
+function runE0401CapabilityTest(): TestResult {
+  try {
+    const vm = new MetaVm(
+      DENIED_META_CAPABILITIES,
+      () => Promise.resolve(notFound()),
+      () => "runtime",
+    );
+    const granted: boolean = vm.checkCapability("filesystem", null);
+    const hit: boolean = vm.errorsRef.some((e) => e.code === E0401_META_CAPABILITY_VIOLATION);
+    const passed: boolean = granted === false && hit;
+    return {
+      name: "e0401_capability_test",
+      passed,
+      detail: passed
+        ? "E0401 emitted for denied filesystem capability"
+        : `granted=${granted}; codes=[${vm.errorsRef.map((e) => e.code).join(", ")}]`,
+    };
+  } catch (caught: unknown) {
+    return {
+      name: "e0401_capability_test",
+      passed: false,
+      detail: `exception in e0401_capability_test: ${caught instanceof Error ? caught.message : String(caught)}`,
+    };
+  }
+}
+
+/**
+ * Prove spawn-capture checking emits E0711 for an already-invalidated loan.
+ *
+ * @returns A {@link TestResult} for the E0711 emit path.
+ */
+function runE0711SpawnTest(): TestResult {
+  try {
+    const tracker = new LoanTracker();
+    const origin = tracker.allocOriginId();
+    const place = { local: makeLocalId(0), projections: [] };
+    const loanId = tracker.issueLoan(place, "Shared", origin, 0, 0, SYNTHETIC_SPAN, null);
+    tracker.invalidateLoan(loanId);
+    const body = { locals: [], argCount: 0, blocks: [] };
+    const graph = new RegionGraph(body, tracker);
+    const checker = new AsyncBorrowCheck(
+      body,
+      tracker,
+      graph,
+      new TypeInterner(),
+      () => undefined,
+      emptyAsyncContext(),
+    );
+    checker.recordSpawnCapture(place, SYNTHETIC_SPAN);
+    const hit: boolean = checker.diagnosticsRef.some(
+      (d) => d.code === E0711_SPAWN_INVALIDATED_CAPTURE,
+    );
+    return {
+      name: "e0711_spawn_test",
+      passed: hit,
+      detail: hit
+        ? "E0711 emitted for invalidated spawn capture"
+        : `expected E0711; got [${checker.diagnosticsRef.map((d) => d.code).join(", ")}]`,
+    };
+  } catch (caught: unknown) {
+    return {
+      name: "e0711_spawn_test",
+      passed: false,
+      detail: `exception in e0711_spawn_test: ${caught instanceof Error ? caught.message : String(caught)}`,
+    };
+  }
+}
+
+/**
+ * Prove NameBinder emits W0039 for Latin/Cyrillic confusable identifiers
+ * in the same scope (UTS #39).
+ *
+ * @returns A {@link TestResult} for the W0039 emit path.
+ */
+function runW0039ConfusableTest(): TestResult {
+  try {
+    const source: string = "module test.w0039\nfun a() do\nend\nfun \u0430() do\nend\n";
+    const fid = makeFileId(1);
+    const bytes: Uint8Array = new TextEncoder().encode(source);
+    const lexResult = lexFile(fid, bytes);
+    if (!lexResult.ok) {
+      return {
+        name: "w0039_confusable_test",
+        passed: false,
+        detail: `lex failed: ${lexResult.error[0]?.code ?? "?"}`,
+      };
+    }
+    const parseResult = parseFile(fid, lexResult.value);
+    if (!parseResult.ok) {
+      return {
+        name: "w0039_confusable_test",
+        passed: false,
+        detail: `parse failed: ${parseResult.error[0]?.code ?? "?"}`,
+      };
+    }
+    const defTable: DefTable = new DefTable();
+    registerIntrinsics(defTable);
+    const bindResult = bindModule(defTable, parseResult.value, makeModuleId(1), "test.w0039");
+    const errors: readonly BindingError[] = bindResult.ok
+      ? bindResult.value.bindingErrors
+      : bindResult.error;
+    const hit: boolean = errors.some((e) => e.code === W0039_CONFUSABLE_IDENTIFIER);
+    return {
+      name: "w0039_confusable_test",
+      passed: hit,
+      detail: hit
+        ? "W0039 emitted for Latin/Cyrillic confusable pair"
+        : `expected W0039; got [${errors.map((e) => e.code).join(", ")}]`,
+    };
+  } catch (caught: unknown) {
+    return {
+      name: "w0039_confusable_test",
+      passed: false,
+      detail: `exception in w0039_confusable_test: ${caught instanceof Error ? caught.message : String(caught)}`,
+    };
+  }
+}
+
+/**
+ * Prove the query engine emits E0000 on a cyclic demand path (§5.1).
+ *
+ * @returns A {@link TestResult} for the E0000 emit path.
+ */
+async function runE0000CycleTest(): Promise<TestResult> {
+  const tmpDir: string = mkdtempSync(join(tmpdir(), "aster-e0000-"));
+  try {
+    const engine: DiagnosticEngine = new DiagnosticEngine(50);
+    const cache: CacheManager = new CacheManager(tmpDir, engine);
+    const driver: Driver = new Driver(cache, engine);
+    driver.register("cycle_a", async (_key: number, ctx: QueryContext) => {
+      return ctx.demand<number, string>("cycle_b", 1);
+    });
+    driver.register("cycle_b", async (_key: number, ctx: QueryContext) => {
+      return ctx.demand<number, string>("cycle_a", 1);
+    });
+    const result = await driver.demand<number, string>("cycle_a", 1);
+    const hasCode: boolean = engine.all.some((d) => d.code === CYCLE_DIAGNOSTIC_CODE);
+    const passed: boolean = !result.ok && hasCode;
+    return {
+      name: "e0000_cycle_test",
+      passed,
+      detail: passed
+        ? "E0000 emitted for cyclic query demand"
+        : `ok=${result.ok}; codes=[${engine.all.map((d) => d.code).join(", ")}]`,
+    };
+  } catch (caught: unknown) {
+    return {
+      name: "e0000_cycle_test",
+      passed: false,
+      detail: `exception in e0000_cycle_test: ${caught instanceof Error ? caught.message : String(caught)}`,
+    };
+  } finally {
+    try {
+      rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+    } catch (cleanupErr: unknown) {
+      void cleanupErr;
+    }
+  }
+}
+
+/**
+ * Prove Driver emits F0001 when a demand names an unregistered query.
+ *
+ * @returns A {@link TestResult} for the F0001 emit path.
+ */
+async function runF0001MissingProviderTest(): Promise<TestResult> {
+  const tmpDir: string = mkdtempSync(join(tmpdir(), "aster-f0001-"));
+  try {
+    const engine: DiagnosticEngine = new DiagnosticEngine(50);
+    const cache: CacheManager = new CacheManager(tmpDir, engine);
+    const driver: Driver = new Driver(cache, engine);
+    const result = await driver.demand<number, string>("no_such_query", 1);
+    const hit: boolean = engine.all.some((d) => d.code === "F0001");
+    const passed: boolean = !result.ok && hit;
+    return {
+      name: "f0001_missing_provider_test",
+      passed,
+      detail: passed
+        ? "F0001 emitted for unregistered query provider"
+        : `ok=${result.ok}; codes=[${engine.all.map((d) => d.code).join(", ")}]`,
+    };
+  } catch (caught: unknown) {
+    return {
+      name: "f0001_missing_provider_test",
+      passed: false,
+      detail: `exception in f0001_missing_provider_test: ${caught instanceof Error ? caught.message : String(caught)}`,
+    };
+  } finally {
+    try {
+      rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+    } catch (cleanupErr: unknown) {
+      void cleanupErr;
+    }
+  }
+}
+
+/**
+ * Prove Driver emits F0002 when a registered provider rejects.
+ *
+ * @returns A {@link TestResult} for the F0002 emit path.
+ */
+async function runF0002ProviderRejectTest(): Promise<TestResult> {
+  const tmpDir: string = mkdtempSync(join(tmpdir(), "aster-f0002-"));
+  try {
+    const engine: DiagnosticEngine = new DiagnosticEngine(50);
+    const cache: CacheManager = new CacheManager(tmpDir, engine);
+    const driver: Driver = new Driver(cache, engine);
+    driver.register("boom", async () => Promise.reject(new Error("intentional provider reject")));
+    const result = await driver.demand<number, string>("boom", 1);
+    const hit: boolean = engine.all.some((d) => d.code === "F0002");
+    const passed: boolean = !result.ok && hit;
+    return {
+      name: "f0002_provider_reject_test",
+      passed,
+      detail: passed
+        ? "F0002 emitted for rejected query provider"
+        : `ok=${result.ok}; codes=[${engine.all.map((d) => d.code).join(", ")}]`,
+    };
+  } catch (caught: unknown) {
+    return {
+      name: "f0002_provider_reject_test",
+      passed: false,
+      detail: `exception in f0002_provider_reject_test: ${caught instanceof Error ? caught.message : String(caught)}`,
+    };
+  } finally {
+    try {
+      rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+    } catch (cleanupErr: unknown) {
+      void cleanupErr;
+    }
+  }
+}
+
+/**
+ * Prove `asterc dump` of a missing file emits F0010.
+ *
+ * @returns A {@link TestResult} for the F0010 emit path.
+ */
+function runF0010DumpMissingFileTest(): TestResult {
+  try {
+    const missing: string = join(tmpdir(), `aster-missing-${Date.now()}.amu`);
+    const res: AstercBuildResult = invokeAstercCli(`dump "${missing}" --format json`);
+    const hit: boolean = res.diagnostics.some((d: unknown): boolean => {
+      if (typeof d !== "object" || d === null) {
+        return false;
+      }
+      return (d as { code?: unknown }).code === "F0010";
+    });
+    return {
+      name: "f0010_dump_missing_file_test",
+      passed: hit,
+      detail: hit
+        ? "F0010 emitted for missing dump target"
+        : `expected F0010; diags=[${res.diagnostics.map(formatUnknownDiag).join("; ")}] output=${res.output.slice(0, 240)}`,
+    };
+  } catch (caught: unknown) {
+    return {
+      name: "f0010_dump_missing_file_test",
+      passed: false,
+      detail: `exception in f0010_dump_missing_file_test: ${caught instanceof Error ? caught.message : String(caught)}`,
+    };
+  }
+}
+
+/**
+ * Prove `asterc pkg lock` without a target emits F0011.
+ *
+ * @returns A {@link TestResult} for the F0011 emit path.
+ */
+function runF0011PkgLockMissingTargetTest(): TestResult {
+  try {
+    const res: AstercBuildResult = invokeAstercCli("pkg lock --format json");
+    const hit: boolean = res.diagnostics.some((d: unknown): boolean => {
+      if (typeof d !== "object" || d === null) {
+        return false;
+      }
+      return (d as { code?: unknown }).code === "F0011";
+    });
+    return {
+      name: "f0011_pkg_lock_missing_target_test",
+      passed: hit,
+      detail: hit
+        ? "F0011 emitted for pkg lock without a target"
+        : `expected F0011; diags=[${res.diagnostics.map(formatUnknownDiag).join("; ")}] output=${res.output.slice(0, 240)}`,
+    };
+  } catch (caught: unknown) {
+    return {
+      name: "f0011_pkg_lock_missing_target_test",
+      passed: false,
+      detail: `exception in f0011_pkg_lock_missing_target_test: ${caught instanceof Error ? caught.message : String(caught)}`,
+    };
+  }
+}
+
+/**
+ * Prove `asterc dump` of a truncated AMU emits E9002.
+ *
+ * @returns A {@link TestResult} for the E9002 emit path.
+ */
+function runE9002DumpCorruptAmuTest(): TestResult {
+  const tmpDir: string = mkdtempSync(join(tmpdir(), "aster-e9002-"));
+  try {
+    const amuPath: string = join(tmpDir, "corrupt.amu");
+    writeFileSync(amuPath, "not-an-amu");
+    const res: AstercBuildResult = invokeAstercCli(`dump "${amuPath}" --format json`);
+    const hit: boolean = res.diagnostics.some((d: unknown): boolean => {
+      if (typeof d !== "object" || d === null) {
+        return false;
+      }
+      return (d as { code?: unknown }).code === "E9002";
+    });
+    return {
+      name: "e9002_dump_corrupt_amu_test",
+      passed: hit,
+      detail: hit
+        ? "E9002 emitted for corrupt AMU dump"
+        : `expected E9002; diags=[${res.diagnostics.map(formatUnknownDiag).join("; ")}] output=${res.output.slice(0, 240)}`,
+    };
+  } catch (caught: unknown) {
+    return {
+      name: "e9002_dump_corrupt_amu_test",
+      passed: false,
+      detail: `exception in e9002_dump_corrupt_amu_test: ${caught instanceof Error ? caught.message : String(caught)}`,
+    };
+  } finally {
+    try {
+      rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+    } catch (cleanupErr: unknown) {
+      void cleanupErr;
+    }
+  }
+}
+
+/**
+ * Prove the parser records E0099 when the module-loop guard trips.
+ *
+ * @returns A {@link TestResult} for the E0099 emit path.
+ */
+function runE0099ParserGuardTest(): TestResult {
+  try {
+    const junk: string = "42\n".repeat(100_001);
+    const source: string = `module test.e0099\n${junk}`;
+    const fid = makeFileId(1);
+    const bytes: Uint8Array = new TextEncoder().encode(source);
+    const lexResult = lexFile(fid, bytes);
+    if (!lexResult.ok) {
+      return {
+        name: "e0099_parser_guard_test",
+        passed: false,
+        detail: `lex failed: ${lexResult.error[0]?.code ?? "?"}`,
+      };
+    }
+    const parsed = parseFileWithRecovery(fid, lexResult.value);
+    const hit: boolean = parsed.errors.some((e: ParseError) => e.code === "E0099");
+    return {
+      name: "e0099_parser_guard_test",
+      passed: hit,
+      detail: hit
+        ? "E0099 emitted for parser module-loop guard"
+        : `expected E0099; got [${parsed.errors.map((e) => e.code).join(", ")}]`,
+    };
+  } catch (caught: unknown) {
+    return {
+      name: "e0099_parser_guard_test",
+      passed: false,
+      detail: `exception in e0099_parser_guard_test: ${caught instanceof Error ? caught.message : String(caught)}`,
+    };
+  }
+}
+
+/**
+ * Prove C expression lowering reports E0901 for a poison direct callee.
+ *
+ * @returns A {@link TestResult} for the E0901 emit path.
+ */
+function runE0901UnresolvedCalleeTest(): TestResult {
+  try {
+    const interner: TypeInterner = new TypeInterner();
+    const defTable: DefTable = new DefTable();
+    const checker: SignatureChecker = new SignatureChecker(
+      defTable,
+      interner,
+      makeNullCrossModuleResolver(),
+    );
+    const layout: CTypeLayout = new CTypeLayout(interner, checker, defTable);
+    const voidTy = interner.intern(voidType());
+    const mirFunc: MirFunction = {
+      defId: 1 as DefId,
+      signatureType: voidTy,
+      body: null,
+    };
+    let reportedDetail: string | undefined;
+    const lowering: CExprLowering = new CExprLowering(
+      interner,
+      layout,
+      checker,
+      defTable,
+      mirFunc,
+      () => undefined,
+      null,
+      new Set<DefId>(),
+      (detail?: string): void => {
+        reportedDetail = detail ?? "";
+      },
+    );
+    const funcOperand: Operand = { kind: "Const", value: { kind: "Null", type: voidTy } };
+    const cText: string = lowering.lowerCall(undefined, [], funcOperand);
+    const hit: boolean = reportedDetail !== undefined && cText.includes("E0901 unresolved callee");
+    return {
+      name: "e0901_unresolved_callee_test",
+      passed: hit,
+      detail: hit
+        ? `E0901 reporter fired (${reportedDetail ?? ""})`
+        : `reported=${reportedDetail ?? "none"}; c=${cText}`,
+    };
+  } catch (caught: unknown) {
+    return {
+      name: "e0901_unresolved_callee_test",
+      passed: false,
+      detail: `exception in e0901_unresolved_callee_test: ${caught instanceof Error ? caught.message : String(caught)}`,
+    };
+  }
+}
+
+/**
+ * Prove NameBinder emits E0000 when synthesized decls are bound before surface.
+ *
+ * @returns A {@link TestResult} for the NameBinder E0000 emit path.
+ */
+function runE0000BinderOrderTest(): TestResult {
+  try {
+    const defTable: DefTable = new DefTable();
+    registerIntrinsics(defTable);
+    const binder: NameBinder = new NameBinder(defTable, makeModuleId(1), "test.e0000_binder");
+    const result = binder.bindSynthesizedDecls([]);
+    const errors: readonly BindingError[] = result.ok ? [] : result.error;
+    const hit: boolean = errors.some((e) => e.code === "E0000");
+    return {
+      name: "e0000_binder_order_test",
+      passed: hit,
+      detail: hit
+        ? "E0000 emitted for bindSynthesizedDecls before surface"
+        : `ok=${result.ok}; codes=[${errors.map((e) => e.code).join(", ")}]`,
+    };
+  } catch (caught: unknown) {
+    return {
+      name: "e0000_binder_order_test",
+      passed: false,
+      detail: `exception in e0000_binder_order_test: ${caught instanceof Error ? caught.message : String(caught)}`,
+    };
+  }
+}
+
+/**
  * Test CLI argument validation: unknown flags and invalid --emit modes must emit F0012.
  */
 export function runCliArgsValidationTest(): TestResult {
@@ -2578,56 +3171,52 @@ function asJsonDiagnostic(value: unknown): Result<JsonDiagnostic, string> {
 }
 
 /**
- * Run the `bad_code_full` stage (Master Plan §6.4 / §20.2 / audit §2.30).
+ * Extract a required diagnostic code from a numbered-case title such as
+ * `IF WITHOUT ELSE UNIFICATION (E0602)`.
  *
- * Compiles `comprehensive_bad_code` through the full pipeline with
- * `--format json` and asserts that **every** numbered mandated-failure
- * case region has at least one error/fatal diagnostic whose span line
- * falls inside that region (same source file). A loose total-error
- * count is not sufficient: the suite exists to prove each case is
- * rejected.
- *
- * Uses a high `--max-errors` ceiling so late cases are not starved by
- * early diagnostics from dependencies or earlier cases.
- *
- * @returns A single-element result array for `bad_code_full`.
+ * @param title - The case title after `// N. `.
+ * @returns The `E0xxx`/`F0xxx` code, or `null` when the title has none.
  */
-function runBadCodeFullTests(): TestResult[] {
-  const asterPath: string = join(
-    LIBASTER_TEST_DIR,
-    "comprehensive_bad_code",
-    "comprehensive_bad_code.aster",
-  );
-  const manifestPath: string = join(
-    LIBASTER_TEST_DIR,
-    "comprehensive_bad_code",
-    "package.manifest",
-  );
+function expectedCodeFromBadCodeTitle(title: string): string | null {
+  const m: RegExpMatchArray | null = title.match(/\(((?:E|F)\d{4})\)\s*$/);
+  return m !== null && m[1] !== undefined ? m[1] : null;
+}
+
+/**
+ * Compile one numbered bad-code package and assert every `// N. TITLE`
+ * region is covered by an error/fatal diagnostic (and by the title's
+ * expected code when present).
+ *
+ * @param dir         - Package directory name under `src/libaster/test`.
+ * @param extraFlags  - Extra CLI flags (e.g. `--ctfe-step-limit 200000`).
+ * @returns A {@link TestResult} named `bad_code_full:<dir>`.
+ */
+function runOneNumberedBadCodeSuite(dir: string, extraFlags: string): TestResult {
+  const asterPath: string = join(LIBASTER_TEST_DIR, dir, `${dir}.aster`);
+  const manifestPath: string = join(LIBASTER_TEST_DIR, dir, "package.manifest");
+  const testName: string = `bad_code_full:${dir}`;
   try {
     if (!existsSync(asterPath) || !existsSync(manifestPath)) {
-      return [
-        {
-          name: "bad_code_full",
-          passed: false,
-          detail: `missing bad-code sources at ${asterPath}`,
-        },
-      ];
+      return { name: testName, passed: false, detail: `missing bad-code sources at ${asterPath}` };
     }
-    const source: string = readFileSync(asterPath, { encoding: "utf8" });
+    let source: string;
+    try {
+      source = readFileSync(asterPath, { encoding: "utf8" });
+    } catch {
+      // Invalid UTF-8 suites still have ASCII `// N.` headers; decode
+      // replacement characters so case locations remain usable.
+      source = readFileSync(asterPath).toString("utf8");
+    }
     const cases: readonly BadCodeCase[] = locateBadCodeCases(source);
     if (cases.length === 0) {
-      return [
-        {
-          name: "bad_code_full",
-          passed: false,
-          detail: "no numbered mandated-failure cases found in comprehensive_bad_code.aster",
-        },
-      ];
+      return {
+        name: testName,
+        passed: false,
+        detail: `no numbered mandated-failure cases found in ${dir}.aster`,
+      };
     }
 
-    // High ceiling: every numbered case must still be reachable for
-    // typecheck/borrow diagnostics after dependency noise is emitted.
-    const buildRes: AstercBuildResult = invokeAstercBuild(manifestPath, "", 10_000);
+    const buildRes: AstercBuildResult = invokeAstercBuild(manifestPath, extraFlags, 10_000);
     const jsonDiags: JsonDiagnostic[] = [];
     for (const entry of buildRes.diagnostics) {
       const parsed: Result<JsonDiagnostic, string> = asJsonDiagnostic(entry);
@@ -2638,56 +3227,165 @@ function runBadCodeFullTests(): TestResult[] {
     const errorDiags: JsonDiagnostic[] = jsonDiags.filter(
       (d: JsonDiagnostic): boolean => d.severity === "error" || d.severity === "fatal",
     );
+    const asterNeedle: string = `${dir}.aster`.replace(/\\/g, "/");
     const badFileDiags: JsonDiagnostic[] = errorDiags.filter((d: JsonDiagnostic): boolean => {
       if (d.file === undefined || d.line === undefined) {
         return false;
       }
-      return d.file.replace(/\\/g, "/").includes("comprehensive_bad_code.aster");
+      return d.file.replace(/\\/g, "/").includes(asterNeedle);
     });
-
+    // A diagnostic with no file/line must not cover every numbered region
+    // that happens to want the same code (e.g. five E0701 cases). Only
+    // when this suite produced *no* line-mapped hits in the `.aster` file
+    // (UTF-8 load rejection) is a code-only match accepted.
+    const fileHasLineMappedErrors: boolean = badFileDiags.length > 0;
     const uncovered: string[] = [];
     let coveredCount: number = 0;
     for (const c of cases) {
-      const hit: boolean = badFileDiags.some(
-        (d: JsonDiagnostic): boolean =>
-          d.line !== undefined && d.line >= c.startLine && d.line < c.endLine,
-      );
+      const want: string | null = expectedCodeFromBadCodeTitle(c.title);
+      const inRegion = (d: JsonDiagnostic): boolean =>
+        d.line !== undefined && d.line >= c.startLine && d.line < c.endLine;
+      const regionDiags: JsonDiagnostic[] = badFileDiags.filter(inRegion);
+      let hit: boolean;
+      if (want !== null) {
+        hit = regionDiags.some((d: JsonDiagnostic): boolean => d.code === want);
+        if (!hit && !fileHasLineMappedErrors) {
+          hit = errorDiags.some((d: JsonDiagnostic): boolean => d.code === want);
+        }
+      } else {
+        hit = regionDiags.length > 0;
+      }
       if (hit) {
         coveredCount += 1;
       } else {
-        uncovered.push(`${c.number} (${c.title})`);
+        const seen: string = regionDiags.map((d) => d.code ?? "?").join(",");
+        uncovered.push(`${c.number} (${c.title}${seen.length > 0 ? `; got ${seen}` : ""})`);
       }
     }
 
     const caseCount: number = cases.length;
     const totalErrors: number = errorDiags.length;
     const passed: boolean = uncovered.length === 0 && totalErrors >= caseCount;
-
     let detail: string;
     if (passed) {
       detail =
         `${coveredCount}/${caseCount} cases covered; ${totalErrors} error/fatal diagnostic(s) ` +
-        `(${badFileDiags.length} in comprehensive_bad_code.aster)`;
+        `(${badFileDiags.length} in ${dir}.aster)`;
     } else if (uncovered.length > 0) {
       const preview: string = uncovered.slice(0, 12).join("; ");
       const rest: string = uncovered.length > 12 ? ` … +${uncovered.length - 12}` : "";
       detail =
         `${coveredCount}/${caseCount} cases covered; uncovered: ${preview}${rest}; ` +
-        `${totalErrors} error/fatal diagnostic(s) (${badFileDiags.length} in comprehensive_bad_code.aster)`;
+        `${totalErrors} error/fatal diagnostic(s) (${badFileDiags.length} in ${dir}.aster)`;
     } else {
       detail = `total errors ${totalErrors} < case count ${caseCount}`;
     }
-
-    return [{ name: "bad_code_full", passed, detail }];
+    return { name: testName, passed, detail };
   } catch (err: unknown) {
-    return [
-      {
-        name: "bad_code_full",
-        passed: false,
-        detail: `exception in bad_code_full: ${err instanceof Error ? err.message : String(err)}`,
-      },
-    ];
+    return {
+      name: testName,
+      passed: false,
+      detail: `exception in ${testName}: ${err instanceof Error ? err.message : String(err)}`,
+    };
   }
+}
+
+/**
+ * Compile a load-level bad-code package and assert a specific diagnostic code.
+ *
+ * @param dir          - Package directory name under `src/libaster/test`.
+ * @param expectedCode - Required error/fatal diagnostic code.
+ * @returns A {@link TestResult} named `bad_code_full:<dir>`.
+ */
+function runOneLoadBadCodeSuite(dir: string, expectedCode: string): TestResult {
+  const testName: string = `bad_code_full:${dir}`;
+  const manifestPath: string = join(LIBASTER_TEST_DIR, dir, "package.manifest");
+  try {
+    if (!existsSync(manifestPath)) {
+      return { name: testName, passed: false, detail: `missing manifest at ${manifestPath}` };
+    }
+    const buildRes: AstercBuildResult = invokeAstercBuild(manifestPath, "", 50);
+    const jsonDiags: JsonDiagnostic[] = [];
+    for (const entry of buildRes.diagnostics) {
+      const parsed: Result<JsonDiagnostic, string> = asJsonDiagnostic(entry);
+      if (parsed.ok) {
+        jsonDiags.push(parsed.value);
+      }
+    }
+    const hasCode: boolean = jsonDiags.some(
+      (d: JsonDiagnostic): boolean =>
+        d.code === expectedCode && (d.severity === "error" || d.severity === "fatal"),
+    );
+    return {
+      name: testName,
+      passed: hasCode,
+      detail: hasCode
+        ? `${expectedCode} on load-level bad-code package`
+        : `expected ${expectedCode}; got [${jsonDiags.map((d) => d.code ?? "?").join(", ")}]`,
+    };
+  } catch (err: unknown) {
+    return {
+      name: testName,
+      passed: false,
+      detail: `exception in ${testName}: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+}
+
+/**
+ * Load the on-disk circular pair with `src/libaster/test` on the search
+ * path and assert {@link E0302_CIRCULAR_DEP}. CLI default search paths
+ * cannot see these packages as named dependencies.
+ *
+ * @returns A {@link TestResult} for the circular pair.
+ */
+function runCircularBadCodeSuite(): TestResult {
+  const testName: string = "bad_code_full:comprehensive_bad_code_part_circular";
+  try {
+    const [workspace, engine] = freshWorkspaceEngine();
+    const loader: PackageLoader = new PackageLoader(workspace, engine, [LIBASTER_TEST_DIR]);
+    const result: Result<WorkspaceDag, readonly Diagnostic[]> = loader.load(
+      join(LIBASTER_TEST_DIR, "comprehensive_bad_code_part_circular_a"),
+    );
+    const hasE0302: boolean = engine.all.some((d) => d.code === E0302_CIRCULAR_DEP);
+    const passed: boolean = !result.ok && hasE0302;
+    return {
+      name: testName,
+      passed,
+      detail: passed
+        ? "E0302 on on-disk circular bad-code pair"
+        : `expected E0302; got: result.ok=${result.ok}, diagnostics=[${engine.all.map((d) => d.code).join(", ")}]`,
+    };
+  } catch (err: unknown) {
+    return {
+      name: testName,
+      passed: false,
+      detail: `exception in ${testName}: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+}
+
+/**
+ * Run the `bad_code_full` stage (Master Plan §6.4 / §20.2 / audit §2.30).
+ *
+ * Compiles every numbered mandated-failure suite through the full pipeline
+ * with `--format json` and asserts that **every** numbered case region has
+ * the expected error/fatal diagnostic. Also compiles load-level suites that
+ * cannot share a single `.aster` file (namespace firewall, SRI mismatch,
+ * missing dependency, malformed manifest, circular packages).
+ *
+ * @returns One {@link TestResult} per bad-code package.
+ */
+function runBadCodeFullTests(): TestResult[] {
+  const results: TestResult[] = [];
+  for (const suite of NUMBERED_BAD_CODE_SUITES) {
+    results.push(runOneNumberedBadCodeSuite(suite.dir, suite.extraFlags));
+  }
+  for (const suite of LOAD_BAD_CODE_SUITES) {
+    results.push(runOneLoadBadCodeSuite(suite.dir, suite.expectedCode));
+  }
+  results.push(runCircularBadCodeSuite());
+  return results;
 }
 
 /**
@@ -3654,13 +4352,15 @@ async function runAmuSection6EdgeValidityTest(): Promise<TestResult[]> {
           if (id === 0) {
             return false;
           }
-          // Local space (0x40000000 mask): must be in Sec3.
-          if ((id & 0xc000_0000) === 0x4000_0000) {
+          // Local space (`01`): must be in Sec3. Foreign space (`10`):
+          // payload must be a valid Section 2b index. Compare via the
+          // unsigned Canonical-ID helpers — JavaScript `&` is signed i32,
+          // so `(id & 0xC0000000) === 0x80000000` is never true.
+          if (isLocalCanonicalId(id)) {
             return localIds.has(id);
           }
-          // Foreign space (0x80000000 mask): index must be < foreignCount.
-          if ((id & 0xc000_0000) === 0x8000_0000) {
-            return (id & 0x3fff_ffff) < foreignCount;
+          if (isForeignCanonicalId(id)) {
+            return canonicalPayload(id) < foreignCount;
           }
           // Intrinsic / unmapped forbidden.
           return false;
@@ -4337,6 +5037,19 @@ export async function runTests(): Promise<number> {
   // Milestone 0 gate.
   results.push(runAmuLayerTest());
   results.push(runE0801SpanTest());
+  results.push(runE0802NoneTest());
+  results.push(runE0401CapabilityTest());
+  results.push(runE0711SpawnTest());
+  results.push(runW0039ConfusableTest());
+  results.push(await runE0000CycleTest());
+  results.push(runE0000BinderOrderTest());
+  results.push(await runF0001MissingProviderTest());
+  results.push(await runF0002ProviderRejectTest());
+  results.push(runF0010DumpMissingFileTest());
+  results.push(runF0011PkgLockMissingTargetTest());
+  results.push(runE9002DumpCorruptAmuTest());
+  results.push(runE0099ParserGuardTest());
+  results.push(runE0901UnresolvedCalleeTest());
   results.push(runCliArgsValidationTest());
   results.push(runProactiveLswrQueryTest());
   progress("milestone-0");

@@ -87,6 +87,7 @@ import {
   isBuiltinDefId,
 } from "../common/Builtins";
 import type { PrimitiveType, TypeId, TypeRepr } from "../common/Types";
+import { keywordKindFromText } from "../phase2_lexer/Token";
 import { TypeInterner, primType, errorType, voidType, neverType } from "../common/Types";
 import type { DefTable, Namespace } from "../phase4_resolve/DefTable";
 import { Scope, lookupInScopeChain } from "../phase4_resolve/DefTable";
@@ -348,6 +349,13 @@ export const E0407_NON_NOMINAL_CONFORM_TARGET: string = "E0407";
 export const E0408_LOCKED_OPERATOR_OVERLOAD: string = "E0408";
 
 /**
+ * E0619: a `conform` method's effect signature does not match the
+ * required interface method (e.g. `async fun finalize` vs synchronous
+ * `Finalizer::finalize` — Spec §5.5).
+ */
+export const E0619_CONFORM_METHOD_MISMATCH: string = "E0619";
+
+/**
  * The diagnostic code emitted when a `given` context parameter uses a
  * non-nominal type such as a primitive or structural record
  * (Spec §8.6 / audit §2.28).
@@ -545,6 +553,11 @@ export class SignatureChecker {
    * Map/Set of DefIds belonging to `meta fun` declarations.
    */
   private readonly metaFunctionDefIds: Set<number> = new Set();
+  /**
+   * DefIds of functions declared `const fun` or primed from an AMU contract
+   * with `funKind === "const"` (Spec §11.8 / Phase 8 item 3).
+   */
+  private readonly constFunctionDefIds: Set<number> = new Set();
   /**
    * DefIds of functions declared with the `unsafe` modifier
    * (Spec §13.1). Used by Phase 7 to require an `unsafe do` block
@@ -758,6 +771,9 @@ export class SignatureChecker {
         if (decl.modifiers.some((m) => m.kind === "Meta")) {
           this.metaFunctionDefIds.add(declDefId);
         }
+        if (decl.modifiers.some((m) => m.kind === "Const")) {
+          this.constFunctionDefIds.add(declDefId);
+        }
         if (decl.modifiers.some((m) => m.kind === "Unsafe")) {
           this.unsafeFunctionDefIds.add(declDefId);
         }
@@ -779,6 +795,9 @@ export class SignatureChecker {
                 }
                 if (decl.modifiers.some((m) => m.kind === "Meta")) {
                   this.metaFunctionDefIds.add(binding.defId);
+                }
+                if (decl.modifiers.some((m) => m.kind === "Const")) {
+                  this.constFunctionDefIds.add(binding.defId);
                 }
                 if (decl.modifiers.some((m) => m.kind === "Unsafe")) {
                   this.unsafeFunctionDefIds.add(binding.defId);
@@ -939,6 +958,8 @@ export class SignatureChecker {
     // Phase 8 item 3: restore execution kind from typed contract metadata.
     if (funKind === "meta") {
       this.metaFunctionDefIds.add(sig.defId);
+    } else if (funKind === "const") {
+      this.constFunctionDefIds.add(sig.defId);
     } else if (funKind === "extern") {
       this.externFunctionDefIds.add(sig.defId);
     }
@@ -1208,9 +1229,11 @@ export class SignatureChecker {
       });
       return false;
     }
+    const fieldIsPrivate: boolean =
+      field.visibility === null || field.visibility.kind === "Private";
     if (
       this.isPublicType(target) &&
-      field.visibility?.kind === "Private" &&
+      fieldIsPrivate &&
       !this.isPublicFunction(delegatedMethod.value)
     ) {
       this.errors.push({
@@ -3062,7 +3085,11 @@ export class SignatureChecker {
         return this.typeReprFromSignature(targetSig, args, span);
       }
     }
-    // 6) Unresolved.
+    // 6) Unresolved. Reserved words were already reported as E0312 by
+    // the name binder; do not also emit E0401 for the same path.
+    if (keywordKindFromText(first.name) !== null) {
+      return errorType();
+    }
     this.errors.push({
       code: E0401_UNRESOLVED_TYPE,
       message: `Cannot resolve type "${first.name}"`,
@@ -4303,6 +4330,89 @@ export class SignatureChecker {
   private readonly interfaceMethodCache: Map<string, Result<Signature, string>> = new Map();
 
   /**
+   * Record an AMU-primed interface method so {@link lookupInterfaceMethod}
+   * can resolve `Interface::method` without an {@link InterfaceDecl} AST.
+   *
+   * AMU files never contain AST (Spec §14 / Master Plan §18). Interface
+   * methods are restored from Section 3/4 signature contracts during
+   * package prime; this installs the same `${iface}::${name}` cache key
+   * the source path would populate by walking members.
+   *
+   * @param interfaceDefId - Session DefId of the interface.
+   * @param methodName - Source-level method name (e.g. `fmt`).
+   * @param sig - Function signature already primed for the method handle.
+   */
+  public primeInterfaceMethod(interfaceDefId: DefId, methodName: string, sig: Signature): void {
+    const cacheKey: string = `${interfaceDefId as number}::${methodName}`;
+    this.interfaceMethodDefIds.set(cacheKey, sig.defId);
+    this.interfaceMethodCache.set(cacheKey, ok(sig));
+    if (this.cache.get(sig.defId) === undefined) {
+      this.cache.set(sig.defId, sig);
+    }
+  }
+
+  /**
+   * Reconstruct an interface-method {@link Signature} from Fn-typed fields
+   * on an AMU-primed interface contract when no InterfaceDecl AST exists.
+   *
+   * @param interfaceDefId - Session DefId of the interface.
+   * @param ifaceSig - Already-primed interface signature.
+   * @param methodName - Method to find.
+   * @param cacheKey - `${iface}::${name}` cache key.
+   * @returns `ok(sig)` when a Fn-typed field matches; `err` otherwise.
+   */
+  private interfaceMethodFromPrimedContract(
+    interfaceDefId: DefId,
+    ifaceSig: Signature,
+    methodName: string,
+    cacheKey: string,
+  ): Result<Signature, string> {
+    for (const field of ifaceSig.fields) {
+      if (field.name !== methodName || field.ty.kind !== "Fn") {
+        continue;
+      }
+      const fnTy: Extract<TypeRepr, { readonly kind: "Fn" }> = field.ty;
+      let methodDefId: DefId | undefined = this.interfaceMethodDefIds.get(cacheKey);
+      if (methodDefId === undefined) {
+        methodDefId = this.defTable.allocDefId("function", methodName, field.span, interfaceDefId);
+        this.interfaceMethodDefIds.set(cacheKey, methodDefId);
+      }
+      const params: ParamInfo[] = fnTy.params.map((tid: TypeId, i: number): ParamInfo => ({
+        name: i === 0 ? "self" : `p${i}`,
+        ty: this.interner.resolve(tid),
+        hasDefault: false,
+        span: field.span,
+        isTypeParam: false,
+        isConst: false,
+      }));
+      const result: Signature = {
+        defId: methodDefId,
+        kind: "function",
+        selfType: fnTy,
+        fields: [],
+        params,
+        returnType: this.interner.resolve(fnTy.ret),
+        raises: fnTy.raises.map((r: TypeId) => this.interner.resolve(r)),
+        genericParams: ifaceSig.genericParams,
+        layout: null,
+        whereClauses: [],
+        attributes: [],
+      };
+      if (this.cache.get(methodDefId) === undefined) {
+        this.cache.set(methodDefId, result);
+      }
+      const hit: Result<Signature, string> = ok(result);
+      this.interfaceMethodCache.set(cacheKey, hit);
+      return hit;
+    }
+    const miss: Result<Signature, string> = err(
+      `AMU-primed interface DefId ${interfaceDefId as number} has no method "${methodName}"`,
+    );
+    this.interfaceMethodCache.set(cacheKey, miss);
+    return miss;
+  }
+
+  /**
    * Look up a method by name on an interface, returning its resolved
    * {@link Signature}. Used by Phase 7's body typechecker to resolve
    * Tier 2 method calls (Spec §8.4): both the fully-qualified form
@@ -4322,7 +4432,8 @@ export class SignatureChecker {
    * @param methodName     - The source-level name of the method.
    * @returns `ok(sig)` if a matching method exists on the interface;
    *          `err(message)` otherwise (the DefId is not an interface,
-   *          the AST is missing, or no method with that name exists).
+   *          or no method with that name exists). AMU-primed interfaces
+   *          have no AST; methods are restored from signature contracts.
    */
   public lookupInterfaceMethod(
     interfaceDefId: DefId,
@@ -4347,14 +4458,12 @@ export class SignatureChecker {
     // Find the InterfaceDecl AST. The signature checker records every
     // top-level decl in `modulesByDefId`; interface members are nested
     // inside the interface's AST, so we walk the members here.
+    // AMU-primed interfaces never have AST — restore methods from the
+    // Fn-typed fields on the primed contract (Spec §14: AMU is not AST).
     const entry: { readonly decl: Decl; readonly moduleScope: ScopeType } | undefined =
       this.modulesByDefId.get(interfaceDefId);
     if (entry === undefined || entry.decl.kind !== "Interface") {
-      const miss: Result<Signature, string> = err(
-        `Interface AST for DefId ${interfaceDefId as number} not registered`,
-      );
-      this.interfaceMethodCache.set(cacheKey, miss);
-      return miss;
+      return this.interfaceMethodFromPrimedContract(interfaceDefId, ifaceSig, methodName, cacheKey);
     }
     const iface: InterfaceDecl = entry.decl;
     let targetMember: FunDecl | null = null;
@@ -4502,6 +4611,20 @@ export class SignatureChecker {
    */
   public isMetaFunction(defId: DefId): boolean {
     return this.metaFunctionDefIds.has(defId);
+  }
+
+  /**
+   * Check whether a function is a `const fun` (compile-time-callable).
+   *
+   * Source `const` modifiers and AMU-primed `funKind: "const"` both
+   * populate this set so CTFE can classify AMU-loaded callees without
+   * a live {@link FunDecl} (Phase 8 item 3).
+   *
+   * @param defId - The DefId to check.
+   * @returns `true` iff the function is `const fun`.
+   */
+  public isConstFunction(defId: DefId): boolean {
+    return this.constFunctionDefIds.has(defId);
   }
 
   /**
@@ -4818,6 +4941,21 @@ export class SignatureChecker {
   }
 
   /**
+   * Whether a function declaration carries the `async` modifier.
+   *
+   * @param decl - Function AST.
+   * @returns `true` iff `async` is present.
+   */
+  private funDeclIsAsync(decl: FunDecl): boolean {
+    for (const m of decl.modifiers) {
+      if (m.kind === "Async") {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
    * Validate that all `conform` declarations implement required interface methods and associated types.
    */
   public validateConformances(): void {
@@ -4981,6 +5119,25 @@ export class SignatureChecker {
               span: decl.span,
               defId: null,
             });
+          } else if (hasMethod) {
+            const implFun: FunDecl | undefined = decl.members?.find(
+              (m): m is FunDecl =>
+                m !== undefined &&
+                m !== null &&
+                m.kind === "Fun" &&
+                this.declIdentName(m.name) === requiredMethodName,
+            );
+            if (
+              implFun !== undefined &&
+              this.funDeclIsAsync(implFun) !== this.funDeclIsAsync(member)
+            ) {
+              this.errors.push({
+                code: E0619_CONFORM_METHOD_MISMATCH,
+                message: `conformance method "${requiredMethodName}" is ${this.funDeclIsAsync(implFun) ? "async" : "synchronous"} but interface "${ifaceName}" requires a ${this.funDeclIsAsync(member) ? "async" : "synchronous"} method`,
+                span: implFun.span,
+                defId: null,
+              });
+            }
           }
         } else if (member.kind === "AssociatedType") {
           const requiredAssocName: string | null = this.declIdentName(member.name);
