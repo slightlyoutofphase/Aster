@@ -331,7 +331,7 @@ fun fail_comprehension_mode() do
     arr
 end
 
-// 34. CTFE PURITY VIOLATION (E0403)
+// 34. CTFE PURITY VIOLATION (E0426)
 // ----------------------------------------------------------------------------
 fun runtime_only() -> I32 = 42
 

@@ -298,7 +298,7 @@ export function signatureHasDeriveRuntimeInfo(sig: Signature): boolean {
  * Numeric code is `E0417` so it does not collide with plan `E0401`
  * (meta capability violation).
  */
-export const E0401_UNRESOLVED_TYPE: string = "E0417";
+export const E0417_UNRESOLVED_TYPE: string = "E0417";
 
 /**
  * The diagnostic code emitted when a type-level unquote (`#{...}`) is
@@ -309,7 +309,7 @@ export const E0401_UNRESOLVED_TYPE: string = "E0417";
  * Numeric code is `E0418` so it does not collide with plan `E0402`
  * (CTFE step limit).
  */
-export const E0402_TYPE_LEVEL_UNQUOTE: string = "E0418";
+export const E0418_TYPE_LEVEL_UNQUOTE: string = "E0418";
 
 /**
  * The diagnostic code emitted when a recursive type cycle is detected
@@ -320,7 +320,7 @@ export const E0402_TYPE_LEVEL_UNQUOTE: string = "E0418";
  * Numeric code is `E0419` so it does not collide with plan `E0403`
  * (`const`/`meta` calling a non-const function).
  */
-export const E0403_RECURSIVE_TYPE_CYCLE: string = "E0419";
+export const E0419_RECURSIVE_TYPE_CYCLE: string = "E0419";
 
 /**
  * The diagnostic code emitted when a generic argument count mismatch
@@ -338,7 +338,7 @@ export const E0409_GENERIC_ARITY_MISMATCH: string = "E0409";
  * Numeric code is `E0612` (plan object-safety). Macro recursion keeps
  * plan `E0405`.
  */
-export const E0405_NOT_OBJECT_SAFE: string = "E0612";
+export const E0612_NOT_OBJECT_SAFE: string = "E0612";
 
 /**
  * The diagnostic code emitted when a required interface method or
@@ -368,7 +368,7 @@ export const E0408_LOCKED_OPERATOR_OVERLOAD: string = "E0408";
  * Numeric code is `E0425` so it does not collide with plan `E0619`
  * (expression type mismatch).
  */
-export const E0619_CONFORM_METHOD_MISMATCH: string = "E0425";
+export const E0425_CONFORM_METHOD_MISMATCH: string = "E0425";
 
 /**
  * The diagnostic code emitted when a `given` context parameter uses a
@@ -473,7 +473,7 @@ export class SignatureChecker {
   /**
    * The set of DefIds currently being resolved (for recursive cycle
    * detection). When `signatureOf` is re-entered for a DefId already in
-   * this set, an `E0403_RECURSIVE_TYPE_CYCLE` is emitted and an
+   * this set, an `E0419_RECURSIVE_TYPE_CYCLE` is emitted and an
    * `Error`-typed signature is returned.
    */
   private readonly inProgress: Set<number> = new Set();
@@ -1004,7 +1004,7 @@ export class SignatureChecker {
       this.cache.set(key, sig);
       return sig;
     }
-    // Recursive cycle detection. We only emit E0403 when the cycle is
+    // Recursive cycle detection. We only emit E0419 when the cycle is
     // DIRECT: the same struct/enum/union DefId is being resolved as
     // its own direct field type. Indirect recursion through `ptr T`,
     // `ref T`, `Fn(..., T, ...)` is permitted (those types are
@@ -2760,7 +2760,7 @@ export class SignatureChecker {
    * This is the core type-resolution routine. It walks the type AST,
    * resolves path references to their DefIds, and constructs the
    * appropriate `TypeRepr` variant. Type-level unquotes (`#{...}`)
-   * emit `E0402_TYPE_LEVEL_UNQUOTE` and return an `Error` type.
+   * emit `E0418_TYPE_LEVEL_UNQUOTE` and return an `Error` type.
    *
    * @param ty          - The type AST node.
    * @param moduleScope - The module's top-level scope.
@@ -2932,7 +2932,7 @@ export class SignatureChecker {
             return this.resolveTypeNode(node);
           }
           this.errors.push({
-            code: E0402_TYPE_LEVEL_UNQUOTE,
+            code: E0418_TYPE_LEVEL_UNQUOTE,
             message: `Type-level unquote #{...} evaluation deferred: ${evaluated.error}`,
             span: ty.span,
             defId: null,
@@ -2942,7 +2942,7 @@ export class SignatureChecker {
       }
       // No evaluator wired, or the hook deferred (returned `null`).
       this.errors.push({
-        code: E0402_TYPE_LEVEL_UNQUOTE,
+        code: E0418_TYPE_LEVEL_UNQUOTE,
         message: `Type-level unquote #{...} requires Phase 6 (MetaVM) evaluation; signature resolution deferred`,
         span: ty.span,
         defId: null,
@@ -3109,7 +3109,7 @@ export class SignatureChecker {
       return errorType();
     }
     this.errors.push({
-      code: E0401_UNRESOLVED_TYPE,
+      code: E0417_UNRESOLVED_TYPE,
       message: `Cannot resolve type "${first.name}"`,
       span,
       defId: null,
@@ -4296,7 +4296,7 @@ export class SignatureChecker {
   public clearE0402Deferrals(): number {
     const before: number = this.errors.length;
     for (let i: number = this.errors.length - 1; i >= 0; i -= 1) {
-      if (this.errors[i]!.code === E0402_TYPE_LEVEL_UNQUOTE) {
+      if (this.errors[i]!.code === E0418_TYPE_LEVEL_UNQUOTE) {
         this.errors.splice(i, 1);
       }
     }
@@ -4701,7 +4701,7 @@ export class SignatureChecker {
   /**
    * Check object safety of an interface (Spec §6.9).
    *
-   * Emits E0405_NOT_OBJECT_SAFE if any method:
+   * Emits E0612_NOT_OBJECT_SAFE if any method:
    *  - Returns `Self` (directly or nested in generic args / tuples / etc.).
    *  - Has a parameter referencing `Self` (directly or nested).
    *  - Has its own generic parameters (a generic method cannot be
@@ -4722,7 +4722,7 @@ export class SignatureChecker {
           // type arguments are not known at the vtable dispatch site.
           if (m.generics !== null && m.generics.params.length > 0) {
             this.errors.push({
-              code: E0405_NOT_OBJECT_SAFE,
+              code: E0612_NOT_OBJECT_SAFE,
               message: `Interface "${ifaceName}" is not object-safe: method "${methodName}" has generic parameters (cannot be dispatched through a vtable)`,
               span,
               defId: interfaceDefId,
@@ -4732,7 +4732,7 @@ export class SignatureChecker {
           const retTy: TypeNode | null = m.retType;
           if (retTy !== null && this.typeNodeReferencesSelf(retTy)) {
             this.errors.push({
-              code: E0405_NOT_OBJECT_SAFE,
+              code: E0612_NOT_OBJECT_SAFE,
               message: `Interface "${ifaceName}" is not object-safe: method "${methodName}" references Self in return type`,
               span,
               defId: interfaceDefId,
@@ -4753,7 +4753,7 @@ export class SignatureChecker {
               const pTy: TypeNode = p.ty;
               if (this.typeNodeReferencesSelf(pTy)) {
                 this.errors.push({
-                  code: E0405_NOT_OBJECT_SAFE,
+                  code: E0612_NOT_OBJECT_SAFE,
                   message: `Interface "${ifaceName}" is not object-safe: method "${methodName}" references Self in parameter type`,
                   span,
                   defId: interfaceDefId,
@@ -4860,7 +4860,7 @@ export class SignatureChecker {
    * Indirection that breaks the cycle: `Ptr`, `Ref`, `Maybe`, `Fn`,
    * `Task`, `Span`, `MutBypass`. Hitting the same aggregate DefId
    * (including an Opaque placeholder issued during cycle detection)
-   * without crossing indirection emits {@link E0403_RECURSIVE_TYPE_CYCLE}.
+   * without crossing indirection emits {@link E0419_RECURSIVE_TYPE_CYCLE}.
    *
    * @param defId    - The root aggregate DefId.
    * @param payloads - Types that appear by value in the aggregate.
@@ -4875,7 +4875,7 @@ export class SignatureChecker {
     for (const payload of payloads) {
       if (this.typeContainsByValueCycle(payload.ty, defId, new Set([defId]))) {
         this.errors.push({
-          code: E0403_RECURSIVE_TYPE_CYCLE,
+          code: E0419_RECURSIVE_TYPE_CYCLE,
           message: `recursive type has infinite size — add indirection (ptr, ref, Heap, Maybe, ...)`,
           span: payload.span,
           defId,
@@ -5150,7 +5150,7 @@ export class SignatureChecker {
               this.funDeclIsAsync(implFun) !== this.funDeclIsAsync(member)
             ) {
               this.errors.push({
-                code: E0619_CONFORM_METHOD_MISMATCH,
+                code: E0425_CONFORM_METHOD_MISMATCH,
                 message: `conformance method "${requiredMethodName}" is ${this.funDeclIsAsync(implFun) ? "async" : "synchronous"} but interface "${ifaceName}" requires a ${this.funDeclIsAsync(member) ? "async" : "synchronous"} method`,
                 span: implFun.span,
                 defId: null,

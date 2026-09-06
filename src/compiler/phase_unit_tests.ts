@@ -37,13 +37,18 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { lexFile } from "./phase2_lexer/Lexer";
-import { parseFile, type ParseError } from "./phase3_parser/Parser";
+import {
+  parseFile,
+  parseFileWithRecovery,
+  type ParseError,
+  type ParseOutput,
+} from "./phase3_parser/Parser";
 import { makeFileId, SYNTHETIC_SPAN, type SourceSpan } from "./common/Span";
 import type { Token, TokenKind } from "./phase2_lexer/Token";
 import { isKeywordKind, isLiteralKind } from "./phase2_lexer/Token";
 import type { Result } from "./common/Result";
 import { ok, err } from "./common/Result";
-import type { FunDecl, Path, RawModule, Expr } from "./phase3_parser/AstNodes";
+import type { FunDecl, Path, RawModule, Expr, Decl } from "./phase3_parser/AstNodes";
 import { TypeInterner } from "./common/Types";
 import { makeModuleId, type DefId } from "./common/Symbol";
 import { ConformanceEnv, type WitnessId } from "./phase4_resolve/ConformanceEnv";
@@ -111,6 +116,79 @@ function parseSource(source: string): Result<RawModule, readonly ParseError[]> {
 }
 
 /**
+ * Parse with error recovery so subsequent declarations remain in the
+ * module after a syntax error (Master Plan §9.3 / §20.4).
+ *
+ * @param source - The source text to parse.
+ * @returns The recovery output, or a lex failure.
+ */
+function parseSourceWithRecovery(source: string): Result<ParseOutput, string> {
+  const lexResult = lexSource(source);
+  if (!lexResult.ok) {
+    return err(`lex failed: ${lexResult.error[0]?.code ?? "unknown"}`);
+  }
+  return ok(parseFileWithRecovery(makeFileId(0), lexResult.value));
+}
+
+/**
+ * Extract the last expression of the first `fun` declaration's body.
+ *
+ * `return e` is an Expr wrapped in `Stmt.Expr`; this unwraps that so
+ * precedence tests can inspect the `BinOp` tree.
+ *
+ * @param module - A parsed module whose first decl is a `Fun`.
+ * @returns The last body expression, or a reason the extraction failed.
+ */
+function lastFunBodyExpr(module: RawModule): Result<Expr, string> {
+  const decl: Decl | undefined = module.decls[0];
+  if (decl === undefined || decl.kind !== "Fun") {
+    return err("first declaration is not a Fun");
+  }
+  if (decl.body === null) {
+    return err("Fun has no body");
+  }
+  if (decl.body.kind === "Expr") {
+    return ok(decl.body.expr);
+  }
+  const lastStmt = decl.body.stmts[decl.body.stmts.length - 1];
+  if (lastStmt === undefined || lastStmt.kind !== "Expr") {
+    return err("Fun block has no trailing expression statement");
+  }
+  const expr: Expr = lastStmt.expr;
+  if (expr.kind === "Return") {
+    if (expr.value === null) {
+      return err("return has no value expression");
+    }
+    return ok(expr.value);
+  }
+  return ok(expr);
+}
+
+/**
+ * Whether `expr` is a binary operator with the given operator.
+ *
+ * @param expr - Expression to test.
+ * @param op - Expected operator spelling.
+ * @returns `true` when `expr` is that `BinOp`.
+ */
+function isBinOp(expr: Expr, op: string): expr is Extract<Expr, { kind: "BinOp" }> {
+  return expr.kind === "BinOp" && expr.op === op;
+}
+
+/**
+ * The `Name` spelling of a `Fun` declaration.
+ *
+ * @param decl - A parsed declaration.
+ * @returns The function name, or a reason it is not a named `Fun`.
+ */
+function funDeclName(decl: Decl): Result<string, string> {
+  if (decl.kind !== "Fun" || decl.name.kind !== "Name") {
+    return err("declaration is not a named Fun");
+  }
+  return ok(decl.name.name);
+}
+
+/**
  * Result of compiling an in-memory Aster snippet through the real CLI.
  *
  * Used by §20.4 typecheck / borrow-depends / codegen unit tests that need
@@ -119,6 +197,8 @@ function parseSource(source: string): Result<RawModule, readonly ParseError[]> {
 interface EphemeralCompileResult {
   /** Diagnostic codes collected from JSON CLI output. */
   readonly codes: readonly string[];
+  /** Related-location messages attached to those diagnostics. */
+  readonly relatedMessages: readonly string[];
   /** Concatenated generated `.c` text (empty when emission was skipped). */
   readonly cText: string;
   /** Whether the CLI process exited 0. */
@@ -154,6 +234,7 @@ function compileEphemeralSnippet(source: string): EphemeralCompileResult {
   const stderr: string = String(proc.stderr ?? "");
   const exitOk: boolean = proc.status === 0;
   const codes: string[] = [];
+  const relatedMessages: string[] = [];
   for (const text of [stderr, stdout]) {
     const start: number = text.indexOf("[");
     const end: number = text.lastIndexOf("]");
@@ -168,6 +249,20 @@ function compileEphemeralSnippet(source: string): EphemeralCompileResult {
             const rec: Record<string, unknown> = entry as Record<string, unknown>;
             if (typeof rec["code"] === "string") {
               codes.push(rec["code"]);
+            }
+            const relatedRaw: unknown = rec["related"];
+            if (Array.isArray(relatedRaw)) {
+              for (const relatedEntry of relatedRaw) {
+                if (typeof relatedEntry === "object" && relatedEntry !== null) {
+                  const relatedRec: Record<string, unknown> = relatedEntry as Record<
+                    string,
+                    unknown
+                  >;
+                  if (typeof relatedRec["message"] === "string") {
+                    relatedMessages.push(relatedRec["message"]);
+                  }
+                }
+              }
             }
           }
         }
@@ -185,7 +280,7 @@ function compileEphemeralSnippet(source: string): EphemeralCompileResult {
   }
   const combined: string = `${stdout}\n${stderr}`.trim().replace(/\s+/g, " ");
   const detail: string = combined.length > 240 ? `${combined.slice(0, 240)}…` : combined;
-  return { codes, cText, exitOk, detail };
+  return { codes, relatedMessages, cText, exitOk, detail };
 }
 
 /**
@@ -824,23 +919,28 @@ function runParserErrorRecoveryTests(): TestResult[] {
       "  let y = 42",
       "end",
     ].join("\n");
-    const parseResult = parseSource(source);
-    if (!parseResult.ok) {
-      // Parse failed — check that at least one error was collected
-      // and the error count is >= 1 (error recovery continued).
-      const errCount: number = parseResult.error.length;
+    const recovered = parseSourceWithRecovery(source);
+    if (!recovered.ok) {
       results.push({
         name: "parser:recovery:continues_after_error",
-        passed: errCount >= 1,
-        detail: `OK: parser reported ${errCount} error(s) and stopped`,
+        passed: false,
+        detail: `FAIL: lexer rejected a recovery fixture that should parse: ${recovered.error}`,
       });
     } else {
-      // Parse succeeded — the parser recovered and produced a module.
-      const declCount: number = parseResult.value.decls.length;
+      const names: string[] = [];
+      for (const decl of recovered.value.module.decls) {
+        const nRes: Result<string, string> = funDeclName(decl);
+        if (nRes.ok) {
+          names.push(nRes.value);
+        }
+      }
+      const passed: boolean = recovered.value.errors.length >= 1 && names.includes("good");
       results.push({
         name: "parser:recovery:continues_after_error",
-        passed: declCount >= 1,
-        detail: `OK: parser recovered and produced ${declCount} declaration(s)`,
+        passed,
+        detail: passed
+          ? `OK: recovered fun good after ${recovered.value.errors.length} error(s); decls=[${names.join(",")}]`
+          : `FAIL: need ≥1 error and recovered fun good; errors=${recovered.value.errors.length} decls=[${names.join(",")}]`,
       });
     }
   }
@@ -871,8 +971,6 @@ function runParserPrecedenceTests(): TestResult[] {
   const results: TestResult[] = [];
 
   // `1 + 2 * 3` should parse as `1 + (2 * 3)`, not `(1 + 2) * 3`.
-  // We verify this by parsing and checking the expression structure
-  // indirectly: the expression should typecheck as `I32` (7, not 9).
   {
     const source = "fun f() -> I32 do\n  return 1 + 2 * 3\nend\n";
     const parseResult = parseSource(source);
@@ -883,18 +981,24 @@ function runParserPrecedenceTests(): TestResult[] {
         detail: `parse failed: ${parseResult.error[0]?.code ?? "unknown"}`,
       });
     } else {
-      // The expression is parsed; we verify the structure by checking
-      // the AST has the expected shape. A full check would require
-      // typechecking the body, but for the unit test we verify the
-      // parse succeeds and produces a function with a body.
-      const fun = parseResult.value.decls[0];
-      const passed: boolean = fun !== undefined && fun.kind === "Fun";
+      const bodyRes: Result<Expr, string> = lastFunBodyExpr(parseResult.value);
+      const root: Expr | undefined = bodyRes.ok ? bodyRes.value : undefined;
+      const passed: boolean =
+        root !== undefined &&
+        isBinOp(root, "+") &&
+        root.lhs.kind === "IntLit" &&
+        root.lhs.value === 1n &&
+        isBinOp(root.rhs, "*") &&
+        root.rhs.lhs.kind === "IntLit" &&
+        root.rhs.lhs.value === 2n &&
+        root.rhs.rhs.kind === "IntLit" &&
+        root.rhs.rhs.value === 3n;
       results.push({
         name: "parser:precedence:mul_over_add",
         passed,
         detail: passed
-          ? "OK: `1 + 2 * 3` parsed (mul binds tighter than add)"
-          : `FAIL: expected Fun decl, got ${fun?.kind ?? "none"}`,
+          ? "OK: `1 + 2 * 3` is BinOp(+) with rhs BinOp(*)"
+          : `FAIL: expected Add(1, Mul(2, 3)); got ${root?.kind ?? (!bodyRes.ok ? bodyRes.error : "none")}`,
       });
     }
   }
@@ -903,14 +1007,33 @@ function runParserPrecedenceTests(): TestResult[] {
   {
     const source = "fun f() -> I32 do\n  return (1 + 2) * 3\nend\n";
     const parseResult = parseSource(source);
-    const passed: boolean = parseResult.ok;
-    results.push({
-      name: "parser:precedence:parens_override",
-      passed,
-      detail: passed
-        ? "OK: `(1 + 2) * 3` parsed with explicit parens"
-        : `FAIL: ${parseResult.ok ? "" : (parseResult.error[0]?.code ?? "unknown")}`,
-    });
+    if (!parseResult.ok) {
+      results.push({
+        name: "parser:precedence:parens_override",
+        passed: false,
+        detail: `FAIL: ${parseResult.error[0]?.code ?? "unknown"}`,
+      });
+    } else {
+      const bodyRes: Result<Expr, string> = lastFunBodyExpr(parseResult.value);
+      const root: Expr | undefined = bodyRes.ok ? bodyRes.value : undefined;
+      const passed: boolean =
+        root !== undefined &&
+        isBinOp(root, "*") &&
+        isBinOp(root.lhs, "+") &&
+        root.lhs.lhs.kind === "IntLit" &&
+        root.lhs.lhs.value === 1n &&
+        root.lhs.rhs.kind === "IntLit" &&
+        root.lhs.rhs.value === 2n &&
+        root.rhs.kind === "IntLit" &&
+        root.rhs.value === 3n;
+      results.push({
+        name: "parser:precedence:parens_override",
+        passed,
+        detail: passed
+          ? "OK: `(1 + 2) * 3` is BinOp(*) with lhs BinOp(+)"
+          : `FAIL: expected Mul(Add(1, 2), 3); got ${root?.kind ?? (!bodyRes.ok ? bodyRes.error : "none")}`,
+      });
+    }
   }
 
   // Comparison operators have lower precedence than arithmetic.
@@ -918,14 +1041,24 @@ function runParserPrecedenceTests(): TestResult[] {
   {
     const source = "fun f() -> Bool do\n  return 1 + 2 > 3\nend\n";
     const parseResult = parseSource(source);
-    const passed: boolean = parseResult.ok;
-    results.push({
-      name: "parser:precedence:arith_over_comparison",
-      passed,
-      detail: passed
-        ? "OK: `1 + 2 > 3` parsed (arith binds tighter than comparison)"
-        : `FAIL: ${parseResult.ok ? "" : (parseResult.error[0]?.code ?? "unknown")}`,
-    });
+    if (!parseResult.ok) {
+      results.push({
+        name: "parser:precedence:arith_over_comparison",
+        passed: false,
+        detail: `FAIL: ${parseResult.error[0]?.code ?? "unknown"}`,
+      });
+    } else {
+      const bodyRes: Result<Expr, string> = lastFunBodyExpr(parseResult.value);
+      const root: Expr | undefined = bodyRes.ok ? bodyRes.value : undefined;
+      const passed: boolean = root !== undefined && isBinOp(root, ">") && isBinOp(root.lhs, "+");
+      results.push({
+        name: "parser:precedence:arith_over_comparison",
+        passed,
+        detail: passed
+          ? "OK: `1 + 2 > 3` is BinOp(>) with lhs BinOp(+)"
+          : `FAIL: expected Gt(Add(1, 2), 3); got ${root?.kind ?? (!bodyRes.ok ? bodyRes.error : "none")}`,
+      });
+    }
   }
 
   // Logical `and` has lower precedence than comparison.
@@ -933,14 +1066,28 @@ function runParserPrecedenceTests(): TestResult[] {
   {
     const source = "fun f(x: I32, y: I32) -> Bool do\n  return x > 0 and y < 10\nend\n";
     const parseResult = parseSource(source);
-    const passed: boolean = parseResult.ok;
-    results.push({
-      name: "parser:precedence:comparison_over_and",
-      passed,
-      detail: passed
-        ? "OK: `x > 0 and y < 10` parsed (comparison binds tighter than and)"
-        : `FAIL: ${parseResult.ok ? "" : (parseResult.error[0]?.code ?? "unknown")}`,
-    });
+    if (!parseResult.ok) {
+      results.push({
+        name: "parser:precedence:comparison_over_and",
+        passed: false,
+        detail: `FAIL: ${parseResult.error[0]?.code ?? "unknown"}`,
+      });
+    } else {
+      const bodyRes: Result<Expr, string> = lastFunBodyExpr(parseResult.value);
+      const root: Expr | undefined = bodyRes.ok ? bodyRes.value : undefined;
+      const passed: boolean =
+        root !== undefined &&
+        isBinOp(root, "and") &&
+        isBinOp(root.lhs, ">") &&
+        isBinOp(root.rhs, "<");
+      results.push({
+        name: "parser:precedence:comparison_over_and",
+        passed,
+        detail: passed
+          ? "OK: `x > 0 and y < 10` is BinOp(and) over comparisons"
+          : `FAIL: expected And(Gt, Lt); got ${root?.kind ?? (!bodyRes.ok ? bodyRes.error : "none")}`,
+      });
+    }
   }
 
   return results;
@@ -1169,18 +1316,16 @@ end
 `);
 
   {
-    const hasAdd: boolean =
-      success.cText.includes("_aster_add") ||
-      success.cText.includes(" + 1") ||
-      success.cText.includes("+ 1") ||
-      success.cText.includes("+1");
-    const passed: boolean = success.exitOk && hasAdd;
+    const hasCheckedAdd: boolean =
+      success.cText.includes("_aster_add_i32") || success.cText.includes("__builtin_add_overflow");
+    const hasAddOne: boolean = success.cText.includes("add_one");
+    const passed: boolean = success.exitOk && hasCheckedAdd && hasAddOne;
     results.push({
       name: "codegen:spot_check:add_function",
       passed,
       detail: passed
-        ? "emitted C contains the increment operator"
-        : `exitOk=${String(success.exitOk)} hasAdd=${String(hasAdd)} ${success.detail}`,
+        ? "emitted C contains mangled add_one and checked i32 add"
+        : `exitOk=${String(success.exitOk)} checkedAdd=${String(hasCheckedAdd)} add_one=${String(hasAddOne)} ${success.detail}`,
     });
   }
 
@@ -1379,12 +1524,37 @@ export function runBorrowCheckerUnitTests(): TestResult[] {
     tracker.validateBorrow(place, "Shared", SYNTHETIC_SPAN);
     tracker.validateWrite(place, SYNTHETIC_SPAN);
     const e0701: boolean = tracker.diagnosticsRef.some((d) => d.code === E0701_BORROW_CONFLICT);
+    const traced: boolean = tracker.diagnosticsRef.some(
+      (d) => d.code === E0701_BORROW_CONFLICT && d.trace.includes("conflict trace:"),
+    );
     results.push({
       name: "borrowcheck:core_invalidation",
-      passed: e0701,
-      detail: e0701
-        ? "live Unique loan conflicts with Shared borrow / write (E0701)"
-        : `expected E0701; got [${tracker.diagnosticsRef.map((d) => d.code).join(",")}]`,
+      passed: e0701 && traced,
+      detail:
+        e0701 && traced
+          ? "live Unique loan conflicts with Shared borrow / write (E0701) with conflict trace"
+          : `expected E0701 with conflict trace; got [${tracker.diagnosticsRef.map((d) => d.code).join(",")}] traces=[${tracker.diagnosticsRef.map((d) => d.trace.slice(0, 40)).join("|")}]`,
+    });
+  }
+
+  {
+    const alias: EphemeralCompileResult = compileEphemeralSnippet(`
+fun fail_mut_alias() do
+  var data: U64 = 100
+  let a = mut data
+  let b = mut data
+  a
+end
+`);
+    const hasE0701: boolean = hasCode(alias.codes, "E0701");
+    const hasTrace: boolean = alias.relatedMessages.some((m) => m.includes("conflict trace:"));
+    results.push({
+      name: "borrowcheck:e0701_trace_on_diagnostic",
+      passed: hasE0701 && hasTrace,
+      detail:
+        hasE0701 && hasTrace
+          ? "E0701 JSON related includes conflict trace"
+          : `codes=[${alias.codes.join(",")}] related=[${alias.relatedMessages.join(" | ").slice(0, 160)}] ${alias.detail}`,
     });
   }
 

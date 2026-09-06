@@ -49,6 +49,7 @@ import { AmuReader } from "./amu/AmuReader";
 import {
   AMU_CURRENT_VERSION,
   AMU_EXPORT_ENTRY_SIZE,
+  AMU_HEADER_SIZE,
   AMU_IR_BLOCK_SENTINEL,
   AMU_MAGIC,
   type AmuExportEntry,
@@ -59,8 +60,8 @@ import {
   PackageLoader,
   E0301_NAMESPACE_FIREWALL,
   E0302_CIRCULAR_DEP,
-  E0303_MANIFEST_PARSE,
-  E0304_DEP_NOT_FOUND,
+  E0307_MANIFEST_PARSE,
+  E0308_DEP_NOT_FOUND,
   E0305_HASH_MISMATCH,
   type WorkspaceDag,
 } from "./phase1_workspace/PackageLoader";
@@ -194,8 +195,8 @@ const LOAD_BAD_CODE_SUITES: readonly {
 }[] = [
   { dir: "comprehensive_bad_code_part_namespace_firewall", expectedCode: E0301_NAMESPACE_FIREWALL },
   { dir: "comprehensive_bad_code_part_hash_mismatch", expectedCode: E0305_HASH_MISMATCH },
-  { dir: "comprehensive_bad_code_part_dep_not_found", expectedCode: E0304_DEP_NOT_FOUND },
-  { dir: "comprehensive_bad_code_part_manifest_parse", expectedCode: E0303_MANIFEST_PARSE },
+  { dir: "comprehensive_bad_code_part_dep_not_found", expectedCode: E0308_DEP_NOT_FOUND },
+  { dir: "comprehensive_bad_code_part_manifest_parse", expectedCode: E0307_MANIFEST_PARSE },
 ];
 
 /**
@@ -2243,7 +2244,8 @@ function runLinkTests(): TestResult[] {
  *   and ≥1 declaration name across all modules.
  * - `asterc build <pkg> --emit ir-json --format json` — verifies the
  *   stdout payload is valid JSON with `kind: "ir"`, ≥1 module entry,
- *   and ≥1 MIR function across all modules.
+ *   ≥1 MIR function across all modules, and ≥1 specialized MonoIr
+ *   instantiation (`specialized.length >= 1`).
  *
  * For the bad-code package, the test verifies the CLI emits parse-error
  * diagnostics on stderr (in JSON format) and produces no ast-json /
@@ -2344,10 +2346,10 @@ function runStudioJsonEmitTests(): TestResult[] {
                   detail = `ir-json FAILED: payload "specialized" is not an array; ${moduleCount} module(s), ${functionCount} MIR function(s)`;
                 } else {
                   const specializedCount: number = specializedRaw.length;
-                  passed = moduleCount >= 1 && functionCount >= 1;
+                  passed = moduleCount >= 1 && functionCount >= 1 && specializedCount >= 1;
                   detail = passed
                     ? `ir-json: ${moduleCount} module(s), ${functionCount} MIR function(s), ${specializedCount} specialized`
-                    : `ir-json FAILED: need ≥1 module and ≥1 MIR function; got ${moduleCount} module(s), ${functionCount} MIR function(s), ${specializedCount} specialized`;
+                    : `ir-json FAILED: need ≥1 module, ≥1 MIR function, and ≥1 specialized MonoIr; got ${moduleCount} module(s), ${functionCount} MIR function(s), ${specializedCount} specialized`;
                 }
               }
             }
@@ -3662,12 +3664,35 @@ async function runWarmCacheInterceptTests(): Promise<readonly TestResult[]> {
 }
 
 /**
+ * Truncate an on-disk AMU so Section 5 (typed IR blocks) is missing.
+ *
+ * Section 5's file offset lives at header byte `0x24` ({@link AMU_HEADER_SIZE}
+ * is 44). Slicing the file to that offset leaves Sections 0–4 intact and
+ * forces `mir_of` to fail closed with `E0902` on source-deny builds.
+ *
+ * @param amuPath - Absolute path to `module.amu`.
+ * @returns `true` when the file was truncated.
+ */
+function truncateAmuAtSection5(amuPath: string): boolean {
+  const buf: Buffer = readFileSync(amuPath);
+  if (buf.length < AMU_HEADER_SIZE) {
+    return false;
+  }
+  const sec5Offset: number = buf.readUInt32LE(0x24);
+  if (sec5Offset < AMU_HEADER_SIZE || sec5Offset > buf.length) {
+    return false;
+  }
+  writeFileSync(amuPath, buf.subarray(0, sec5Offset));
+  return true;
+}
+
+/**
  * Prove fail-closed AMU / source-deny behaviour.
  *
  * An empty AMU cache with `--deny-dependency-source` cannot load core/std
- * and emits {@link E0304_DEP_NOT_FOUND} (`E0308`). After dependency AMUs
- * exist, a source-deny compile of `const_fun_quick_test` either intercepts
- * `mir_of` from Section 5 or emits `E0902` when Section 5 is missing.
+ * and emits {@link E0308_DEP_NOT_FOUND} (`E0308`). After dependency AMUs
+ * exist, each `module.amu` is truncated at Section 5 so a source-deny
+ * compile of `const_fun_quick_test` must emit `E0902`.
  *
  * @returns A {@link TestResult} named `e0902_fail_closed_no_amu`.
  */
@@ -3680,13 +3705,20 @@ async function runE0902FailClosedTest(): Promise<TestResult> {
       amuCacheRoot: cacheRoot,
     });
     const loadClosed: boolean = emptyDeny.diagnostics.some(
-      (d: Diagnostic): boolean => d.code === E0304_DEP_NOT_FOUND,
+      (d: Diagnostic): boolean => d.code === E0308_DEP_NOT_FOUND,
     );
     const primed = await inProcessBuild(join(LIBASTER_TEST_DIR, "const_fun_quick_test"), {
       emit: "amu",
       denyDependencySource: false,
       amuCacheRoot: cacheRoot,
     });
+    const amuFiles: readonly string[] = listAmuFiles(cacheRoot);
+    let truncatedCount: number = 0;
+    for (const amuPath of amuFiles) {
+      if (truncateAmuAtSection5(amuPath)) {
+        truncatedCount += 1;
+      }
+    }
     const sourceFree = await inProcessBuild(join(LIBASTER_TEST_DIR, "const_fun_quick_test"), {
       emit: "c",
       denyDependencySource: true,
@@ -3695,16 +3727,14 @@ async function runE0902FailClosedTest(): Promise<TestResult> {
     const hitE0902: boolean = sourceFree.diagnostics.some(
       (d: Diagnostic): boolean => d.code === "E0902",
     );
-    const interceptOk: boolean = sourceFree.errorCount === 0 && sourceFree.intercepts.mir > 0;
-    const passed: boolean = loadClosed && primed.errorCount === 0 && (hitE0902 || interceptOk);
+    const passed: boolean =
+      loadClosed && primed.errorCount === 0 && truncatedCount >= 1 && hitE0902;
     return {
       name: "e0902_fail_closed_no_amu",
       passed,
       detail: passed
-        ? hitE0902
-          ? `E0308 on empty-cache source-deny; E0902 on source-free mir_of`
-          : `E0308 on empty-cache source-deny; source-free mir_of intercepts=${sourceFree.intercepts.mir} (E0902 armed, Sec5 complete)`
-        : `loadClosed=${String(loadClosed)} primeErrors=${primed.errorCount} e0902=${String(hitE0902)} intercepts.mir=${sourceFree.intercepts.mir} errors=${sourceFree.errorCount} codesEmpty=[${emptyDeny.diagnostics.map((d: Diagnostic): string => d.code).join(",")}]`,
+        ? `E0308 on empty-cache source-deny; truncated ${truncatedCount} AMU(s) at Section 5; E0902 on source-free mir_of`
+        : `loadClosed=${String(loadClosed)} primeErrors=${primed.errorCount} truncated=${truncatedCount}/${amuFiles.length} e0902=${String(hitE0902)} intercepts.mir=${sourceFree.intercepts.mir} errors=${sourceFree.errorCount} codesEmpty=[${emptyDeny.diagnostics.map((d: Diagnostic): string => d.code).join(",")}] codesTrunc=[${sourceFree.diagnostics.map((d: Diagnostic): string => d.code).join(",")}]`,
     };
   } catch (e: unknown) {
     return {

@@ -3429,7 +3429,14 @@ export class Parser {
       return this.parseAnonStructExpr();
     }
     this.recordError("E0020", `Unexpected token in expression: "${t.kind}" "${t.text}"`, t.span);
-    this.advance();
+    // Master Plan §9.3: after a parse error, synchronize to a terminator
+    // or the matching `end` for an unclosed `do`. Do not consume the
+    // enclosing block closer (`end` / `else` / `case`) or EOF — the
+    // parent `parseBlock` / match arm still needs that token so the
+    // next top-level declaration can be recovered.
+    if (k !== "end" && k !== "else" && k !== "case" && k !== "EOF") {
+      this.advance();
+    }
     return { kind: "ErrorExpr", span: t.span };
   }
 

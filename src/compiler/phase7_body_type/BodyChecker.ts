@@ -83,8 +83,8 @@ import {
   type HygieneContext,
 } from "../phase6_meta_ctfe/HygieneContext";
 
-/** E0410: `Nat` used as a runtime value type (audit §10.8). */
-const E0410_NAT_RUNTIME_TYPE: string = "E0424";
+/** E0424: `Nat` used as a runtime value type (audit §10.8). */
+const E0424_NAT_RUNTIME_TYPE: string = "E0424";
 
 /**
  * Whether a TypeRepr is the compile-time-only `Nat` intrinsic.
@@ -933,7 +933,7 @@ export class BodyChecker {
     // Spec §4.1 / audit §10.8: reject `Nat` as a runtime return type.
     if (returnType !== null && isNatTypeRepr(this.interner.resolve(returnType))) {
       this.diagnostics.push({
-        code: E0410_NAT_RUNTIME_TYPE,
+        code: E0424_NAT_RUNTIME_TYPE,
         message: "'Nat' is a compile-time type and cannot be used as a runtime value type",
         span: decl.retType !== null ? decl.retType.span : decl.span,
       });
@@ -1025,7 +1025,7 @@ export class BodyChecker {
         const paramType: TypeId = this.resolveTypeNode(p.ty, bodyContext.currentScope);
         if (isNatTypeRepr(this.interner.resolve(paramType))) {
           this.diagnostics.push({
-            code: E0410_NAT_RUNTIME_TYPE,
+            code: E0424_NAT_RUNTIME_TYPE,
             message: "'Nat' is a compile-time type and cannot be used as a runtime value type",
             span: p.ty.span,
           });

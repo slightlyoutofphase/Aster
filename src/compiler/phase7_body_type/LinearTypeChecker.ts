@@ -74,7 +74,7 @@ import type { SourceSpan } from "../common/Span";
 import { notFound, type NotFound, type LookupResult, ok } from "../common/Result";
 import type { DefId } from "../common/Symbol";
 import type { TypeInterner } from "../common/Types";
-import { type BodyTypeError, E0612_UNSAFE_DETACH_CAPTURES } from "./ExprChecker";
+import { type BodyTypeError, E0641_UNSAFE_DETACH_CAPTURES } from "./ExprChecker";
 import { E0611_TASK_INTO_MUTBYPASS } from "../phase8_borrow/LoanTracker";
 
 /**
@@ -904,7 +904,7 @@ export class LinearTypeChecker {
     const binding: TaskBinding | undefined = this.bindings.get(bindingId);
     if (binding !== undefined && binding.hasCapturedBorrows) {
       this.diagnostics.push({
-        code: E0612_UNSAFE_DETACH_CAPTURES,
+        code: E0641_UNSAFE_DETACH_CAPTURES,
         message: `unsafe_detach requires task with zero captured borrows; Task "${binding.name}" captures mutable outer locals`,
         span,
       });

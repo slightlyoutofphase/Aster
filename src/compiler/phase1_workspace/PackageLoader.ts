@@ -81,7 +81,7 @@ export const E0302_CIRCULAR_DEP: string = "E0302";
  * Numeric code is `E0307` so it does not collide with plan `E0303`
  * (ambiguous import).
  */
-export const E0303_MANIFEST_PARSE: string = "E0307";
+export const E0307_MANIFEST_PARSE: string = "E0307";
 
 /**
  * The diagnostic code emitted when a declared dependency cannot be located
@@ -90,7 +90,7 @@ export const E0303_MANIFEST_PARSE: string = "E0307";
  * Numeric code is `E0308` so it does not collide with plan `E0304`
  * (unresolved name).
  */
-export const E0304_DEP_NOT_FOUND: string = "E0308";
+export const E0308_DEP_NOT_FOUND: string = "E0308";
 
 /**
  * The diagnostic code emitted when a dependency's computed Package Identity
@@ -106,7 +106,7 @@ export const E0305_HASH_MISMATCH: string = "E0305";
  * Numeric code is `E0309` so it does not collide with plan `E0306`
  * (delegate method collision).
  */
-export const E0306_IO_FAILURE: string = "E0309";
+export const E0309_IO_FAILURE: string = "E0309";
 
 /**
  * The finalized output of Phase 1: a structural `WorkspaceDag` mapping each
@@ -256,7 +256,7 @@ export class PackageLoader {
     const resolvedTarget: string = resolve(target);
     if (!existsSync(resolvedTarget)) {
       const d: Diagnostic = makeLoadDiagnostic(
-        E0304_DEP_NOT_FOUND,
+        E0308_DEP_NOT_FOUND,
         `target path does not exist: ${resolvedTarget}`,
       );
       this.diagnostics.emit(d);
@@ -271,7 +271,7 @@ export class PackageLoader {
         return this.loadPackageFromManifest(dirname(resolvedTarget));
       }
       const d: Diagnostic = makeLoadDiagnostic(
-        E0303_MANIFEST_PARSE,
+        E0307_MANIFEST_PARSE,
         `target file is neither an .aster file nor a package.manifest: ${resolvedTarget}`,
       );
       this.diagnostics.emit(d);
@@ -281,7 +281,7 @@ export class PackageLoader {
       return this.loadPackageFromManifest(resolvedTarget);
     }
     const d: Diagnostic = makeLoadDiagnostic(
-      E0306_IO_FAILURE,
+      E0309_IO_FAILURE,
       `target path is neither a file nor a directory: ${resolvedTarget}`,
     );
     this.diagnostics.emit(d);
@@ -345,7 +345,7 @@ export class PackageLoader {
     const manifestPath: string = join(pkgDir, "package.manifest");
     if (!existsSync(manifestPath)) {
       const d: Diagnostic = makeLoadDiagnostic(
-        E0303_MANIFEST_PARSE,
+        E0307_MANIFEST_PARSE,
         `no package.manifest found in directory: ${pkgDir}`,
       );
       this.diagnostics.emit(d);
@@ -360,7 +360,7 @@ export class PackageLoader {
     const parsed = parseManifest(manifestRaw.value.text);
     if (!parsed.ok) {
       const d: Diagnostic = makeLoadDiagnostic(
-        E0303_MANIFEST_PARSE,
+        E0307_MANIFEST_PARSE,
         `failed to parse ${manifestPath}: ${parsed.error.message} (line ${parsed.error.line}, column ${parsed.error.column})`,
       );
       this.diagnostics.emit(d);
@@ -727,7 +727,7 @@ export class PackageLoader {
     );
     if (!amuPathRes.ok) {
       const d: Diagnostic = makeLoadDiagnostic(
-        E0304_DEP_NOT_FOUND,
+        E0308_DEP_NOT_FOUND,
         `source-free load of dependency "${manifest.name}" failed: no validated AMU under ${this.amuCacheRoot} ` +
           `for identity ${expectedHash} ` +
           `(denyDependencySource=${String(this.denyDependencySource)}; package root ${pkgDir})`,
@@ -742,7 +742,7 @@ export class PackageLoader {
     } catch (e) {
       const msg: string = e instanceof Error ? e.message : String(e);
       const d: Diagnostic = makeLoadDiagnostic(
-        E0306_IO_FAILURE,
+        E0309_IO_FAILURE,
         `failed to read AMU for dependency "${manifest.name}" at ${amuPath}: ${msg}`,
       );
       this.diagnostics.emit(d);
@@ -796,7 +796,7 @@ export class PackageLoader {
         const parsed = parseManifest(read.value.text);
         if (!parsed.ok) {
           const d: Diagnostic = makeLoadDiagnostic(
-            E0303_MANIFEST_PARSE,
+            E0307_MANIFEST_PARSE,
             `failed to parse ${manifestPath}: ${parsed.error.message} (line ${parsed.error.line}, column ${parsed.error.column})`,
           );
           this.diagnostics.emit(d);
@@ -812,7 +812,7 @@ export class PackageLoader {
       }
     }
     const d: Diagnostic = makeLoadDiagnostic(
-      E0304_DEP_NOT_FOUND,
+      E0308_DEP_NOT_FOUND,
       `dependency "${name}" not found in any search path: ${this.searchPaths.join(", ")}`,
     );
     this.diagnostics.emit(d);
@@ -843,7 +843,7 @@ export class PackageLoader {
         const msg: string = e instanceof Error ? e.message : String(e);
         return err<Diagnostic, null>({
           severity: "fatal" as const,
-          code: E0306_IO_FAILURE,
+          code: E0309_IO_FAILURE,
           message: `failed to read directory ${dir}: ${msg}`,
           span: SYNTHETIC_SPAN,
           related: [],
@@ -860,7 +860,7 @@ export class PackageLoader {
           const msg: string = e instanceof Error ? e.message : String(e);
           return err<Diagnostic, null>({
             severity: "fatal" as const,
-            code: E0306_IO_FAILURE,
+            code: E0309_IO_FAILURE,
             message: `failed to stat ${full}: ${msg}`,
             span: SYNTHETIC_SPAN,
             related: [],
@@ -1031,7 +1031,7 @@ function readFileUtf8(path: string): Result<{ text: string; bytes: Uint8Array },
     const msg: string = e instanceof Error ? e.message : String(e);
     return err<Diagnostic, { text: string; bytes: Uint8Array }>({
       severity: "fatal",
-      code: E0306_IO_FAILURE,
+      code: E0309_IO_FAILURE,
       message: `failed to read ${path}: ${msg}`,
       span: SYNTHETIC_SPAN,
       related: [],

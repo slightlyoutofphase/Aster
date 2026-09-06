@@ -8,6 +8,7 @@
  *   - `modules[]` — each with `moduleId`, `namespace`, `functions[]`
  *   - `functions[]` — each with `defId`, `name`, `blockCount`,
  *     `instrCount`, `body` (locals + blocks + instructions)
+ *   - `specialized[]` — Phase 9 MonoIr instantiations (same function shape)
  *
  * This component provides a three-pane layout:
  *
@@ -86,7 +87,7 @@ interface MirBody {
  */
 interface MirFunction {
   readonly defId: number;
-  readonly name: string;
+  readonly name: string | null;
   readonly signatureType: number;
   readonly body: MirBody | null;
   readonly blockCount: number;
@@ -110,7 +111,12 @@ interface IrJson {
   readonly kind: string;
   readonly target: string;
   readonly modules: readonly MirModule[];
+  /** Specialized MonoIr instantiations (Master Plan §6.2.1). */
+  readonly specialized?: readonly MirFunction[];
 }
+
+/** Sentinel module index for the specialized MonoIr tree. */
+const SPECIALIZED_MODULE_IDX: number = -1;
 
 /**
  * The set of MIR instruction kinds with display colors.
@@ -412,18 +418,24 @@ export function IrInspector(props: IrInspectorProps): React.ReactElement {
     if (irJson === null) {
       return counts;
     }
-    for (const mod of irJson.modules) {
-      for (const fn of mod.functions) {
-        if (fn.body === null) {
-          continue;
-        }
-        for (const block of fn.body.blocks) {
-          for (const instr of block.instructions) {
-            const k: string = instr.kind;
-            counts.set(k, (counts.get(k) ?? 0) + 1);
-          }
+    const tallyFn = (fn: MirFunction): void => {
+      if (fn.body === null) {
+        return;
+      }
+      for (const block of fn.body.blocks) {
+        for (const instr of block.instructions) {
+          const k: string = instr.kind;
+          counts.set(k, (counts.get(k) ?? 0) + 1);
         }
       }
+    };
+    for (const mod of irJson.modules) {
+      for (const fn of mod.functions) {
+        tallyFn(fn);
+      }
+    }
+    for (const fn of irJson.specialized ?? []) {
+      tallyFn(fn);
     }
     return counts;
   }, [irJson]);
@@ -441,8 +453,9 @@ export function IrInspector(props: IrInspectorProps): React.ReactElement {
       .map((mod): MirModule => ({
         ...mod,
         functions: mod.functions.filter((fn): boolean => {
+          const name: string = fn.name ?? "";
           return (
-            fn.name.toLowerCase().includes(q) ||
+            name.toLowerCase().includes(q) ||
             mod.namespace.toLowerCase().includes(q) ||
             String(fn.defId).includes(q)
           );
@@ -451,11 +464,29 @@ export function IrInspector(props: IrInspectorProps): React.ReactElement {
       .filter((mod): boolean => mod.functions.length > 0);
   }, [irJson, searchQuery]);
 
+  const filteredSpecialized: readonly MirFunction[] = useMemo((): readonly MirFunction[] => {
+    if (irJson === null) {
+      return [];
+    }
+    const specialized: readonly MirFunction[] = irJson.specialized ?? [];
+    if (searchQuery === "") {
+      return specialized;
+    }
+    const q: string = searchQuery.toLowerCase();
+    return specialized.filter((fn): boolean => {
+      const name: string = fn.name ?? "";
+      return name.toLowerCase().includes(q) || String(fn.defId).includes(q);
+    });
+  }, [irJson, searchQuery]);
+
   // The selected function.
   const selectedFunction: MirFunction | null = useMemo((): MirFunction | null => {
     if (irJson === null || selectedFn === null) {
       const absent: MirFunction | null = null;
       return absent;
+    }
+    if (selectedFn.moduleIdx === SPECIALIZED_MODULE_IDX) {
+      return (irJson.specialized ?? [])[selectedFn.fnIdx] ?? null;
     }
     const mod: MirModule | undefined = irJson.modules[selectedFn.moduleIdx];
     if (mod === undefined) {
@@ -483,12 +514,14 @@ export function IrInspector(props: IrInspectorProps): React.ReactElement {
   }, []);
 
   // Stats summary.
-  const totalFunctions: number = irJson?.modules.reduce((s, m) => s + m.functions.length, 0) ?? 0;
+  const totalFunctions: number =
+    (irJson?.modules.reduce((s, m) => s + m.functions.length, 0) ?? 0) +
+    (irJson?.specialized?.length ?? 0);
   const totalBlocks: number =
-    irJson?.modules.reduce(
+    (irJson?.modules.reduce(
       (s, m) => s + m.functions.reduce((sf, f) => sf + (f.body?.blocks.length ?? 0), 0),
       0,
-    ) ?? 0;
+    ) ?? 0) + (irJson?.specialized?.reduce((s, f) => s + (f.body?.blocks.length ?? 0), 0) ?? 0);
   const totalInstrs: number = [...kindCounts.values()].reduce((a, b) => a + b, 0);
 
   if (irJson === null) {
@@ -514,6 +547,10 @@ export function IrInspector(props: IrInspectorProps): React.ReactElement {
         </span>
         <span className="text-zinc-500">
           <span className="font-mono text-zinc-300">{totalFunctions}</span> functions
+        </span>
+        <span className="text-zinc-500">
+          <span className="font-mono text-zinc-300">{irJson.specialized?.length ?? 0}</span>{" "}
+          specialized
         </span>
         <span className="text-zinc-500">
           <span className="font-mono text-zinc-300">{totalBlocks}</span> blocks
@@ -559,7 +596,7 @@ export function IrInspector(props: IrInspectorProps): React.ReactElement {
                             : "text-zinc-400 hover:bg-zinc-800/50 hover:text-zinc-200"
                         }`}>
                         <span className="font-mono text-zinc-600">#{fn.defId}</span>
-                        <span className="flex-1 truncate font-mono">{fn.name}</span>
+                        <span className="flex-1 truncate font-mono">{fn.name ?? "<anon>"}</span>
                         <span className="shrink-0 text-[10px] text-zinc-600">{fn.blockCount}b</span>
                       </button>
                     );
@@ -567,7 +604,37 @@ export function IrInspector(props: IrInspectorProps): React.ReactElement {
                 </div>
               );
             })}
-            {filteredModules.length === 0 && (
+            {filteredSpecialized.length > 0 && (
+              <div className="border-b border-zinc-800/50">
+                <div className="sticky top-0 z-10 bg-zinc-900/90 px-2 py-1 text-[10px] font-mono uppercase tracking-wider text-amber-500/80 backdrop-blur">
+                  Specialized MonoIr{" "}
+                  <span className="text-zinc-600">({filteredSpecialized.length})</span>
+                </div>
+                {filteredSpecialized.map((fn: MirFunction): React.ReactElement => {
+                  const origIdx: number = (irJson.specialized ?? []).indexOf(fn);
+                  const isActive: boolean =
+                    selectedFn !== null &&
+                    selectedFn.moduleIdx === SPECIALIZED_MODULE_IDX &&
+                    selectedFn.fnIdx === origIdx;
+                  return (
+                    <button
+                      key={`spec-${fn.defId}-${origIdx}`}
+                      type="button"
+                      onClick={(): void => selectFunction(SPECIALIZED_MODULE_IDX, origIdx)}
+                      className={`flex w-full items-center gap-2 px-3 py-1 text-left text-xs transition-colors ${
+                        isActive
+                          ? "bg-sky-900/40 text-sky-200"
+                          : "text-zinc-400 hover:bg-zinc-800/50 hover:text-zinc-200"
+                      }`}>
+                      <span className="font-mono text-zinc-600">#{fn.defId}</span>
+                      <span className="flex-1 truncate font-mono">{fn.name ?? "<anon>"}</span>
+                      <span className="shrink-0 text-[10px] text-zinc-600">{fn.blockCount}b</span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+            {filteredModules.length === 0 && filteredSpecialized.length === 0 && (
               <div className="px-3 py-4 text-xs text-zinc-600">
                 No functions match "{searchQuery}".
               </div>
@@ -587,7 +654,7 @@ export function IrInspector(props: IrInspectorProps): React.ReactElement {
               <div className="shrink-0 border-b border-zinc-800 bg-zinc-900/30 px-3 py-2">
                 <div className="flex items-center gap-3">
                   <span className="font-mono text-sm font-semibold text-zinc-100">
-                    {selectedFunction.name}
+                    {selectedFunction.name ?? "<anon>"}
                   </span>
                   <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] font-mono text-zinc-400">
                     DefId #{selectedFunction.defId}

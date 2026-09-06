@@ -126,7 +126,12 @@ import { metaValueToExpr, exprContainsUnquote } from "../phase6_meta_ctfe/QuoteE
 import { BodyChecker, type CrossModuleTypeResolver } from "../phase7_body_type/BodyChecker";
 import { BorrowChecker, type MirOfResult } from "../phase8_borrow/BorrowChecker";
 import type { MirFunction, MirModule } from "../mir/MirNodes";
-import { LswrResolver, makeProactiveLswrQuery } from "../phase9_mono/LswrResolver";
+import {
+  LswrResolver,
+  makeProactiveLswrQuery,
+  type LswrResolution,
+  type LswrResolveKey,
+} from "../phase9_mono/LswrResolver";
 import { WitnessStamper, type StampedInstance } from "../phase9_mono/WitnessStamper";
 import { Monomorphizer, emptySubsts } from "../phase9_mono/Monomorphizer";
 import {
@@ -368,6 +373,12 @@ export class QueryOrchestrator {
   private ctfe: CtfeInterpreter | null = null;
   /** The per-module monomorphizer registry (Phase 9). */
   private readonly monomorphizerRegistry: Map<number, Monomorphizer> = new Map();
+  /**
+   * Per-module LSWR resolvers, populated by `monomorphize_module` so the
+   * registered `lswr_resolve` query can consult the same Σ and mask stack
+   * (Master Plan §5).
+   */
+  private readonly lswrResolverByModule: Map<number, LswrResolver> = new Map();
   /** The resolved modules, keyed by module ID. */
   private readonly resolvedModules: Map<number, ResolvedModule> = new Map();
   /** The loaded workspace DAG. */
@@ -480,7 +491,9 @@ export class QueryOrchestrator {
    *  - `mir_of` — Phase 8: lower a function to MIR + borrow-check.
    *  - `mir_of_module` — aggregate Phase 8 + always-on AMU write (§14.10).
    *  - `monomorphize_module` — Phase 9: monomorphize all generic call sites in a module.
-   *  - `codegen_c` — Phase 10 (root): drive the full pipeline and emit C.
+   *  - `lswr_resolve` — Phase 9: named LSWR demand (proactive Σ walk).
+   *  - `codegen_c` — Phase 10 root for `--emit c`.
+   *  - `emit_object` — Phase 10 root for `--emit obj` / `--emit bin`.
    *  - `update_amu_cache` — root for `--emit amu` (halt after MIR/AMU write).
    *  - `emit_ast_json` — root for `--emit ast-json`.
    *  - `emit_ir_json` — root for `--emit ir-json`.
@@ -529,7 +542,18 @@ export class QueryOrchestrator {
       "monomorphize_module",
       this.monomorphizeModuleProvider,
     );
+    this.driver.register<LswrResolveKey, LswrResolution>("lswr_resolve", this.lswrResolveProvider);
+    this.driver.registerCanonicalIdExtractor("lswr_resolve", (key: unknown): number => {
+      if (typeof key === "object" && key !== null && "query" in key) {
+        const rec: LswrResolveKey = key as LswrResolveKey;
+        if (typeof rec.query.target === "number") {
+          return rec.query.target;
+        }
+      }
+      return 0;
+    });
     this.driver.register<string, BuildResult>("codegen_c", this.codegenCProvider);
+    this.driver.register<string, BuildResult>("emit_object", this.emitObjectProvider);
     this.driver.register<string, BuildResult>("update_amu_cache", this.updateAmuCacheProvider);
     this.driver.register<string, BuildResult>("emit_ast_json", this.emitAstJsonProvider);
     this.driver.register<string, BuildResult>("emit_ir_json", this.emitIrJsonProvider);
@@ -547,16 +571,19 @@ export class QueryOrchestrator {
   public async run(): Promise<BuildResult> {
     const target: string = this.config.target ?? "";
     // Master Plan §6.2.1: each `--emit` mode demands its own root query.
-    // `codegen_c` covers `--emit c|obj|bin`; JSON/AMU modes are not
-    // routed through C emission.
-    const rootQuery: "codegen_c" | "update_amu_cache" | "emit_ast_json" | "emit_ir_json" =
+    // `--emit obj` / `--emit bin` demand `emit_object`; JSON/AMU modes
+    // are not routed through C emission.
+    const rootQuery:
+      "codegen_c" | "emit_object" | "update_amu_cache" | "emit_ast_json" | "emit_ir_json" =
       this.config.emit === "amu"
         ? "update_amu_cache"
         : this.config.emit === "ast-json"
           ? "emit_ast_json"
           : this.config.emit === "ir-json"
             ? "emit_ir_json"
-            : "codegen_c";
+            : this.config.emit === "obj" || this.config.emit === "bin"
+              ? "emit_object"
+              : "codegen_c";
     const rootResult: Result<BuildResult, readonly Diagnostic[]> = await this.driver.demand<
       string,
       BuildResult
@@ -1989,6 +2016,7 @@ export class QueryOrchestrator {
       moduleFunDefIds.push(defId);
     }
     const lswrResolver: LswrResolver = new LswrResolver(resolved.conformanceEnv);
+    this.lswrResolverByModule.set(moduleId, lswrResolver);
     const sharedStamper: WitnessStamper = new WitnessStamper(this.interner);
     const monomorphizer: Monomorphizer = new Monomorphizer(
       this.interner,
@@ -2034,7 +2062,11 @@ export class QueryOrchestrator {
     // (T, I) pair, so LSWR resolution is trivially Unique. This makes
     // the LSWR-unique-resolution count non-zero.
     for (const w of allWitnesses) {
-      lswrResolver.resolve(makeProactiveLswrQuery(w.targetType, w.interfaceType, w.decl.ifaceType));
+      const lswrKey: LswrResolveKey = {
+        moduleId,
+        query: makeProactiveLswrQuery(w.targetType, w.interfaceType, w.decl.ifaceType),
+      };
+      await ctx.demand<LswrResolveKey, LswrResolution>("lswr_resolve", lswrKey);
     }
     let substitutedBlockCount: number = 0;
     let substitutedInstrCount: number = 0;
@@ -2357,8 +2389,10 @@ export class QueryOrchestrator {
   /**
    * The `emit_ir_json` root query provider.
    *
-   * Demands through Phase 9 monomorphization, then serializes generic MIR
-   * plus specialized {@link MonoResult} bodies (Master Plan §6.2.1).
+   * Demands through Phase 9 monomorphization (shared pipeline with
+   * {@link codegenCProvider}, which short-circuits after mono for this
+   * emit mode), then serializes generic MIR plus specialized MonoIr
+   * (Master Plan §6.2.1).
    *
    * @param target - The target path.
    * @param ctx    - The query context.
@@ -2369,6 +2403,58 @@ export class QueryOrchestrator {
     ctx: QueryContext,
   ): Promise<Result<BuildResult, readonly Diagnostic[]>> => {
     return this.codegenCProvider(target, ctx);
+  };
+
+  /**
+   * The `emit_object` root query provider (Master Plan §6.2.1 `--emit obj`).
+   *
+   * Demands the same pipeline as {@link codegenCProvider}; object compile
+   * and optional link run because {@link CompilerConfig.emit} is `obj`
+   * or `bin` when this query is the root.
+   *
+   * @param target - The target path.
+   * @param ctx    - The query context.
+   * @returns `ok(BuildResult)` on success.
+   */
+  private readonly emitObjectProvider = async (
+    target: string,
+    ctx: QueryContext,
+  ): Promise<Result<BuildResult, readonly Diagnostic[]>> => {
+    return this.codegenCProvider(target, ctx);
+  };
+
+  /**
+   * The `lswr_resolve` query provider (Master Plan §5 / §15.1).
+   *
+   * Consults the per-module {@link LswrResolver} created by
+   * `monomorphize_module`. Call-site LSWR during MIR walking remains a
+   * synchronous method on that same resolver so `using conform` masks
+   * stay stack-accurate; this query names proactive Σ walks (and any
+   * other `ctx.demand("lswr_resolve", …)` sites) in the query DAG.
+   *
+   * @param key - Module id plus the LSWR query.
+   * @param ctx - The query context.
+   * @returns The SUP resolution.
+   */
+  private readonly lswrResolveProvider = async (
+    key: LswrResolveKey,
+    ctx: QueryContext,
+  ): Promise<Result<LswrResolution, readonly Diagnostic[]>> => {
+    await Promise.resolve();
+    void ctx;
+    const resolver: LswrResolver | undefined = this.lswrResolverByModule.get(key.moduleId);
+    if (resolver === undefined) {
+      const diag: Diagnostic = makeDiagnostic(
+        "fatal",
+        "F0008",
+        `lswr_resolve: no LswrResolver for module ${key.moduleId}`,
+        SYNTHETIC_SPAN,
+        makeModuleId(key.moduleId),
+      );
+      this.engine.emit(diag);
+      return err<readonly Diagnostic[], LswrResolution>([diag]);
+    }
+    return ok<LswrResolution, readonly Diagnostic[]>(resolver.resolve(key.query));
   };
 
   // ─────────────────────────────────────────────────────────────────
@@ -4561,15 +4647,25 @@ export class QueryOrchestrator {
   }
 
   /**
-   * Emit borrow-check diagnostics as warnings.
+   * Emit borrow-check diagnostics as errors, attaching the LoanTracker
+   * invalidation trace as a related location (Milestone 7 / Spec §14.5.1).
    */
   private emitBorrowDiagnostics(): void {
     if (this.borrowChecker === null) {
       return;
     }
     for (const bd of this.borrowChecker.diagnosticsRef) {
+      const related: ReadonlyArray<{ readonly message: string; readonly span: SourceSpan }> =
+        bd.inner.trace.length > 0 ? [{ message: bd.inner.trace, span: bd.inner.span }] : [];
       this.engine.emit(
-        makeDiagnostic("error", bd.inner.code, bd.inner.message, bd.inner.span, makeModuleId(0)),
+        makeDiagnostic(
+          "error",
+          bd.inner.code,
+          bd.inner.message,
+          bd.inner.span,
+          makeModuleId(0),
+          related,
+        ),
       );
     }
   }

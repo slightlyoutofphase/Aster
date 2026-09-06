@@ -93,6 +93,19 @@ export interface LswrQuery {
 }
 
 /**
+ * Compound key for the registered `lswr_resolve` query (Master Plan §5).
+ *
+ * Interned via `JSON.stringify` by the Driver intern key. The
+ * `query.target` DefId is the canonical ID for AMU Section 6 edges.
+ */
+export interface LswrResolveKey {
+  /** Workspace module whose Σ backs this resolution. */
+  readonly moduleId: number;
+  /** The LSWR query payload. */
+  readonly query: LswrQuery;
+}
+
+/**
  * The result of an LSWR query.
  *
  * Per the SUP rule (§11.4.2), the result is one of:

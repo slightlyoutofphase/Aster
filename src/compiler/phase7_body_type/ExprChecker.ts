@@ -134,7 +134,7 @@ export const E0612_NOT_OBJECT_SAFE: string = "E0612";
  * Numeric code is `E0641` so it does not collide with plan `E0612`
  * (object-safety).
  */
-export const E0612_UNSAFE_DETACH_CAPTURES: string = "E0641";
+export const E0641_UNSAFE_DETACH_CAPTURES: string = "E0641";
 /** E0701: Conflicting borrow / unique loan conflict (Spec §9.7). */
 export const E0701_BORROW_CONFLICT: string = "E0701";
 /** E0613: Invalid where predicate. */
@@ -173,7 +173,7 @@ export const E0627_NON_EXHAUSTIVE_MATCH: string = "E0627";
  * Numeric code is `E0640` so it does not collide with plan `E0631`
  * (function body type mismatch).
  */
-export const E0631_INVALID_CAST: string = "E0640";
+export const E0640_INVALID_CAST: string = "E0640";
 /** E0628: Index not supported on type. */
 export const E0628_INDEX_NOT_SUPPORTED: string = "E0628";
 /** E0629: Literal value out of range for target type. */
@@ -188,15 +188,15 @@ export const E0632_MISSING_STRUCT_FIELD: string = "E0632";
 export const E0633_ASSIGN_TO_IMMUTABLE: string = "E0633";
 /** E0634: Mutable (Unique-capture) closure must be bound to `var`. */
 export const E0634_MUTABLE_CLOSURE_LET: string = "E0634";
-/** E0403: `const fun` / `meta fun` called a non-const runtime function. */
-export const E0403_CONST_CALLS_NON_CONST: string = "E0403";
+/** E0426: `const fun` called a non-const runtime function. */
+export const E0426_CONST_CALLS_NON_CONST: string = "E0426";
 /**
  * `Nat` used as a runtime value type (audit §10.8).
  *
  * Numeric code is `E0424` so it does not collide with plan `E0410`
  * (attribute on invalid target).
  */
-export const E0410_NAT_RUNTIME_TYPE: string = "E0424";
+export const E0424_NAT_RUNTIME_TYPE: string = "E0424";
 /** E0635: Static array index out of bounds (Spec §7.8 / audit §2.24). */
 export const E0635_ARRAY_INDEX_OOB: string = "E0635";
 /** E0636: Generic type arguments are invariant (Spec §11.2 / audit §2.14). */
@@ -606,7 +606,7 @@ export class ExprChecker {
     const nat = BUILTINS_BY_NAME.get("Nat");
     if (nat !== undefined && repr.defId === nat.defId) {
       this.diagnostics.push({
-        code: E0410_NAT_RUNTIME_TYPE,
+        code: E0424_NAT_RUNTIME_TYPE,
         message: "'Nat' is a compile-time type and cannot be used as a runtime value type",
         span,
       });
@@ -647,8 +647,8 @@ export class ExprChecker {
    * Existential `any Interface` / `any (A & B)` forms run the Phase 7
    * assocBounds set-difference object-safety check (Master Plan §13.6 /
    * {@link E0612_NOT_OBJECT_SAFE}). Phase 5 still owns the Self-in-signature
-   * gate (`E0405`). Numeric code `E0612` is also used for
-   * {@link E0612_UNSAFE_DETACH_CAPTURES}.
+   * gate (`E0405`). Unsafe-detach capture errors use
+   * {@link E0641_UNSAFE_DETACH_CAPTURES} (`E0641`).
    *
    * @param node - The type-annotation AST node.
    * @returns The resolved `TypeId` (or `Error` on failure).
@@ -2376,7 +2376,7 @@ export class ExprChecker {
           return operandRepr.inner;
         }
         this.diagnostics.push({
-          code: E0631_INVALID_CAST,
+          code: E0640_INVALID_CAST,
           message: `cannot dereference non-pointer type`,
           span: expr.span,
         });
@@ -2861,7 +2861,7 @@ export class ExprChecker {
     }
     if (argRepr.kind !== "Ptr") {
       this.diagnostics.push({
-        code: E0631_INVALID_CAST,
+        code: E0640_INVALID_CAST,
         message: `volatile_read expects a raw pointer but got ${this.formatType(argRepr)}`,
         span: expr.span,
       });
@@ -2901,7 +2901,7 @@ export class ExprChecker {
       void this.checkExpr(expr.args[1]!.expr, ptrRepr.inner);
     } else if (ptrRepr.kind !== "Error") {
       this.diagnostics.push({
-        code: E0631_INVALID_CAST,
+        code: E0640_INVALID_CAST,
         message: `volatile_write expects a raw pointer but got ${this.formatType(ptrRepr)}`,
         span: expr.span,
       });
@@ -3591,7 +3591,7 @@ export class ExprChecker {
     }
     if (argRepr.kind !== "Span") {
       this.diagnostics.push({
-        code: E0631_INVALID_CAST,
+        code: E0640_INVALID_CAST,
         message: `span_ptr expects a Span but got ${this.formatType(argRepr)}`,
         span: expr.span,
       });
@@ -3766,7 +3766,7 @@ export class ExprChecker {
         const kind = this.bodyContext.funKindOf(unsafeCalleeDefId);
         if (kind === "runtime" || kind === "extern") {
           this.diagnostics.push({
-            code: E0403_CONST_CALLS_NON_CONST,
+            code: E0426_CONST_CALLS_NON_CONST,
             message: "Cannot call non-const function from const context",
             span: expr.span,
           });
@@ -9364,7 +9364,7 @@ export class ExprChecker {
    * {@link E0612_NOT_OBJECT_SAFE} when the remainder is non-empty.
    *
    * Object-safety uses plan `E0612`. `unsafe_detach` capture errors use
-   * {@link E0612_UNSAFE_DETACH_CAPTURES} (`E0641`).
+   * {@link E0641_UNSAFE_DETACH_CAPTURES} (`E0641`).
    *
    * @param typeId - Candidate existential (or Ref-wrapped) type.
    * @param span - Source location of the `any` form or coercion site.

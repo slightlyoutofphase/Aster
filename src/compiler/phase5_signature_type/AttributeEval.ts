@@ -59,7 +59,7 @@
 import type { Attribute, Decl, StructDecl, FunDecl, WhereClause } from "../phase3_parser/AstNodes";
 import type { SourceSpan } from "../common/Span";
 import type { SignatureError } from "./SignatureCheck";
-import { E0401_UNRESOLVED_TYPE } from "./SignatureCheck";
+import { E0417_UNRESOLVED_TYPE } from "./SignatureCheck";
 
 /**
  * The diagnostic code emitted when an attribute is attached to a
@@ -649,4 +649,4 @@ export class AttributeEval {
 }
 
 // Re-export the unresolved-type diagnostic code for downstream phases.
-export { E0401_UNRESOLVED_TYPE };
+export { E0417_UNRESOLVED_TYPE };

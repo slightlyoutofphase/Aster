@@ -500,10 +500,6 @@ export class IntrinsicRegistry {
       void _args;
       return `aster_thread_yield()`;
     });
-    this.register("type_info", (_args: readonly string[]) => {
-      void _args;
-      return `NULL /* type_info: reserved */`;
-    });
     // C-like intrinsics (Master Plan §16.3.1, §17.20). These are the
     // primitive operations recognized by the parser and typechecker
     // inherently (registered as builtin DefIds in

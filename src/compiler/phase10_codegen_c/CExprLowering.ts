@@ -3152,6 +3152,15 @@ export class CExprLowering {
       const sig: Signature = this.checker.signatureOf(calleeDefId);
       const intrinsicName: string | undefined = this.findIntrinsicName(sig);
       if (intrinsicName !== undefined) {
+        // Residual `@intrinsic("type_info")` after the RuntimeInfo
+        // accessor rewrite missed this Call. Spec §17.20 forbids a
+        // silent NULL fallback; fail closed with E0413.
+        if (intrinsicName === "type_info") {
+          this.reportUnresolvedCallee?.(
+            `residual @intrinsic("type_info") without RuntimeInfo accessor rewrite`,
+          );
+          return `/*E0413 residual type_info*/0`;
+        }
         const callback = this.intrinsics.lookup(intrinsicName);
         if (callback !== undefined) {
           // For type-argument intrinsics (size_of, align_of), the lowered
