@@ -1,0 +1,146 @@
+module codegen_semantics_smoke
+
+use std.{println}
+use core.{Add, MutBypass}
+
+// Exercises the codegen paths that currently drop values, skip operator
+// desugaring, skip Downcast, skip const-generic / where CTFE, skip
+// monomorphization, or run async bodies eagerly. `main` prints one U64.
+// That value is wrong if any of those paths is still wrong.
+//
+// Fold (Horner):
+//   acc = 6009
+//   acc = acc * 100 + 42
+//   acc = acc * 100 + 14
+//   acc = acc * 100 + 31
+//   acc = acc * 100 + 35
+//   acc = acc * 100 + 16
+//   acc = acc * 100 + 32
+//   acc = acc * 1000 + 101
+// Expected stdout: 6009421431351632101
+
+pub struct Pair do
+    pub x: I32
+    pub y: I32
+end
+
+conform ref Pair to Add[ref Pair] do
+    type Output = Pair
+    fun add(self: ref Pair, rhs: ref Pair) -> Pair do
+        Pair { x: self.x + rhs.x, y: self.y + rhs.y }
+    end
+end
+
+pub enum Slot do
+    none
+    some(I32)
+end
+
+fun slot_payload(s: Slot) -> I32 do
+    match s do
+        case Slot.some(v) => v
+        case Slot.none => 0
+    end
+end
+
+fun flow_i32(v: I32 | Bool) -> I32 do
+    if v is I32 then
+        v + 1
+    else
+        0
+    end
+end
+
+fun add_vals[T](a: T, b: T) -> T where T: Add[T] do
+    a + b
+end
+
+pub const fun mix(a: Usize) -> Usize do
+    a * 3 + 1
+end
+
+fun gated[const N: Usize](x: I32) -> I32 where mix(2) == N do
+    x * (N as I32)
+end
+
+fun only_want(x: I32) -> I32 where mix(2) == 7 do
+    x
+end
+
+pub struct Cell do
+    inner: MutBypass[U64]
+end
+
+extend Cell do
+    pub fun new(v: U64) -> Cell do
+        Cell { inner: MutBypass.new(v) }
+    end
+
+    pub fun bump(self: ref Cell) do
+        unsafe do
+            let p: ptr U64 = addr(self.inner) as ptr U64
+            *p = *p + 1
+        end
+    end
+
+    pub fun get(self: ref Cell) -> U64 do
+        unsafe do
+            let p: ptr U64 = addr(self.inner) as ptr U64
+            *p
+        end
+    end
+end
+
+async fun nop() -> U32 do
+    0
+end
+
+async fun pair_across_await(a: I32, b: I32) -> I32 do
+    let left = a * 3
+    let parked = spawn nop()
+    let _n: U32 = await parked
+    left + b
+end
+
+async fun read_after_suspend(c: ref Cell) -> U64 do
+    let stamp: U64 = 100
+    let parked = spawn nop()
+    let _n: U32 = await parked
+    c.get() + stamp
+end
+
+async fun orchestrate() -> U64 do
+    let p1 = Pair { x: 2, y: 3 }
+    let p2 = Pair { x: 4, y: 6 }
+    let p3 = ref p1 + ref p2
+    let t_pair: U64 = (p3.x as U64) * (1000 as U64) + (p3.y as U64)
+
+    let t_i32: U64 = add_vals[I32](20, 22) as U64
+    let t_u32: U64 = add_vals[U32](6, 8) as U64
+    let t_mix: U64 = mix(10) as U64
+    let t_gated: U64 = gated[7](5) as U64
+    let t_slot_where: U64 = (slot_payload(Slot.some(13)) + only_want(3)) as U64
+    let t_live_flow: U64 = ((await pair_across_await(5, 8)) + flow_i32(8)) as U64
+
+    let cell = Cell.new(0)
+    let delayed = spawn read_after_suspend(ref cell)
+    cell.bump()
+    let t_bypass: U64 = await delayed
+
+    var acc: U64 = t_pair
+    acc = acc * (100 as U64) + t_i32
+    acc = acc * (100 as U64) + t_u32
+    acc = acc * (100 as U64) + t_mix
+    acc = acc * (100 as U64) + t_gated
+    acc = acc * (100 as U64) + t_slot_where
+    acc = acc * (100 as U64) + t_live_flow
+    acc = acc * (1000 as U64) + t_bypass
+    acc
+end
+
+pub fun main() -> I32 do
+    let task = spawn orchestrate()
+    let total: U64 = await task
+    println("{}", total)
+    0
+end

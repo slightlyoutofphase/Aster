@@ -11,12 +11,14 @@
  *
  * Per §6.4 and §20.2 of the AsterToCTranspilerImplementationMasterPlan:
  *  1. Compiles `comprehensive_good_code`, `comprehensive_good_code_part_two`,
- *     `guessing_game`, and `const_fun_quick_test` (must succeed).
+ *     `guessing_game`, `const_fun_quick_test`, `task_smoke_test`, and
+ *     `codegen_semantics_smoke` (must succeed).
  *  2. Compiles `comprehensive_bad_code` through the full pipeline
  *     (`bad_code_full`: every numbered mandated-failure case must
  *     produce ≥1 error diagnostic in its region).
  *  3. Reports a PASS/FAIL summary to stdout.
- *  4. Executes `const_fun_quick_test` after linking (with semantic output
+ *  4. Executes `const_fun_quick_test`, `task_smoke_test`, and
+ *     `codegen_semantics_smoke` after linking (with semantic output
  *     assertion). `guessing_game` is intentionally link-only: it is an
  *     interactive game that requires direct stdin input from a human
  *     player and must never be executed with the expectation that it
@@ -143,7 +145,8 @@ export interface TestResult {
 }
 
 /**
- * The list of the five prewritten test packages (§20.1), in evaluation order.
+ * The list of the prewritten test packages (§20.1), in evaluation order,
+ * plus `codegen_semantics_smoke`.
  *
  * The good-code packages must compile and link successfully; the bad-code
  * package must emit at least one error-level diagnostic. These assertions
@@ -158,6 +161,7 @@ export const TEST_PACKAGES: readonly {
   { dir: "guessing_game", expect: "compile" },
   { dir: "const_fun_quick_test", expect: "compile" },
   { dir: "task_smoke_test", expect: "compile" },
+  { dir: "codegen_semantics_smoke", expect: "compile" },
   { dir: "comprehensive_bad_code", expect: "fail" },
 ];
 
@@ -2137,6 +2141,7 @@ function runLinkTests(): TestResult[] {
         const runGates: ReadonlyMap<string, string> = new Map([
           ["const_fun_quick_test", "42\n42\n"],
           ["task_smoke_test", "105\n"],
+          ["codegen_semantics_smoke", "6009421431351632101\n"],
         ]);
         const exitZeroOnly: ReadonlySet<string> = new Set([
           "comprehensive_good_code",
@@ -2962,9 +2967,11 @@ function runE0099ParserGuardTest(): TestResult {
 }
 
 /**
- * Prove C expression lowering reports E0901 for a poison direct callee.
+ * Prove C expression lowering does not emit placeholder C for a poison
+ * direct callee. A missing callee after analysis is `fatal` `F0901`
+ * (not a commented-out `0` expression).
  *
- * @returns A {@link TestResult} for the E0901 emit path.
+ * @returns A {@link TestResult} for the unresolved-callee ICE path.
  */
 function runE0901UnresolvedCalleeTest(): TestResult {
   try {
@@ -2997,14 +3004,29 @@ function runE0901UnresolvedCalleeTest(): TestResult {
       },
     );
     const funcOperand: Operand = { kind: "Const", value: { kind: "Null", type: voidTy } };
-    const cText: string = lowering.lowerCall(undefined, [], funcOperand);
-    const hit: boolean = reportedDetail !== undefined && cText.includes("E0901 unresolved callee");
+    let cText: string = "";
+    try {
+      cText = lowering.lowerCall(undefined, [], funcOperand);
+    } catch (ice: unknown) {
+      const msg: string = ice instanceof Error ? ice.message : String(ice);
+      const fatal: boolean = msg.includes("F0901");
+      return {
+        name: "e0901_unresolved_callee_test",
+        passed: fatal,
+        detail: fatal ? `fatal F0901 (${msg})` : `threw without F0901: ${msg}`,
+      };
+    }
+    const placeholder: boolean =
+      cText.includes("unresolved callee") ||
+      cText.includes("arity error") ||
+      cText.trim() === "0" ||
+      cText.includes("{0}");
     return {
       name: "e0901_unresolved_callee_test",
-      passed: hit,
-      detail: hit
-        ? `E0901 reporter fired (${reportedDetail ?? ""})`
-        : `reported=${reportedDetail ?? "none"}; c=${cText}`,
+      passed: !placeholder && reportedDetail !== undefined,
+      detail: placeholder
+        ? `placeholder C still emitted: ${cText}`
+        : `reporter=${reportedDetail ?? "none"}; c=${cText}`,
     };
   } catch (caught: unknown) {
     return {
