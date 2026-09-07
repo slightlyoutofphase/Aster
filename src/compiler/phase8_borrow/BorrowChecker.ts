@@ -425,6 +425,16 @@ export class BorrowChecker {
   }
 
   /**
+   * Drop a cached MIR result so `mir_of` recomputes after
+   * {@link Driver.invalidateKeysForCanonicalIds} (Issue 1).
+   *
+   * @param defId - The DefId whose MIR must be recomputed.
+   */
+  public uncacheMir(defId: DefId): void {
+    this.cache.delete(defId);
+  }
+
+  /**
    * The number of lowered functions in the cache.
    */
   public get cachedCount(): number {

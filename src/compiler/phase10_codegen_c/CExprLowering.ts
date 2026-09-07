@@ -3609,9 +3609,13 @@ export class CExprLowering {
             return "";
           }
           if (entry.name === "yield_now") {
-            // Inside poll, `yield_now` is a MIR `Suspend` (CfgBuilder),
-            // not this intrinsic Call. In a synchronous function the
-            // runtime helper yields the host thread.
+            // Inside poll, `yield_now` is a MIR `Suspend` that stores
+            // resume state and `return ASTER_POLL_PENDING` (CfgBuilder +
+            // CStmtLowering). A leftover Call in poll mode must not
+            // become a host-thread yield.
+            if (this.asyncPollMode) {
+              return "ASTER_POLL_PENDING";
+            }
             return `(aster_thread_yield(), (void)0)`;
           }
           // §17.11 Checked arithmetic intrinsics: intercept `+`, `-`,

@@ -730,6 +730,21 @@ export class CTypeLayout {
           }
         }
         this.layoutWalk.push(`struct ${name} field ${f.name}`);
+        if (fieldTy.kind === "Error") {
+          if (
+            this.checker.defHasPendingTypeUnquotes(defId) &&
+            !this.checker.specializedStructFieldsOf(defId, args).ok
+          ) {
+            this.layoutWalk.pop();
+            continue;
+          }
+          this.ice?.(
+            "F0906",
+            `layoutOf Error type (TypeId ${this.interner.intern(fieldTy) as number}) during Struct ${name} / struct ${name} field ${f.name} / Error`,
+          );
+          this.layoutWalk.pop();
+          continue;
+        }
         // Spec §13.2 `@repr(C)` maps function-typed fields to C function
         // pointers so `TaskVTable` / `Waker` match `aster_task_vtable_t`
         // / `aster_waker_t` (Master Plan §17.13, `aster_executor.h`).

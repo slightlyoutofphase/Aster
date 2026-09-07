@@ -1991,6 +1991,30 @@ export class Monomorphizer {
   }
 
   /**
+   * Drop a session specialization index entry so `monomorphize` recomputes
+   * after {@link Driver.invalidateKeysForCanonicalIds} (Issue 1).
+   *
+   * @param key - Interned `monomorphize` payload from {@link computeKey}.
+   */
+  public uncacheSpecialization(key: string): void {
+    this.sessionResultsByKey.delete(key);
+  }
+
+  /**
+   * Drop every session specialization of `defId` (Issue 1).
+   *
+   * @param defId - Source function DefId.
+   */
+  public uncacheSpecializationsForDefId(defId: DefId): void {
+    const prefix: string = `${defId as number}:`;
+    for (const key of [...this.sessionResultsByKey.keys()]) {
+      if (key.startsWith(prefix)) {
+        this.sessionResultsByKey.delete(key);
+      }
+    }
+  }
+
+  /**
    * The number of distinct specializations indexed this session
    * (Driver memo is the query cache; this is not a hit counter).
    */

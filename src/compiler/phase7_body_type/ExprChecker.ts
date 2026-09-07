@@ -1815,7 +1815,6 @@ export class ExprChecker {
     );
     if (
       this.signatureChecker.defHasPendingTypeUnquotes(typeBinding.defId) &&
-      structTypeArgs.length > 0 &&
       !this.signatureChecker.specializedStructFieldsOf(typeBinding.defId, structTypeArgs).ok
     ) {
       const argsConcrete: boolean = structTypeArgs.every((tid: TypeId): boolean => {
@@ -2730,11 +2729,7 @@ export class ExprChecker {
       };
       return unhandled;
     }
-    const intrinsicType: LookupResult<TypeId> = this.typeCLikeIntrinsicByName(
-      expr,
-      name,
-      expected,
-    );
+    const intrinsicType: LookupResult<TypeId> = this.typeCLikeIntrinsicByName(expr, name, expected);
     if (!intrinsicType.ok) {
       const unhandledDefault: { handled: boolean; typeId: TypeId } = {
         handled: false,
@@ -4175,21 +4170,11 @@ export class ExprChecker {
         const packageName: string = path.segments[0]!.name;
         const typeName: string = path.segments[1]!.name;
         const methodName: string = path.segments[path.segments.length - 1]!.name;
-        const crossDefId: DefId | null = this.bodyContext.crossModuleStaticMethodResolver(
-          packageName,
-          typeName,
-          methodName,
-        );
-        if (crossDefId !== null) {
-          const calleeSig: Signature = this.signatureChecker.signatureOf(crossDefId);
-          if (calleeSig.kind === "function") {
-            return this.applyResolvedFunctionCall(expr, crossDefId, calleeSig, expected);
-          }
-        }
-        // Fall back to cross-module interface method resolution. The
-        // type resolver resolves `PackageName.InterfaceName` to the
-        // interface's DefId; then `lookupInterfaceMethod` finds the
-        // method by name on that interface.
+        // Spec §8.4 qualified form `Package.Interface::method(recv, …)`
+        // must rewrite `Self` to the receiver type (`ref Self` vs
+        // `ref U32`). The static-method resolver may already return
+        // the interface-method DefId; treating that as an ordinary
+        // function would leave `Self` unsubstituted (E0619).
         const ifaceDefId: DefId | null = this.bodyContext.crossModuleTypeResolver(
           packageName,
           typeName,
@@ -4200,10 +4185,6 @@ export class ExprChecker {
             const methodLookup: Result<Signature, string> =
               this.signatureChecker.lookupInterfaceMethod(ifaceDefId, methodName);
             if (methodLookup.ok) {
-              // The receiver's generic args come from the path's first
-              // segment's generic args (e.g.
-              // `ChannelReceiver[U64]::recv` — `U64` is the receiver's
-              // instantiated generic arg).
               const receiverArgTypeIds: TypeId[] = path.segments[1]!.generics.map((g) => {
                 if (g.kind === "Type") {
                   return resolveTypeNodeWithScope(
@@ -4223,8 +4204,20 @@ export class ExprChecker {
                 expr.span,
                 /* includeSelf */ false,
                 null,
+                ifaceDefId,
               );
             }
+          }
+        }
+        const crossDefId: DefId | null = this.bodyContext.crossModuleStaticMethodResolver(
+          packageName,
+          typeName,
+          methodName,
+        );
+        if (crossDefId !== null) {
+          const calleeSig: Signature = this.signatureChecker.signatureOf(crossDefId);
+          if (calleeSig.kind === "function") {
+            return this.applyResolvedFunctionCall(expr, crossDefId, calleeSig, expected);
           }
         }
       }
@@ -4383,6 +4376,7 @@ export class ExprChecker {
               expr.span,
               /* includeSelf */ false,
               null,
+              typeBinding.defId,
             );
           }
         }
@@ -4842,6 +4836,26 @@ export class ExprChecker {
       }
       return this.interner.intern(p.ty);
     });
+    // Qualified `Interface::method` may still arrive here when the
+    // callee DefId is an interface-method handle. Rewrite `Self` from
+    // the first argument so `ref Self` matches `ref U32` (Spec §8.4).
+    let precheckedFirstArg: TypeId | null = null;
+    if (expr.args.length > 0 && this.isInterfaceMethodHandle(defId)) {
+      precheckedFirstArg = this.checkExpr(expr.args[0]!.expr, null);
+      const concreteSelf: TypeRepr = this.interner.resolve(
+        this.stripRefMutBypassTypeId(precheckedFirstArg),
+      );
+      const selfIds: readonly DefId[] = this.interfaceSelfDefIds(calleeSig, null);
+      for (let pi: number = 0; pi < instantiatedParams.length; pi += 1) {
+        instantiatedParams[pi] = this.interner.intern(
+          this.substituteBuiltinSelf(
+            this.interner.resolve(instantiatedParams[pi]!),
+            concreteSelf,
+            selfIds,
+          ),
+        );
+      }
+    }
     const argLimit: number = Math.min(expr.args.length, instantiatedParams.length);
     for (let i: number = 0; i < expr.args.length; i += 1) {
       const arg: Arg = expr.args[i]!;
@@ -4855,7 +4869,10 @@ export class ExprChecker {
       }
       const paramType: TypeId = instantiatedParams[i]!;
       const diagStart: number = this.diagnostics.length;
-      const argType: TypeId = this.checkExpr(arg.expr, paramType);
+      const argType: TypeId =
+        i === 0 && precheckedFirstArg !== null
+          ? precheckedFirstArg
+          : this.checkExpr(arg.expr, paramType);
       if (this.typesCompatible(argType, paramType)) {
         continue;
       }
@@ -4879,16 +4896,22 @@ export class ExprChecker {
     if (calleeSig.returnType === null) {
       return this.interner.intern({ kind: "Void" });
     }
+    let retRepr: TypeRepr = calleeSig.returnType;
     if (typeArgs.length === calleeSig.genericParams.length && typeArgs.length > 0) {
-      return this.interner.intern(
-        this.signatureChecker.substituteTypeVars(
-          calleeSig.returnType,
-          calleeSig.genericParams,
-          typeArgs,
-        ),
+      retRepr = this.signatureChecker.substituteTypeVars(
+        calleeSig.returnType,
+        calleeSig.genericParams,
+        typeArgs,
       );
     }
-    return this.interner.intern(calleeSig.returnType);
+    if (precheckedFirstArg !== null) {
+      retRepr = this.substituteBuiltinSelf(
+        retRepr,
+        this.interner.resolve(this.stripRefMutBypassTypeId(precheckedFirstArg)),
+        this.interfaceSelfDefIds(calleeSig, null),
+      );
+    }
+    return this.interner.intern(retRepr);
   }
 
   /**
@@ -5182,6 +5205,7 @@ export class ExprChecker {
           expr.span,
           /* includeSelf */ true,
           this.interner.intern(targetType),
+          match.ifaceInstance.defId,
         );
       }
     } else if (interfaceProbe.kind === "Opaque") {
@@ -5200,6 +5224,7 @@ export class ExprChecker {
             expr.span,
             /* includeSelf */ true,
             this.interner.intern(targetType),
+            interfaceProbe.defId,
           );
         }
       }
@@ -5441,6 +5466,7 @@ export class ExprChecker {
               span,
               /* includeSelf */ true,
               this.interner.intern({ kind: "TypeVar", id: tvId }),
+              ifaceDefId,
             ),
           );
         }
@@ -5506,6 +5532,10 @@ export class ExprChecker {
    *                        `callArgs`); `false` for the qualified-form
    *                        (the receiver is the first explicit call
    *                        arg, matched against `params[0]` directly).
+   * @param interfaceDefId - The enclosing interface's DefId, used as an
+   *                        extra `Self` stand-in when Phase 5 bound
+   *                        `Self` to the interface Opaque rather than
+   *                        the builtin placeholder.
    * @returns The method's (substituted) return type as a TypeId.
    */
   private applyInterfaceMethodSignature(
@@ -5516,6 +5546,7 @@ export class ExprChecker {
     span: SourceSpan,
     includeSelf: boolean,
     concreteSelf: TypeId | null,
+    interfaceDefId: DefId | null = null,
   ): TypeId {
     this.noteResolvedCallee(callExpr, methodSig.defId);
     const params: readonly ParamInfo[] = methodSig.params;
@@ -5570,7 +5601,7 @@ export class ExprChecker {
           substitutedParam = this.substituteBuiltinSelf(
             substitutedParam,
             this.interner.resolve(selfTypeId),
-            this.interfaceSelfDefIds(methodSig),
+            this.interfaceSelfDefIds(methodSig, interfaceDefId),
           );
         }
         const expectedParam: TypeId = this.interner.intern(substitutedParam);
@@ -5598,7 +5629,7 @@ export class ExprChecker {
       returnType = this.substituteBuiltinSelf(
         returnType,
         this.interner.resolve(selfTypeId),
-        this.interfaceSelfDefIds(methodSig),
+        this.interfaceSelfDefIds(methodSig, interfaceDefId),
       );
     }
     this.effectChecker.propagateCallRaises(
@@ -5663,22 +5694,47 @@ export class ExprChecker {
   }
 
   /**
-   * Interface DefId that owns an interface-method signature, if the
-   * method handle's {@link SymbolEntry.parentModule} is an interface.
+   * Whether {@link defId} is an interface-method handle allocated by
+   * {@link SignatureChecker.lookupInterfaceMethod}. Those handles store
+   * the interface DefId in {@link SymbolEntry.parentModule}.
    *
-   * @param methodSig - Method signature from {@link lookupInterfaceMethod}.
-   * @returns Zero or one interface DefId to treat as `Self`.
+   * @param defId - Candidate callee DefId.
+   * @returns `true` iff the symbol's parent is an interface.
    */
-  private interfaceSelfDefIds(methodSig: Signature): readonly DefId[] {
-    const methodSym = this.signatureChecker.defTableRef.lookup(methodSig.defId);
+  private isInterfaceMethodHandle(defId: DefId): boolean {
+    const methodSym = this.signatureChecker.defTableRef.lookup(defId);
     if (methodSym === undefined || methodSym.parentModule === null) {
-      return [];
+      return false;
     }
     const parentSig: Signature = this.signatureChecker.signatureOf(methodSym.parentModule);
-    if (parentSig.kind !== "interface") {
-      return [];
+    return parentSig.kind === "interface";
+  }
+
+  /**
+   * DefIds that stand for `Self` on an interface method: the call-site
+   * interface DefId (when known) plus the method handle's parent when
+   * that parent is itself an interface.
+   *
+   * @param methodSig      - Method signature from {@link lookupInterfaceMethod}.
+   * @param interfaceDefId - Enclosing interface from the call site, or `null`.
+   * @returns DefIds to treat as `Self` during substitution.
+   */
+  private interfaceSelfDefIds(
+    methodSig: Signature,
+    interfaceDefId: DefId | null,
+  ): readonly DefId[] {
+    const ids: DefId[] = [];
+    if (interfaceDefId !== null) {
+      ids.push(interfaceDefId);
     }
-    return [methodSym.parentModule];
+    const methodSym = this.signatureChecker.defTableRef.lookup(methodSig.defId);
+    if (methodSym !== undefined && methodSym.parentModule !== null) {
+      const parentSig: Signature = this.signatureChecker.signatureOf(methodSym.parentModule);
+      if (parentSig.kind === "interface" && !ids.includes(methodSym.parentModule)) {
+        ids.push(methodSym.parentModule);
+      }
+    }
+    return ids;
   }
 
   /**

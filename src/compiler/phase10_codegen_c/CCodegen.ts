@@ -90,6 +90,7 @@ import { CClosureLowering } from "./CClosureLowering";
 import {
   CAsyncLowering,
   collectAsyncSuspendStates,
+  mirBodyHasSuspend,
   type AsyncFrameField,
   type AsyncSite,
 } from "./CAsyncLowering";
@@ -2045,6 +2046,19 @@ export class CCodegen {
                 // reference undefined.
                 const instantiatedField: import("../common/Types").TypeRepr =
                   this.layout.instantiatedFieldType(repr.defId, repr.args, field.ty, fieldIndex);
+                if (instantiatedField.kind === "Error") {
+                  if (
+                    this.checker.defHasPendingTypeUnquotes(repr.defId) &&
+                    !this.checker.specializedStructFieldsOf(repr.defId, repr.args).ok
+                  ) {
+                    continue;
+                  }
+                  this.reportIce(
+                    "F0906",
+                    `Error-typed field ${field.name} on ${this.defTable.lookup(repr.defId)?.name ?? "?"} (DefId ${repr.defId as number})`,
+                  );
+                  return;
+                }
                 this.emitDependentTypedefs(emitter, this.interner.intern(instantiatedField));
               }
             }
@@ -2443,6 +2457,46 @@ export class CCodegen {
       }
     }
     return false;
+  }
+
+  /**
+   * Const/static DefIds that C emission will materialize as objects
+   * (Master Plan §5 / §17.18). Non-`pub` consts that never appear as
+   * a MIR `GlobalRef` have no runtime storage (Spec §6.3). `static`
+   * and `pub const` always have storage. The codegen query demands
+   * `ctfe_eval` for these DefIds only.
+   *
+   * @returns DefIds whose initializers must be `ctfe_eval`'d.
+   */
+  public collectEmittedConstStaticDefIds(): readonly DefId[] {
+    const out: DefId[] = [];
+    const seen: Set<number> = new Set();
+    for (const resolved of this.resolvedModules.values()) {
+      const referenced: Set<number> = this.collectReferencedGlobalRefDefIds(resolved);
+      for (const defId of resolved.topLevelDefIds) {
+        if (seen.has(defId)) {
+          continue;
+        }
+        const entry: SymbolEntry | undefined = this.defTable.lookup(defId);
+        if (entry === undefined) {
+          continue;
+        }
+        if (entry.kind !== "constant" && entry.kind !== "static") {
+          continue;
+        }
+        const astDecl: LookupResult<ConstDecl | StaticDecl> = this.findConstStaticAstDecl(
+          resolved,
+          entry.name,
+        );
+        const isPub: boolean = astDecl.ok && this.isConstStaticPub(astDecl.value);
+        if (entry.kind === "constant" && !isPub && !referenced.has(defId)) {
+          continue;
+        }
+        seen.add(defId);
+        out.push(defId);
+      }
+    }
+    return out;
   }
 
   /**
@@ -3703,7 +3757,14 @@ export class CCodegen {
       this.checker,
       captureIds,
     );
-    if (this.checker.isAsyncFunction(defId)) {
+    if (this.checker.isAsyncFunction(defId) || mirBodyHasSuspend(cleanedBody)) {
+      if (!this.checker.isAsyncFunction(defId)) {
+        this.reportIce(
+          "F0905",
+          `MIR for ${entry.name} (DefId ${defId as number}) contains Suspend but would be emitted as ordinary C`,
+        );
+        return;
+      }
       this.registerAsyncFunctionSite(
         defId,
         cleanedBody,
@@ -3934,7 +3995,14 @@ export class CCodegen {
       this.checker,
       this.mergeCaptureLocalIds(mono.closureSites, mono.asyncBlockSites),
     );
-    if (this.checker.isAsyncFunction(mono.sourceDefId)) {
+    if (this.checker.isAsyncFunction(mono.sourceDefId) || mirBodyHasSuspend(cleanedBodyEarly)) {
+      if (!this.checker.isAsyncFunction(mono.sourceDefId)) {
+        this.reportIce(
+          "F0905",
+          `specialized MIR for ${name} (DefId ${mono.sourceDefId as number}) contains Suspend but would be emitted as ordinary C`,
+        );
+        return;
+      }
       this.registerAsyncFunctionSite(
         mono.sourceDefId,
         cleanedBodyEarly,

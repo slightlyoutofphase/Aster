@@ -513,6 +513,10 @@ export class QueryOrchestrator {
    */
   public registerProviders(): void {
     this.driver.register<string, WorkspaceDag>("load_workspace", this.loadWorkspaceProvider);
+    // Master Plan §5 / Issue 1: `parse_file(ModuleId)` owns lex + parse.
+    // `surface_def_table` and `resolve_module` demand this query; they never
+    // lex or parse source themselves.
+    this.driver.register<number, readonly RawModule[]>("parse_file", this.parseFileProvider);
     // Three-tier name resolution (Issue 9, §10.2):
     //   surface_def_table → expand_top_level_macros → resolve_module
     // The legacy `parse_and_bind_module` is retained as a compatibility
@@ -717,10 +721,99 @@ export class QueryOrchestrator {
   };
 
   /**
+   * The `parse_file` query provider (Master Plan §5 / Issue 1).
+   *
+   * Lexes and parses every source file belonging to `moduleId`. Lex lives
+   * inside this query; no other provider reads source bytes. AMU-only and
+   * validated-dependency modules return an empty array (no source parse).
+   *
+   * @param moduleId - The module ID whose files should be parsed.
+   * @param ctx      - The query context.
+   * @returns `ok(RawModule[])` on success.
+   */
+  private readonly parseFileProvider = async (
+    moduleId: number,
+    ctx: QueryContext,
+  ): Promise<Result<readonly RawModule[], readonly Diagnostic[]>> => {
+    if (this.workspaceDag === null) {
+      const loadResult = await ctx.demand<string, WorkspaceDag>(
+        "load_workspace",
+        this.config.target ?? "",
+      );
+      if (!loadResult.ok) {
+        return err<readonly Diagnostic[], readonly RawModule[]>(loadResult.error);
+      }
+      this.workspaceDag = loadResult.value;
+    }
+    const modEntry = this.workspace.getModule(makeModuleId(moduleId));
+    if (modEntry === undefined) {
+      const diag: Diagnostic = makeDiagnostic(
+        "fatal",
+        "F0004",
+        `module ${moduleId} not found in workspace`,
+        SYNTHETIC_SPAN,
+        makeModuleId(moduleId),
+      );
+      this.engine.emit(diag);
+      return err<readonly Diagnostic[], readonly RawModule[]>([diag]);
+    }
+    if (!this.isModuleSourceAvailable(moduleId) || this.isDependencyWithValidAmu(moduleId)) {
+      return ok<readonly RawModule[], readonly Diagnostic[]>([]);
+    }
+    const moduleRawModules: RawModule[] = [];
+    for (const fileId of modEntry.fileIds) {
+      const fileEntry = this.workspace.getFile(fileId);
+      if (fileEntry === undefined) {
+        continue;
+      }
+      const filePath: string = fileEntry.path;
+      let sourceBytes: Uint8Array;
+      try {
+        sourceBytes = new Uint8Array(readFileSync(filePath));
+      } catch (e) {
+        const msg: string = e instanceof Error ? e.message : String(e);
+        this.engine.emit(
+          makeDiagnostic(
+            "error",
+            "E0306",
+            `failed to read source file ${filePath}: ${msg}`,
+            SYNTHETIC_SPAN,
+            makeModuleId(moduleId),
+          ),
+        );
+        continue;
+      }
+      const lexResult = lexFile(fileId, sourceBytes);
+      if (!lexResult.ok) {
+        for (const lexErr of lexResult.error) {
+          this.engine.emit(
+            makeDiagnostic(
+              "error",
+              lexErr.code,
+              lexErr.message,
+              span(fileId, lexErr.line, lexErr.column, 1),
+              makeModuleId(moduleId),
+            ),
+          );
+        }
+        continue;
+      }
+      const parseOutput = parseFileWithRecovery(fileId, lexResult.value);
+      for (const pe of parseOutput.errors) {
+        this.engine.emit(
+          makeDiagnostic("error", pe.code, pe.message, pe.span, makeModuleId(moduleId)),
+        );
+      }
+      moduleRawModules.push(parseOutput.module);
+    }
+    return ok<readonly RawModule[], readonly Diagnostic[]>(moduleRawModules);
+  };
+
+  /**
    * The `surface_def_table` query provider (Master Plan §10.2 tier 1).
    *
-   * Lexes, parses, and runs the declaration pass + boundary usage pass
-   * for a single module — including `use` bindings required to resolve
+   * Demands `parse_file`, then runs the declaration pass + boundary usage
+   * pass for a single module — including `use` bindings required to resolve
    * names in explicit declaration boundaries. Allocates stable canonical
    * DefIds and returns a preliminary {@link ResolvedModule} surface.
    * Function bodies are never traversed for name resolution.
@@ -803,53 +896,17 @@ export class QueryOrchestrator {
       }
       // Prime did not populate surfaceResults — fall through to source.
     }
-    // Collect every parsed RawModule for this module (lex + parse).
-    const moduleRawModules: RawModule[] = [];
-    for (const fileId of modEntry.fileIds) {
-      const fileEntry = this.workspace.getFile(fileId);
-      if (fileEntry === undefined) {
-        continue;
-      }
-      const filePath: string = fileEntry.path;
-      let sourceBytes: Uint8Array;
-      try {
-        sourceBytes = new Uint8Array(readFileSync(filePath));
-      } catch (e) {
-        const msg: string = e instanceof Error ? e.message : String(e);
-        this.engine.emit(
-          makeDiagnostic(
-            "error",
-            "E0306",
-            `failed to read source file ${filePath}: ${msg}`,
-            SYNTHETIC_SPAN,
-            makeModuleId(moduleId),
-          ),
-        );
-        continue;
-      }
-      const lexResult = lexFile(fileId, sourceBytes);
-      if (!lexResult.ok) {
-        for (const lexErr of lexResult.error) {
-          this.engine.emit(
-            makeDiagnostic(
-              "error",
-              lexErr.code,
-              lexErr.message,
-              span(fileId, lexErr.line, lexErr.column, 1),
-              makeModuleId(moduleId),
-            ),
-          );
-        }
-        continue;
-      }
-      const parseOutput = parseFileWithRecovery(fileId, lexResult.value);
-      for (const pe of parseOutput.errors) {
-        this.engine.emit(
-          makeDiagnostic("error", pe.code, pe.message, pe.span, makeModuleId(moduleId)),
-        );
-      }
-      moduleRawModules.push(parseOutput.module);
+    // Issue 1: lex + parse live in `parse_file`. Demand that query; never
+    // read source bytes from this provider.
+    const parseResult = await ctx.demand<number, readonly RawModule[]>("parse_file", moduleId);
+    if (!parseResult.ok) {
+      return err<readonly Diagnostic[], SurfaceDefTableResult>(parseResult.error);
     }
+    // Master Plan §12.2.1: never mutate the memoized `parse_file` arrays.
+    const moduleRawModules: RawModule[] = parseResult.value.map((mod: RawModule): RawModule => ({
+      ...mod,
+      decls: [...mod.decls],
+    }));
     const crossRes: CrossModuleResolver = this.crossResolver ?? this.makeCrossResolver();
     this.crossResolver = crossRes;
     const mergedRaw = mergeRawModules([...moduleRawModules]);
@@ -1188,6 +1245,17 @@ export class QueryOrchestrator {
       }
       // AMU prime failed — fall through to source (missing/dirty per §18.5).
     }
+    // Issue 1 / Master Plan §5: `resolve_module` demands `parse_file`.
+    // Allocate a *new* declaration array for macro insertion (§12.2.1);
+    // never splice the memoized `parse_file` result in place.
+    const parseResult = await ctx.demand<number, readonly RawModule[]>("parse_file", moduleId);
+    if (!parseResult.ok) {
+      return err<readonly Diagnostic[], ResolvedModule>(parseResult.error);
+    }
+    const clonedParseDecls: RawModule[] = parseResult.value.map((mod: RawModule): RawModule => ({
+      ...mod,
+      decls: [...mod.decls],
+    }));
     // Demand surface_def_table (tier 1).
     const surfaceResult = await ctx.demand<number, SurfaceDefTableResult>(
       "surface_def_table",
@@ -1222,7 +1290,9 @@ export class QueryOrchestrator {
       // Should not happen when surface_def_table completed; fall back.
       const crossRes: CrossModuleResolver = this.crossResolver ?? this.makeCrossResolver();
       binder = new NameBinder(this.defTable, makeModuleId(moduleId), modEntry.namespace, crossRes);
-      const rebound = binder.buildSurfaceDefTable([...surface.rawModules]);
+      const rebound = binder.buildSurfaceDefTable(
+        clonedParseDecls.length > 0 ? clonedParseDecls : [...surface.rawModules],
+      );
       if (!rebound.ok) {
         return err<readonly Diagnostic[], ResolvedModule>([
           makeDiagnostic(
@@ -1379,13 +1449,14 @@ export class QueryOrchestrator {
     }
     const ownerModule: ModuleId | undefined = this.defIdToModuleId.get(defId);
     if (ownerModule !== undefined) {
-      await ctx.demand<number, SurfaceDefTableResult>("surface_def_table", ownerModule);
+      await this.demandResolveOrSurface(ctx, ownerModule);
     } else {
       const ephOwner: number | undefined = this.ephemeralUnquoteModuleId.get(defId);
       if (ephOwner !== undefined) {
-        await ctx.demand<number, SurfaceDefTableResult>("surface_def_table", ephOwner);
+        await this.demandResolveOrSurface(ctx, ephOwner);
       }
     }
+    this.checker.uncacheSignature(defId as DefId);
     await this.expandTypePositionUnquotes(defId as DefId, ctx);
     this.checker.prepareDelegationExpansion();
     const amuSigRes: LookupResult<Signature> = this.trySignatureOfAmuIntercept(defId as DefId);
@@ -1395,6 +1466,25 @@ export class QueryOrchestrator {
     const sig: Signature = this.checker.signatureOf(defId as DefId);
     return ok<Signature, readonly Diagnostic[]>(sig);
   };
+
+  /**
+   * Demand `resolve_module` unless that query is already on this path's
+   * call stack (Issue 1 / Master Plan §5). Nested
+   * `expand_top_level_macros` → `ctfe_eval` → `mir_of` → `typecheck_body`
+   * → `signature_of` would otherwise cycle. In that case demand
+   * `surface_def_table` (already a cache hit while resolve is running).
+   *
+   * @param ctx      - The query context.
+   * @param moduleId - Owning module.
+   */
+  private async demandResolveOrSurface(ctx: QueryContext, moduleId: number): Promise<void> {
+    const resolveKey: QueryKey = internKey("resolve_module", moduleId);
+    if (ctx.callStack.includes(resolveKey)) {
+      await ctx.demand<number, SurfaceDefTableResult>("surface_def_table", moduleId);
+      return;
+    }
+    await ctx.demand<number, ResolvedModule>("resolve_module", moduleId);
+  }
 
   /**
    * Compile-time argument lists for in-flight `ctfe_eval` demands, keyed by
@@ -1671,6 +1761,7 @@ export class QueryOrchestrator {
       this.engine.emit(diag);
       return err<readonly Diagnostic[], { exprCount: number; stmtCount: number }>([diag]);
     }
+    this.bodyChecker.uncacheBody(defId as DefId);
     this.registerEphemeralWithCheckers(defId as DefId);
     await ctx.demand<number, Signature>("signature_of", defId);
     // Phase 3 item 2: wrap `@implicit_unquote` calls, suspend to demand
@@ -1797,6 +1888,7 @@ export class QueryOrchestrator {
         this.sourceFreeGuards.mirSourceLower += 1;
       }
     }
+    this.borrowChecker.uncacheMir(defId as DefId);
     // Demand typecheck_body first so Phase 7 results are available.
     await ctx.demand<number, { exprCount: number; stmtCount: number }>("typecheck_body", defId);
     if (this.borrowChecker === null) {
@@ -1853,6 +1945,23 @@ export class QueryOrchestrator {
       );
       this.engine.emit(diag);
       return err<readonly Diagnostic[], MirOfModuleResult>([diag]);
+    }
+    // Master Plan §14.10 / §5: `mir_of_module` enumerates every exportable
+    // item. Functions are lowered via `mir_of` (which demands
+    // `typecheck_body` → `signature_of`). Type / const / static exports
+    // still need `signature_of` so type-position `#{...}` unquotes run
+    // (Spec §11.9) and AMU Section 3/4 blobs are complete. This is not a
+    // Phase-5 walk of every DefId in the workspace — only this module's
+    // export table.
+    for (const exportDefId of resolved.topLevelDefIds) {
+      const exportEntry: SymbolEntry | undefined = this.defTable.lookup(exportDefId);
+      if (exportEntry === undefined) {
+        continue;
+      }
+      if (exportEntry.kind === "function") {
+        continue;
+      }
+      await ctx.demand<number, Signature>("signature_of", exportDefId);
     }
     // Demand mir_of for every exportable fun in this module (Promise.all).
     const mirDemands: Array<Promise<Result<MirOfResult, readonly Diagnostic[]>>> = [];
@@ -1996,19 +2105,15 @@ export class QueryOrchestrator {
         continue;
       }
       for (const moduleId of pkg.moduleIds) {
-        await ctx.demand<number, ResolvedModule>("parse_and_bind_module", moduleId);
+        await ctx.demand<number, ResolvedModule>("resolve_module", moduleId);
       }
     }
     this.propagateTaint();
-    // Demand-driven analysis may already have initialized checkers during
-    // expand_top_level_macros; refresh registrations for finalized modules.
     this.ensureQueryDrivenAnalysis();
     this.wireCtfeFieldIndexResolver();
-    await this.demandSignatures(ctx);
-    await this.demandCtfeEval(ctx);
-    await this.demandTypecheckBodies(ctx);
-    this.emitBodyDiagnostics();
     await this.demandMirOfModules(ctx);
+    this.emitSignatureDiagnostics();
+    this.emitBodyDiagnostics();
     this.emitBorrowDiagnostics();
     this.propagateTaint();
     const intercepts = this.driver.cacheManager.interceptCounts;
@@ -2071,6 +2176,7 @@ export class QueryOrchestrator {
       return err<readonly Diagnostic[], MonoResult>([diag]);
     }
     const monomorphizer: Monomorphizer = infra.value;
+    monomorphizer.uncacheSpecialization(monomorphizer.computeKey(defId, substs));
     const mirDemand: Result<MirOfResult, readonly Diagnostic[]> = await ctx.demand<
       number,
       MirOfResult
@@ -2254,81 +2360,31 @@ export class QueryOrchestrator {
     const dag: WorkspaceDag = loadResult.value;
     this.workspaceDag = dag;
 
-    // ── Phases 2–4: parse and bind every module ──
     registerIntrinsics(this.defTable);
     this.ensureCrossResolver();
     for (const pkg of dag.packages) {
       // Phase 8: AMU-only dependency packages are primed from Sec3 at load
-      // time; never demand parse_and_bind / surface / resolve from source.
+      // time; never demand parse / surface / resolve from source.
       if (pkg.sourceAvailable === false) {
         continue;
       }
       for (const moduleId of pkg.moduleIds) {
-        // Demand parse_and_bind_module for each module. Modules with
-        // parse/binding errors return err but their diagnostics have
-        // already been emitted. The pipeline continues with whatever
-        // modules resolved successfully (§6.3: error poisoning continues
-        // analysis so multiple errors are collected).
-        await ctx.demand<number, ResolvedModule>("parse_and_bind_module", moduleId);
+        await ctx.demand<number, ResolvedModule>("resolve_module", moduleId);
       }
     }
 
-    // ── `--emit ast-json` short-circuits after Phase 4 ──
-    if (this.config.emit === "ast-json") {
-      // If there are error-level diagnostics (parse/binding errors), do
-      // not emit the JSON payload. The Studio UI expects complete, valid
-      // ASTs; partial ASTs from error recovery are not useful for
-      // visualization. The diagnostics are flushed to stderr by the
-      // caller.
-      if (this.engine.hasErrors()) {
-        return ok<BuildResult, readonly Diagnostic[]>({
-          codegenOutput: null,
-          stdoutPayload: null,
-          summary: `E9009: ast-json skipped for "${target}" (error-level diagnostics present)`,
-          exitCode: 1,
-        });
-      }
-      const json: string = serializeAstJson(target, this.resolvedModules, this.workspace);
-      const summary: string = `E9009: ast-json emitted for "${target}" (${this.resolvedModules.size} module(s))`;
-      return ok<BuildResult, readonly Diagnostic[]>({
-        codegenOutput: null,
-        stdoutPayload: json,
-        summary,
-        exitCode: this.engine.hasErrors() ? 1 : 0,
-      });
-    }
-
-    // Demand-driven analysis may already have initialized checkers during
-    // expand_top_level_macros; refresh registrations for finalized modules
-    // without replacing live Signature/Body/Borrow/CTFE instances (Phase 1).
     this.ensureQueryDrivenAnalysis();
-
-    // ── Phase 5 demand: resolve all signatures ──
-    // Type-level unquote evaluation fires the full demand chain via the
-    // wired unquote evaluator (Issue 6, §11.1).
-    await this.demandSignatures(ctx);
-
-    // Meta funs lower via Phase 8 `mir_of` / CfgBuilder (`Quote` →
-    // `AST_ARENA_CONSTRUCT` constructor MIR; remediation Phase 4).
-    // Wire declaration-order field indices so `spec.opts` / `opts.align`
-    // resolve correctly during print/println CTFE expression lowering.
     this.wireCtfeFieldIndexResolver();
 
-    await this.demandCtfeEval(ctx);
-
-    // ── Phase 7 demand: typecheck all function bodies ──
-    // These are memoized from the ctfe_eval → mir_of → typecheck_body
-    // demand chain, so most will be cache hits.
-    await this.demandTypecheckBodies(ctx);
-    this.emitBodyDiagnostics();
-
-    // ── Phase 8 demand: lower all functions to MIR via mir_of_module ──
-    // Aggregate query demands mir_of per exportable fun, then writes AMU.
+    // Always-on AMU (Master Plan §14.10 / Issue 1): `mir_of_module` is the
+    // only enumerator of every exportable item. Nested `mir_of` demands
+    // `typecheck_body` → `signature_of` / `ctfe_eval` as encountered.
     await this.demandMirOfModules(ctx);
+    this.emitSignatureDiagnostics();
+    this.emitBodyDiagnostics();
     this.emitBorrowDiagnostics();
     this.propagateTaint();
 
-    // `--emit amu` short-circuits after mir_of_module / AMU write (no mono/C).
     if (this.config.emit === "amu") {
       const summary: string = this.buildSummary(null);
       return ok<BuildResult, readonly Diagnostic[]>({
@@ -2339,10 +2395,8 @@ export class QueryOrchestrator {
       });
     }
 
-    // ── Phase 9: monomorphization ──
-    await this.demandMonomorphize(ctx);
+    await this.demandEmissionMonomorphize(ctx);
 
-    // `--emit ir-json` dumps generic MIR plus specialized MonoIr (§6.2.1).
     if (this.config.emit === "ir-json") {
       if (this.engine.hasErrors()) {
         return ok<BuildResult, readonly Diagnostic[]>({
@@ -2444,7 +2498,7 @@ export class QueryOrchestrator {
         continue;
       }
       for (const moduleId of pkg.moduleIds) {
-        await ctx.demand<number, ResolvedModule>("parse_and_bind_module", moduleId);
+        await ctx.demand<number, ResolvedModule>("resolve_module", moduleId);
       }
     }
     if (this.engine.hasErrors()) {
@@ -2498,7 +2552,7 @@ export class QueryOrchestrator {
    * Demands through Phase 9 monomorphization (shared pipeline with
    * {@link codegenCProvider}, which short-circuits after mono for this
    * emit mode), then serializes generic MIR plus specialized MonoIr
-   * (Master Plan §6.2.1).
+   * (Master Plan §6.2.1).resolve
    *
    * @param target - The target path.
    * @param ctx    - The query context.
@@ -2546,8 +2600,7 @@ export class QueryOrchestrator {
     key: LswrResolveKey,
     ctx: QueryContext,
   ): Promise<Result<LswrResolution, readonly Diagnostic[]>> => {
-    await Promise.resolve();
-    void ctx;
+    await ctx.demand<number, ResolvedModule>("resolve_module", key.moduleId);
     const resolver: LswrResolver | undefined = ((): LswrResolver | undefined => {
       const existing: LswrResolver | undefined = this.lswrResolverByModule.get(key.moduleId);
       if (existing !== undefined) {
@@ -3401,8 +3454,7 @@ export class QueryOrchestrator {
       // Empty-arg CTFE would either fail or bind a dummy `N` and
       // poison the span-only result map for every instantiation.
       const dependsOnConstGeneric: boolean =
-        ownerGenericParams !== null &&
-        ownerGenericParams.params.some((gp) => gp.kind === "Const");
+        ownerGenericParams !== null && ownerGenericParams.params.some((gp) => gp.kind === "Const");
       if (dependsOnConstGeneric) {
         pendingEntries.push({
           unquoteExpr: expr,
@@ -4023,9 +4075,8 @@ export class QueryOrchestrator {
    * declaration.
    *
    * This MUST be called after both {@link setupSignatureChecker} and
-   * {@link setupCtfeInterpreter} have run, and before {@link demandSignatures}
-   * so that the first signature-resolution pass can drive unquotes through
-   * `ctfe_eval`.
+   * {@link setupCtfeInterpreter} have run so type-position unquotes
+   * demand `ctfe_eval` during `signature_of`.
    */
   private wireUnquoteEvaluator(): void {
     if (this.checker === null || this.ctfe === null) {
@@ -4364,44 +4415,30 @@ export class QueryOrchestrator {
   }
 
   /**
-   * Demand `signature_of` for every top-level DefId.
-   *
-   * @param ctx - The query context.
+   * Emit signature-typecheck diagnostics accumulated by nested
+   * `signature_of` demands. Does not walk every DefId.
    */
-  private async demandSignatures(ctx: QueryContext): Promise<void> {
-    const checker: SignatureChecker = this.checker!;
+  private emitSignatureDiagnostics(): void {
+    if (this.checker === null) {
+      return;
+    }
+    const checker: SignatureChecker = this.checker;
     for (const [, resolved] of this.resolvedModules) {
       for (const defId of resolved.topLevelDefIds) {
-        const sigResult = await ctx.demand<number, Signature>("signature_of", defId);
-        if (sigResult.ok && sigResult.value.selfType.kind === "Error") {
-          void sigResult;
-        }
-        // Run the attribute evaluator on the declaration.
         const declAstRes: LookupResult<Decl> = findDeclForDefId(resolved, defId);
         if (declAstRes.ok) {
-          const declAst: Decl = declAstRes.value;
           const attrEval: AttributeEval = new AttributeEval(
             checker.errorsRef as unknown as import("../phase5_signature_type/SignatureCheck").SignatureError[],
             defId as unknown as bigint,
           );
-          attrEval.validate(declAst);
+          attrEval.validate(declAstRes.value);
         }
       }
     }
     checker.validateConformances();
-    // Clear stale E0402 errors: after all signature_of demands have
-    // completed (including expandTypePositionUnquotes), any type-position
-    // unquotes that were successfully resolved via CTFE should no longer
-    // emit E0402. However, during nested demand chains (ctfe_eval →
-    // mir_of → typecheck_body → signature_of), the unquoteEvaluator
-    // hook may encounter an unquote before its CTFE result is stored
-    // in typeUnquoteResults, recording a stale E0402. Remove those
-    // stale errors now that all resolutions are complete.
     if (this.typeUnquoteResults.size > 0) {
       checker.clearE0402Deferrals();
     }
-    // Emit all signature-typechecking errors, including unresolved
-    // type-level unquotes (if any remain after cleanup).
     for (const se of checker.errorsRef) {
       this.engine.emit(makeDiagnostic("error", se.code, se.message, se.span, makeModuleId(0)));
       if (se.code === "E0418") {
@@ -4704,20 +4741,6 @@ export class QueryOrchestrator {
   }
 
   /**
-   * Demand `ctfe_eval` for every const/static DefId.
-   *
-   * @param ctx - The query context.
-   */
-  private async demandCtfeEval(ctx: QueryContext): Promise<void> {
-    for (const defId of this.constDeclByDefId.keys()) {
-      await this.demandCtfeEvalKey(ctx, defId as DefId);
-    }
-    for (const defId of this.staticDeclByDefId.keys()) {
-      await this.demandCtfeEvalKey(ctx, defId as DefId);
-    }
-  }
-
-  /**
    * Set up the BodyChecker and register all FunDecls.
    * Idempotent: reuses an existing checker and refreshes registrations.
    */
@@ -4765,67 +4788,6 @@ export class QueryOrchestrator {
   /**
    * Demand `typecheck_body` for every registered function.
    *
-   * @param ctx - The query context.
-   */
-  private async demandTypecheckBodies(ctx: QueryContext): Promise<void> {
-    for (const [, resolved] of this.resolvedModules) {
-      for (const rawMod of resolved.rawModules) {
-        for (const decl of rawMod.decls) {
-          if (decl.kind === "Fun") {
-            const funNameRes: LookupResult<string> = extractDeclName(decl);
-            if (!funNameRes.ok) {
-              continue;
-            }
-            const funName: string = funNameRes.value;
-            const defId: DefId | null = this.lookupDefId(resolved, funName);
-            if (defId !== null) {
-              const result = await ctx.demand<number, { exprCount: number; stmtCount: number }>(
-                "typecheck_body",
-                defId,
-              );
-              if (result.ok) {
-                this.bodyTypecheckCount += 1;
-                this.bodyExprCount += result.value.exprCount;
-                this.bodyStmtCount += result.value.stmtCount;
-              }
-            }
-          }
-        }
-      }
-      for (const extDefId of resolved.extendStaticMethodDecls.keys()) {
-        const result = await ctx.demand<number, { exprCount: number; stmtCount: number }>(
-          "typecheck_body",
-          extDefId,
-        );
-        if (result.ok) {
-          this.bodyTypecheckCount += 1;
-          this.bodyExprCount += result.value.exprCount;
-          this.bodyStmtCount += result.value.stmtCount;
-        }
-      }
-      for (const [instDefId, instDecl] of resolved.extendInstanceMethodDecls) {
-        const isEmitCapable: boolean =
-          resolved.emitCapableExtendInstanceMethodDefIds.has(instDefId);
-        if (
-          isViewFunDecl(instDecl) ||
-          isEmitCapable ||
-          resolved.conformanceMethodDefIds.has(instDefId)
-        ) {
-          const result = await ctx.demand<number, { exprCount: number; stmtCount: number }>(
-            "typecheck_body",
-            instDefId,
-          );
-          if (result.ok) {
-            this.bodyTypecheckCount += 1;
-            this.bodyExprCount += result.value.exprCount;
-            this.bodyStmtCount += result.value.stmtCount;
-          }
-        }
-      }
-    }
-  }
-
-  /**
    * Emit body-typecheck diagnostics as warnings.
    */
   private emitBodyDiagnostics(): void {
@@ -5049,29 +5011,6 @@ export class QueryOrchestrator {
   }
 
   /**
-   * Demand `monomorphize_module` for each module, which `ctx.demand`s
-   * `monomorphize(DefId, Substs)` at generic call sites (Master Plan §15.4).
-   *
-   * Query / substitution counters are accumulated by {@link demandMonoQuery}
-   * and {@link accumulateMonoResultStats}; this helper only folds per-module
-   * call-site and LSWR totals.
-   *
-   * @param ctx - The query context.
-   */
-  private async demandMonomorphize(ctx: QueryContext): Promise<void> {
-    for (const moduleIdNum of Array.from(this.resolvedModules.keys())) {
-      const result = await ctx.demand<number, MonoModuleStats>("monomorphize_module", moduleIdNum);
-      if (result.ok) {
-        const s: MonoModuleStats = result.value;
-        this.monoGenericCallSiteCount += s.genericCallSiteCount;
-        this.lswrUniqueCount += s.lswrUniqueCount;
-        this.lswrAmbiguousCount += s.lswrAmbiguousCount;
-        this.lswrNoneCount += s.lswrNoneCount;
-      }
-    }
-  }
-
-  /**
    * Demand `monomorphize` through the Driver, recording query/cache-hit
    * statistics (Master Plan §3.2.1).
    *
@@ -5131,6 +5070,138 @@ export class QueryOrchestrator {
       moduleFunDefIds.push(defId);
     }
     return moduleFunDefIds;
+  }
+
+  /**
+   * Demand `monomorphize(DefId, Substs)` for functions that will be emitted
+   * (Issue 1 / Master Plan §5). Executable packages start at `main`;
+   * libraries demand each exported concrete function. Nested generic
+   * callees are demanded by {@link monomorphizeProvider} and
+   * {@link runCCodegen}.
+   *
+   * @param ctx - The query context.
+   */
+  private async demandEmissionMonomorphize(ctx: QueryContext): Promise<void> {
+    if (this.checker === null || this.borrowChecker === null) {
+      return;
+    }
+    const roots: DefId[] =
+      this.config.emit === "ir-json"
+        ? this.allNonGenericFunctionDefIds()
+        : this.emissionRootDefIds();
+    for (const defId of roots) {
+      const sig: Signature = this.checker.signatureOf(defId);
+      if (sig.genericParams.length > 0) {
+        continue;
+      }
+      const mirDemand: Result<MirOfResult, readonly Diagnostic[]> = await ctx.demand<
+        number,
+        MirOfResult
+      >("mir_of", defId);
+      if (!mirDemand.ok || mirDemand.value.mir.body === null) {
+        continue;
+      }
+      const infra: LookupResult<Monomorphizer> = this.ensureMonoInfrastructure(
+        this.moduleIdNumberForDef(defId),
+      );
+      if (!infra.ok) {
+        continue;
+      }
+      const sites = infra.value.collectGenericCallSites(defId, mirDemand.value.mir.body);
+      this.monoGenericCallSiteCount += sites.length;
+      for (const site of sites) {
+        const substs: Substs = infra.value.inferSubstsFromCallSite(site, mirDemand.value.mir.body);
+        if (!Monomorphizer.isSpecialized(substs)) {
+          continue;
+        }
+        await this.demandMonoQuery(ctx, makeMonomorphizeKey(site.calleeDefId, substs));
+      }
+    }
+  }
+
+  /**
+   * Functions that C emission will lower: `main` for executables, otherwise
+   * every exported concrete function in the root package.
+   *
+   * @returns Emission-root DefIds.
+   */
+  private emissionRootDefIds(): DefId[] {
+    if (this.workspaceDag === null) {
+      return [];
+    }
+    const rootPkg: WorkspaceDagPackage | undefined = this.workspaceDag.packages.find(
+      (p: WorkspaceDagPackage): boolean => p.name === this.workspaceDag!.rootPackage,
+    );
+    if (rootPkg === undefined) {
+      return [];
+    }
+    const roots: DefId[] = [];
+    const seen: Set<number> = new Set();
+    const addFun = (defId: DefId): void => {
+      if (seen.has(defId)) {
+        return;
+      }
+      const entry = this.defTable.lookup(defId);
+      if (entry === undefined || entry.kind !== "function") {
+        return;
+      }
+      seen.add(defId);
+      roots.push(defId);
+    };
+    if (rootPkg.target === "executable") {
+      for (const mid of rootPkg.moduleIds) {
+        const resolved: ResolvedModule | undefined = this.resolvedModules.get(mid);
+        if (resolved === undefined) {
+          continue;
+        }
+        for (const defId of this.moduleFunctionDefIds(resolved)) {
+          const entry = this.defTable.lookup(defId);
+          if (entry !== undefined && entry.name === "main") {
+            addFun(defId);
+          }
+        }
+      }
+      if (roots.length > 0) {
+        return roots;
+      }
+    }
+    for (const mid of rootPkg.moduleIds) {
+      const resolved: ResolvedModule | undefined = this.resolvedModules.get(mid);
+      if (resolved === undefined) {
+        continue;
+      }
+      for (const defId of this.moduleFunctionDefIds(resolved)) {
+        addFun(defId);
+      }
+    }
+    return roots;
+  }
+
+  /**
+   * Every non-generic function DefId in resolved modules (`--emit ir-json`
+   * serializes specialized MonoIr from these, Master Plan §6.2.1).
+   *
+   * @returns Non-generic function DefIds.
+   */
+  private allNonGenericFunctionDefIds(): DefId[] {
+    if (this.checker === null) {
+      return [];
+    }
+    const out: DefId[] = [];
+    const seen: Set<number> = new Set();
+    for (const resolved of this.resolvedModules.values()) {
+      for (const defId of this.moduleFunctionDefIds(resolved)) {
+        if (seen.has(defId)) {
+          continue;
+        }
+        seen.add(defId);
+        const sig: Signature = this.checker.signatureOf(defId);
+        if (sig.genericParams.length === 0) {
+          out.push(defId);
+        }
+      }
+    }
+    return out;
   }
 
   /**
@@ -5330,6 +5401,7 @@ export class QueryOrchestrator {
         if (changed.length > 0) {
           const invalidated: number[] = cache.invalidateBySignatureChange(changed);
           const deleted: number = this.driver.invalidateKeysForCanonicalIds(invalidated);
+          this.uncacheSessionMapsForCanonicalIds(invalidated);
           cache.addInvalidationCount(invalidated.length);
           void deleted;
         }
@@ -5338,6 +5410,7 @@ export class QueryOrchestrator {
         const irChanged: number[] = cache.diffIrHashes(previous, nextReaderResult.value);
         if (irChanged.length > 0) {
           const irInvalidated: number[] = cache.invalidateByIrChange(irChanged);
+          this.uncacheSessionMapsForCanonicalIds(irInvalidated);
           const irDeleted: number = this.driver.invalidateKeysForCanonicalIds(irInvalidated);
           cache.addInvalidationCount(irInvalidated.length);
           void irDeleted;
@@ -5348,6 +5421,7 @@ export class QueryOrchestrator {
           const deps = cache.getWitnessStampDependents(uuid);
           if (deps.length > 0) {
             this.driver.invalidateKeysForCanonicalIds(deps);
+            this.uncacheSessionMapsForCanonicalIds(deps);
             cache.addInvalidationCount(deps.length);
           }
         }
@@ -5359,6 +5433,34 @@ export class QueryOrchestrator {
       exportCount: module.exports.length,
       irBlockCount: module.irBlocks.length,
     };
+  }
+
+  /**
+   * Drop session checker maps for Canonical IDs whose Driver memo was
+   * invalidated (Issue 1). Driver memo is the cache; these maps must not
+   * return a stale object after `invalidateKeysForCanonicalIds`.
+   *
+   * @param canonicalIds - DefIds whose query keys were deleted.
+   */
+  private uncacheSessionMapsForCanonicalIds(canonicalIds: readonly number[]): void {
+    for (const id of canonicalIds) {
+      const defId: DefId = makeDefId(id);
+      if (this.checker !== null) {
+        this.checker.uncacheSignature(defId);
+      }
+      if (this.bodyChecker !== null) {
+        this.bodyChecker.uncacheBody(defId);
+      }
+      if (this.borrowChecker !== null) {
+        this.borrowChecker.uncacheMir(defId);
+      }
+      this.constValuesByDefId.delete(id);
+    }
+    for (const monomorphizer of this.monomorphizerRegistry.values()) {
+      for (const id of canonicalIds) {
+        monomorphizer.uncacheSpecializationsForDefId(makeDefId(id));
+      }
+    }
   }
 
   /**
@@ -5941,6 +6043,14 @@ export class QueryOrchestrator {
    * @returns The C codegen output.
    */
   private async runCCodegen(dag: WorkspaceDag, ctx: QueryContext): Promise<CCodegenOutput> {
+    for (const pkg of dag.packages) {
+      if (pkg.sourceAvailable === false) {
+        continue;
+      }
+      for (const moduleId of pkg.moduleIds) {
+        await ctx.demand<number, ResolvedModule>("resolve_module", moduleId);
+      }
+    }
     const outputDir: string = this.defaultOutputDir(dag);
     const monomorphizersByModuleId: Map<number, Monomorphizer> = new Map();
     for (const [midNum, mono] of this.monomorphizerRegistry.entries()) {
@@ -5984,6 +6094,9 @@ export class QueryOrchestrator {
       this.lswrUniqueCount += resolver.uniqueResolutionCount;
       this.lswrAmbiguousCount += resolver.ambiguousResolutionCount;
       this.lswrNoneCount += resolver.noneResolutionCount;
+    }
+    for (const constDefId of codegen.collectEmittedConstStaticDefIds()) {
+      await this.demandCtfeEvalKey(ctx, constDefId);
     }
     return codegen.run();
   }

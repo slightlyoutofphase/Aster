@@ -2485,6 +2485,14 @@ export class SignatureChecker {
         }
       }
     }
+    const whereClauses: readonly WhereClause[] =
+      synthesizedSelfBound !== null
+        ? [...decl.whereClauses, synthesizedSelfBound]
+        : decl.whereClauses;
+    // Spec §11.2: declaration-site `where` expression predicates that
+    // are not decidable compile-time propositions (bare `true` / `false`)
+    // are E0613 even when no call site typechecks the body.
+    this.diagnoseUndecidableWhereExprs(whereClauses, defId);
     return {
       defId,
       kind: "function",
@@ -2495,12 +2503,37 @@ export class SignatureChecker {
       raises,
       genericParams,
       layout: null,
-      whereClauses:
-        synthesizedSelfBound !== null
-          ? [...decl.whereClauses, synthesizedSelfBound]
-          : decl.whereClauses,
+      whereClauses,
       attributes: decl.attributes,
     };
+  }
+
+  /**
+   * Emit {@link E0613_INVALID_WHERE_PREDICATE} for expression `where`
+   * predicates that are not decidable compile-time propositions
+   * (Spec §11.2). `where true` / `where false` are the mandated
+   * undecidable form (comprehensive_bad_code case 80).
+   *
+   * Layout bounds, const numeric equality, and `const fun` Bool
+   * predicates remain the Phase 7 {@link WhereSolver} / `ctfe_eval` path.
+   *
+   * @param clauses - Declaration `where` clauses.
+   * @param defId   - Enclosing function DefId.
+   */
+  private diagnoseUndecidableWhereExprs(clauses: readonly WhereClause[], defId: DefId): void {
+    for (const clause of clauses) {
+      if (clause.kind !== "Expr") {
+        continue;
+      }
+      if (clause.expr.kind === "BoolLit") {
+        this.errors.push({
+          code: "E0613",
+          message: "invalid where predicate (not a decidable compile-time proposition)",
+          span: clause.span,
+          defId,
+        });
+      }
+    }
   }
 
   private isOrContainsRef(ty: TypeRepr): boolean {
@@ -4530,6 +4563,16 @@ export class SignatureChecker {
       }
     }
     return before - this.errors.length;
+  }
+
+  /**
+   * Drop a cached signature so `signature_of` recomputes after
+   * {@link Driver.invalidateKeysForCanonicalIds} (Issue 1).
+   *
+   * @param defId - The DefId whose signature must be recomputed.
+   */
+  public uncacheSignature(defId: DefId): void {
+    this.cache.delete(defId);
   }
 
   /**

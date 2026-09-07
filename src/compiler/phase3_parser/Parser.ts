@@ -1481,6 +1481,13 @@ export class Parser {
       this.expect(")", "expected `)` to close depends list");
       return { kind: "ReturnDepends", names, span: this.spanFrom(start.span) };
     }
+    // Spec §11.2 / bad-code case 80: `where true` is an expression
+    // predicate, not a type path. `true`/`false` are keyword tokens that
+    // `parsePrimaryType` would otherwise accept as Ident-like paths.
+    if (this.peekKind() === "true" || this.peekKind() === "false") {
+      const expr: Expr = this.parseExpr();
+      return { kind: "Expr", expr, span: this.spanFrom(start.span) };
+    }
     // Try `Type : Type` or `Type == Type` first.
     const snapshot: number = this.pos;
     const lhs: TypeNode = this.parseType();

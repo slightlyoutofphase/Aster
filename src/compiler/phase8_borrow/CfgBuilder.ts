@@ -282,6 +282,11 @@ interface CfgScope {
   readonly breakTarget: BlockId | null;
   /** Loop-context: the label name (or `null` if anonymous). */
   readonly label: string | null;
+  /**
+   * Loop-context: local that receives `break value` (Spec §7.3).
+   * `null` when the loop is not an expression that yields a value.
+   */
+  readonly breakValueLocal: LocalId | null;
 }
 
 /**
@@ -291,6 +296,7 @@ interface CfgScope {
  * @param continueTarget - The continue-target block ID (or `null`).
  * @param breakTarget    - The break-target block ID (or `null`).
  * @param label          - The loop label, or `null`.
+ * @param breakValueLocal - Local that receives `break value`, or `null`.
  * @returns A new `CfgScope`.
  */
 function makeCfgScope(
@@ -298,6 +304,7 @@ function makeCfgScope(
   continueTarget: BlockId | null,
   breakTarget: BlockId | null,
   label: string | null,
+  breakValueLocal: LocalId | null = null,
 ): CfgScope {
   return {
     parent,
@@ -307,6 +314,7 @@ function makeCfgScope(
     continueTarget,
     breakTarget,
     label,
+    breakValueLocal,
   };
 }
 
@@ -2221,7 +2229,7 @@ export class CfgBuilder {
       case "For":
         return this.lowerForExpr(expr);
       case "Loop":
-        return this.lowerLoopExpr(expr);
+        return this.lowerLoopExpr(expr, expectedType);
       case "Match":
         return this.lowerMatchExpr(expr);
       case "Block":
@@ -8657,14 +8665,22 @@ export class CfgBuilder {
    * @param expr - The expression.
    * @returns The resulting `Operand` (the break-value local).
    */
-  private lowerLoopExpr(expr: {
-    readonly label: string | null;
-    readonly body: readonly Stmt[];
-    readonly span: SourceSpan;
-  }): Operand {
+  private lowerLoopExpr(
+    expr: {
+      readonly label: string | null;
+      readonly body: readonly Stmt[];
+      readonly span: SourceSpan;
+    },
+    expectedType?: TypeId,
+  ): Operand {
     const bodyBlockId: number = this.allocBlockId();
     const exitBlockId: number = this.allocBlockId();
-    const resultLocal: LocalId = this.allocLocal(this.interner.intern(voidType()));
+    // Spec §7.3: `loop` yields via `break value`. Prefer the Phase 7
+    // recorded type, then the expected type from a trailing-expression
+    // function body (`fun f() -> U32 do 'outer loop do break 'outer x end end`).
+    const typedLoop: TypeId | undefined = this.typedBody?.exprTyping.get(expr as Expr)?.typeId;
+    const loopType: TypeId = typedLoop ?? expectedType ?? this.interner.intern(voidType());
+    const resultLocal: LocalId = this.allocLocal(loopType);
     if (!this.isTerminated(this.currentInstrs)) {
       this.emitGoto(makeBlockId(bodyBlockId));
     }
@@ -8672,18 +8688,17 @@ export class CfgBuilder {
     // bodyBlock.
     this.currentBlockId = bodyBlockId;
     this.currentInstrs = [];
-    this.pushScope(makeBlockId(bodyBlockId), makeBlockId(exitBlockId), expr.label);
+    this.pushScope(makeBlockId(bodyBlockId), makeBlockId(exitBlockId), expr.label, resultLocal);
     this.lowerStmts(expr.body);
     this.popScope();
     if (!this.isTerminated(this.currentInstrs)) {
       this.emitGoto(makeBlockId(bodyBlockId));
     }
     this.finishBlock();
-    // exitBlock.
+    // exitBlock: the loop's value is whatever `break` stored.
     this.currentBlockId = exitBlockId;
     this.currentInstrs = [];
-    void resultLocal;
-    return this.makeConstOperand({ kind: "Null", type: this.interner.intern(voidType()) });
+    return { kind: "Use", place: place(resultLocal) };
   }
 
   /**
@@ -8892,8 +8907,11 @@ export class CfgBuilder {
   /**
    * Lower a `Break` expression.
    *
+   * Spec §7.3: `break value` writes into the enclosing loop's result
+   * local, then jumps to that loop's exit block.
+   *
    * @param expr - The expression.
-   * @returns The resulting `Operand`.
+   * @returns The resulting `Operand` (`Never`).
    */
   private lowerBreakExpr(expr: {
     readonly label: string | null;
@@ -8901,15 +8919,24 @@ export class CfgBuilder {
     readonly span: SourceSpan;
   }): Operand {
     const loopScopeRes = this.findScopeWithBreakTarget(expr.label);
-    if (loopScopeRes.ok && loopScopeRes.value.breakTarget !== null) {
-      // Finalize loop-body locals before leaving the loop (Spec §5.5).
-      this.emitCleanupDropsThroughScope(loopScopeRes.value, null);
-      this.emitGoto(loopScopeRes.value.breakTarget);
-      this.finishBlock();
+    if (loopScopeRes.ok) {
+      const target: CfgScope = loopScopeRes.value;
+      const breakTarget: BlockId | null = target.breakTarget;
+      if (breakTarget !== null) {
+        if (expr.value !== null && target.breakValueLocal !== null) {
+          const valueOperand: Operand = this.lowerExpr(expr.value);
+          this.emitAssign(place(target.breakValueLocal), { kind: "Use", operand: valueOperand });
+        }
+        // Finalize loop-body locals before leaving the loop (Spec §5.5).
+        // Exclude the loop result local so the break value is not dropped.
+        this.emitCleanupDropsThroughScope(target, target.breakValueLocal);
+        this.emitGoto(breakTarget);
+        this.finishBlock();
+      }
     }
     this.currentBlockId = this.allocBlockId();
     this.currentInstrs = [];
-    return this.makeConstOperand({ kind: "Null", type: this.interner.intern(voidType()) });
+    return this.makeConstOperand({ kind: "Null", type: this.interner.intern(neverType()) });
   }
 
   /**
@@ -9316,21 +9343,21 @@ export class CfgBuilder {
     const taskLocal: LocalId = this.allocLocal(innerTypeId);
     this.emitAssign(place(taskLocal), { kind: "Use", operand: innerOperand });
     const resultLocal: LocalId = this.allocLocal(resultTypeId);
-    // Emit a `Suspend` terminator at the await point so Phase 8
-    // `AsyncBorrowCheck` can enforce the Yield Invalidation Theorem
-    // (E0710) against Unique loans live across the yield. The
-    // subsequent `Call` to the `await` intrinsic (on the resume block)
-    // is what C codegen lowers to the poll-and-extract sequence.
-    const resumeBlock: number = this.allocBlockId();
-    this.suspendCount += 1;
-    this.pushInstr({
-      kind: "Suspend",
-      resumeBlock: makeBlockId(resumeBlock),
-      span: expr.span,
-    });
-    this.finishBlock();
-    this.currentBlockId = resumeBlock;
-    this.currentInstrs = [];
+    // Master Plan §17.13: `Suspend` is only for `async fun` / `async do`
+    // poll machines. `await` in a synchronous function (including `main`)
+    // is a blocking wait — no resume state, no `F0905`.
+    if (this.currentFunctionIsAsync()) {
+      const resumeBlock: number = this.allocBlockId();
+      this.suspendCount += 1;
+      this.pushInstr({
+        kind: "Suspend",
+        resumeBlock: makeBlockId(resumeBlock),
+        span: expr.span,
+      });
+      this.finishBlock();
+      this.currentBlockId = resumeBlock;
+      this.currentInstrs = [];
+    }
     if (this.awaitIntrinsicDefId !== null) {
       const nextBlock: number = this.allocBlockId();
       this.callCount += 1;
@@ -11847,13 +11874,21 @@ export class CfgBuilder {
    * @param continueTarget - The continue-target block ID (or `null`).
    * @param breakTarget    - The break-target block ID (or `null`).
    * @param label          - The loop label, or `null`.
+   * @param breakValueLocal - Local that receives `break value`, or `null`.
    */
   private pushScope(
     continueTarget: BlockId | null,
     breakTarget: BlockId | null,
     label: string | null,
+    breakValueLocal: LocalId | null = null,
   ): void {
-    this.currentScope = makeCfgScope(this.currentScope, continueTarget, breakTarget, label);
+    this.currentScope = makeCfgScope(
+      this.currentScope,
+      continueTarget,
+      breakTarget,
+      label,
+      breakValueLocal,
+    );
   }
 
   /**

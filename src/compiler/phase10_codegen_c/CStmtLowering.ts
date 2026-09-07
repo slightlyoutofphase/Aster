@@ -2665,6 +2665,11 @@ export class CStmtLowering {
     if (calleeDefId === undefined) {
       return false;
     }
+    const yieldNowDefId: DefId | null = builtinDefIdByName("yield_now");
+    if (this.asyncPollMode && yieldNowDefId !== null && calleeDefId === yieldNowDefId) {
+      emitter.appendLine("return ASTER_POLL_PENDING;");
+      return true;
+    }
     const awaitDefId: DefId | null = builtinDefIdByName("await");
     if (
       this.asyncPollMode &&
