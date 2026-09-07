@@ -33,6 +33,7 @@
 
 import type { CacheManager } from "./CacheManager";
 import type { DiagnosticEngine, Diagnostic } from "./DiagnosticEngine";
+import { internMonomorphizePayload, isMonomorphizeKey } from "./MonomorphizeKey";
 import { err, ok, type Result } from "../common/Result";
 import { SYNTHETIC_SPAN } from "../common/Span";
 import {
@@ -119,7 +120,8 @@ export const CYCLE_DIAGNOSTIC_CODE: string = "E0000";
  * Stringify a query name + key into an interned {@link QueryKey}.
  *
  * Per §3.2.1, primitive keys use the numeric ID directly; compound keys are
- * deterministically stringified.
+ * deterministically stringified. `monomorphize` keys intern as
+ * `"monomorphize:${defId}:${typeId},..."` (plus const / witness stamps).
  *
  * @param queryName - The query name.
  * @param key       - The key value (any stringifyable).
@@ -131,6 +133,11 @@ export function internKey(queryName: string, key: unknown): QueryKey {
   }
   if (Array.isArray(key)) {
     return `${queryName}:${key.map((k) => String(k)).join(",")}`;
+  }
+  // Master Plan §3.2.1: `monomorphize(DefId, Substs)` interned as
+  // `"monomorphize:${defId}:${typeId},..."` (plus const / witness stamps).
+  if (isMonomorphizeKey(key)) {
+    return `${queryName}:${internMonomorphizePayload(key)}`;
   }
   return `${queryName}:${JSON.stringify(key)}`;
 }

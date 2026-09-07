@@ -2611,9 +2611,12 @@ export class MetaVm {
         } else if (v.kind === "Bytes" && v.data.length > 0) {
           byteVal = v.data[0]!;
         }
-        const bytes: Uint8Array = new Uint8Array([byteVal]);
+        // `Byte` is a U8 alias (Spec §4.1). `ByteLit` is a byte-string
+        // (`b"..."` → Span[Byte]); a byte *value* is an integer literal
+        // so `FormatOptions.fill: Byte` and every other `from_byte` site
+        // typechecks as U8.
         const handle: AstHandleId = this.allocAst(
-          { kind: "ByteLit", value: bytes, span: SYNTHETIC_SPAN },
+          { kind: "IntLit", value: BigInt(byteVal), suffix: "u8", span: SYNTHETIC_SPAN },
           UNTAGGED_HYGIENE_ID,
           null,
         );

@@ -61,6 +61,7 @@ import {
   type OriginModuleCalleeResolver,
   nullOriginModuleCalleeResolver,
   type ClosureSiteMetadata,
+  type AsyncBlockSiteMetadata,
 } from "./CfgBuilder";
 import { LoanTracker, type LoanDiagnostic, makeOriginId } from "./LoanTracker";
 import { RegionGraph } from "./RegionGraph";
@@ -83,6 +84,11 @@ const emptyDefIdSet: ReadonlySet<DefId> = new Set<DefId>();
  * avoids allocating a fresh array for every such function.
  */
 const emptyClosureSites: readonly ClosureSiteMetadata[] = [];
+
+/**
+ * Shared empty `async do` site list for MIR-less placeholders.
+ */
+const emptyAsyncBlockSites: readonly AsyncBlockSiteMetadata[] = [];
 
 /**
  * A borrow-checker diagnostic, wrapping the {@link LoanDiagnostic} with
@@ -148,6 +154,11 @@ export interface MirOfResult {
    * Empty for functions that don't contain any `Closure` expressions.
    */
   readonly closureSites: readonly ClosureSiteMetadata[];
+  /**
+   * Per-function `async do` sites recorded by the CfgBuilder (Master
+   * Plan §17.13). Empty when the function contains no `async do`.
+   */
+  readonly asyncBlockSites: readonly AsyncBlockSiteMetadata[];
 }
 
 /**
@@ -477,6 +488,7 @@ export class BorrowChecker {
         diagnosticCount: 0,
         typeInfoAccessorCallees: emptyDefIdSet,
         closureSites: emptyClosureSites,
+        asyncBlockSites: emptyAsyncBlockSites,
       };
       this.cache.set(key, result);
       return result;
@@ -503,6 +515,7 @@ export class BorrowChecker {
         diagnosticCount: 0,
         typeInfoAccessorCallees: emptyDefIdSet,
         closureSites: emptyClosureSites,
+        asyncBlockSites: emptyAsyncBlockSites,
       };
       this.cache.set(key, result);
       return result;
@@ -528,6 +541,7 @@ export class BorrowChecker {
         diagnosticCount: 0,
         typeInfoAccessorCallees: emptyDefIdSet,
         closureSites: emptyClosureSites,
+        asyncBlockSites: emptyAsyncBlockSites,
       };
       this.cache.set(key, result);
       return result;
@@ -553,6 +567,7 @@ export class BorrowChecker {
         diagnosticCount: 0,
         typeInfoAccessorCallees: emptyDefIdSet,
         closureSites: emptyClosureSites,
+        asyncBlockSites: emptyAsyncBlockSites,
       };
       return result;
     }
@@ -591,6 +606,7 @@ export class BorrowChecker {
         diagnosticCount: 0,
         typeInfoAccessorCallees: emptyDefIdSet,
         closureSites: emptyClosureSites,
+        asyncBlockSites: emptyAsyncBlockSites,
       };
     }
     // Demand typecheckBody first (Phase 7) and pass TypedBody into
@@ -705,6 +721,7 @@ export class BorrowChecker {
       diagnosticCount,
       typeInfoAccessorCallees: builder.typeInfoAccessorCallees,
       closureSites: builder.closureSitesRef,
+      asyncBlockSites: builder.asyncBlockSitesRef,
     };
   }
 

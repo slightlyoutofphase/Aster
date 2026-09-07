@@ -246,14 +246,14 @@ const PRELUDE_ZST_MACROS: string = `
 #ifndef ASTER_ZST_DEFINED
 #define ASTER_ZST_DEFINED
 #if defined(__GNUC__) || defined(__clang__)
+    /* GCC and Clang natively optimize zero-length arrays to 0 bytes. */
     #define ASTER_ZST_MEMBER char _zst[0]
 #elif defined(_MSC_VER)
-    /* MSVC zero-length arrays may occupy 1 byte, diverging from GCC/Clang
-     * 0-byte ZST layout (Master Plan §16.2.1 / audit §3.7). Aster does not
-     * support MSVC as a C backend target until a true empty-base workaround
-     * is validated; refuse the build rather than silently mis-layout. */
-    #error "ASTER_ZST_MEMBER: MSVC is not a supported Aster C backend target (zero-length arrays may be 1 byte)"
+    /* MSVC permits zero-length arrays (Master Plan §16.2.1). Composite
+     * layout still strips ZST fields so parent structs cannot grow. */
+    #define ASTER_ZST_MEMBER char _zst[0]
 #else
+    /* Fallback for strictly conforming ISO C engines. */
     #define ASTER_ZST_MEMBER char _zst[0]
 #endif
 #endif /* ASTER_ZST_DEFINED */
@@ -267,7 +267,7 @@ const PRELUDE_PRIMITIVE_TYPES: string = `
  *
  * Aster's primitive types map directly to C99 <stdint.h> types. The
  * Bool/Char/Nat types have non-obvious mappings:
- *   - Bool → _Bool (C99 boolean with 0/1 normalisation; Master Plan §17.1).
+ *   - Bool → uint8_t (0 = false, 1 = true; Master Plan §17.1).
  *   - Char → uint32_t (Unicode scalar value).
  *   - Nat  → size_t (const generic natural numbers).
  * ========================================================================== */
@@ -290,13 +290,12 @@ typedef intptr_t aster_Isize_t;
 typedef size_t   aster_Usize_t;
 typedef float    aster_F32_t;
 typedef double   aster_F64_t;
-typedef _Bool    aster_Bool_t;
+typedef uint8_t  aster_Bool_t;
 typedef uint32_t aster_Char_t;
 typedef size_t   aster_Nat_t;
 
-/* Master Plan §17.1 mandates Bool → _Bool. Enforce the 1-byte layout
- * expected by Aster's ABI and by generated struct packing. */
-_Static_assert(sizeof(_Bool) == 1, "Aster Bool requires sizeof(_Bool) == 1");
+/* Master Plan §17.1 mandates Bool → uint8_t (0 = false, 1 = true). */
+_Static_assert(sizeof(aster_Bool_t) == 1, "Aster Bool requires sizeof(uint8_t) == 1");
 
 /* Byte is structurally identical to U8 (Spec §4.1). */
 typedef aster_U8_t aster_Byte_t;
@@ -871,7 +870,7 @@ static inline size_t _aster_bounds_check(size_t idx, size_t len) {
     if (idx >= len) aster_panic("Index out of bounds");
     return idx;
 }
-/* Per EVEN_NEWER_ISSUES.md Issue 4: failable indexing helper.
+/* Per Master Plan §1.1 Issue 4: failable indexing helper.
  * Returns 1 (true) if idx < len, 0 (false) otherwise.
  * Used by the C codegen for the failable index pattern a[?i]
  * (Spec §7.8) to decide between Maybe.some and Maybe.none
@@ -958,22 +957,35 @@ static inline void* _aster_spawn_value(const void* value, size_t size) {
 }
 
 /* ---------------------------------------------------------------------------
- * _aster_await_task — polls a spawned task until READY, then extracts the
- * result via the vtable's get_result function pointer.
+ * _aster_await_task — blocking wait used only from synchronous C (sync
+ * await, and implicit drive of an async fun constructor). Master Plan
+ * §17.13: this is the only blocking-await site.
+ *
+ * Spawned tasks complete on a worker thread; this helper joins through
+ * aster_poll_spawned and must not call vtable->poll (that would race
+ * the worker). Constructor results are not in the join registry; this
+ * helper polls vtable->poll on the calling thread until READY.
  *
  * @param coro_ptr    The task's coroutine pointer (from Task.coro_ptr).
  * @param vtable_ptr  The task's vtable pointer (from Task.vtable, cast to
  *                    void* — the vtable layout is compatible with
  *                    aster_task_vtable_t regardless of T).
+ * @param is_spawned  Non-zero when Task.is_spawned is set (join registry).
  * @returns           A void* pointing to the result data. The caller casts
  *                    this to T* and dereferences to extract the typed result.
  * ------------------------------------------------------------------------- */
-static inline void* _aster_await_task(void* coro_ptr, void* vtable_ptr) {
+static inline void* _aster_await_task(void* coro_ptr, void* vtable_ptr, int is_spawned) {
     aster_task_vtable_t* vt = (aster_task_vtable_t*)vtable_ptr;
     aster_waker_t aw;
     memset(&aw, 0, sizeof(aw));
-    while (aster_poll_spawned(coro_ptr, aw) == ASTER_POLL_PENDING) {
-        aster_thread_yield();
+    if (is_spawned) {
+        while (aster_poll_spawned(coro_ptr, aw) == ASTER_POLL_PENDING) {
+            aster_thread_yield();
+        }
+    } else {
+        while (vt->poll(coro_ptr, aw) == ASTER_POLL_PENDING) {
+            aster_thread_yield();
+        }
     }
     return vt->get_result(coro_ptr);
 }`;

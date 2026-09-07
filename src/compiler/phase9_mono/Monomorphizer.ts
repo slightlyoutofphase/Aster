@@ -13,31 +13,24 @@
  *  - Inline associated type projections.
  *  - Generate a mangled name (see §19, implemented in Phase 10).
  *
- * The query is memoized: if the exact same generic instantiation is
- * requested twice, the memoized MIR instance is reused. This guarantees
- * deferred leaf monomorphization (§14.2) occurs efficiently without
- * redundant MIR cloning or redundant C emission.
+ * Memoization lives in the Driver query database for
+ * `monomorphize(DefId, Substs)` (Master Plan §3.2.1 / §15.4). This
+ * class performs substitution, AMU Section 5 intercept, and witness
+ * stamping; it does not memoize instantiations in a private `Map`.
  *
  * ## Cache Key Interning (§3.2.1)
  *
- * To ensure Node.js correctly registers cache hits for array-based
- * arguments, the `Monomorphizer` explicitly formats the query key as a
- * deterministic string (e.g. `"${DefId}:${Substs.join(',')}"`). This
- * avoids the silent bug where two structurally-identical arrays are
- * treated as different keys by `Map.has()`.
+ * Query keys are formatted as `"${DefId}:${typeId},..."` (plus const
+ * and witness stamps) via {@link internMonomorphizePayload} so the
+ * Driver registers cache hits for structurally identical `Substs`.
  *
  * ## AMU Intercept (§14.3.1)
  *
  * If the function being monomorphized resides in an external library,
  * `monomorphize` queries the `AmuReader` for the target's IR Block
  * Offset (Section 5) to deserialize the generic execution logic or
- * `@inline` functions directly into the local MIR graph.
- *
- * In the current build, all test packages are local (no external AMU
- * dependencies), so the AMU intercept path always returns `null` and
- * the monomorphizer falls back to the local MIR provided by Phase 8's
- * `BorrowChecker`. The intercept path is fully implemented and will be
- * exercised when external AMU dependencies are added.
+ * `@inline` functions directly into the local MIR graph. A non-sentinel
+ * Section 5 offset is served from the reader without re-lowering source.
  *
  * ## Witness Stamping Integration (§11.4.4)
  *
@@ -72,14 +65,19 @@ import type {
   Rvalue,
   Constant,
 } from "../mir/MirNodes";
-import type { ClosureCaptureMetadata, ClosureSiteMetadata } from "../phase8_borrow/CfgBuilder";
+import type {
+  ClosureCaptureMetadata,
+  ClosureSiteMetadata,
+  AsyncBlockSiteMetadata,
+} from "../phase8_borrow/CfgBuilder";
 import type { ConformanceEnv, WitnessId } from "../phase4_resolve/ConformanceEnv";
 import type { SourceSpan } from "../common/Span";
 import { SYNTHETIC_SPAN } from "../common/Span";
-import type { LswrResolver, LswrResolution } from "./LswrResolver";
+import type { LswrResolver, LswrResolution, LswrQuery } from "./LswrResolver";
 import type { WitnessStamper, StampedInstance } from "./WitnessStamper";
 import { ERROR_WITNESS_STAMP, type WitnessStamp } from "./WitnessStamper";
 import type { CacheManager } from "../driver/CacheManager";
+import { internMonomorphizePayload, makeMonomorphizeKey } from "../driver/MonomorphizeKey";
 import { AMU_IR_BLOCK_SENTINEL, type AmuExportEntry, type AmuTypeNode } from "../amu/AmuFormat";
 import type { AmuReader } from "../amu/AmuReader";
 import { ok, notFound, type Result, type NotFound, type LookupResult } from "../common/Result";
@@ -117,9 +115,8 @@ export interface Substs {
 }
 
 /**
- * An empty `Substs` (no substitutions). Used when monomorphizing a
- * non-generic function (the result is effectively a clone of the
- * source MIR).
+ * An empty `Substs` (no substitutions). Returned when call-site
+ * inference cannot bind type / const / witness arguments.
  */
 export function emptySubsts(): Substs {
   return { types: new Map(), consts: new Map(), witnesses: new Map() };
@@ -161,6 +158,11 @@ export interface MonoResult {
    * their concrete forms (matching the mono's substitution map).
    */
   readonly closureSites: readonly ClosureSiteMetadata[];
+  /**
+   * `async do` sites from the source MIR, with TypeIds substituted
+   * to the instantiation's concrete types (Master Plan §17.13).
+   */
+  readonly asyncBlockSites: readonly AsyncBlockSiteMetadata[];
 }
 
 /**
@@ -199,15 +201,16 @@ export interface GenericCallSite {
 }
 
 /**
- * The Phase 9 Monomorphizer. Provides the demand-driven
- * `monomorphize(DefId, Substs)` query.
+ * The Phase 9 Monomorphizer. Implements substitution for the
+ * demand-driven `monomorphize(DefId, Substs)` Driver query.
  *
  * Constructed once per compilation. Holds references to the
  * `BorrowChecker` (for source MIR), the `SignatureChecker` (for
  * resolving callee signatures), the `TypeInterner` (for type
  * substitution), the `LswrResolver` (for interface conformance
  * resolution), and the `WitnessStamper` (for stamping generic
- * instantiations).
+ * instantiations). Instantiation memoization is the Driver's, not a
+ * private map on this object.
  */
 export class Monomorphizer {
   /** The type interner. */
@@ -222,18 +225,17 @@ export class Monomorphizer {
   private readonly witnessStamper: WitnessStamper;
   /** The conformance environment (for enumerating witnesses). */
   private readonly conformanceEnv: ConformanceEnv;
-  /** The monomorphization cache: `MonoKey` → `MonoResult`. */
-  private readonly cache: Map<string, MonoResult> = new Map();
-  /** The set of DefIds currently being monomorphized (cycle detection). */
-  private readonly inProgress: Set<string> = new Set();
+  /**
+   * Session index of specializations computed by {@link specialize}
+   * (codegen / ir-json consumption). Not a memo table: lookup never
+   * short-circuits {@link specialize}; the Driver query database is
+   * the cache.
+   */
+  private readonly sessionResultsByKey: Map<string, MonoResult> = new Map();
   /** The accumulated generic-call-site records. */
   private readonly callSites: GenericCallSite[] = [];
   /** The accumulated monomorphization diagnostics. */
   private readonly diagnostics: MonoDiagnostic[] = [];
-  /** Statistics: total number of monomorphization queries. */
-  private queryCount: number;
-  /** Statistics: total number of cache hits. */
-  private cacheHitCount: number;
   /** Statistics: total number of AMU intercepts. */
   private amuInterceptCount: number;
   /**
@@ -291,8 +293,6 @@ export class Monomorphizer {
     this.lswrResolver = lswrResolver;
     this.witnessStamper = witnessStamper;
     this.conformanceEnv = conformanceEnv;
-    this.queryCount = 0;
-    this.cacheHitCount = 0;
     this.amuInterceptCount = 0;
     this.amuCache = amuCache ?? null;
     this.packageHashForDef = null;
@@ -344,128 +344,32 @@ export class Monomorphizer {
   }
 
   /**
-   * Demand the monomorphized MIR for `(defId, substs)`.
-   *
-   * Memoized: if the exact same `(defId, substs)` pair has been
-   * monomorphized before, the cached `MonoResult` is returned.
+   * Specialize `(defId, substs)` by substituting MIR. Always computes;
+   * callers that need memoization must `ctx.demand("monomorphize", key)`
+   * so the Driver query database is the cache (Master Plan §3.2.1).
    *
    * @param defId    - The DefId of the function to monomorphize.
    * @param substs   - The substitution map.
    * @param callSpan - The originating call-site's SourceSpan (if available).
    * @returns The `MonoResult`.
    */
-  public monomorphize(defId: DefId, substs: Substs, callSpan?: SourceSpan): MonoResult {
+  public specialize(defId: DefId, substs: Substs, callSpan?: SourceSpan): MonoResult {
     const key: MonoKey = this.computeKey(defId, substs);
-    this.queryCount += 1;
-    const cached: MonoResult | undefined = this.cache.get(key);
-    if (cached !== undefined) {
-      this.cacheHitCount += 1;
-      return cached;
-    }
-    // Recursive cycle detection.
-    if (this.inProgress.has(key)) {
-      // Return a placeholder. The cycle is broken because the function's
-      // own signature is already resolved by Phase 5.
-      return this.makePlaceholderResult(defId, substs, key);
-    }
-    this.inProgress.add(key);
-    try {
-      const result: MonoResult = this.doMonomorphize(defId, substs, key, callSpan);
-      this.cache.set(key, result);
-      return result;
-    } finally {
-      this.inProgress.delete(key);
-    }
+    const result: MonoResult = this.doMonomorphize(defId, substs, key, callSpan);
+    this.sessionResultsByKey.set(key, result);
+    return result;
   }
 
   /**
-   * Compute the deterministic cache key for `(defId, substs)`.
-   *
-   * Per §3.2.1, the key is formatted as a deterministic string so that
-   * Node.js's `Map.has()` correctly registers cache hits for array-based
-   * arguments.
+   * Compute the deterministic intern payload for `(defId, substs)`
+   * (Master Plan §3.2.1).
    *
    * @param defId  - The DefId.
    * @param substs - The substitution map.
    * @returns The branded cache key.
    */
-  private computeKey(defId: DefId, substs: Substs): MonoKey {
-    const typesKey: string = Array.from(substs.types.entries())
-      .map(([k, v]: [number, TypeId]) => `${k}=${String(v)}`)
-      .sort()
-      .join(",");
-    const constsKey: string = Array.from(substs.consts.entries())
-      .map(([k, v]: [number, Constant]) => `${k}=${Monomorphizer.fingerprintConstant(v)}`)
-      .sort()
-      .join(",");
-    const witnessesKey: string = Array.from(substs.witnesses.entries())
-      .map(([k, v]: [number, WitnessId]) => `${k}=${v}`)
-      .sort()
-      .join(",");
-    return `${defId as number}|T[${typesKey}]|C[${constsKey}]|W[${witnessesKey}]` as MonoKey;
-  }
-
-  /**
-   * Compute a fingerprint for a `Constant` value (for cache key derivation).
-   *
-   * @param c - The constant.
-   * @returns The fingerprint string.
-   */
-  private static fingerprintConstant(c: Constant): string {
-    if (c.kind === "Int") {
-      return `I:${c.value.toString()}`;
-    }
-    if (c.kind === "Float") {
-      return `F:${c.value.toString()}`;
-    }
-    if (c.kind === "Bool") {
-      return `B:${c.value ? "1" : "0"}`;
-    }
-    if (c.kind === "Char") {
-      return `C:${c.value}`;
-    }
-    if (c.kind === "Null") {
-      return "N";
-    }
-    if (c.kind === "Str") {
-      return `S:${c.value.length}:${c.value}`;
-    }
-    if (c.kind === "Bytes") {
-      return `By:${c.value.length}`;
-    }
-    // GlobalRef: include the DefId in the fingerprint so that
-    // distinct const references produce distinct cache keys.
-    return `G:${c.defId}`;
-  }
-
-  /**
-   * Make a placeholder `MonoResult` for a recursive cycle.
-   *
-   * @param defId  - The DefId.
-   * @param substs - The substitution map.
-   * @param key    - The cache key.
-   * @returns A placeholder result (empty MIR body).
-   */
-  private makePlaceholderResult(defId: DefId, substs: Substs, key: MonoKey): MonoResult {
-    const sig: Signature = this.signatureChecker.signatureOf(defId);
-    const sigType: TypeId = this.interner.intern(sig.selfType);
-    const placeholder: MirFunction = {
-      defId,
-      signatureType: sigType,
-      body: null,
-    };
-    return {
-      sourceDefId: defId,
-      substs,
-      mir: placeholder,
-      key,
-      stamp: null,
-      amuIntercepted: false,
-      blockCount: 0,
-      instrCount: 0,
-      nestedGenericCallCount: 0,
-      closureSites: [],
-    };
+  public computeKey(defId: DefId, substs: Substs): MonoKey {
+    return internMonomorphizePayload(makeMonomorphizeKey(defId, substs)) as MonoKey;
   }
 
   /**
@@ -504,6 +408,7 @@ export class Monomorphizer {
         instrCount: 0,
         nestedGenericCallCount: 0,
         closureSites: [],
+        asyncBlockSites: [],
       };
     }
     // Step 4: Substitute types in the MIR body.
@@ -560,6 +465,20 @@ export class Monomorphizer {
         };
       },
     );
+    const substitutedAsyncBlockSites: readonly AsyncBlockSiteMetadata[] =
+      sourceMir.asyncBlockSites.map((site: AsyncBlockSiteMetadata): AsyncBlockSiteMetadata => {
+        const substBodyMir: MirBody = this.substituteMirBody(site.bodyMir, substs);
+        return {
+          ...site,
+          captures: site.captures.map((cap: ClosureCaptureMetadata): ClosureCaptureMetadata => ({
+            ...cap,
+            typeId: this.substituteType(cap.typeId, substs),
+          })),
+          resultTypeId: this.substituteType(site.resultTypeId, substs),
+          taskTypeId: this.substituteType(site.taskTypeId, substs),
+          bodyMir: substBodyMir,
+        };
+      });
     return {
       sourceDefId: defId,
       substs,
@@ -571,6 +490,7 @@ export class Monomorphizer {
       instrCount,
       nestedGenericCallCount: nestedCallCount,
       closureSites: substitutedClosureSites,
+      asyncBlockSites: substitutedAsyncBlockSites,
     };
   }
 
@@ -651,6 +571,7 @@ export class Monomorphizer {
       diagnosticCount: 0,
       typeInfoAccessorCallees: new Set<DefId>(),
       closureSites: [],
+      asyncBlockSites: [],
     };
     this.borrowChecker.primeMir(primed);
     this.amuCache.recordIntercept("mono");
@@ -1064,9 +985,22 @@ export class Monomorphizer {
    */
   private substituteConstant(c: Constant, substs: Substs): Constant {
     if (c.kind === "GlobalRef") {
+      const constVal: Constant | undefined = substs.consts.get(c.defId);
+      if (constVal !== undefined) {
+        return constVal;
+      }
       return { ...c, type: this.substituteType(c.type, substs) };
     }
     if (c.kind === "Int" || c.kind === "Float" || c.kind === "Null") {
+      if (c.kind === "Int") {
+        const typeRepr: TypeRepr = this.interner.resolve(c.type);
+        if (typeRepr.kind === "TypeVar") {
+          const constVal: Constant | undefined = substs.consts.get(typeRepr.id);
+          if (constVal !== undefined) {
+            return constVal;
+          }
+        }
+      }
       return { ...c, type: this.substituteType(c.type, substs) };
     }
     return { ...c };
@@ -1223,6 +1157,50 @@ export class Monomorphizer {
   }
 
   /**
+   * LSWR queries required to stamp this instantiation (Master Plan §15.1).
+   * The Driver provider `ctx.demand`s `lswr_resolve` for each query at
+   * generic call sites that bind a `(T, Interface)` witness — not for
+   * every `conform` in Σ.
+   *
+   * @param defId    - Function being specialized.
+   * @param substs   - Concrete substitutions.
+   * @param callSpan - Originating call-site span.
+   * @returns Queries (and stamp type-args) to demand; empty when no bound applies.
+   */
+  public lswrQueriesForInstantiation(
+    defId: DefId,
+    substs: Substs,
+    callSpan?: SourceSpan,
+  ): readonly { readonly query: LswrQuery; readonly typeArgs: readonly TypeId[] }[] {
+    const sig: Signature = this.signatureChecker.signatureOf(defId);
+    const queries: { readonly query: LswrQuery; readonly typeArgs: readonly TypeId[] }[] = [];
+    const span: SourceSpan = callSpan ?? SYNTHETIC_SPAN;
+    for (const clause of sig.whereClauses) {
+      if (clause.kind !== "Bound") {
+        continue;
+      }
+      const targetDefId: DefId | null = this.resolveTypeNodeToDefId(clause.lhs);
+      const ifaceDefId: DefId | null = this.resolveTypeNodeToDefId(clause.rhs);
+      if (targetDefId === null || ifaceDefId === null) {
+        continue;
+      }
+      const concreteTypeId: TypeId | undefined = substs.types.get(targetDefId);
+      const concreteTargetDefId: DefId =
+        concreteTypeId !== undefined ? this.typeIdToDefId(concreteTypeId) : targetDefId;
+      queries.push({
+        query: {
+          target: concreteTargetDefId,
+          iface: ifaceDefId,
+          span,
+          ifaceTypeNode: clause.rhs,
+        },
+        typeArgs: concreteTypeId !== undefined ? [concreteTypeId] : [],
+      });
+    }
+    return queries;
+  }
+
+  /**
    * Stamp the instantiation with the resolved witness (if any interface
    * bound is declared on the generic function).
    *
@@ -1239,44 +1217,18 @@ export class Monomorphizer {
     substs: Substs,
     callSpan?: SourceSpan,
   ): WitnessStamp | null {
-    const sig: Signature = this.signatureChecker.signatureOf(defId);
-    // Examine the signature's where clauses for `(T: I)` bounds. Each
-    // such bound is a candidate for LSWR resolution + witness stamping.
     let resolvedStamp: WitnessStamp | null = null;
-    for (const clause of sig.whereClauses) {
-      if (clause.kind !== "Bound") {
-        continue;
-      }
-      // The where-clause's lhs/rhs are TypeNodes, not TypeIds. For stamping
-      // purposes, we only need to know the interface's DefId (the rhs) and
-      // the target type's DefId (the lhs). The LswrResolver is queried
-      // against the conformance env to find the witness.
-      const targetDefId: DefId | null = this.resolveTypeNodeToDefId(clause.lhs);
-      const ifaceDefId: DefId | null = this.resolveTypeNodeToDefId(clause.rhs);
-      if (targetDefId === null || ifaceDefId === null) {
-        continue;
-      }
-      // If the where clause's lhs is a generic param, substitute it with
-      // the concrete type from `substs.types`.
-      const concreteTypeId: TypeId | undefined = substs.types.get(targetDefId);
-      const concreteTargetDefId: DefId =
-        concreteTypeId !== undefined ? this.typeIdToDefId(concreteTypeId) : targetDefId;
-      const resolution: LswrResolution = this.lswrResolver.resolve({
-        target: concreteTargetDefId,
-        iface: ifaceDefId,
-        span: callSpan ?? SYNTHETIC_SPAN,
-        ifaceTypeNode: clause.rhs,
-      });
+    for (const entry of this.lswrQueriesForInstantiation(defId, substs, callSpan)) {
+      const resolution: LswrResolution = this.lswrResolver.resolve(entry.query);
       if (resolution.kind === "Unique") {
         const stamped: StampedInstance = this.witnessStamper.stamp(
-          concreteTargetDefId,
-          concreteTypeId !== undefined ? [concreteTypeId] : [],
-          ifaceDefId,
+          entry.query.target,
+          [...entry.typeArgs],
+          entry.query.iface,
           resolution.witness.id,
         );
         resolvedStamp = stamped.stamp;
       } else if (resolution.kind === "Ambiguous" || resolution.kind === "None") {
-        // LSWR failure: stamp with the error sentinel to propagate the failure.
         resolvedStamp = ERROR_WITNESS_STAMP;
       }
     }
@@ -1414,50 +1366,18 @@ export class Monomorphizer {
   }
 
   /**
-   * Scan all registered functions for generic call sites. This is the
-   * entry point used by the driver after Phase 8 to seed the
-   * monomorphization worklist.
+   * Collect generic `Call` sites in `body` (Master Plan §15.4). The
+   * Driver query provider demands `monomorphize` for each site; this
+   * method does not specialize.
    *
-   * @param defIds - The DefIds of all functions in the workspace.
-   * @returns The detected generic call sites.
+   * @param callerDefId - Function containing the calls.
+   * @param body        - MIR body to scan (source or already substituted).
+   * @returns Newly detected sites in this scan.
    */
-  public scanForGenericCallSites(defIds: readonly DefId[]): readonly GenericCallSite[] {
-    for (const defId of defIds) {
-      const mir: MirOfResult = this.borrowChecker.mirOf(defId);
-      if (mir.mir.body === null) {
-        continue;
-      }
-      this.detectNestedGenericCallSites(defId, mir.mir.body);
-    }
-    return this.callSites;
-  }
-
-  /**
-   * Demand monomorphization for every detected generic call site. The
-   * type arguments are inferred from the call site's argument types
-   * (the callee's signature's generic params are bound positionally
-   * to the argument types).
-   *
-   * This is the main entry point invoked by the driver after Phase 8.
-   *
-   * @param defIds - The DefIds of all functions in the workspace.
-   * @returns The monomorphization results.
-   */
-  public monomorphizeAllGenericCallSites(defIds: readonly DefId[]): readonly MonoResult[] {
-    // First scan all functions for generic call sites.
-    this.scanForGenericCallSites(defIds);
-    // Then monomorphize each unique (calleeDefId, typeArgs) pair.
-    const results: MonoResult[] = [];
-    for (const site of this.callSites) {
-      // Infer type arguments from the call site. Since the MIR Call
-      // instruction doesn't directly carry type arguments (only the
-      // callee's DefId and the argument operands), we use the callee's
-      // signature to map argument types to generic params positionally.
-      const substs: Substs = this.inferSubstsFromCallSite(site);
-      const result: MonoResult = this.monomorphize(site.calleeDefId, substs, site.span);
-      results.push(result);
-    }
-    return results;
+  public collectGenericCallSites(callerDefId: DefId, body: MirBody): readonly GenericCallSite[] {
+    const before: number = this.callSites.length;
+    this.detectNestedGenericCallSites(callerDefId, body);
+    return this.callSites.slice(before);
   }
 
   /**
@@ -1470,15 +1390,21 @@ export class Monomorphizer {
    * corresponding argument type. Where-clause `Self: Iface` bounds
    * populate the witness substitution via Σ (Master Plan §15.1 / §15.4).
    *
-   * @param site - The generic call site.
+   * @param site       - The generic call site.
+   * @param sourceBody - Optional MIR body to read argument types from
+   *                     (substituted MonoIr). Defaults to source `mir_of`.
    * @returns The inferred substitution map.
    */
-  private inferSubstsFromCallSite(site: GenericCallSite): Substs {
-    const callerMir: MirOfResult = this.borrowChecker.mirOf(site.callerDefId);
-    if (callerMir.mir.body === null) {
-      return emptySubsts();
+  public inferSubstsFromCallSite(site: GenericCallSite, sourceBody?: MirBody): Substs {
+    let body: MirBody | null = sourceBody ?? null;
+    if (body === null) {
+      const callerMir: MirOfResult = this.borrowChecker.mirOf(site.callerDefId);
+      if (callerMir.mir.body === null) {
+        return emptySubsts();
+      }
+      body = callerMir.mir.body;
     }
-    const callerBody: MirBody = callerMir.mir.body;
+    const callerBody: MirBody = body;
     // Locate the EXACT call site by (blockId, instrIdx) rather than scanning
     // for the first matching callee. A single caller may invoke the same
     // generic callee with different type arguments at multiple sites; the
@@ -1488,12 +1414,19 @@ export class Monomorphizer {
       (b: BasicBlock) => b.id === site.blockId,
     );
     let argTypes: TypeId[] = [];
+    let resultTypeId: TypeId | undefined = undefined;
+    let calleeFnType: TypeId | undefined = undefined;
     if (block !== undefined && site.instrIdx < block.instructions.length) {
       const instr: MirInstr = block.instructions[site.instrIdx]!;
       if (instr.kind === "Call") {
         const callee: DefId | null = this.extractCalleeDefId(instr.func);
         if (callee === site.calleeDefId) {
           argTypes = instr.args.map((op: Operand) => this.operandTypeId(op, callerBody));
+          resultTypeId = this.localTypeId(instr.dest.local, callerBody);
+          const fnTypeRes: LookupResult<TypeId> = this.globalRefTypeOf(instr.func);
+          if (fnTypeRes.ok) {
+            calleeFnType = fnTypeRes.value;
+          }
         }
       }
     }
@@ -1501,7 +1434,7 @@ export class Monomorphizer {
     // the caller's MIR was re-lowered after the call site was detected),
     // fall back to the first-match scan so we still produce SOME
     // substitution rather than an empty one.
-    if (argTypes.length === 0) {
+    if (argTypes.length === 0 && calleeFnType === undefined) {
       for (const fb of callerBody.blocks) {
         let found: boolean = false;
         for (const instr of fb.instructions) {
@@ -1511,6 +1444,11 @@ export class Monomorphizer {
           const callee: DefId | null = this.extractCalleeDefId(instr.func);
           if (callee === site.calleeDefId) {
             argTypes = instr.args.map((op: Operand) => this.operandTypeId(op, callerBody));
+            resultTypeId = this.localTypeId(instr.dest.local, callerBody);
+            const fnTypeRes: LookupResult<TypeId> = this.globalRefTypeOf(instr.func);
+            if (fnTypeRes.ok) {
+              calleeFnType = fnTypeRes.value;
+            }
             found = true;
             break;
           }
@@ -1520,7 +1458,26 @@ export class Monomorphizer {
         }
       }
     }
-    return this.inferSubstsFromArgTypes(site.calleeDefId, argTypes, site.calleeGenericParams);
+    return this.inferSubstsFromArgTypes(
+      site.calleeDefId,
+      argTypes,
+      site.calleeGenericParams,
+      resultTypeId,
+      calleeFnType,
+    );
+  }
+
+  /**
+   * TypeId carried on a `GlobalRef` func operand.
+   *
+   * @param func - Call `func` operand.
+   * @returns The GlobalRef type, or `NotFound` when the operand is not a GlobalRef.
+   */
+  private globalRefTypeOf(func: Operand): LookupResult<TypeId> {
+    if (func.kind === "Const" && func.value.kind === "GlobalRef") {
+      return ok(func.value.type);
+    }
+    return notFound<TypeId>();
   }
 
   /**
@@ -1532,6 +1489,9 @@ export class Monomorphizer {
    * @param argTypes       - Concrete argument types (receiver first).
    * @param genericParams  - Optional explicit generic param list
    *                         (defaults to the callee signature's).
+   * @param resultTypeId   - Optional call destination type.
+   * @param calleeFnType   - Optional `GlobalRef.type` encoding explicit
+   *                         generic args from the MIR Call func operand.
    * @returns Inferred substitution map.
    */
   public inferSubstsFromArgTypes(
@@ -1539,6 +1499,7 @@ export class Monomorphizer {
     argTypes: readonly TypeId[],
     genericParams?: readonly DefId[],
     resultTypeId?: TypeId,
+    calleeFnType?: TypeId,
   ): Substs {
     const types: TypeSubst = new Map();
     const consts: ConstSubst = new Map();
@@ -1559,7 +1520,26 @@ export class Monomorphizer {
     // (e.g. `with_c_path[R](...)` where R is not recoverable from a
     // closure argument whose MIR type is still Error / opaque).
     if (resultTypeId !== undefined && calleeSig.returnType !== null) {
-      this.unifyTypeVarsInto(calleeSig.returnType, this.interner.resolve(resultTypeId), types);
+      let destRepr: TypeRepr = this.interner.resolve(resultTypeId);
+      // `async fun f[T]() -> T` is declared with return `T` but a
+      // `spawn`/`await` dest local is `Task[T]` (builtin or `struct Task`).
+      // Bind `T` to the payload, not the Task wrapper.
+      if (calleeSig.returnType.kind === "TypeVar") {
+        if (destRepr.kind === "Task") {
+          destRepr = this.interner.resolve(destRepr.result);
+        } else if (
+          (destRepr.kind === "Struct" || destRepr.kind === "Opaque") &&
+          destRepr.args.length > 0
+        ) {
+          const destEntry: SymbolEntry | undefined = this.signatureChecker.defTableRef.lookup(
+            destRepr.defId,
+          );
+          if (destEntry !== undefined && destEntry.name === "Task") {
+            destRepr = this.interner.resolve(destRepr.args[0]!);
+          }
+        }
+      }
+      this.unifyTypeVarsInto(calleeSig.returnType, destRepr, types);
     }
     const extendTarget: DefId | undefined =
       this.signatureChecker.extendMethodToTypeMap.get(calleeDefId);
@@ -1584,6 +1564,8 @@ export class Monomorphizer {
               types.set(gp, recvRepr.args[i]!);
             }
           }
+        } else {
+          this.bindIntrinsicTypeArgs(extendTarget, targetSig, recvRepr, types);
         }
       }
       if (targetSig.kind === "interface") {
@@ -1608,7 +1590,105 @@ export class Monomorphizer {
         }
       }
     }
+    if (calleeFnType !== undefined) {
+      this.bindGenericArgsFromFnType(gps, calleeFnType, types, consts);
+    }
     return { types, consts, witnesses };
+  }
+
+  /**
+   * Recover explicit type / const generic arguments encoded on a Call
+   * func `GlobalRef.type` (CfgBuilder `calleeInstantiationFnType`).
+   *
+   * An `Array` encoding is a const-generic integer (or bool 0/1) whose
+   * value is `length`. Other TypeIds bind type parameters.
+   *
+   * @param gps    - Callee generic params in declaration order.
+   * @param fnType - Encoded GlobalRef type.
+   * @param types  - Type subst accumulator.
+   * @param consts - Const subst accumulator.
+   */
+  private bindGenericArgsFromFnType(
+    gps: readonly DefId[],
+    fnType: TypeId,
+    types: TypeSubst,
+    consts: ConstSubst,
+  ): void {
+    const repr: TypeRepr = this.interner.resolve(fnType);
+    if (repr.kind === "Void" || repr.kind === "Error") {
+      return;
+    }
+    const slots: TypeId[] = repr.kind === "Tuple" ? [...repr.elems] : [fnType];
+    const n: number = Math.min(gps.length, slots.length);
+    for (let i: number = 0; i < n; i += 1) {
+      const gp: DefId = gps[i]!;
+      const slot: TypeId = slots[i]!;
+      const slotRepr: TypeRepr = this.interner.resolve(slot);
+      if (slotRepr.kind === "Void" || slotRepr.kind === "Error") {
+        continue;
+      }
+      if (slotRepr.kind === "Array") {
+        const elemRepr: TypeRepr = this.interner.resolve(slotRepr.elem);
+        if (elemRepr.kind === "Primitive" && elemRepr.prim === "Bool") {
+          consts.set(gp, { kind: "Bool", value: slotRepr.length !== 0n });
+        } else {
+          consts.set(gp, {
+            kind: "Int",
+            value: slotRepr.length,
+            type: slotRepr.elem,
+          });
+        }
+        continue;
+      }
+      if (!types.has(gp)) {
+        types.set(gp, slot);
+      }
+    }
+  }
+
+  /**
+   * Bind an extended type's generic params from a builtin intrinsic
+   * receiver (`Task[T]`, `MutBypass[T]`, `Maybe[T]`, `Span[T]`).
+   *
+   * `conform Task to Finalizer` methods take `self: mut Self` where
+   * `Self` is the builtin `Task` TypeRepr, not `struct Task[T]` with
+   * populated `args`. Without this, `T` is missing from substs and
+   * `Task[U32]::finalize` is reused for `Task[U64]` (Master Plan §15.4).
+   *
+   * @param extendTarget - DefId of the extended type.
+   * @param targetSig    - Signature of the extended type.
+   * @param recvRepr     - Unwrapped receiver type.
+   * @param types        - Type subst accumulator.
+   */
+  private bindIntrinsicTypeArgs(
+    extendTarget: DefId,
+    targetSig: Signature,
+    recvRepr: TypeRepr,
+    types: TypeSubst,
+  ): void {
+    const entry: SymbolEntry | undefined = this.signatureChecker.defTableRef.lookup(extendTarget);
+    if (entry === undefined || targetSig.genericParams.length === 0) {
+      return;
+    }
+    const gp: DefId = targetSig.genericParams[0]!;
+    if (types.has(gp)) {
+      return;
+    }
+    if (entry.name === "Task" && recvRepr.kind === "Task") {
+      types.set(gp, recvRepr.result);
+      return;
+    }
+    if (entry.name === "MutBypass" && recvRepr.kind === "MutBypass") {
+      types.set(gp, recvRepr.inner);
+      return;
+    }
+    if (entry.name === "Maybe" && recvRepr.kind === "Maybe") {
+      types.set(gp, recvRepr.inner);
+      return;
+    }
+    if (entry.name === "Span" && recvRepr.kind === "Span") {
+      types.set(gp, recvRepr.elem);
+    }
   }
 
   /**
@@ -1636,6 +1716,9 @@ export class Monomorphizer {
    * @param types     - Substitution accumulator.
    */
   private unifyTypeVarsInto(paramRepr: TypeRepr, argRepr: TypeRepr, types: TypeSubst): void {
+    if (paramRepr.kind === "Error" || argRepr.kind === "Error") {
+      return;
+    }
     if (paramRepr.kind === "TypeVar") {
       if (!types.has(paramRepr.id)) {
         // `stripWrappersRepr` already returns an interned TypeId.
@@ -1833,6 +1916,22 @@ export class Monomorphizer {
   }
 
   /**
+   * Type of a MIR local (Master Plan §15.4 dest-type subst inference).
+   *
+   * @param localId - Place local id.
+   * @param body    - Enclosing MIR body.
+   * @returns The local's TypeId, or `{ kind: "Error" }` if missing.
+   */
+  private localTypeId(localId: number, body: MirBody): TypeId {
+    for (const local of body.locals) {
+      if (local.id === localId) {
+        return local.type;
+      }
+    }
+    return this.interner.intern({ kind: "Error" });
+  }
+
+  /**
    * Resolve the `TypeId` of an `Operand` using the enclosing MIR body's
    * local declarations (Master Plan §15.4 subst inference).
    *
@@ -1863,7 +1962,7 @@ export class Monomorphizer {
    * All cached monomorphization results (Master Plan §16 MonoIr input).
    */
   public get allResults(): readonly MonoResult[] {
-    return Array.from(this.cache.values());
+    return Array.from(this.sessionResultsByKey.values());
   }
 
   /**
@@ -1892,25 +1991,11 @@ export class Monomorphizer {
   }
 
   /**
-   * The number of distinct monomorphization queries cached.
+   * The number of distinct specializations indexed this session
+   * (Driver memo is the query cache; this is not a hit counter).
    */
   public get cachedCount(): number {
-    return this.cache.size;
-  }
-
-  /**
-   * The total number of monomorphization queries issued (including
-   * cache hits).
-   */
-  public get queryCountRef(): number {
-    return this.queryCount;
-  }
-
-  /**
-   * The number of cache hits (queries that did NOT require re-monomorphization).
-   */
-  public get cacheHitCountRef(): number {
-    return this.cacheHitCount;
+    return this.sessionResultsByKey.size;
   }
 
   /**

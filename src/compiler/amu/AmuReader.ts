@@ -819,7 +819,7 @@ export class AmuReader {
   private cachedModule: MirModule | null;
   /**
    * Process-global counter of bulk-materializer invocations
-   * (TRANSPILER_REMEDIATION_PLAN.md Issue 1).
+   * (Master Plan §18.4 Issue 1).
    *
    * Every call to {@link readStringPool} / {@link readDependencies} /
    * {@link readForeignSymbols} / {@link readExports} / {@link readConformances}
@@ -865,7 +865,7 @@ export class AmuReader {
 
   /**
    * Reset the process-global bulk-materializer call counter
-   * (TRANSPILER_REMEDIATION_PLAN.md Issue 1).
+   * (Master Plan §18.4 Issue 1).
    *
    * Test harnesses call this before exercising a production code path
    * (cold-boot dependency load via `--deny-dependency-source`) and then
@@ -878,7 +878,7 @@ export class AmuReader {
 
   /**
    * The number of bulk-materializer calls recorded since the last
-   * {@link resetBulkMaterializerCallCount} (TRANSPILER_REMEDIATION_PLAN.md
+   * {@link resetBulkMaterializerCallCount} (Master Plan §18.4
    * Issue 1). Production paths must keep this at zero.
    */
   public static get bulkMaterializerCalls(): number {
@@ -895,7 +895,7 @@ export class AmuReader {
     AmuReader.bulkMaterializerCallCount += 1;
   }
 
-  // ── Zero-allocation production accessors (TRANSPILER_REMEDIATION_PLAN.md
+  // ── Zero-allocation production accessors (Master Plan §18.4
   //    Issue 1). These count / cursor APIs walk each section directly via
   //    the underlying DataView and never construct an intermediate JS array
   //    or object graph for an entire section. Production callers
@@ -1036,7 +1036,7 @@ export class AmuReader {
   /**
    * Iterate every Section 3 (Export) entry via DataView byte math, invoking
    * `cb` for each entry without materializing an intermediate array
-   * (TRANSPILER_REMEDIATION_PLAN.md Issue 1).
+   * (Master Plan §18.4 Issue 1).
    *
    * The callback receives the zero-based index and the decoded entry. The
    * entry object is freshly allocated per call (single entry, not a section
@@ -1231,7 +1231,7 @@ export class AmuReader {
   /**
    * Read the Nth null-terminated UTF-8 string from Section 1 by sorted-pool
    * index, without materializing the entire string pool
-   * (TRANSPILER_REMEDIATION_PLAN.md Issue 1).
+   * (Master Plan §18.4 Issue 1).
    *
    * The Section 1 string pool is a concatenation of null-terminated UTF-8
    * strings in canonical (alphabetical) sort order. Str MIR operands encode

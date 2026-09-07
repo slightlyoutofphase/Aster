@@ -75,9 +75,9 @@ function resolveTypeReprInternal(
           if (g.kind === "Type") {
             return interner.intern(resolveTypeReprInternal(g.ty, moduleScope, checker, interner));
           }
-          return interner.intern(errorType());
+          return checker.encodeConstGenericExprArg(g.expr);
         });
-        // Spec §8.5 line 696: "A variant `Enum.variant` can be used
+        // Spec §8.5 line 696: "A variant `Enum.variant` can be used"
         // anywhere a type is expected." When the path has a second
         // segment and the first segment resolves to an enum
         // signature, treat the second segment as a variant name and
@@ -104,7 +104,7 @@ function resolveTypeReprInternal(
           if (g.kind === "Type") {
             return interner.intern(resolveTypeReprInternal(g.ty, moduleScope, checker, interner));
           }
-          return interner.intern(errorType());
+          return checker.encodeConstGenericExprArg(g.expr);
         });
         return typeReprFromSignature(sig, args, checker, interner);
       }

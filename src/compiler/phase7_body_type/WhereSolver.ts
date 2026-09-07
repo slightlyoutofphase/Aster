@@ -41,6 +41,8 @@ import type { SignatureChecker, Signature } from "../phase5_signature_type/Signa
 import type { Scope } from "../phase4_resolve/DefTable";
 import type { ConformanceEnv } from "../phase4_resolve/ConformanceEnv";
 import { lookupInScopeChain } from "../phase4_resolve/DefTable";
+import type { MetaValue } from "../phase6_meta_ctfe/MetaVm";
+import { metaInt, metaBool } from "../phase6_meta_ctfe/MetaVm";
 
 /**
  * E0613: Invalid where predicate.
@@ -51,9 +53,74 @@ import { lookupInScopeChain } from "../phase4_resolve/DefTable";
 export const E0613_INVALID_WHERE_PREDICATE: string = "E0613";
 
 /**
+ * A `ctfe_eval` demand that {@link WhereSolver} needs before it can
+ * decide a const-expression predicate (Master Plan §11.2 / §13.7).
+ */
+export interface WhereCtfeRequest {
+  /** Const/`meta` callee or const-item DefId. */
+  readonly targetDefId: DefId;
+  /** Compile-time arguments (literals / nested CTFE results). */
+  readonly args: readonly MetaValue[];
+}
+
+/**
+ * Host that looks up already-demanded `ctfe_eval` results and records
+ * pending demands. The Driver memo table is the cache; this host must
+ * not interpret AST privately.
+ */
+export interface WhereCtfeHost {
+  /**
+   * Look up a previously demanded `ctfe_eval` result.
+   *
+   * @param targetDefId - Callee / const DefId.
+   * @param args        - Compile-time arguments.
+   * @returns `ok(value)` when the query has completed; `NotFound` to
+   *          request a demand.
+   */
+  lookup(targetDefId: DefId, args: readonly MetaValue[]): LookupResult<MetaValue>;
+  /**
+   * Record a pending `ctfe_eval` demand for the `typecheck_body`
+   * provider to issue via `ctx.demand("ctfe_eval", key)`.
+   *
+   * @param request - The pending evaluation.
+   */
+  notePending(request: WhereCtfeRequest): void;
+}
+
+/**
  * The outcome of evaluating a single `where` clause.
  */
-type WhereEvalOutcome = { readonly ok: true } | { readonly ok: false; readonly message: string };
+type WhereEvalOutcome =
+  | { readonly ok: true }
+  | { readonly ok: false; readonly message: string }
+  | { readonly deferred: true };
+
+/**
+ * Integer evaluation of a where-clause subexpression.
+ *
+ * `deferred` means a legal `ctfe_eval` demand is pending, or a const
+ * generic is still a TypeVar at a generic declaration site.
+ */
+type ConstIntEval =
+  | { readonly kind: "ok"; readonly value: number }
+  | { readonly kind: "none" }
+  | { readonly kind: "deferred" };
+
+export function whereCtfeCacheKey(defId: DefId, args: readonly MetaValue[]): string {
+  const parts: string[] = args.map((a: MetaValue): string => {
+    if (a.kind === "Int") {
+      return `I:${a.n.toString()}`;
+    }
+    if (a.kind === "Bool") {
+      return `B:${a.b ? "1" : "0"}`;
+    }
+    if (a.kind === "Text") {
+      return `T:${JSON.stringify(a.s)}`;
+    }
+    return a.kind;
+  });
+  return `${Number(defId)}:${parts.join("|")}`;
+}
 
 /**
  * The `where` clause solver.
@@ -72,6 +139,14 @@ export class WhereSolver {
   private readonly scope: Scope;
   /** The conformance environment Σ (for `T: Interface` checks). */
   private readonly conformanceEnv: ConformanceEnv | null;
+  /**
+   * Optional `ctfe_eval` host (Master Plan §13.7). When absent, legal
+   * const-fun predicates are recorded as deferred no-ops rather than
+   * claiming the predicate is not statically evaluable.
+   */
+  private readonly ctfeHost: WhereCtfeHost | null;
+  /** Const-generic integer substitutions (DefId → value). */
+  private constSubsts: ReadonlyMap<DefId, bigint> = new Map();
   /** The accumulated diagnostics. */
   private readonly diagnostics: BodyTypeError[] = [];
 
@@ -86,17 +161,21 @@ export class WhereSolver {
    *                           environment is available (e.g. in unit tests);
    *                           in that case, conformance checks are treated
    *                           as unresolvable (E0613).
+   * @param ctfeHost         - Driver-memoized `ctfe_eval` lookup / pending
+   *                           sink. May be `null` in tests.
    */
   public constructor(
     interner: TypeInterner,
     signatureChecker: SignatureChecker,
     scope: Scope,
     conformanceEnv: ConformanceEnv | null = null,
+    ctfeHost: WhereCtfeHost | null = null,
   ) {
     this.interner = interner;
     this.signatureChecker = signatureChecker;
     this.scope = scope;
     this.conformanceEnv = conformanceEnv;
+    this.ctfeHost = ctfeHost;
   }
 
   /**
@@ -109,24 +188,31 @@ export class WhereSolver {
   /**
    * Solve a list of `where` clauses against a substitution context.
    *
-   * @param clauses  - The where clauses to evaluate.
-   * @param substs   - The substitution map (generic DefId → concrete TypeId).
-   * @param span     - The span of the enclosing declaration (for diagnostics).
+   * @param clauses     - The where clauses to evaluate.
+   * @param substs      - The substitution map (generic DefId → concrete TypeId).
+   * @param span        - The span of the enclosing declaration (for diagnostics).
+   * @param constSubsts - Const-generic integer values (call-site instantiation).
    */
   public solve(
     clauses: readonly WhereClause[],
     substs: ReadonlyMap<DefId, TypeId>,
     span: SourceSpan,
+    constSubsts: ReadonlyMap<DefId, bigint> = new Map(),
   ): void {
+    this.constSubsts = constSubsts;
     for (const clause of clauses) {
       const outcome: WhereEvalOutcome = this.evalClause(clause, substs);
-      if (!outcome.ok) {
-        this.diagnostics.push({
-          code: E0613_INVALID_WHERE_PREDICATE,
-          message: outcome.message,
-          span,
-        });
+      if ("deferred" in outcome) {
+        continue;
       }
+      if (outcome.ok) {
+        continue;
+      }
+      this.diagnostics.push({
+        code: E0613_INVALID_WHERE_PREDICATE,
+        message: outcome.message,
+        span,
+      });
     }
   }
 
@@ -223,13 +309,9 @@ export class WhereSolver {
       }
       case "Expr": {
         // `where expr` — an expression-level predicate (§11.2 / §13.7).
-        // The decidable predicates are:
-        //   - `size_of(T) <= N` / `align_of(T) <= N` — layout bounds.
-        //   - `N == M` — const numeric equality.
-        // Other expression predicates require CTFE evaluation (performed
-        // by the ctfe_eval query at instantiation sites); the solver
-        // emits E0613 for predicates it cannot statically evaluate so
-        // that invalid predicates are caught rather than silently accepted.
+        // Decidable forms: layout bounds, const numeric equality, and
+        // `const fun` / const-item CTFE (via the Driver `ctfe_eval` query).
+        // Bare `true` and other non-propositions are E0613 (bad-code case 80).
         return this.evalExprPredicate(clause.expr, substs);
       }
     }
@@ -408,8 +490,11 @@ export class WhereSolver {
               return { ok: false, message: "size_of/align_of: type has no static layout" };
             }
             // Resolve the bound N (must be an integer literal).
-            const boundNR: LookupResult<number> = this.evalConstIntExpr(rhs);
-            if (!boundNR.ok) {
+            const boundNR: ConstIntEval = this.evalConstIntExpr(rhs, substs);
+            if (boundNR.kind === "deferred") {
+              return { deferred: true };
+            }
+            if (boundNR.kind !== "ok") {
               return { ok: false, message: "size_of/align_of: bound is not a const integer" };
             }
             const boundN: number = boundNR.value;
@@ -426,17 +511,19 @@ export class WhereSolver {
         }
       }
     }
-    // Pattern 2: `N == M` — const numeric equality.
+    // Pattern 2: `N == M` — const numeric equality (literals, const
+    // generics, and `const fun` results via `ctfe_eval`).
     if (expr.kind === "BinOp" && expr.op === "==") {
-      const lhsNR: LookupResult<number> = this.evalConstIntExpr(expr.lhs);
-      const rhsNR: LookupResult<number> = this.evalConstIntExpr(expr.rhs);
-      if (lhsNR.ok && rhsNR.ok) {
-        const lhsN: number = lhsNR.value;
-        const rhsN: number = rhsNR.value;
-        if (lhsN !== rhsN) {
+      const lhsNR: ConstIntEval = this.evalConstIntExpr(expr.lhs, substs);
+      const rhsNR: ConstIntEval = this.evalConstIntExpr(expr.rhs, substs);
+      if (lhsNR.kind === "deferred" || rhsNR.kind === "deferred") {
+        return { deferred: true };
+      }
+      if (lhsNR.kind === "ok" && rhsNR.kind === "ok") {
+        if (lhsNR.value !== rhsNR.value) {
           return {
             ok: false,
-            message: `where clause violated: ${lhsN} != ${rhsN}`,
+            message: `where clause violated: ${lhsNR.value} != ${rhsNR.value}`,
           };
         }
         return { ok: true };
@@ -444,60 +531,203 @@ export class WhereSolver {
     }
     // Pattern 3: `N != M` — const numeric inequality.
     if (expr.kind === "BinOp" && expr.op === "!=") {
-      const lhsNR: LookupResult<number> = this.evalConstIntExpr(expr.lhs);
-      const rhsNR: LookupResult<number> = this.evalConstIntExpr(expr.rhs);
-      if (lhsNR.ok && rhsNR.ok) {
-        const lhsN: number = lhsNR.value;
-        const rhsN: number = rhsNR.value;
-        if (lhsN === rhsN) {
+      const lhsNR: ConstIntEval = this.evalConstIntExpr(expr.lhs, substs);
+      const rhsNR: ConstIntEval = this.evalConstIntExpr(expr.rhs, substs);
+      if (lhsNR.kind === "deferred" || rhsNR.kind === "deferred") {
+        return { deferred: true };
+      }
+      if (lhsNR.kind === "ok" && rhsNR.kind === "ok") {
+        if (lhsNR.value === rhsNR.value) {
           return {
             ok: false,
-            message: `where clause violated: ${lhsN} == ${rhsN} (expected !=)`,
+            message: `where clause violated: ${lhsNR.value} == ${rhsNR.value} (expected !=)`,
           };
         }
         return { ok: true };
       }
     }
-    // Unrecognized expression predicate — requires CTFE.
+    // Pattern 4: `const fun` returning Bool on concrete args.
+    if (expr.kind === "Call") {
+      const ctfe: ConstIntEval | { kind: "bool"; value: boolean } = this.evalCtfeCall(expr, substs);
+      if (ctfe.kind === "deferred") {
+        return { deferred: true };
+      }
+      if (ctfe.kind === "bool") {
+        if (!ctfe.value) {
+          return { ok: false, message: "where clause violated: const fun predicate is false" };
+        }
+        return { ok: true };
+      }
+    }
+    // Spec §11.2: not a decidable compile-time proposition (e.g. bare
+    // `true`, disjunction). E0613 — not a missing-CTFE stand-in.
     return {
       ok: false,
-      message:
-        "where clause expression predicate could not be statically evaluated (requires CTFE)",
+      message: "invalid where predicate (not a decidable compile-time proposition)",
     };
   }
 
   /**
    * Evaluate a constant integer expression to a JavaScript number.
    *
-   * Handles integer literals (with optional suffixes) and straightforward
-   * binary arithmetic on integer literals (`+`, `-`, `*`). Returns a
-   * `NotFound` failure for non-constant or non-integer expressions.
+   * Handles integer literals, const-generic substitutions, `const fun`
+   * calls via {@link WhereCtfeHost}, and straightforward binary
+   * arithmetic on those. Does not interpret arbitrary AST privately.
    *
-   * @param expr - The expression to evaluate.
-   * @returns A `LookupResult<number>` — succeeds with the integer value, or
-   *          fails with `NotFound` when the expression is not a constant integer.
+   * @param expr   - The expression to evaluate.
+   * @param substs - Type substitutions (used to detect unbound TypeVars).
+   * @returns The evaluation status.
    */
-  private evalConstIntExpr(expr: Expr): LookupResult<number> {
+  private evalConstIntExpr(expr: Expr, substs: ReadonlyMap<DefId, TypeId>): ConstIntEval {
     if (expr.kind === "IntLit") {
-      return ok<number, NotFound>(Number(expr.value));
+      return { kind: "ok", value: Number(expr.value) };
+    }
+    if (expr.kind === "Path") {
+      const name: string | undefined =
+        expr.path.segments.length === 1 ? expr.path.segments[0]!.name : undefined;
+      if (name !== undefined) {
+        const valueHit = lookupInScopeChain(this.scope, "value", name);
+        if (valueHit !== null) {
+          const constVal: bigint | undefined = this.constSubsts.get(valueHit.defId);
+          if (constVal !== undefined) {
+            return { kind: "ok", value: Number(constVal) };
+          }
+          const subst: TypeId | undefined = substs.get(valueHit.defId);
+          if (subst !== undefined) {
+            const substRepr: TypeRepr = this.interner.resolve(subst);
+            if (substRepr.kind === "TypeVar") {
+              return { kind: "deferred" };
+            }
+          }
+          const itemSig: Signature = this.signatureChecker.signatureOf(valueHit.defId);
+          if (itemSig.kind === "const" || itemSig.kind === "static") {
+            return this.demandCtfeInt(valueHit.defId, []);
+          }
+        }
+      }
+      return { kind: "none" };
+    }
+    if (expr.kind === "Call") {
+      const callRes = this.evalCtfeCall(expr, substs);
+      if (callRes.kind === "deferred" || callRes.kind === "none") {
+        return callRes;
+      }
+      if (callRes.kind === "ok") {
+        return callRes;
+      }
+      return { kind: "none" };
     }
     if (expr.kind === "BinOp" && (expr.op === "+" || expr.op === "-" || expr.op === "*")) {
-      const lhsR: LookupResult<number> = this.evalConstIntExpr(expr.lhs);
-      const rhsR: LookupResult<number> = this.evalConstIntExpr(expr.rhs);
-      if (!lhsR.ok || !rhsR.ok) {
-        return notFound<number>();
+      const lhsR: ConstIntEval = this.evalConstIntExpr(expr.lhs, substs);
+      const rhsR: ConstIntEval = this.evalConstIntExpr(expr.rhs, substs);
+      if (lhsR.kind === "deferred" || rhsR.kind === "deferred") {
+        return { kind: "deferred" };
       }
-      const lhs: number = lhsR.value;
-      const rhs: number = rhsR.value;
+      if (lhsR.kind !== "ok" || rhsR.kind !== "ok") {
+        return { kind: "none" };
+      }
       if (expr.op === "+") {
-        return ok<number, NotFound>(lhs + rhs);
+        return { kind: "ok", value: lhsR.value + rhsR.value };
       }
       if (expr.op === "-") {
-        return ok<number, NotFound>(lhs - rhs);
+        return { kind: "ok", value: lhsR.value - rhsR.value };
       }
-      return ok<number, NotFound>(lhs * rhs);
+      return { kind: "ok", value: lhsR.value * rhsR.value };
     }
-    return notFound<number>();
+    return { kind: "none" };
+  }
+
+  /**
+   * Evaluate a `Call` expression through the `ctfe_eval` query when the
+   * callee is a `const`/`meta` function.
+   *
+   * @param expr   - The call expression.
+   * @param substs - Type substitutions.
+   * @returns Integer, boolean, deferred, or none.
+   */
+  private evalCtfeCall(
+    expr: Extract<Expr, { kind: "Call" }>,
+    substs: ReadonlyMap<DefId, TypeId>,
+  ): ConstIntEval | { kind: "bool"; value: boolean } {
+    if (expr.callee.kind !== "Path") {
+      return { kind: "none" };
+    }
+    const name: string | undefined =
+      expr.callee.path.segments.length === 1 ? expr.callee.path.segments[0]!.name : undefined;
+    if (name === undefined) {
+      return { kind: "none" };
+    }
+    const hit = lookupInScopeChain(this.scope, "value", name);
+    if (hit === null) {
+      return { kind: "none" };
+    }
+    if (!this.signatureChecker.isConstFunction(hit.defId)) {
+      return { kind: "none" };
+    }
+    const args: MetaValue[] = [];
+    for (const arg of expr.args) {
+      if (arg.expr.kind === "IntLit") {
+        args.push(metaInt(arg.expr.value));
+        continue;
+      }
+      if (arg.expr.kind === "BoolLit") {
+        args.push(metaBool(arg.expr.value));
+        continue;
+      }
+      const nested: ConstIntEval = this.evalConstIntExpr(arg.expr, substs);
+      if (nested.kind === "deferred") {
+        return { kind: "deferred" };
+      }
+      if (nested.kind !== "ok") {
+        return { kind: "none" };
+      }
+      args.push(metaInt(BigInt(nested.value)));
+    }
+    return this.demandCtfeValue(hit.defId, args);
+  }
+
+  /**
+   * Demand `ctfe_eval` for an integer result.
+   *
+   * @param defId - Callee DefId.
+   * @param args  - Compile-time arguments.
+   * @returns Integer, deferred, or none.
+   */
+  private demandCtfeInt(defId: DefId, args: readonly MetaValue[]): ConstIntEval {
+    const v = this.demandCtfeValue(defId, args);
+    if (v.kind === "ok" || v.kind === "deferred" || v.kind === "none") {
+      return v;
+    }
+    return { kind: "none" };
+  }
+
+  /**
+   * Look up or enqueue a `ctfe_eval` demand.
+   *
+   * @param defId - Callee DefId.
+   * @param args  - Compile-time arguments.
+   * @returns The MetaValue interpreted as int/bool, or deferred/none.
+   */
+  private demandCtfeValue(
+    defId: DefId,
+    args: readonly MetaValue[],
+  ): ConstIntEval | { kind: "bool"; value: boolean } {
+    if (this.ctfeHost === null) {
+      return { kind: "none" };
+    }
+    const looked: LookupResult<MetaValue> = this.ctfeHost.lookup(defId, args);
+    if (!looked.ok) {
+      this.ctfeHost.notePending({ targetDefId: defId, args });
+      return { kind: "deferred" };
+    }
+    const value: MetaValue = looked.value;
+    if (value.kind === "Int") {
+      return { kind: "ok", value: Number(value.n) };
+    }
+    if (value.kind === "Bool") {
+      return { kind: "bool", value: value.b };
+    }
+    return { kind: "none" };
   }
 
   /**

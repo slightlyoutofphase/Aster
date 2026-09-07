@@ -32,7 +32,7 @@
  *             ├──► ctfe_eval ──► (Phase 6: compile-time function evaluation)
  *             ├──► typecheck_body ──► (Phase 7: body typecheck)
  *             ├──► mir_of ──► (Phase 8: borrow check + MIR lowering)
- *             ├──► monomorphize_module ──► (Phase 9: monomorphization)
+ *             ├──► monomorphize(DefId, Substs) ──► (Phase 9: monomorphization)
  *             └──► (Phase 10: C codegen emission)
  * ```
  *
@@ -42,9 +42,15 @@
  * as a demand edge (§18.5.1) for AMU Section 6 serialization.
  */
 
-import type { Driver, QueryContext } from "./Driver";
+import type { Driver, QueryContext, QueryKey } from "./Driver";
 import { internKey } from "./Driver";
 import { makeCtfeEvalKey, type CtfeEvalKey } from "./CtfeEvalKey";
+import {
+  makeMonomorphizeKey,
+  substsFromMonomorphizeKey,
+  isMonomorphizeKey,
+  type MonomorphizeKey,
+} from "./MonomorphizeKey";
 import type { DiagnosticEngine, Diagnostic } from "./DiagnosticEngine";
 import { makeDiagnostic } from "./DiagnosticEngine";
 
@@ -128,18 +134,17 @@ import { BorrowChecker, type MirOfResult } from "../phase8_borrow/BorrowChecker"
 import type { MirFunction, MirModule } from "../mir/MirNodes";
 import {
   LswrResolver,
-  makeProactiveLswrQuery,
   type LswrResolution,
   type LswrResolveKey,
 } from "../phase9_mono/LswrResolver";
 import { WitnessStamper, type StampedInstance } from "../phase9_mono/WitnessStamper";
-import { Monomorphizer, emptySubsts } from "../phase9_mono/Monomorphizer";
 import {
-  ConformanceEnv,
-  computeWitnessId,
-  type WitnessEntry,
-  type WitnessId,
-} from "../phase4_resolve/ConformanceEnv";
+  Monomorphizer,
+  type MonoResult,
+  type Substs,
+  type GenericCallSite,
+} from "../phase9_mono/Monomorphizer";
+import { ConformanceEnv, computeWitnessId, type WitnessId } from "../phase4_resolve/ConformanceEnv";
 import { CCodegen } from "../phase10_codegen_c/CCodegen";
 import type { CCodegenOutput } from "../phase10_codegen_c/CEmitter";
 import {
@@ -211,7 +216,7 @@ import {
   sessionBuiltinDefIdFromIntrinsicPayload,
 } from "../common/Builtins";
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { readFileSync, existsSync, unlinkSync } from "node:fs";
 import { spawnSync, type SpawnSyncReturns } from "node:child_process";
 import { join, resolve } from "node:path";
 import { platform } from "node:os";
@@ -458,6 +463,13 @@ export class QueryOrchestrator {
   private lswrUniqueCount: number = 0;
   private lswrAmbiguousCount: number = 0;
   private lswrNoneCount: number = 0;
+  /** Interned `monomorphize` keys already demanded this compilation (Driver cache-hit tracking). */
+  private readonly demandedMonoInternKeys: Set<string> = new Set();
+  /**
+   * Absolute `.amu` paths written during this compilation, deleted if
+   * Phase 10 emits a fatal `F09xx` ICE (Master Plan §6.3 / §17).
+   */
+  private readonly writtenAmuPaths: string[] = [];
 
   /**
    * Construct a `QueryOrchestrator`.
@@ -490,8 +502,9 @@ export class QueryOrchestrator {
    *  - `typecheck_body` — Phase 7: typecheck a function body.
    *  - `mir_of` — Phase 8: lower a function to MIR + borrow-check.
    *  - `mir_of_module` — aggregate Phase 8 + always-on AMU write (§14.10).
-   *  - `monomorphize_module` — Phase 9: monomorphize all generic call sites in a module.
-   *  - `lswr_resolve` — Phase 9: named LSWR demand (proactive Σ walk).
+   *  - `monomorphize` — Phase 9: `monomorphize(DefId, Substs)` (Master Plan §3.2.1 / §15.4).
+   *  - `monomorphize_module` — Phase 9: demand `monomorphize` for generic call sites in a module.
+   *  - `lswr_resolve` — Phase 9: named LSWR demand at generic call sites.
    *  - `codegen_c` — Phase 10 root for `--emit c`.
    *  - `emit_object` — Phase 10 root for `--emit obj` / `--emit bin`.
    *  - `update_amu_cache` — root for `--emit amu` (halt after MIR/AMU write).
@@ -538,6 +551,13 @@ export class QueryOrchestrator {
     );
     this.driver.register<number, MirOfResult>("mir_of", this.mirOfProvider);
     this.driver.register<number, MirOfModuleResult>("mir_of_module", this.mirOfModuleProvider);
+    this.driver.register<MonomorphizeKey, MonoResult>("monomorphize", this.monomorphizeProvider);
+    this.driver.registerCanonicalIdExtractor("monomorphize", (key: unknown): number => {
+      if (isMonomorphizeKey(key)) {
+        return key.defId;
+      }
+      return 0;
+    });
     this.driver.register<number, MonoModuleStats>(
       "monomorphize_module",
       this.monomorphizeModuleProvider,
@@ -1149,7 +1169,7 @@ export class QueryOrchestrator {
       this.tryResolveModuleAmuIntercept(moduleId);
       return ok<ResolvedModule, readonly Diagnostic[]>(resolved);
     }
-    // Issue 3.1 + 3.3: per TRANSPILER_AUDIT_REPORT.md, for every dependency
+    // Issue 3.1 + 3.3: per Master Plan §18.5, for every dependency
     // with a validated AMU, serve resolve_module from AMU Sections 0-2 and
     // do not re-parse, re-bind, or re-typecheck that dependency from source.
     // Fall back to source only when the AMU is missing or dirty (§18.5
@@ -1329,7 +1349,7 @@ export class QueryOrchestrator {
     // surface_def_table so dependency AMU hits never invoke source providers
     // for that function (verification matrix stage 6).
     //
-    // Issue 3.2 (TRANSPILER_AUDIT_REPORT.md): when a dependency has a
+    // Issue 3.2 (Master Plan §18.5): when a dependency has a
     // validated AMU, signature_of must be served from Sections 3–4 without
     // recomputing signatures from source. With the Issue 3.1 resolve_module
     // intercept in place, dependency DefIds are AMU-backed (populated via
@@ -1602,14 +1622,24 @@ export class QueryOrchestrator {
   ): Promise<Result<{ exprCount: number; stmtCount: number }, readonly Diagnostic[]>> => {
     await Promise.resolve();
     this.ensureQueryDrivenAnalysis();
-    // Phase 8 gate: AMU-backed DefIds have no source body to typecheck.
-    // mir_of serves Sec5 MIR without demanding typecheck_body; if another
-    // path demands it, succeed with zero counts and no BodyChecker walk.
+    // AMU-backed items: `mir_of` serves Section 5 without typecheck when a
+    // non-sentinel IR block exists. Skip the source walk when there is no
+    // FunDecl to check (source-free prime) or the owning package has no
+    // source. When a FunDecl is registered and source is present,
+    // `ctfe_eval` may JIT `typecheck_body` + `mir_of` after a Section 5
+    // miss (Master Plan §12 / §5 on-demand CTFE).
     if (this.amuBackedDefIdPackageHash.has(defId)) {
-      return ok<{ exprCount: number; stmtCount: number }, readonly Diagnostic[]>({
-        exprCount: 0,
-        stmtCount: 0,
-      });
+      const funDeclAmu: FunDecl | undefined =
+        this.funDeclByDefId.get(defId) ?? this.ephemeralFunDecls.get(defId);
+      const ownerAmu: ModuleId | undefined = this.defIdToModuleId.get(defId);
+      const sourceUnavailable: boolean =
+        ownerAmu === undefined || !this.isModuleSourceAvailable(ownerAmu);
+      if (funDeclAmu === undefined || sourceUnavailable) {
+        return ok<{ exprCount: number; stmtCount: number }, readonly Diagnostic[]>({
+          exprCount: 0,
+          stmtCount: 0,
+        });
+      }
     }
     {
       const ownerTc: ModuleId | undefined = this.defIdToModuleId.get(defId);
@@ -1652,7 +1682,47 @@ export class QueryOrchestrator {
         expandResult.error,
       );
     }
-    const typedBody = this.bodyChecker.typecheckBody(defId as DefId);
+    // Master Plan §13.7: `where` const-expression predicates demand the
+    // same `ctfe_eval` query used for const initializers. The body
+    // checker records pending demands; we issue them and re-typecheck
+    // until the Driver memo table has every needed result.
+    const diagStart: number = this.bodyChecker.diagnosticsLength();
+    let typedBody = this.bodyChecker.typecheckBody(defId as DefId);
+    for (let attempt: number = 0; attempt < 32; attempt += 1) {
+      const pending = this.bodyChecker.takePendingWhereCtfe();
+      const pendingUnq =
+        this.checker !== null ? this.checker.takePendingUnquoteInstantiations() : [];
+      if (pending.length === 0 && pendingUnq.length === 0) {
+        break;
+      }
+      this.bodyChecker.uncacheBody(defId as DefId);
+      this.bodyChecker.truncateDiagnostics(diagStart);
+      for (const req of pending) {
+        const ctfeRes = await this.demandCtfeEvalKey(ctx, req.targetDefId, req.args);
+        const value = ctfeRes.ok ? ctfeRes.value : null;
+        this.bodyChecker.recordWhereCtfeResult(req, value);
+      }
+      let unquoteProgress: boolean = false;
+      for (const inst of pendingUnq) {
+        const metaArgs: readonly MetaValue[] = this.constGenericMetaArgs(inst.defId, inst.args);
+        const resolvedCount: number = await this.resolvePendingTypeUnquotes(
+          ctx,
+          inst.defId,
+          metaArgs,
+        );
+        if (
+          resolvedCount > 0 &&
+          this.materializeSpecializedStructFields(inst.defId, inst.args, metaArgs)
+        ) {
+          unquoteProgress = true;
+        }
+      }
+      if (pending.length === 0 && !unquoteProgress) {
+        typedBody = this.bodyChecker.typecheckBody(defId as DefId);
+        break;
+      }
+      typedBody = this.bodyChecker.typecheckBody(defId as DefId);
+    }
     this.bodyChecker.setExpansionDiagnosticContext(notFound<ExpansionContext>(), null);
     return ok<{ exprCount: number; stmtCount: number }, readonly Diagnostic[]>({
       exprCount: typedBody.exprCount,
@@ -1691,7 +1761,7 @@ export class QueryOrchestrator {
     this.registerEphemeralWithCheckers(defId as DefId);
     // §18.5 mir_of AMU intercept: Sec5 IR block (non-sentinel only).
     //
-    // Issue 3.2 (TRANSPILER_AUDIT_REPORT.md): when a dependency has a
+    // Issue 3.2 (Master Plan §18.5): when a dependency has a
     // validated AMU and Section 5 contains an IR block for the demanded
     // DefId, mir_of must be served from that block without source
     // lowering. With the Issue 3.1 resolve_module intercept in place,
@@ -1958,11 +2028,89 @@ export class QueryOrchestrator {
   };
 
   /**
+   * The `monomorphize(DefId, Substs)` query provider (Master Plan §3.2.1 / §15.4).
+   *
+   * Demands `mir_of(defId)`, performs AMU Section 5 intercept + type/const/
+   * witness substitution, and `ctx.demand`s `lswr_resolve` only for `(T, I)`
+   * bounds on this instantiation. Nested generic callees are demanded unless
+   * the nested interned key is already on the query call stack (self- / mutual
+   * recursion); the outer worklist closes those back-edges.
+   *
+   * @param key - Compound interned key.
+   * @param ctx - The query context.
+   * @returns Specialized {@link MonoResult}.
+   */
+  private readonly monomorphizeProvider = async (
+    key: MonomorphizeKey,
+    ctx: QueryContext,
+  ): Promise<Result<MonoResult, readonly Diagnostic[]>> => {
+    if (this.checker === null || this.borrowChecker === null) {
+      const diag: Diagnostic = makeDiagnostic(
+        "fatal",
+        "F0009",
+        "monomorphize demanded before SignatureChecker/BorrowChecker initialized",
+        SYNTHETIC_SPAN,
+        null,
+      );
+      this.engine.emit(diag);
+      return err<readonly Diagnostic[], MonoResult>([diag]);
+    }
+    const defId: DefId = makeDefId(key.defId);
+    const substs: Substs = substsFromMonomorphizeKey(key);
+    const moduleIdNum: number = this.moduleIdNumberForDef(defId);
+    const infra: LookupResult<Monomorphizer> = this.ensureMonoInfrastructure(moduleIdNum);
+    if (!infra.ok) {
+      const diag: Diagnostic = makeDiagnostic(
+        "fatal",
+        "F0010",
+        `monomorphize: no module infrastructure for DefId ${key.defId}`,
+        SYNTHETIC_SPAN,
+        null,
+      );
+      this.engine.emit(diag);
+      return err<readonly Diagnostic[], MonoResult>([diag]);
+    }
+    const monomorphizer: Monomorphizer = infra.value;
+    const mirDemand: Result<MirOfResult, readonly Diagnostic[]> = await ctx.demand<
+      number,
+      MirOfResult
+    >("mir_of", key.defId);
+    if (!mirDemand.ok) {
+      return err<readonly Diagnostic[], MonoResult>(mirDemand.error);
+    }
+    for (const entry of monomorphizer.lswrQueriesForInstantiation(defId, substs)) {
+      const lswrKey: LswrResolveKey = { moduleId: moduleIdNum, query: entry.query };
+      await ctx.demand<LswrResolveKey, LswrResolution>("lswr_resolve", lswrKey);
+    }
+    const result: MonoResult = monomorphizer.specialize(defId, substs);
+    this.accumulateMonoResultStats(result);
+    if (result.mir.body !== null) {
+      const nested: readonly GenericCallSite[] = monomorphizer.collectGenericCallSites(
+        defId,
+        result.mir.body,
+      );
+      for (const site of nested) {
+        const nestedSubsts: Substs = monomorphizer.inferSubstsFromCallSite(site, result.mir.body);
+        if (!Monomorphizer.isSpecialized(nestedSubsts)) {
+          continue;
+        }
+        const nestedKey: MonomorphizeKey = makeMonomorphizeKey(site.calleeDefId, nestedSubsts);
+        const nestedIntern: QueryKey = internKey("monomorphize", nestedKey);
+        if (ctx.callStack.includes(nestedIntern)) {
+          continue;
+        }
+        await this.demandMonoQuery(ctx, nestedKey);
+      }
+    }
+    return ok<MonoResult, readonly Diagnostic[]>(result);
+  };
+
+  /**
    * The `monomorphize_module` query provider (Phase 9).
    *
-   * Runs LSWR resolution, witness stamping, and monomorphization for
-   * all generic call sites in a module. The result is memoized in the
-   * Driver's query database.
+   * Ensures per-module LSWR / monomorphizer infrastructure, then
+   * `ctx.demand`s `monomorphize(DefId, Substs)` for every generic call
+   * site reachable from non-generic functions in the module.
    *
    * @param moduleId - The module ID to monomorphize.
    * @param ctx      - The query context.
@@ -1972,8 +2120,6 @@ export class QueryOrchestrator {
     moduleId: number,
     ctx: QueryContext,
   ): Promise<Result<MonoModuleStats, readonly Diagnostic[]>> => {
-    await Promise.resolve();
-    void ctx;
     if (this.checker === null || this.borrowChecker === null) {
       const diag: Diagnostic = makeDiagnostic(
         "fatal",
@@ -1997,83 +2143,56 @@ export class QueryOrchestrator {
       this.engine.emit(diag);
       return err<readonly Diagnostic[], MonoModuleStats>([diag]);
     }
-    // Collect all function DefIds declared in this module (top-level
-    // Fun decls and emit-capable extend/conform methods).
-    const moduleFunDefIds: DefId[] = [];
-    for (const defId of resolved.topLevelDefIds) {
-      const entry = this.defTable.lookup(defId);
-      if (entry !== undefined && entry.kind === "function") {
-        moduleFunDefIds.push(defId);
+    const infra: LookupResult<Monomorphizer> = this.ensureMonoInfrastructure(moduleId);
+    if (!infra.ok) {
+      const diag: Diagnostic = makeDiagnostic(
+        "fatal",
+        "F0010",
+        `monomorphize_module: failed to initialize infrastructure for module ${moduleId}`,
+        SYNTHETIC_SPAN,
+        makeModuleId(moduleId),
+      );
+      this.engine.emit(diag);
+      return err<readonly Diagnostic[], MonoModuleStats>([diag]);
+    }
+    const monomorphizer: Monomorphizer = infra.value;
+    const moduleFunDefIds: DefId[] = this.moduleFunctionDefIds(resolved);
+    const queriesBefore: number = this.monoQueryCount;
+    const sitesBefore: number = monomorphizer.callSitesRef.length;
+    for (const funDefId of moduleFunDefIds) {
+      const sig: Signature = this.checker.signatureOf(funDefId);
+      if (sig.genericParams.length > 0) {
+        continue;
+      }
+      const mirDemand: Result<MirOfResult, readonly Diagnostic[]> = await ctx.demand<
+        number,
+        MirOfResult
+      >("mir_of", funDefId);
+      if (!mirDemand.ok || mirDemand.value.mir.body === null) {
+        continue;
+      }
+      const sites = monomorphizer.collectGenericCallSites(funDefId, mirDemand.value.mir.body);
+      for (const site of sites) {
+        const substs: Substs = monomorphizer.inferSubstsFromCallSite(
+          site,
+          mirDemand.value.mir.body,
+        );
+        if (!Monomorphizer.isSpecialized(substs)) {
+          continue;
+        }
+        await this.demandMonoQuery(ctx, makeMonomorphizeKey(site.calleeDefId, substs));
       }
     }
-    // Include extend instance/static method DefIds so that generic
-    // methods like `Task[T].cancel` are scanned for generic
-    // call sites (Phase 8 item 1 / §15.4).
-    for (const defId of resolved.extendInstanceMethodDecls.keys()) {
-      moduleFunDefIds.push(defId);
-    }
-    for (const defId of resolved.extendStaticMethodDecls.keys()) {
-      moduleFunDefIds.push(defId);
-    }
-    const lswrResolver: LswrResolver = new LswrResolver(resolved.conformanceEnv);
-    this.lswrResolverByModule.set(moduleId, lswrResolver);
-    const sharedStamper: WitnessStamper = new WitnessStamper(this.interner);
-    const monomorphizer: Monomorphizer = new Monomorphizer(
-      this.interner,
-      this.checker,
-      this.borrowChecker,
-      lswrResolver,
-      sharedStamper,
-      resolved.conformanceEnv,
-      this.driver.cacheManager,
-    );
-    monomorphizer.setAmuCache(this.driver.cacheManager, (d: DefId): bigint | null => {
-      const res: LookupResult<bigint> = this.packageHashForDefId(d);
-      const out: bigint | null = res.ok ? res.value : null;
-      return out;
-    });
-    monomorphizer.setTypeRemapper(
-      (
-        mir: MirFunction,
-        types: readonly AmuTypeNode[],
-        liveDefId: DefId,
-        reader?: AmuReader | null,
-      ): MirFunction => this.remapPortableMir(mir, types, liveDefId, this.interner, reader ?? null),
-    );
-    monomorphizer.setExportFinder((reader: AmuReader, d: DefId): AmuExportEntry | null => {
-      const res: LookupResult<AmuExportEntry> = this.findAmuExportForDef(reader, d);
-      const out: AmuExportEntry | null = res.ok ? res.value : null;
-      return out;
-    });
-    this.monomorphizerRegistry.set(moduleId, monomorphizer);
-    const monoResults = monomorphizer.monomorphizeAllGenericCallSites(moduleFunDefIds);
-    // Proactively stamp ALL conformance entries in the module's
-    // ConformanceEnv (Issue 10, §15.2). Every `conform T to I` block
-    // creates a witness that should be stamped with a deterministic
-    // UUID, regardless of whether a generic call site triggers
-    // stamping. This makes the stamped-instantiation count non-zero
-    // for packages that use `conform` (all test packages do).
-    const allWitnesses: readonly WitnessEntry[] = resolved.conformanceEnv.all;
-    for (const w of allWitnesses) {
-      sharedStamper.stamp(w.targetType, [], w.interfaceType, w.id);
-    }
-    // Proactively resolve LSWR for every conformance entry (Issue 10,
-    // §15.1). Each `conform T to I` creates exactly one witness for the
-    // (T, I) pair, so LSWR resolution is trivially Unique. This makes
-    // the LSWR-unique-resolution count non-zero.
-    for (const w of allWitnesses) {
-      const lswrKey: LswrResolveKey = {
-        moduleId,
-        query: makeProactiveLswrQuery(w.targetType, w.interfaceType, w.decl.ifaceType),
-      };
-      await ctx.demand<LswrResolveKey, LswrResolution>("lswr_resolve", lswrKey);
+    const lswrResolver: LswrResolver | undefined = this.lswrResolverByModule.get(moduleId);
+    for (const d of lswrResolver !== undefined ? lswrResolver.diagnosticsRef : []) {
+      this.engine.emit(makeDiagnostic("error", d.code, d.message, d.span, makeModuleId(moduleId)));
     }
     let substitutedBlockCount: number = 0;
     let substitutedInstrCount: number = 0;
     let nestedGenericCallCount: number = 0;
     let amuInterceptCount: number = 0;
     let stampedCount: number = 0;
-    for (const r of monoResults) {
+    for (const r of monomorphizer.allResults) {
       substitutedBlockCount += r.blockCount;
       substitutedInstrCount += r.instrCount;
       nestedGenericCallCount += r.nestedGenericCallCount;
@@ -2084,34 +2203,19 @@ export class QueryOrchestrator {
         stampedCount += 1;
       }
     }
-    // Include proactively stamped conformance witnesses in the count
-    // (Issue 10). The sharedStamper's size reflects ALL stamped
-    // instances, including the proactive conformance stamps above.
-    stampedCount = Math.max(stampedCount, sharedStamper.size);
-    for (const funDefId of moduleFunDefIds) {
-      const sig: Signature = this.checker.signatureOf(funDefId);
-      if (sig.genericParams.length === 0) {
-        const r = monomorphizer.monomorphize(funDefId, emptySubsts());
-        substitutedBlockCount += r.blockCount;
-        substitutedInstrCount += r.instrCount;
-      }
-    }
-    for (const d of lswrResolver.diagnosticsRef) {
-      this.engine.emit(makeDiagnostic("error", d.code, d.message, d.span, makeModuleId(moduleId)));
-    }
     const stats: MonoModuleStats = {
       moduleId,
-      queryCount: monomorphizer.queryCountRef,
-      cacheHitCount: monomorphizer.cacheHitCountRef,
+      queryCount: this.monoQueryCount - queriesBefore,
+      cacheHitCount: 0,
       amuInterceptCount,
       stampedCount,
-      genericCallSiteCount: monomorphizer.callSitesRef.length,
+      genericCallSiteCount: monomorphizer.callSitesRef.length - sitesBefore,
       nestedGenericCallCount,
       substitutedBlockCount,
       substitutedInstrCount,
-      lswrUniqueCount: lswrResolver.uniqueResolutionCount,
-      lswrAmbiguousCount: lswrResolver.ambiguousResolutionCount,
-      lswrNoneCount: lswrResolver.noneResolutionCount,
+      lswrUniqueCount: lswrResolver !== undefined ? lswrResolver.uniqueResolutionCount : 0,
+      lswrAmbiguousCount: lswrResolver !== undefined ? lswrResolver.ambiguousResolutionCount : 0,
+      lswrNoneCount: lswrResolver !== undefined ? lswrResolver.noneResolutionCount : 0,
     };
     return ok<MonoModuleStats, readonly Diagnostic[]>(stats);
   };
@@ -2279,11 +2383,13 @@ export class QueryOrchestrator {
         exitCode: 1,
       });
     }
-    const codegenOutput: CCodegenOutput = this.runCCodegen(dag);
-    // Fail closed: if Phase 10 emitted errors (e.g. E0901 unresolved callee),
+    const codegenOutput: CCodegenOutput = await this.runCCodegen(dag, ctx);
+    // Fail closed: if Phase 10 emitted errors or a fatal `F09xx` ICE,
     // do not treat the written `.c` as a successful codegen result and do not
-    // invoke the host compiler/linker.
+    // invoke the host compiler/linker. ICE also discards `.amu` written
+    // earlier in `mir_of_module`.
     if (this.engine.hasErrors()) {
+      this.discardWrittenAmuFiles();
       const summary: string = this.buildSummary(null);
       return ok<BuildResult, readonly Diagnostic[]>({
         codegenOutput: null,
@@ -2442,7 +2548,14 @@ export class QueryOrchestrator {
   ): Promise<Result<LswrResolution, readonly Diagnostic[]>> => {
     await Promise.resolve();
     void ctx;
-    const resolver: LswrResolver | undefined = this.lswrResolverByModule.get(key.moduleId);
+    const resolver: LswrResolver | undefined = ((): LswrResolver | undefined => {
+      const existing: LswrResolver | undefined = this.lswrResolverByModule.get(key.moduleId);
+      if (existing !== undefined) {
+        return existing;
+      }
+      this.ensureMonoInfrastructure(key.moduleId);
+      return this.lswrResolverByModule.get(key.moduleId);
+    })();
     if (resolver === undefined) {
       const diag: Diagnostic = makeDiagnostic(
         "fatal",
@@ -2518,6 +2631,12 @@ export class QueryOrchestrator {
    * demands `ctfe_eval` before Phase 5 resolution consumes them).
    */
   private readonly typeUnquoteResults: Map<string, TypeNode> = new Map();
+  /**
+   * Const-generic argument fingerprint used by {@link wireUnquoteEvaluator}
+   * while materializing a specialized instantiation. `null` means look up
+   * span-only (non-generic) results.
+   */
+  private typeUnquoteEvalFingerprint: string | null = null;
 
   /**
    * Create a deterministic key for a type-position unquote expression,
@@ -2532,6 +2651,57 @@ export class QueryOrchestrator {
   private unquoteExprKey(expr: Expr): string {
     const s: SourceSpan = expr.span;
     return `${s.file as number}:${s.line}:${s.column}:${s.length}`;
+  }
+
+  /**
+   * Key for a type-position unquote result, including const-generic
+   * arguments so `OptimizedHeader[8]` and `OptimizedHeader[16]` do not
+   * share one field type (Spec §11.9).
+   *
+   * @param expr - The unquote inner expression.
+   * @param args - Concrete CTFE arguments (empty for non-generic).
+   * @returns A deterministic map key.
+   */
+  private unquoteResultKey(expr: Expr, args: readonly MetaValue[]): string {
+    return `${this.unquoteExprKey(expr)}#${this.fingerprintMetaValues(args)}`;
+  }
+
+  /**
+   * Fingerprint MetaValue argument lists for unquote result keys.
+   *
+   * @param args - CTFE arguments.
+   * @returns A deterministic fingerprint string.
+   */
+  private fingerprintMetaValues(args: readonly MetaValue[]): string {
+    return args
+      .map((a: MetaValue): string => {
+        switch (a.kind) {
+          case "Int":
+            return `I:${a.n.toString()}`;
+          case "Bool":
+            return `B:${a.b ? "1" : "0"}`;
+          case "Text":
+            return `T:${a.s}`;
+          case "Unit":
+            return "U";
+          case "Bytes":
+            return `Y:${a.data.length}`;
+          case "Array":
+            return `A:${a.items.length}`;
+          case "AstList":
+            return `L:${a.items.length}`;
+          case "Field":
+            return "Field";
+          case "TypeInfo":
+            return "TypeInfo";
+          case "DeclHandle":
+          case "ExprHandle":
+          case "TypeHandle":
+          case "PatHandle":
+            return `${a.kind}:${a.id as number}`;
+        }
+      })
+      .join(",");
   }
   /**
    * Pending type-position unquote evaluations for generic declarations.
@@ -3191,8 +3361,23 @@ export class QueryOrchestrator {
       ephDefId: DefId;
       ownerGenericParams: GenericParams | null;
     }[] = [];
+    // Re-entering `signature_of` must not allocate a second ephemeral
+    // DefId for the same pending const-generic unquote.
+    const existingPending:
+      | readonly {
+          unquoteExpr: Expr;
+          ephDefId: DefId;
+          ownerGenericParams: GenericParams | null;
+        }[]
+      | undefined = this.pendingTypeUnquotes.get(defId);
+    if (existingPending !== undefined && existingPending.length > 0) {
+      if (this.checker !== null) {
+        this.checker.clearE0402Deferrals();
+      }
+      return;
+    }
     for (const expr of exprs) {
-      if (this.typeUnquoteResults.has(this.unquoteExprKey(expr))) {
+      if (this.typeUnquoteResults.has(this.unquoteResultKey(expr, []))) {
         continue;
       }
       const ephId: DefId = ctx.allocEphemeralDefId();
@@ -3210,6 +3395,22 @@ export class QueryOrchestrator {
         this.defIdToModuleId.set(ephId, ownerModule);
       }
       this.registerEphemeralWithCheckers(ephId);
+      // Spec §11.9: a type-position unquote whose enclosing declaration
+      // has `const` generic params cannot be evaluated until those
+      // arguments are concrete (`OptimizedHeader[8]` vs `[16]`).
+      // Empty-arg CTFE would either fail or bind a dummy `N` and
+      // poison the span-only result map for every instantiation.
+      const dependsOnConstGeneric: boolean =
+        ownerGenericParams !== null &&
+        ownerGenericParams.params.some((gp) => gp.kind === "Const");
+      if (dependsOnConstGeneric) {
+        pendingEntries.push({
+          unquoteExpr: expr,
+          ephDefId: ephId,
+          ownerGenericParams,
+        });
+        continue;
+      }
       const evalResult = await this.demandCtfeEvalKey(ctx, ephId, [], expr.span);
       if (!evalResult.ok || evalResult.value === null) {
         // CTFE evaluation failed — the unquote may depend on abstract
@@ -3234,7 +3435,7 @@ export class QueryOrchestrator {
             this.defIdToModuleId.get(defId) ?? makeModuleId(0),
           ),
         );
-        this.typeUnquoteResults.set(this.unquoteExprKey(expr), {
+        this.typeUnquoteResults.set(this.unquoteResultKey(expr, []), {
           kind: "ErrorType",
           span: expr.span,
         });
@@ -3242,13 +3443,17 @@ export class QueryOrchestrator {
       }
       const entryRes = this.ctfe.derefAst(mv.id);
       if (entryRes.ok && entryRes.value.payload !== undefined && entryRes.value.payload !== null) {
-        this.typeUnquoteResults.set(this.unquoteExprKey(expr), entryRes.value.payload as TypeNode);
+        this.typeUnquoteResults.set(
+          this.unquoteResultKey(expr, []),
+          entryRes.value.payload as TypeNode,
+        );
       }
     }
     // Store pending unquotes for on-demand evaluation when concrete
     // generic arguments become available during monomorphization.
     if (pendingEntries.length > 0) {
       this.pendingTypeUnquotes.set(defId, pendingEntries);
+      this.checker?.markDefHasPendingTypeUnquotes(defId);
     }
     // Clear any stale E0402 errors from checker.errorsRef that were
     // recorded during nested demand-driven resolution before the
@@ -3319,7 +3524,8 @@ export class QueryOrchestrator {
     }
     let resolved: number = 0;
     for (const entry of pending) {
-      if (this.typeUnquoteResults.has(this.unquoteExprKey(entry.unquoteExpr))) {
+      const resultKey: string = this.unquoteResultKey(entry.unquoteExpr, concreteArgs);
+      if (this.typeUnquoteResults.has(resultKey)) {
         resolved += 1;
         continue;
       }
@@ -3343,7 +3549,7 @@ export class QueryOrchestrator {
             this.defIdToModuleId.get(structDefId) ?? makeModuleId(0),
           ),
         );
-        this.typeUnquoteResults.set(this.unquoteExprKey(entry.unquoteExpr), {
+        this.typeUnquoteResults.set(resultKey, {
           kind: "ErrorType",
           span: entry.unquoteExpr.span,
         });
@@ -3355,10 +3561,7 @@ export class QueryOrchestrator {
         astEntryRes.value.payload !== undefined &&
         astEntryRes.value.payload !== null
       ) {
-        this.typeUnquoteResults.set(
-          this.unquoteExprKey(entry.unquoteExpr),
-          astEntryRes.value.payload as TypeNode,
-        );
+        this.typeUnquoteResults.set(resultKey, astEntryRes.value.payload as TypeNode);
         resolved += 1;
       }
     }
@@ -3381,6 +3584,134 @@ export class QueryOrchestrator {
         }[]
       | undefined = this.pendingTypeUnquotes.get(defId);
     return pending !== undefined && pending.length > 0;
+  }
+
+  /**
+   * Convert interned generic argument TypeIds into CTFE MetaValues for
+   * the declaration's `const` generic parameters only (matching
+   * ephemeral unquote function value parameters).
+   *
+   * @param defId    - The generic declaration DefId.
+   * @param typeArgs - Instantiation TypeIds in generic-param order.
+   * @returns MetaValues for const-generic parameters.
+   */
+  private constGenericMetaArgs(defId: DefId, typeArgs: readonly TypeId[]): MetaValue[] {
+    if (this.checker === null) {
+      return [];
+    }
+    const decl: Decl | undefined = this.lookupDeclByDefId(defId);
+    let gps: GenericParams | null = null;
+    if (decl !== undefined) {
+      switch (decl.kind) {
+        case "Struct":
+        case "Enum":
+        case "Union":
+        case "Interface":
+        case "TypeAlias":
+          gps = decl.generics;
+          break;
+        case "Const":
+        case "Module":
+        case "Import":
+        case "Static":
+        case "Fun":
+        case "Conform":
+        case "Extend":
+        case "Extern":
+        case "UsingTypeToInterface":
+        case "UsingFromExpression":
+        case "UnquoteDecl":
+        case "ErrorDecl":
+          break;
+      }
+    }
+    const out: MetaValue[] = [];
+    if (gps === null) {
+      for (const tid of typeArgs) {
+        const n: bigint | null = this.checker.decodeConstArg(tid);
+        if (n !== null) {
+          out.push(metaInt(n));
+        }
+      }
+      return out;
+    }
+    for (let i: number = 0; i < gps.params.length; i += 1) {
+      const gp = gps.params[i]!;
+      if (gp.kind !== "Const") {
+        continue;
+      }
+      const tid: TypeId | undefined = typeArgs[i];
+      if (tid === undefined) {
+        continue;
+      }
+      const n: bigint | null = this.checker.decodeConstArg(tid);
+      if (n !== null) {
+        out.push(metaInt(n));
+      }
+    }
+    return out;
+  }
+
+  /**
+   * Re-resolve aggregate field TypeNodes after instantiation-time unquote
+   * CTFE and store the resulting TypeReprs for layout / body typecheck.
+   *
+   * @param defId    - The aggregate DefId.
+   * @param typeArgs - Concrete generic argument TypeIds.
+   * @param metaArgs - Matching CTFE arguments used as the result-map key.
+   * @returns `true` when every field resolved to a non-Error type.
+   */
+  private materializeSpecializedStructFields(
+    defId: DefId,
+    typeArgs: readonly TypeId[],
+    metaArgs: readonly MetaValue[],
+  ): boolean {
+    if (this.checker === null) {
+      return false;
+    }
+    const entry: { readonly decl: Decl; readonly moduleScope: Scope } | undefined =
+      this.checker.modulesByDefId.get(defId);
+    if (entry === undefined) {
+      return false;
+    }
+    const fieldNodes: TypeNode[] = [];
+    const decl: Decl = entry.decl;
+    if (decl.kind === "Struct") {
+      if (decl.tupleFields !== null) {
+        for (const ty of decl.tupleFields) {
+          fieldNodes.push(ty);
+        }
+      } else if (decl.fields !== null) {
+        for (const f of decl.fields) {
+          fieldNodes.push(f.ty);
+        }
+      }
+    } else if (decl.kind === "Union") {
+      for (const f of decl.fields) {
+        fieldNodes.push(f.ty);
+      }
+    } else {
+      return false;
+    }
+    this.typeUnquoteEvalFingerprint = this.fingerprintMetaValues(metaArgs);
+    const specialized: TypeRepr[] = [];
+    try {
+      for (const node of fieldNodes) {
+        const tid: TypeId = this.checker.internResolvedTypeNode(node, entry.moduleScope);
+        specialized.push(this.checker.internerRef.resolve(tid));
+      }
+    } finally {
+      this.typeUnquoteEvalFingerprint = null;
+    }
+    if (
+      specialized.length === 0 ||
+      specialized.some((t: TypeRepr): boolean => t.kind === "Error")
+    ) {
+      return false;
+    }
+    this.checker.recordSpecializedStructFields(defId, typeArgs, specialized);
+    this.checker.clearE0402Deferrals();
+    return true;
   }
 
   /**
@@ -3703,8 +4034,13 @@ export class QueryOrchestrator {
     this.wireTypeInfoProvider();
     const checker: SignatureChecker = this.checker;
     checker.unquoteEvaluator = (expr: Expr): Result<TypeNode, string> | null => {
-      const key: string = this.unquoteExprKey(expr);
-      const precomputed: TypeNode | undefined = this.typeUnquoteResults.get(key);
+      const spanKey: string = this.unquoteExprKey(expr);
+      // Empty fingerprint (`span#`) is the non-generic result. A
+      // non-null fingerprint (`span#I:8`) is one const-generic
+      // instantiation. Never fall back across fingerprints (Spec §11.9).
+      const fingerprint: string = this.typeUnquoteEvalFingerprint ?? "";
+      const specializedKey: string = `${spanKey}#${fingerprint}`;
+      const precomputed: TypeNode | undefined = this.typeUnquoteResults.get(specializedKey);
       if (precomputed !== undefined) {
         return ok<TypeNode, string>(precomputed);
       }
@@ -4713,7 +5049,12 @@ export class QueryOrchestrator {
   }
 
   /**
-   * Demand `monomorphize_module` for each module.
+   * Demand `monomorphize_module` for each module, which `ctx.demand`s
+   * `monomorphize(DefId, Substs)` at generic call sites (Master Plan §15.4).
+   *
+   * Query / substitution counters are accumulated by {@link demandMonoQuery}
+   * and {@link accumulateMonoResultStats}; this helper only folds per-module
+   * call-site and LSWR totals.
    *
    * @param ctx - The query context.
    */
@@ -4722,19 +5063,154 @@ export class QueryOrchestrator {
       const result = await ctx.demand<number, MonoModuleStats>("monomorphize_module", moduleIdNum);
       if (result.ok) {
         const s: MonoModuleStats = result.value;
-        this.monoQueryCount += s.queryCount;
-        this.monoCacheHitCount += s.cacheHitCount;
-        this.monoAmuInterceptCount += s.amuInterceptCount;
-        this.monoStampedCount += s.stampedCount;
         this.monoGenericCallSiteCount += s.genericCallSiteCount;
-        this.monoNestedGenericCallCount += s.nestedGenericCallCount;
-        this.monoSubstitutedBlockCount += s.substitutedBlockCount;
-        this.monoSubstitutedInstrCount += s.substitutedInstrCount;
         this.lswrUniqueCount += s.lswrUniqueCount;
         this.lswrAmbiguousCount += s.lswrAmbiguousCount;
         this.lswrNoneCount += s.lswrNoneCount;
       }
     }
+  }
+
+  /**
+   * Demand `monomorphize` through the Driver, recording query/cache-hit
+   * statistics (Master Plan §3.2.1).
+   *
+   * @param ctx - The query context.
+   * @param key - Compound interned key.
+   * @returns The specialized result.
+   */
+  private async demandMonoQuery(
+    ctx: QueryContext,
+    key: MonomorphizeKey,
+  ): Promise<Result<MonoResult, readonly Diagnostic[]>> {
+    const interned: string = internKey("monomorphize", key);
+    this.monoQueryCount += 1;
+    if (this.demandedMonoInternKeys.has(interned)) {
+      this.monoCacheHitCount += 1;
+    } else {
+      this.demandedMonoInternKeys.add(interned);
+    }
+    return ctx.demand<MonomorphizeKey, MonoResult>("monomorphize", key);
+  }
+
+  /**
+   * Fold substitution statistics from a freshly computed {@link MonoResult}.
+   *
+   * @param result - Provider specialization result.
+   */
+  private accumulateMonoResultStats(result: MonoResult): void {
+    this.monoSubstitutedBlockCount += result.blockCount;
+    this.monoSubstitutedInstrCount += result.instrCount;
+    this.monoNestedGenericCallCount += result.nestedGenericCallCount;
+    if (result.amuIntercepted) {
+      this.monoAmuInterceptCount += 1;
+    }
+    if (result.stamp !== null) {
+      this.monoStampedCount += 1;
+    }
+  }
+
+  /**
+   * Function DefIds declared in a resolved module (top-level + extend methods).
+   *
+   * @param resolved - The resolved module.
+   * @returns Function DefIds.
+   */
+  private moduleFunctionDefIds(resolved: ResolvedModule): DefId[] {
+    const moduleFunDefIds: DefId[] = [];
+    for (const defId of resolved.topLevelDefIds) {
+      const entry = this.defTable.lookup(defId);
+      if (entry !== undefined && entry.kind === "function") {
+        moduleFunDefIds.push(defId);
+      }
+    }
+    for (const defId of resolved.extendInstanceMethodDecls.keys()) {
+      moduleFunDefIds.push(defId);
+    }
+    for (const defId of resolved.extendStaticMethodDecls.keys()) {
+      moduleFunDefIds.push(defId);
+    }
+    return moduleFunDefIds;
+  }
+
+  /**
+   * Home module number for a DefId, or the first resolved module if unknown
+   * (AMU-imported callees).
+   *
+   * @param defId - The DefId.
+   * @returns Module id number.
+   */
+  private moduleIdNumberForDef(defId: DefId): number {
+    const tagged: ModuleId | undefined = this.defIdToModuleId.get(defId);
+    if (tagged !== undefined) {
+      return tagged;
+    }
+    for (const [id, resolved] of this.resolvedModules) {
+      if (resolved.topLevelDefIds.includes(defId)) {
+        return id;
+      }
+      if (resolved.extendInstanceMethodDecls.has(defId)) {
+        return id;
+      }
+      if (resolved.extendStaticMethodDecls.has(defId)) {
+        return id;
+      }
+    }
+    const first: number | undefined = this.resolvedModules.keys().next().value;
+    return first ?? 0;
+  }
+
+  /**
+   * Create (or return) the per-module {@link Monomorphizer} and
+   * {@link LswrResolver} used by `monomorphize` / `lswr_resolve`.
+   *
+   * @param moduleId - Workspace module id number.
+   * @returns The monomorphizer, or `NotFound` if the module is unresolved.
+   */
+  private ensureMonoInfrastructure(moduleId: number): LookupResult<Monomorphizer> {
+    const existing: Monomorphizer | undefined = this.monomorphizerRegistry.get(moduleId);
+    if (existing !== undefined) {
+      return ok<Monomorphizer, NotFound>(existing);
+    }
+    if (this.checker === null || this.borrowChecker === null) {
+      return notFound<Monomorphizer>();
+    }
+    const resolved: ResolvedModule | undefined = this.resolvedModules.get(moduleId);
+    if (resolved === undefined) {
+      return notFound<Monomorphizer>();
+    }
+    const lswrResolver: LswrResolver = new LswrResolver(resolved.conformanceEnv);
+    this.lswrResolverByModule.set(moduleId, lswrResolver);
+    const sharedStamper: WitnessStamper = new WitnessStamper(this.interner);
+    const monomorphizer: Monomorphizer = new Monomorphizer(
+      this.interner,
+      this.checker,
+      this.borrowChecker,
+      lswrResolver,
+      sharedStamper,
+      resolved.conformanceEnv,
+      this.driver.cacheManager,
+    );
+    monomorphizer.setAmuCache(this.driver.cacheManager, (d: DefId): bigint | null => {
+      const res: LookupResult<bigint> = this.packageHashForDefId(d);
+      const out: bigint | null = res.ok ? res.value : null;
+      return out;
+    });
+    monomorphizer.setTypeRemapper(
+      (
+        mir: MirFunction,
+        types: readonly AmuTypeNode[],
+        liveDefId: DefId,
+        reader?: AmuReader | null,
+      ): MirFunction => this.remapPortableMir(mir, types, liveDefId, this.interner, reader ?? null),
+    );
+    monomorphizer.setExportFinder((reader: AmuReader, d: DefId): AmuExportEntry | null => {
+      const res: LookupResult<AmuExportEntry> = this.findAmuExportForDef(reader, d);
+      const out: AmuExportEntry | null = res.ok ? res.value : null;
+      return out;
+    });
+    this.monomorphizerRegistry.set(moduleId, monomorphizer);
+    return ok<Monomorphizer, NotFound>(monomorphizer);
   }
 
   /**
@@ -4846,6 +5322,7 @@ export class QueryOrchestrator {
       packageSourceFileIds,
     );
     if (written) {
+      this.writtenAmuPaths.push(cache.amuPathFor(packageHash));
       const nextReaderResult: Result<AmuReader, AmuReaderLookupError> =
         cache.getReaderForPackage(packageHash);
       if (nextReaderResult.ok) {
@@ -4882,6 +5359,19 @@ export class QueryOrchestrator {
       exportCount: module.exports.length,
       irBlockCount: module.irBlocks.length,
     };
+  }
+
+  /**
+   * Delete `.amu` files written during this compilation so a Phase 10
+   * ICE leaves no AMU on disk (Master Plan §6.3 / §17).
+   */
+  private discardWrittenAmuFiles(): void {
+    for (const p of this.writtenAmuPaths) {
+      if (existsSync(p)) {
+        unlinkSync(p);
+      }
+    }
+    this.writtenAmuPaths.length = 0;
   }
 
   /**
@@ -5016,7 +5506,7 @@ export class QueryOrchestrator {
             wantName = wantNameRes.ok ? wantNameRes.value : symEntry.name;
           }
           if (wantName.length > 0) {
-            // TRANSPILER_REMEDIATION_PLAN.md Issue 1: zero-allocation
+            // Master Plan §18.4: zero-allocation
             // production path. Walk the dependency AMU's Section 3 via
             // `forEachExport` instead of materializing `readExports()`.
             const wantNameBare: string = wantName.includes(".")
@@ -5375,7 +5865,7 @@ export class QueryOrchestrator {
         // type signature).
         witnessUuid: witnessIdToUuidBytes(inst.witness),
         irHash: 0n,
-        // TRANSPILER_REMEDIATION_PLAN.md Issue 3: conformances carry no
+        // Master Plan §18.4 Issue 3: conformances carry no
         // dedicated Section 5 signature blob in the current writer layout;
         // the `signatureOffset` field must serialize as the
         // `AMU_IR_BLOCK_SENTINEL` sentinel (never `0`, which the AmuWriter
@@ -5385,7 +5875,7 @@ export class QueryOrchestrator {
         irBlockOffset: AMU_IR_BLOCK_SENTINEL,
       }),
     );
-    // TRANSPILER_REMEDIATION_PLAN.md Issue 4: every query-dependency edge
+    // Master Plan §18.4 Issue 4: every query-dependency edge
     // serialized into Section 6 must contain two positive, space-partitioned
     // Canonical IDs that resolve via this AMU's own Section-3 export table
     // (Local Space) or Foreign Symbol Table (Section 2b). The raw edges
@@ -5443,10 +5933,14 @@ export class QueryOrchestrator {
   /**
    * Run the C codegen (Phase 10).
    *
+   * Closes `monomorphize(DefId, Substs)` over nested generic calls
+   * discovered during a dry-run of C lowering, then emits translation units.
+   *
    * @param dag - The workspace DAG.
+   * @param ctx - The query context (for nested `monomorphize` demands).
    * @returns The C codegen output.
    */
-  private runCCodegen(dag: WorkspaceDag): CCodegenOutput {
+  private async runCCodegen(dag: WorkspaceDag, ctx: QueryContext): Promise<CCodegenOutput> {
     const outputDir: string = this.defaultOutputDir(dag);
     const monomorphizersByModuleId: Map<number, Monomorphizer> = new Map();
     for (const [midNum, mono] of this.monomorphizerRegistry.entries()) {
@@ -5465,6 +5959,32 @@ export class QueryOrchestrator {
       this.resolvedModules,
       this.constValuesByDefId,
     );
+    let progress: boolean = true;
+    while (progress) {
+      progress = false;
+      const pending: readonly { readonly defId: DefId; readonly substs: Substs }[] =
+        codegen.collectReachableMonoDemands();
+      for (const demand of pending) {
+        if (!Monomorphizer.isSpecialized(demand.substs)) {
+          continue;
+        }
+        const key: MonomorphizeKey = makeMonomorphizeKey(demand.defId, demand.substs);
+        const interned: string = internKey("monomorphize", key);
+        const isNew: boolean = !this.demandedMonoInternKeys.has(interned);
+        await this.demandMonoQuery(ctx, key);
+        if (isNew) {
+          progress = true;
+        }
+      }
+    }
+    this.lswrUniqueCount = 0;
+    this.lswrAmbiguousCount = 0;
+    this.lswrNoneCount = 0;
+    for (const resolver of this.lswrResolverByModule.values()) {
+      this.lswrUniqueCount += resolver.uniqueResolutionCount;
+      this.lswrAmbiguousCount += resolver.ambiguousResolutionCount;
+      this.lswrNoneCount += resolver.noneResolutionCount;
+    }
     return codegen.run();
   }
 
@@ -6047,7 +6567,7 @@ export class QueryOrchestrator {
       return true;
     }
     const reader = readerResult.value;
-    // TRANSPILER_REMEDIATION_PLAN.md Issue 1: zero-allocation production
+    // Master Plan §18.4: zero-allocation production
     // path. Walk Section 2 via `forEachDependency` and validate each entry
     // in-callback without materializing the dependency array.
     const mismatch: { name: string | null } = { name: null };
@@ -6195,7 +6715,7 @@ export class QueryOrchestrator {
       return;
     }
     const reader = readerResult.value;
-    // TRANSPILER_REMEDIATION_PLAN.md Issue 1: zero-allocation production
+    // Master Plan §18.4: zero-allocation production
     // path. Walk Section 3 via `forEachExport` instead of materializing
     // `readExports()`. The export entries are processed in-callback.
     const scope: Scope = new Scope(null);
@@ -6335,7 +6855,7 @@ export class QueryOrchestrator {
     // so that Tier 1.5 conformance-based method resolution works in
     // source-free mode (Spec §6.10, §8.4).
     const conformanceEnv: ConformanceEnv = new ConformanceEnv();
-    // TRANSPILER_REMEDIATION_PLAN.md Issue 1: zero-allocation production
+    // Master Plan §18.4: zero-allocation production
     // path. Walk Section 4 via `forEachConformance` instead of
     // materializing `readConformances()`.
     reader.forEachConformance((_index: number, conf: AmuConformanceEntry): void => {
@@ -6400,7 +6920,7 @@ export class QueryOrchestrator {
     // `crossModuleStaticMethodResolver` to find them via the
     // extendStaticMethods lookup (QueryOrchestrator.ts:6702–6714).
     if (this.checker !== null) {
-      // TRANSPILER_REMEDIATION_PLAN.md Issue 1: zero-allocation production
+      // Master Plan §18.4: zero-allocation production
       // path. Walk Section 3 via `forEachExport` instead of the materialized
       // `exports` array. Capture `checker` so the closure retains the
       // narrowed non-null type (TypeScript widens `this.checker` inside
@@ -6426,6 +6946,14 @@ export class QueryOrchestrator {
         );
         if (ifaceDefId === undefined) {
           return;
+        }
+        const liveIfaceSig: Signature = checker.signatureOf(ifaceDefId);
+        const typeVarRemap: Map<number, DefId> = new Map();
+        for (let gi = 0; gi < ifaceContract.genericParams.length; gi += 1) {
+          const liveGp: DefId | undefined = liveIfaceSig.genericParams[gi];
+          if (liveGp !== undefined) {
+            typeVarRemap.set(ifaceContract.genericParams[gi]!.id, liveGp);
+          }
         }
         for (const field of ifaceContract.fields) {
           if (field.ty.kind !== "Fn") {
@@ -6462,20 +6990,26 @@ export class QueryOrchestrator {
           const methodSig: Signature = {
             defId: methodHandle,
             kind: "function",
-            selfType: this.amuTypeNodeToTypeRepr(ifaceContract.selfType, this.interner, new Map()),
+            selfType: this.amuTypeNodeToTypeRepr(
+              ifaceContract.selfType,
+              this.interner,
+              typeVarRemap,
+            ),
             fields: [],
             params: fnTyParams.map((p, i) => ({
               // Interface methods always take `self` first (Spec §8.4).
               name: i === 0 ? "self" : `p${i}`,
-              ty: this.amuTypeNodeToTypeRepr(p, this.interner, new Map()),
+              ty: this.amuTypeNodeToTypeRepr(p, this.interner, typeVarRemap),
               hasDefault: false,
               isTypeParam: false,
               isConst: false,
               span: SYNTHETIC_SPAN,
             })),
-            returnType: this.amuTypeNodeToTypeRepr(fnTyRet, this.interner, new Map()),
-            raises: fnTyRaises.map((r) => this.amuTypeNodeToTypeRepr(r, this.interner, new Map())),
-            genericParams: [],
+            returnType: this.amuTypeNodeToTypeRepr(fnTyRet, this.interner, typeVarRemap),
+            raises: fnTyRaises.map((r) =>
+              this.amuTypeNodeToTypeRepr(r, this.interner, typeVarRemap),
+            ),
+            genericParams: [...liveIfaceSig.genericParams],
             whereClauses: [],
             attributes: [],
             layout: null,
@@ -6644,7 +7178,7 @@ export class QueryOrchestrator {
       return;
     }
     const reader: AmuReader = readerResult.value;
-    // TRANSPILER_REMEDIATION_PLAN.md Issue 1: zero-allocation production
+    // Master Plan §18.4: zero-allocation production
     // path. Walk Section 2 via `forEachDependency` instead of
     // materializing `readDependencies()`.
     const mismatch: { name: string | null } = { name: null };
@@ -6682,7 +7216,7 @@ export class QueryOrchestrator {
 
   /**
    * Whether a non-root dependency package has a validated AMU on disk
-   * (§18.5 query interception / TRANSPILER_AUDIT_REPORT issues 3.1–3.3).
+   * (§18.5 query interception).
    *
    * Checks:
    *  1. A valid AMU reader exists for the package identity hash.
@@ -6706,7 +7240,7 @@ export class QueryOrchestrator {
     }
     // Validate Section 2 dependency SRI hashes against the workspace DAG.
     const reader: AmuReader = readerResult.value;
-    // TRANSPILER_REMEDIATION_PLAN.md Issue 1: zero-allocation production
+    // Master Plan §18.4: zero-allocation production
     // path. Walk Section 2 via `forEachDependency` instead of
     // materializing `readDependencies()`.
     let sriMismatch: boolean = false;
@@ -6737,8 +7271,7 @@ export class QueryOrchestrator {
 
   /**
    * Whether a module belongs to a non-root dependency that has a validated
-   * AMU on disk (§18.5 query interception / TRANSPILER_AUDIT_REPORT
-   * issues 3.1–3.3).
+   * AMU on disk (§18.5 query interception).
    *
    * Returns `true` only when all of the following hold:
    *  1. The workspace DAG is loaded.
@@ -6805,7 +7338,7 @@ export class QueryOrchestrator {
 
   /**
    * Prime a dependency module from its validated AMU, bypassing source
-   * parse/bind/typecheck (§18.5 / TRANSPILER_AUDIT_REPORT issues 3.1–3.3).
+   * parse/bind/typecheck (§18.5 query interception).
    *
    * Delegates to {@link primeAmuOnlyPackage} which populates session
    * DefIds, scopes, and memoized resolved results from AMU Sections 0–5.
@@ -6997,6 +7530,7 @@ export class QueryOrchestrator {
       diagnosticCount: 0,
       typeInfoAccessorCallees: new Set<DefId>(),
       closureSites: [],
+      asyncBlockSites: [],
     };
     if (this.borrowChecker !== null) {
       this.borrowChecker.primeMir(result);
@@ -7099,7 +7633,7 @@ export class QueryOrchestrator {
    *   export, or fails with `NotFound` on miss.
    */
   private findAmuExportForDef(reader: AmuReader, defId: DefId): LookupResult<AmuExportEntry> {
-    // TRANSPILER_REMEDIATION_PLAN.md Issue 1: zero-allocation production
+    // Master Plan §18.4: zero-allocation production
     // path. Resolve via single-entry accessor `readExportAt` (index lookup)
     // and binary-search `findExportByCanonicalId` (canonical-id lookup)
     // instead of materializing `readExports()`.
@@ -8184,7 +8718,7 @@ export class QueryOrchestrator {
       return mapped === undefined ? tid : mapped;
     };
     const mapDef = (id: DefId): DefId => resolveCanon(id);
-    // TRANSPILER_REMEDIATION_PLAN.md Issue 1: zero-allocation production
+    // Master Plan §18.4: zero-allocation production
     // path. Decode Str constants via `AmuReader.readStringByIndex` (a
     // cursor walk of Section 1) instead of materializing the full string
     // pool via `readStringPool()`.
@@ -8251,7 +8785,7 @@ export class QueryOrchestrator {
         return canon;
       }
       const idx: number = canonicalPayload(raw);
-      // TRANSPILER_REMEDIATION_PLAN.md Issue 1: zero-allocation production
+      // Master Plan §18.4: zero-allocation production
       // path. Read the single Section 3 entry by index instead of
       // materializing `readExports()`.
       const exportEntryRes: LookupResult<AmuExportEntry> = reader.readExportAt(idx);
@@ -8286,7 +8820,7 @@ export class QueryOrchestrator {
         );
         return canon;
       }
-      // TRANSPILER_REMEDIATION_PLAN.md Issue 1: zero-allocation production
+      // Master Plan §18.4: zero-allocation production
       // path. Read single Section 2b / Section 2 entries by index.
       const foreignEntryRes: LookupResult<AmuForeignSymbolEntry> = reader.readForeignSymbolAt(idx);
       if (!foreignEntryRes.ok) {
@@ -8485,7 +9019,7 @@ export class QueryOrchestrator {
    * or session decode (Phase 7). Optionally rewrites `Str` constants to/from
    * Section 1 StringIndex tokens (`#sN`).
    *
-   * TRANSPILER_REMEDIATION_PLAN.md Issue 1: the decode (read) path uses the
+   * Master Plan §18.4: the decode (read) path uses the
    * `readStrByIndex` callback (backed by {@link AmuReader.readStringByIndex})
    * instead of materializing the full Section 1 string pool via
    * {@link AmuReader.readStringPool}. The encode (write) path uses the

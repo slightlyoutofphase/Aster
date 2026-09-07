@@ -234,6 +234,61 @@ export type LayoutRepr =
   | { readonly kind: "Align"; readonly n: number };
 
 /**
+ * Layout strategy implied by declaration attributes (`@repr(C)`,
+ * `@repr(transparent)`, `@packed`, `@align(N)` — Spec §13.2).
+ *
+ * @param attributes - Attributes on the struct / enum / union.
+ * @returns The layout representation (`Default` when none apply).
+ */
+export function layoutReprFromAttributes(attributes: readonly Attribute[]): LayoutRepr {
+  let repr: LayoutRepr = { kind: "Default" };
+  for (const attr of attributes) {
+    if (attr.name === "packed") {
+      repr = { kind: "Packed" };
+      continue;
+    }
+    if (attr.name === "align" && attr.args.length === 1) {
+      const alignArg = attr.args[0];
+      if (alignArg !== undefined && alignArg.kind === "IntLit") {
+        const n: number = Number(alignArg.value);
+        if (n > 0) {
+          repr = { kind: "Align", n };
+        }
+      }
+      continue;
+    }
+    if (attr.name !== "repr" || attr.args.length !== 1) {
+      continue;
+    }
+    const arg = attr.args[0]!;
+    if (arg.kind !== "Path") {
+      continue;
+    }
+    const argName: string = arg.path.segments[0]?.name ?? "";
+    if (argName === "C" && repr.kind === "Default") {
+      repr = { kind: "C" };
+    } else if (argName === "transparent" && repr.kind === "Default") {
+      repr = { kind: "Transparent" };
+    }
+  }
+  return repr;
+}
+
+/**
+ * Whether a signature uses the C ABI (`@repr(C)`), including when the
+ * stored `layout.repr` has not yet been stamped from attributes.
+ *
+ * @param sig - Struct / enum / union signature.
+ * @returns `true` when function-typed fields must be C function pointers.
+ */
+export function signatureHasCAbiLayout(sig: Signature): boolean {
+  if (sig.layout !== null && sig.layout.repr.kind === "C") {
+    return true;
+  }
+  return layoutReprFromAttributes(sig.attributes).kind === "C";
+}
+
+/**
  * A single signature-typechecking diagnostic.
  */
 export interface SignatureError {
@@ -583,6 +638,12 @@ export class SignatureChecker {
    */
   private readonly unsafeFunctionDefIds: Set<number> = new Set();
   /**
+   * DefIds of functions declared `async fun` (Spec §12.1). C codegen
+   * emits a Task constructor + poll state machine instead of an
+   * ordinary `T fn(args)` (Master Plan §17.13).
+   */
+  private readonly asyncFunctionDefIds: Set<number> = new Set();
+  /**
    * Recursion depth counter tracking whether the declaration currently
    * being registered by {@link registerDecl} is lexically nested inside
    * an `extern "C" do ... end` block (Spec §7.6).
@@ -603,6 +664,25 @@ export class SignatureChecker {
    * of the declaration being resolved.
    */
   private currentScope: ScopeType | null;
+  /**
+   * DefIds whose type-position `#{...}` unquotes depend on abstract
+   * const-generic parameters. Body typecheck records concrete
+   * instantiations so `typecheck_body` can demand `ctfe_eval` (Spec §11.9).
+   */
+  private readonly defIdsWithPendingTypeUnquotes: Set<number> = new Set();
+  /**
+   * Specialized field types for a concrete aggregate instantiation,
+   * keyed by {@link specializedStructFieldsKey}.
+   */
+  private readonly specializedStructFields: Map<string, readonly TypeRepr[]> = new Map();
+  /**
+   * Concrete instantiations of pending-unquote declarations, recorded
+   * during the last body-typecheck pass.
+   */
+  private pendingUnquoteInstantiations: {
+    readonly defId: DefId;
+    readonly args: readonly TypeId[];
+  }[] = [];
 
   /**
    * Construct a `SignatureChecker`.
@@ -678,6 +758,7 @@ export class SignatureChecker {
   ): void {
     for (const [defId, decl] of extendStaticMethodDecls) {
       this.modulesByDefId.set(defId, { decl, moduleScope });
+      this.noteFunModifiers(defId as DefId, decl);
     }
   }
 
@@ -723,6 +804,7 @@ export class SignatureChecker {
   ): void {
     for (const [defId, decl] of extendInstanceMethodDecls) {
       this.modulesByDefId.set(defId, { decl, moduleScope });
+      this.noteFunModifiers(defId as DefId, decl);
     }
   }
 
@@ -783,18 +865,7 @@ export class SignatureChecker {
     if (declDefId !== undefined) {
       this.modulesByDefId.set(declDefId, { decl, moduleScope });
       if (decl.kind === "Fun") {
-        if (this.currentExternDepth > 0) {
-          this.externFunctionDefIds.add(declDefId);
-        }
-        if (decl.modifiers.some((m) => m.kind === "Meta")) {
-          this.metaFunctionDefIds.add(declDefId);
-        }
-        if (decl.modifiers.some((m) => m.kind === "Const")) {
-          this.constFunctionDefIds.add(declDefId);
-        }
-        if (decl.modifiers.some((m) => m.kind === "Unsafe")) {
-          this.unsafeFunctionDefIds.add(declDefId);
-        }
+        this.noteFunModifiers(declDefId, decl);
       }
     } else {
       const nameIdent: DeclIdent | null = this.declNameIdent(decl);
@@ -808,18 +879,7 @@ export class SignatureChecker {
             if (binding !== null) {
               this.modulesByDefId.set(binding.defId, { decl, moduleScope });
               if (decl.kind === "Fun") {
-                if (this.currentExternDepth > 0) {
-                  this.externFunctionDefIds.add(binding.defId);
-                }
-                if (decl.modifiers.some((m) => m.kind === "Meta")) {
-                  this.metaFunctionDefIds.add(binding.defId);
-                }
-                if (decl.modifiers.some((m) => m.kind === "Const")) {
-                  this.constFunctionDefIds.add(binding.defId);
-                }
-                if (decl.modifiers.some((m) => m.kind === "Unsafe")) {
-                  this.unsafeFunctionDefIds.add(binding.defId);
-                }
+                this.noteFunModifiers(binding.defId, decl);
               }
             }
           }
@@ -849,6 +909,31 @@ export class SignatureChecker {
       if (decl.init) {
         this.registerExprDecl(decl.init, moduleScope);
       }
+    }
+  }
+
+  /**
+   * Record `extern` / `meta` / `const` / `unsafe` / `async` modifiers
+   * for a function DefId (Spec §6.4 / §12.1 / §13.1).
+   *
+   * @param defId - The function's DefId.
+   * @param decl  - The function AST.
+   */
+  private noteFunModifiers(defId: DefId, decl: FunDecl): void {
+    if (this.currentExternDepth > 0) {
+      this.externFunctionDefIds.add(defId);
+    }
+    if (decl.modifiers.some((m) => m.kind === "Meta")) {
+      this.metaFunctionDefIds.add(defId);
+    }
+    if (decl.modifiers.some((m) => m.kind === "Const")) {
+      this.constFunctionDefIds.add(defId);
+    }
+    if (decl.modifiers.some((m) => m.kind === "Unsafe")) {
+      this.unsafeFunctionDefIds.add(defId);
+    }
+    if (decl.modifiers.some((m) => m.kind === "Async")) {
+      this.asyncFunctionDefIds.add(defId);
     }
   }
 
@@ -1736,7 +1821,7 @@ export class SignatureChecker {
     const layout: LayoutInfo = {
       size: totalSize,
       align: maxAlign,
-      repr: { kind: "Default" },
+      repr: layoutReprFromAttributes(decl.attributes),
     };
     const selfType: TypeRepr = {
       kind: "Struct",
@@ -1853,7 +1938,7 @@ export class SignatureChecker {
     const layout: LayoutInfo = {
       size: totalSize,
       align: 8,
-      repr: { kind: "Default" },
+      repr: layoutReprFromAttributes(decl.attributes),
     };
     const selfType: TypeRepr = {
       kind: "Enum",
@@ -1918,7 +2003,7 @@ export class SignatureChecker {
     const layout: LayoutInfo = {
       size: totalSize,
       align: maxAlign,
-      repr: { kind: "Default" },
+      repr: layoutReprFromAttributes(decl.attributes),
     };
     const selfType: TypeRepr = {
       kind: "Union",
@@ -2939,8 +3024,11 @@ export class SignatureChecker {
           });
           return errorType();
         }
+        // Evaluator deferred: const-generic-dependent unquotes stay as
+        // Error on the generic signature and are specialized when a
+        // concrete instantiation is typechecked (Spec §11.9).
+        return errorType();
       }
-      // No evaluator wired, or the hook deferred (returned `null`).
       this.errors.push({
         code: E0418_TYPE_LEVEL_UNQUOTE,
         message: `Type-level unquote #{...} requires Phase 6 (MetaVM) evaluation; signature resolution deferred`,
@@ -3743,6 +3831,147 @@ export class SignatureChecker {
   public encodeConstArgValue(value: bigint): TypeId {
     const voidTypeId: TypeId = this.interner.intern(voidType());
     return this.interner.intern({ kind: "Array", elem: voidTypeId, length: value });
+  }
+
+  /**
+   * Fold a const-generic path argument expression and encode it as a
+   * `TypeId` (Spec §11.9 / Master Plan Phase 4).
+   *
+   * Used by body typecheck and annotation resolution so
+   * `OptimizedHeader[8]` and `OptimizedHeader[16]` intern as distinct
+   * instantiations rather than sharing an `Error` argument.
+   *
+   * @param expr - The const-generic argument expression.
+   * @returns The encoded const `TypeId`, or interned `Error` when the
+   *          expression cannot be folded.
+   */
+  public encodeConstGenericExprArg(expr: Expr): TypeId {
+    const folded: bigint | null = this.foldConstIntExpr(expr);
+    if (folded !== null) {
+      return this.encodeConstArgValue(folded);
+    }
+    return this.interner.intern(errorType());
+  }
+
+  /**
+   * Cache key for specialized field types of one aggregate instantiation.
+   *
+   * @param defId - The struct / union / enum DefId.
+   * @param args  - Concrete generic argument TypeIds (const encodings included).
+   * @returns A deterministic map key.
+   */
+  public specializedStructFieldsKey(defId: DefId, args: readonly TypeId[]): string {
+    return `${defId}:${args.join(",")}`;
+  }
+
+  /**
+   * Record that `defId` has type-position unquotes waiting on concrete
+   * const-generic arguments.
+   *
+   * @param defId - The declaration DefId.
+   */
+  public markDefHasPendingTypeUnquotes(defId: DefId): void {
+    this.defIdsWithPendingTypeUnquotes.add(defId);
+  }
+
+  /**
+   * Whether `defId` has pending type-position unquotes.
+   *
+   * @param defId - The declaration DefId.
+   * @returns `true` when instantiation-time CTFE is required.
+   */
+  public defHasPendingTypeUnquotes(defId: DefId): boolean {
+    return this.defIdsWithPendingTypeUnquotes.has(defId);
+  }
+
+  /**
+   * Record a concrete instantiation that needs type-unquote CTFE.
+   *
+   * @param defId - The generic declaration DefId.
+   * @param args  - Concrete generic argument TypeIds.
+   */
+  public notePendingUnquoteInstantiation(defId: DefId, args: readonly TypeId[]): void {
+    const key: string = this.specializedStructFieldsKey(defId, args);
+    if (this.specializedStructFields.has(key)) {
+      return;
+    }
+    for (const pending of this.pendingUnquoteInstantiations) {
+      if (this.specializedStructFieldsKey(pending.defId, pending.args) === key) {
+        return;
+      }
+    }
+    this.pendingUnquoteInstantiations.push({ defId, args: [...args] });
+  }
+
+  /**
+   * Take and clear pending unquote instantiations from the last
+   * typecheck pass.
+   *
+   * @returns The pending instantiations.
+   */
+  public takePendingUnquoteInstantiations(): {
+    readonly defId: DefId;
+    readonly args: readonly TypeId[];
+  }[] {
+    const pending: {
+      readonly defId: DefId;
+      readonly args: readonly TypeId[];
+    }[] = this.pendingUnquoteInstantiations;
+    this.pendingUnquoteInstantiations = [];
+    return pending;
+  }
+
+  /**
+   * Store specialized field types for one concrete instantiation.
+   *
+   * @param defId  - The aggregate DefId.
+   * @param args   - Concrete generic arguments.
+   * @param fields - Field TypeReprs in signature field order.
+   */
+  public recordSpecializedStructFields(
+    defId: DefId,
+    args: readonly TypeId[],
+    fields: readonly TypeRepr[],
+  ): void {
+    this.specializedStructFields.set(this.specializedStructFieldsKey(defId, args), fields);
+  }
+
+  /**
+   * Look up specialized field types for a concrete instantiation.
+   *
+   * @param defId - The aggregate DefId.
+   * @param args  - Concrete generic arguments.
+   * @returns The specialized fields, or `NotFound` when none are recorded.
+   */
+  public specializedStructFieldsOf(
+    defId: DefId,
+    args: readonly TypeId[],
+  ): LookupResult<readonly TypeRepr[]> {
+    const fields: readonly TypeRepr[] | undefined = this.specializedStructFields.get(
+      this.specializedStructFieldsKey(defId, args),
+    );
+    if (fields === undefined) {
+      return notFound<readonly TypeRepr[]>();
+    }
+    return ok<readonly TypeRepr[], NotFound>(fields);
+  }
+
+  /**
+   * Resolve a TypeNode in an explicit module scope (used after
+   * instantiation-time unquote CTFE to intern `U8` / `F32` field types).
+   *
+   * @param node  - The type node (often the CTFE TypeHandle payload).
+   * @param scope - Module scope used for path lookup.
+   * @returns The interned TypeId.
+   */
+  public internResolvedTypeNode(node: TypeNode, scope: ScopeType): TypeId {
+    const prevScope: ScopeType | null = this.currentScope;
+    this.currentScope = scope;
+    try {
+      return this.interner.intern(this.resolveTypeNode(node));
+    } finally {
+      this.currentScope = prevScope;
+    }
   }
 
   /**
@@ -4677,6 +4906,26 @@ export class SignatureChecker {
    */
   public isUnsafeFunction(defId: DefId): boolean {
     return this.unsafeFunctionDefIds.has(defId);
+  }
+
+  /**
+   * Whether a function was declared `async fun` (Spec §12.1).
+   *
+   * Phase 10 uses this to emit a Task constructor + poll state
+   * machine instead of an ordinary `T fn(args)` (Master Plan §17.13).
+   *
+   * @param defId - The DefId to check.
+   * @returns `true` iff the function was declared `async fun`.
+   */
+  public isAsyncFunction(defId: DefId): boolean {
+    if (this.asyncFunctionDefIds.has(defId)) {
+      return true;
+    }
+    const entry = this.modulesByDefId.get(defId);
+    if (entry === undefined || entry.decl.kind !== "Fun") {
+      return false;
+    }
+    return this.funDeclIsAsync(entry.decl);
   }
 
   /**

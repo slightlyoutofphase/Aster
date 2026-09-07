@@ -248,6 +248,13 @@ export class CVtableBuilder {
       interfaceEntry.name,
     );
     const interfaceSig: Signature = this.checker.signatureOf(pair.interfaceDefId);
+    // Generic operator interfaces (`Add[Rhs]` + associated `Output`) are
+    // unspecialized templates. Do not emit trampolines that would demand
+    // C layout of unsubstituted associated types (Master Plan §15.4 /
+    // §17.8). Operator calls lower to mangled concrete methods (Issue 5).
+    if (this.layout !== null && !this.layout.interfaceVtableIsCRepresentable(interfaceSig)) {
+      return;
+    }
     // The interface's methods are the values in its signature's `fields`
     // (the SignatureChecker records interface methods as fields with
     // function-typed types). For our limited v0 emission, we emit
@@ -332,20 +339,32 @@ export class CVtableBuilder {
           : `_aster_${concreteModulePath.split(/\.|::/).join("__")}__${concreteName}__${methodName}`;
 
       if (this.layout !== null && fieldRepr.kind === "Fn") {
-        const retLayout = this.layout.layoutOf(fieldRepr.ret);
-        if (retLayout.cTypeName !== "aster_void_t" || fieldRepr.raises.length > 0) {
-          retCType = retLayout.cTypeName;
+        const retCTypeName = this.layout.vtableOperandCType(fieldRepr.ret);
+        if (!retCTypeName.ok) {
+          continue;
+        }
+        if (retCTypeName.value !== "void" || fieldRepr.raises.length > 0) {
+          retCType = retCTypeName.value;
           if (fieldRepr.raises.length > 0) {
-            const errLayout = this.layout.layoutOf(fieldRepr.raises[0]!);
-            retCType = mangleResultTypeName(retLayout.cTypeName, errLayout.cTypeName);
+            const errCTypeName = this.layout.vtableOperandCType(fieldRepr.raises[0]!);
+            if (!errCTypeName.ok) {
+              continue;
+            }
+            const retLayoutName: string =
+              retCTypeName.value === "void" ? "aster_void_t" : retCTypeName.value;
+            retCType = mangleResultTypeName(retLayoutName, errCTypeName.value);
           }
           hasRet = true;
         }
         for (let i = 1; i < fieldRepr.params.length; i++) {
           const paramTypeId: TypeId | undefined = fieldRepr.params[i];
           if (paramTypeId !== undefined) {
-            const pLayout = this.layout.layoutOf(paramTypeId);
-            paramDecls.push(`${pLayout.cTypeName} _p${i}`);
+            const pCType = this.layout.vtableOperandCType(paramTypeId);
+            if (!pCType.ok) {
+              continue;
+            }
+            const pLayoutCType: string = pCType.value;
+            paramDecls.push(`${pLayoutCType} _p${i}`);
             let fArg = `_p${i}`;
             // The dereferenced-value form of the argument, for
             // `@intrinsic` trampolines (§17.20). Intrinsic callbacks
@@ -365,7 +384,7 @@ export class CVtableBuilder {
                   ? cParamCType.slice(0, -1)
                   : cParamCType;
                 intrinsicArg = pointee !== "void" ? `(*(${pointee}*)_p${i})` : `(*(void**)_p${i})`;
-                if (cParamCType !== pLayout.cTypeName) {
+                if (cParamCType !== pLayoutCType) {
                   if (cParamCType.endsWith("*")) {
                     fArg = `(${cParamCType})_p${i}`;
                   } else {
@@ -645,6 +664,14 @@ export function emitInterfaceVtableTypedef(
   emitter.appendBlank();
   emitter.appendComment(`Interface vtable: ${modulePath}::${entry.name}`);
   emitter.appendLine(`typedef struct ${existentialTypeName}_s ${existentialTypeName};`);
+  if (layout !== null && !layout.interfaceVtableIsCRepresentable(sig)) {
+    emitter.appendLine(`typedef struct ${vtableTypeName}_s ${vtableTypeName};`);
+    emitter.beginBlock(`typedef struct ${existentialTypeName}_s`);
+    emitter.appendLine(`void* _data;`);
+    emitter.appendLine(`const ${vtableTypeName}* _vtable;`);
+    emitter.endBlockWith(` ${existentialTypeName};`);
+    return;
+  }
   if (sig.fields.length === 0) {
     emitter.appendLine(`typedef struct { int _unused; } ${vtableTypeName};`);
   } else {
@@ -655,17 +682,27 @@ export function emitInterfaceVtableTypedef(
       let retCType = "void";
       const paramCTypes: string[] = ["void* _self"];
       if (layout !== null && fieldRepr.kind === "Fn") {
-        const retLayout = layout.layoutOf(fieldRepr.ret);
-        retCType = retLayout.cTypeName === "aster_void_t" ? "void" : retLayout.cTypeName;
+        const retName = layout.vtableOperandCType(fieldRepr.ret);
+        if (!retName.ok) {
+          continue;
+        }
+        retCType = retName.value;
         if (fieldRepr.raises.length > 0) {
-          const errLayout = layout.layoutOf(fieldRepr.raises[0]!);
-          retCType = mangleResultTypeName(retLayout.cTypeName, errLayout.cTypeName);
+          const errName = layout.vtableOperandCType(fieldRepr.raises[0]!);
+          if (!errName.ok) {
+            continue;
+          }
+          const retLayoutName: string = retName.value === "void" ? "aster_void_t" : retName.value;
+          retCType = mangleResultTypeName(retLayoutName, errName.value);
         }
         for (let i = 1; i < fieldRepr.params.length; i++) {
           const paramTypeId: TypeId | undefined = fieldRepr.params[i];
           if (paramTypeId !== undefined) {
-            const pLayout = layout.layoutOf(paramTypeId);
-            paramCTypes.push(`${pLayout.cTypeName} _p${i}`);
+            const pName = layout.vtableOperandCType(paramTypeId);
+            if (!pName.ok) {
+              continue;
+            }
+            paramCTypes.push(`${pName.value} _p${i}`);
           }
         }
       }

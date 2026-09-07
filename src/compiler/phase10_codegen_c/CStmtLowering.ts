@@ -48,18 +48,26 @@ import type { MirFunction } from "../mir/MirNodes";
 import { CEmitter } from "./CEmitter";
 import { CTypeLayout } from "./CTypeLayout";
 import { CExprLowering } from "./CExprLowering";
-import { CPanicUnwind } from "./CPanicUnwind";
+import { CPanicUnwind, emitPanicCall } from "./CPanicUnwind";
 import {
   mangleLocalName,
   mangleBlockLabel,
   mangleClosureEnvName,
   mangleClosureCallName,
+  mangleAsyncFrameName,
 } from "./CMangler";
 import type { CVtableBuilder } from "./CVtableBuilder";
 import { CClosureLowering, type ClosureSite, type ClosureCapture } from "./CClosureLowering";
-import type { ClosureSiteMetadata } from "../phase8_borrow/CfgBuilder";
+import type { ClosureSiteMetadata, AsyncBlockSiteMetadata } from "../phase8_borrow/CfgBuilder";
 import { sanitizeCIdent } from "./CTypeLayout";
 import { ok, notFound, type NotFound, type LookupResult } from "../common/Result";
+import { builtinDefIdByName } from "../common/Builtins";
+import {
+  collectAsyncSuspendStates,
+  type CAsyncLowering,
+  type AsyncFrameField,
+  type AsyncSite,
+} from "./CAsyncLowering";
 
 /**
  * Sanitize a capture name into a valid C identifier suffix for the
@@ -169,6 +177,10 @@ export class CStmtLowering {
   private readonly interner: TypeInterner;
   /** The function's DefId. */
   private readonly defId: DefId;
+  /** MIR body for locating await-resume blocks (Master Plan §17.13). */
+  private readonly mirBody: MirBody | null;
+  /** DefTable for ICE attribution (function names). */
+  private readonly defTable: DefTable;
   /**
    * Closure-body raises override (Phase 7 closure isolation).
    *
@@ -228,6 +240,13 @@ export class CStmtLowering {
   public get closureSiteCount(): number {
     return this.closureSites.length;
   }
+
+  /**
+   * Number of `async do` sites in this function (Master Plan §17.13).
+   */
+  public get asyncBlockSiteCount(): number {
+    return this.asyncBlockSites.length;
+  }
   /**
    * Lookup from closure-site local id (the enclosing-function local
    * holding the placeholder Assign) to its {@link ClosureSiteMetadata}.
@@ -243,11 +262,31 @@ export class CStmtLowering {
    * pre-pass (which doesn't lower function bodies).
    */
   private readonly closureLowering: CClosureLowering | null;
+  /**
+   * Per-function `async do` sites (Master Plan §17.13).
+   */
+  private readonly asyncBlockSites: readonly AsyncBlockSiteMetadata[] = [];
+  /** Lookup from Task-local id → async-block site. */
+  private readonly asyncBlockSiteByLocalId: Map<number, AsyncBlockSiteMetadata>;
+  /** Shared async-lowering sink; `null` during string-literal prescan. */
+  private readonly asyncLowering: CAsyncLowering | null;
+  /**
+   * When true, this lowering is emitting the body of a poll function:
+   * locals live on `_f`, `Suspend` returns `ASTER_POLL_PENDING`, and
+   * `Return` stores `_result` and returns `ASTER_POLL_READY`.
+   */
+  private readonly asyncPollMode: boolean;
+  /**
+   * `Suspend.resumeBlock` → C enum constant (e.g. `_SM_3_t_state_AWAIT1`).
+   */
+  private readonly resumeEnumByBlock: ReadonlyMap<number, string>;
+  /** Site index used to mangle the cancel label and frame type. */
+  private readonly asyncIndex: number;
   /** Monotonic counter for existential coercion temporaries. */
   private existentialTempCounter: number = 0;
   /**
    * Monotonic counter for compound-literal materialisation temporaries
-   * (EVEN_NEWER_ISSUES.md Issue 3). Per-function to avoid name collisions
+   * (Master Plan §17 Issue 3). Per-function to avoid name collisions
    * across multiple call sites within the same function body.
    */
   private compoundLiteralTempCounter: number = 0;
@@ -300,10 +339,16 @@ export class CStmtLowering {
     closureSites: readonly ClosureSiteMetadata[] = [],
     closureLowering: CClosureLowering | null = null,
     closureRaises: readonly import("../common/Types").TypeRepr[] | null = null,
+    asyncBlockSites: readonly AsyncBlockSiteMetadata[] = [],
+    asyncLowering: CAsyncLowering | null = null,
+    asyncPollMode: boolean = false,
+    resumeEnumByBlock: ReadonlyMap<number, string> = new Map(),
+    asyncIndex: number = 0,
   ) {
     void _interner;
-    void _defTable;
+    this.defTable = _defTable;
     this.defId = _mirFunc.defId;
+    this.mirBody = _mirFunc.body;
     this.layout = layout;
     this.checker = checker;
     this.expr = expr;
@@ -328,6 +373,18 @@ export class CStmtLowering {
       this.closureSiteByLocalId.set(site.closureLocalId, site);
     }
     this.closureLowering = closureLowering;
+    this.asyncBlockSites = asyncBlockSites;
+    this.asyncBlockSiteByLocalId = new Map();
+    for (const site of asyncBlockSites) {
+      this.asyncBlockSiteByLocalId.set(site.taskLocalId, site);
+    }
+    this.asyncLowering = asyncLowering;
+    this.asyncPollMode = asyncPollMode;
+    this.resumeEnumByBlock = resumeEnumByBlock;
+    this.asyncIndex = asyncIndex;
+    if (asyncPollMode) {
+      this.expr.setAsyncPollMode(true);
+    }
   }
 
   /**
@@ -341,6 +398,10 @@ export class CStmtLowering {
    * @param body    - The MIR body to lower.
    */
   public lowerBody(emitter: CEmitter, body: MirBody): void {
+    if (this.asyncPollMode) {
+      this.lowerAsyncPollBody(emitter, body);
+      return;
+    }
     // When in closure body mode, skip declarations — they were
     // already emitted by lowerClosureBodyInternal.
     if (this.closureBodyMode) {
@@ -397,7 +458,7 @@ export class CStmtLowering {
     // (e.g. an unused parameter), not on every local by default.
     const readLocals: Set<number> = this.collectReadLocalIds(body);
     // Locals that are whole-local assigned before any read — per
-    // EVEN_NEWER_ISSUES.md Issue 7, these do not need zero-init.
+    // Master Plan §17 Issue 7, these do not need zero-init.
     const assignedLocals: Set<number> = this.collectAssignedLocalIds(body);
     for (const local of body.locals) {
       const localIdNum: number = local.id;
@@ -431,8 +492,15 @@ export class CStmtLowering {
         const sig = this.checker.signatureOf(this.defId);
         const paramInfo = sig.params[localIdNum - 1];
         const paramTypeRepr = paramInfo !== undefined ? paramInfo.ty : undefined;
-        const paramTid =
+        let paramTid: TypeId | undefined =
           paramTypeRepr !== undefined ? this.interner.intern(paramTypeRepr) : undefined;
+        // MonoIr keeps the generic source DefId. `signatureOf` may still
+        // mention TypeVar `T` while `_argN` was emitted from the
+        // specialized MIR local (Master Plan §16). Never demand C layout
+        // of the unspecialized template — the local type is the ABI.
+        if (paramTid !== undefined && this.layout.isGenericTemplateType(paramTid)) {
+          paramTid = effectiveType;
+        }
         const isZst =
           record.isZst || (paramTypeRepr !== undefined && paramTypeRepr.kind === "Void");
         let paramCTypeName: string | null = null;
@@ -511,7 +579,7 @@ export class CStmtLowering {
         continue;
       }
       const zstMarker: string = isZstDecl ? " /* ZST */" : "";
-      // Per EVEN_NEWER_ISSUES.md Issue 7: Emit a plain uninitialised
+      // Per Master Plan §17 Issue 7: Emit a plain uninitialised
       // declaration for any local that is guaranteed by the MIR to be
       // written before any read. Reserve `{0}` exclusively for true
       // zero-initialisation points required by the language semantics.
@@ -582,7 +650,7 @@ export class CStmtLowering {
    */
   private returnValueNotReadInC(): boolean {
     const sig: Signature = this.checker.signatureOf(this.defId);
-    const okRepr: TypeRepr | null = sig.returnType;
+    const okRepr: TypeRepr | null = this.returnType ?? sig.returnType;
     // Case 1: no raises, return type is Void/null.
     if (sig.raises.length === 0) {
       return okRepr === null || okRepr.kind === "Void";
@@ -592,6 +660,9 @@ export class CStmtLowering {
       return true;
     }
     const okTid: TypeId = this.interner.intern(okRepr);
+    if (this.layout.isGenericTemplateType(okTid)) {
+      return false;
+    }
     const okLayout = this.layout.layoutOf(okTid);
     return okLayout.isZst;
   }
@@ -840,7 +911,7 @@ export class CStmtLowering {
    * (i.e. the destination place has zero projections — the entire local
    * is overwritten, not just a field).
    *
-   * Per EVEN_NEWER_ISSUES.md Issue 7, locals that are guaranteed by the
+   * Per Master Plan §17 Issue 7, locals that are guaranteed by the
    * MIR to be written before any read do not need zero-initialisation
    * (`{0}`). Emitting a plain declaration avoids the overhead of
    * zeroing a large struct that is immediately overwritten by a full
@@ -1313,6 +1384,22 @@ export class CStmtLowering {
    * @param op - The operand to inspect.
    * @returns The operand's `TypeId`, or `undefined` if not available.
    */
+  /**
+   * Whether a Return operand is the `Never` terminator produced by
+   * `panic` (CfgBuilder emits `Const(Null, Never)`).
+   *
+   * @param value - Return operand.
+   * @returns `true` when C must emit `aster_panic` rather than `return`.
+   */
+  private operandIsNever(value: Operand): boolean {
+    const tid: LookupResult<TypeId> =
+      value.kind === "Use" ? this.placeTypeId(value.place) : this.operandTypeId(value);
+    if (!tid.ok) {
+      return false;
+    }
+    return this.interner.resolve(tid.value).kind === "Never";
+  }
+
   private operandTypeId(op: Operand): LookupResult<TypeId> {
     switch (op.kind) {
       case "Const": {
@@ -1400,10 +1487,69 @@ export class CStmtLowering {
         break;
       case "Suspend": {
         const resumeNum: number = instr.resumeBlock;
-        emitter.appendComment(`suspend -> ${mangleBlockLabel(resumeNum)}`);
+        if (this.asyncPollMode) {
+          const enumConst: string | undefined = this.resumeEnumByBlock.get(resumeNum);
+          if (enumConst !== undefined) {
+            emitter.appendLine(`_f->_state = ${enumConst};`);
+          }
+          // Await: the resume block's `await` Call polls the subtask and
+          // returns PENDING if needed. Falling through in this poll
+          // registers the parent waker before yielding (Master Plan §17.13).
+          // `yield_now` has no await Call on resume and must yield here.
+          if (this.resumeBlockStartsWithAwait(resumeNum)) {
+            emitter.appendLine(`goto ${mangleBlockLabel(resumeNum)};`);
+          } else {
+            emitter.appendLine("return ASTER_POLL_PENDING;");
+          }
+        } else if (this.asyncLowering !== null && this.checker.isAsyncFunction(this.defId)) {
+          this.expr.reportIce(
+            "F0905",
+            `async fun (DefId ${this.defId as number}) would be emitted as ordinary C; Suspend must return ASTER_POLL_PENDING from poll`,
+          );
+        } else {
+          emitter.appendLine(`goto ${mangleBlockLabel(resumeNum)};`);
+        }
         break;
       }
     }
+  }
+
+  /**
+   * Whether `resumeBlock` begins with a Call to the `await` intrinsic.
+   *
+   * CfgBuilder emits `Suspend` then an `await` Call on the resume
+   * block. Poll must run that Call in the same invocation so the
+   * parent waker is registered before yielding (Master Plan §17.13).
+   *
+   * @param resumeBlockId - Suspend resume block id.
+   * @returns `true` when the block starts with `await`.
+   */
+  private resumeBlockStartsWithAwait(resumeBlockId: number): boolean {
+    if (this.mirBody === null) {
+      return false;
+    }
+    const awaitDefId: DefId | null = builtinDefIdByName("await");
+    if (awaitDefId === null) {
+      return false;
+    }
+    let block: BasicBlock | undefined = undefined;
+    for (const b of this.mirBody.blocks) {
+      if ((b.id as number) === resumeBlockId) {
+        block = b;
+        break;
+      }
+    }
+    if (block === undefined || block.instructions.length === 0) {
+      return false;
+    }
+    const first: MirInstr = block.instructions[0]!;
+    if (first.kind !== "Call") {
+      return false;
+    }
+    const func: Operand = first.func;
+    return (
+      func.kind === "Const" && func.value.kind === "GlobalRef" && func.value.defId === awaitDefId
+    );
   }
 
   /**
@@ -1469,7 +1615,7 @@ export class CStmtLowering {
           const placeExpr: string = this.expr.lowerPlace(place);
           // `self: mut Self` → pointer parameter; pass the place's address.
           emitter.appendLine(`${mangledSym}(&(${placeExpr}));`);
-          // Per EVEN_NEWER_ISSUES.md Issue 5: The Finalizer::finalize
+          // Per Master Plan §17 Issue 5: The Finalizer::finalize
           // call handles the type's own resources, but we must ALSO
           // recurse into composite fields to drop any nested
           // Finalizer-bearing values (e.g. a struct with a String field
@@ -1494,7 +1640,7 @@ export class CStmtLowering {
       }
     }
     // No Finalizer on the type itself — recurse into composite payload.
-    // Per EVEN_NEWER_ISSUES.md Issue 5: guarantee that every nested
+    // Per Master Plan §17 Issue 5: guarantee that every nested
     // Finalizer-bearing field of a composite is dropped even when the
     // composite itself has no Finalizer.
     if (repr.kind === "Struct" || repr.kind === "Union") {
@@ -1586,7 +1732,7 @@ export class CStmtLowering {
       return any;
     }
     if (repr.kind === "Array") {
-      // Per EVEN_NEWER_ISSUES.md Issue 5: arrays may contain
+      // Per Master Plan §17 Issue 5: arrays may contain
       // Finalizer-bearing elements (e.g. `[String; 3]`). Each
       // element must be dropped in reverse order when the array
       // goes out of scope. Use the layout-resolved length so
@@ -1676,17 +1822,11 @@ export class CStmtLowering {
    * that implicit conversions (e.g. `int64_t` → `void*`) do not
    * trigger `-Wint-conversion` warnings.
    *
-   * When the destination type is composite (struct/enum/union/tuple/
-   * span/array/StructRecord) AND the rvalue is a plain `Use` of a
-   * local whose declared type does NOT match the destination type,
-   * the cast is invalid C — you cannot cast a scalar to a struct.
-   * This occurs when Phase 7 stamps a local's type as a primitive
-   * (e.g. `void*`) but a downstream `Assign` reinterprets it as a
-   * composite (e.g. `FormatSpec_t`). In this case, we emit a
-   * zero-initialized compound literal of the destination type
-   * (`((dest_type){ 0 })`) instead of a cast. The runtime value is
-   * lost, but the C compiles and downstream uses of the destination
-   * local see a deterministic zero value.
+   * A C type mismatch after analysis is `fatal` `F0903` (Master Plan
+   * §17): codegen does not emit `{0}` / `NULL` as a stand-in for a
+   * dropped value. Zero initialization remains only when MIR requested
+   * a language-level zero (`Aggregate` empty / `Const` zero) or when
+   * declaring an unread `var` local.
    */
   private lowerAssign(emitter: CEmitter, place: Place, rvalue: Rvalue): void {
     // Closure-site placeholder replacement (Master Plan §17.7). The
@@ -1697,6 +1837,13 @@ export class CStmtLowering {
       const site: ClosureSiteMetadata | undefined = this.closureSiteByLocalId.get(place.local);
       if (site !== undefined) {
         this.emitClosureSitePlaceholder(emitter, place, site);
+        return;
+      }
+      const asyncSite: AsyncBlockSiteMetadata | undefined = this.asyncBlockSiteByLocalId.get(
+        place.local,
+      );
+      if (asyncSite !== undefined) {
+        this.emitAsyncBlockPlaceholder(emitter, place, asyncSite);
         return;
       }
     }
@@ -1732,10 +1879,25 @@ export class CStmtLowering {
       // `Use(Const(Int(0)))`, `Aggregate(empty)`, and any other
       // rvalue form that produces a bare `0`.
       if (
+        this.interner.resolve(destType).kind !== "Primitive" &&
         (this.expr.isCompositeType(destType) ||
           this.isCompilerCompositeType(destRecord.cTypeName)) &&
         value === "0"
       ) {
+        const mirRequestedZero: boolean =
+          (rvalue.kind === "Use" &&
+            rvalue.operand.kind === "Const" &&
+            rvalue.operand.value.kind === "Int" &&
+            rvalue.operand.value.value === 0n) ||
+          (rvalue.kind === "Aggregate" && rvalue.fields.length === 0);
+        if (!mirRequestedZero) {
+          const destKind: string = this.interner.resolve(destType).kind;
+          this.expr.reportIce(
+            "F0903",
+            `scalar 0 assigned to a composite destination (inexpressible MIR→C mapping; rvalue ${rvalue.kind}, dest ${destKind} ${destRecord.cTypeName}, C ${dest} = ${value})`,
+          );
+          return;
+        }
         emitter.appendLine(`${dest} = (${destRecord.cTypeName}){ 0 };`);
         return;
       }
@@ -1763,7 +1925,8 @@ export class CStmtLowering {
         const typesMatch: boolean =
           srcType !== undefined &&
           ((srcType as number) === (destType as number) ||
-            this.enumVariantCompatible(srcType, destType));
+            this.enumVariantCompatible(srcType, destType) ||
+            this.taskReprCompatible(srcType, destType));
         if (typesMatch) {
           // Same Aster type at the MIR level. The C typedefs may still
           // differ when the destination local's type was declared using
@@ -1795,8 +1958,18 @@ export class CStmtLowering {
             return;
           }
         }
-        // Different Aster types — emit zero-init compound literal.
-        emitter.appendLine(`${dest} = (${destRecord.cTypeName}){ 0 };`);
+        // Different Aster types — inexpressible mapping, not a silent zero.
+        const srcKind: string =
+          srcType !== undefined ? this.interner.resolve(srcType).kind : "unknown";
+        const destKind: string = this.interner.resolve(destType).kind;
+        const srcC: string = srcType !== undefined ? this.layout.layoutOf(srcType).cTypeName : "?";
+        this.expr.reportIce(
+          "F0903",
+          `Assign of a Use whose Aster type does not match a composite destination ` +
+            `(dest ${destKind} ${destRecord.cTypeName} TypeId ${destType as number}, ` +
+            `src ${srcKind} ${srcC}${srcType !== undefined ? ` TypeId ${srcType as number}` : ""}, ` +
+            `C ${dest} = ${value})`,
+        );
         return;
       }
       // Detect the integer-constant-to-composite case. When the
@@ -1813,15 +1986,18 @@ export class CStmtLowering {
         rvalue.operand.kind === "Const" &&
         rvalue.operand.value.kind === "Int"
       ) {
-        emitter.appendLine(`${dest} = (${destRecord.cTypeName}){ 0 };`);
+        if (rvalue.operand.value.value === 0n) {
+          emitter.appendLine(`${dest} = (${destRecord.cTypeName}){ 0 };`);
+          return;
+        }
+        this.expr.reportIce(
+          "F0903",
+          "non-zero integer constant assigned to a composite destination",
+        );
         return;
       }
-      // Detect the NULL-to-primitive case: when the rvalue is
-      // `Const(Null)` and the destination type is a non-pointer
-      // primitive (e.g. `double`), the cast `((double)(NULL))` is
-      // invalid C. Emit the type's zero value via `lowerZeroValue`.
-      // Skip this for composite destinations (handled above) and for
-      // pointer destinations (NULL is valid for pointers).
+      // Const Null assigned to a non-pointer primitive is F0903.
+      // Pointer destinations accept NULL.
       const isNullRvalue: boolean =
         rvalue.kind === "Use" &&
         rvalue.operand.kind === "Const" &&
@@ -1830,24 +2006,34 @@ export class CStmtLowering {
         isNullRvalue &&
         (this.expr.isCompositeType(destType) || this.isCompilerCompositeType(destRecord.cTypeName))
       ) {
-        emitter.appendLine(`${dest} = (${destRecord.cTypeName}){ 0 };`);
+        this.expr.reportIce("F0903", "Const Null assigned to a composite destination");
         return;
       }
       if (isNullRvalue && !this.expr.isCompositeType(destType)) {
         const destRepr: TypeRepr = this.interner.resolve(destType);
         const isPointerDest: boolean = destRepr.kind === "Ref" || destRepr.kind === "Ptr";
         if (!isPointerDest) {
-          emitter.appendLine(`${dest} = ${this.expr.lowerZeroValue(destType)};`);
+          const nullType: TypeId | undefined =
+            rvalue.kind === "Use" &&
+            rvalue.operand.kind === "Const" &&
+            rvalue.operand.value.kind === "Null"
+              ? rvalue.operand.value.type
+              : undefined;
+          if (nullType !== undefined && this.interner.resolve(nullType).kind === "Never") {
+            emitter.appendLine(emitPanicCall('"panic"'));
+            return;
+          }
+          const nullReprKind: string =
+            nullType !== undefined ? this.interner.resolve(nullType).kind : "absent";
+          this.expr.reportIce(
+            "F0903",
+            `Const Null assigned to a non-pointer primitive (dest ${destRepr.kind} ${destRecord.cTypeName}, Null TypeRepr ${nullReprKind})`,
+          );
           return;
         }
       }
-      // Detect the void*-source-to-primitive-destination case: when
-      // the rvalue is `Use(place)` of a local whose declared type
-      // lowers to `void*` (Error, Ptr<Void>, Ptr<ZST>) AND the
-      // destination type is a non-pointer primitive, the cast
-      // `((double)(void*_l6))` is invalid C. Emit the destination
-      // type's zero value instead. The runtime value is lost; the
-      // proper fix is in Phase 7 to propagate the correct type.
+      // Void*-source to primitive destination after analysis is F0903/F0906,
+      // not a silent zero (Master Plan §17).
       if (
         rvalue.kind === "Use" &&
         rvalue.operand.kind === "Use" &&
@@ -1876,7 +2062,10 @@ export class CStmtLowering {
               emitter.appendLine(`memcpy(&${dest}, &${value}, (size_t)${smallerSize});`);
               return;
             }
-            emitter.appendLine(`${dest} = ${this.expr.lowerZeroValue(destType)};`);
+            this.expr.reportIce(
+              "F0903",
+              "void* source assigned to a non-pointer primitive (unsubstituted or Error type)",
+            );
             return;
           }
         }
@@ -1923,16 +2112,11 @@ export class CStmtLowering {
           }
         }
         if (isFloatSource) {
-          emitter.appendLine(`${dest} = NULL;`);
+          this.expr.reportIce("F0903", "float source assigned to a pointer destination");
           return;
         }
-        // String-based fallback: if the lowered value starts with
-        // `((double)` or `((float)`, it's a float expression being
-        // cast to a pointer. This catches cases where the rvalue
-        // structure analysis above didn't detect the float source
-        // (e.g. nested Casts or other complex rvalue structures).
         if (value.startsWith("((double)") || value.startsWith("((float)")) {
-          emitter.appendLine(`${dest} = NULL;`);
+          this.expr.reportIce("F0903", "float expression assigned to a pointer destination");
           return;
         }
       }
@@ -1984,7 +2168,10 @@ export class CStmtLowering {
                 emitter.appendLine(`memcpy(&${dest}, &${value}, (size_t)${smallerSize});`);
                 return;
               }
-              emitter.appendLine(`${dest} = ${this.expr.lowerZeroValue(destType)};`);
+              this.expr.reportIce(
+                "F0903",
+                "aggregate source assigned to a non-pointer primitive without a defined C mapping",
+              );
               return;
             }
           }
@@ -2042,7 +2229,10 @@ export class CStmtLowering {
           if (value.includes("{")) {
             emitter.appendLine(`${dest} = ${value};`);
           } else {
-            emitter.appendLine(`${dest} = (${destRecord.cTypeName}){ 0 };`);
+            this.expr.reportIce(
+              "F0903",
+              "Aggregate/Repeat lowered to a non-brace expression assigned to a composite",
+            );
           }
           return;
         }
@@ -2061,7 +2251,10 @@ export class CStmtLowering {
           value === "NULL" ||
           value.startsWith("((void*)")
         ) {
-          emitter.appendLine(`${dest} = (${destRecord.cTypeName}){ 0 };`);
+          this.expr.reportIce(
+            "F0903",
+            "non-composite or unresolved rvalue assigned to a composite destination",
+          );
         } else {
           emitter.appendLine(`${dest} = ${value};`);
         }
@@ -2089,12 +2282,22 @@ export class CStmtLowering {
       // (requiresTypedef or mangled name starting with `_aster_`/`aster_`),
       // a C scalar-to-composite cast is invalid (`conversion to
       // non-scalar type requested`).  Emit zero-init instead.
+      const destIsAggregate: boolean =
+        destRecord.repr.kind === "Struct" ||
+        destRecord.repr.kind === "Enum" ||
+        destRecord.repr.kind === "Union" ||
+        destRecord.repr.kind === "Tuple" ||
+        destRecord.repr.kind === "Array";
       const isCompilerTypedef: boolean =
-        destRecord.requiresTypedef ||
-        destRecord.cTypeName.startsWith("_aster_") ||
-        destRecord.cTypeName.startsWith("aster_");
+        destIsAggregate &&
+        (destRecord.requiresTypedef ||
+          destRecord.cTypeName.startsWith("_aster_") ||
+          destRecord.cTypeName.startsWith("aster_"));
       if (!value.includes("{") && isCompilerTypedef && !destRecord.cTypeName.includes("*")) {
-        emitter.appendLine(`${dest} = (${destRecord.cTypeName}){ 0 };`);
+        this.expr.reportIce(
+          "F0903",
+          `scalar assigned to compiler composite typedef ${destRecord.cTypeName}`,
+        );
         return;
       }
       emitter.appendLine(`${dest} = ((${destRecord.cTypeName})(${value}));`);
@@ -2111,7 +2314,10 @@ export class CStmtLowering {
         !localCType.includes("*") &&
         (localCType.startsWith("_aster_") || localCType.startsWith("aster_"))
       ) {
-        emitter.appendLine(`${dest} = (${localCType}){ 0 };`);
+        this.expr.reportIce(
+          "F0903",
+          `scalar assigned to untyped compiler composite local ${localCType}`,
+        );
       } else {
         emitter.appendLine(`${dest} = ${value};`);
       }
@@ -2303,6 +2509,240 @@ export class CStmtLowering {
   }
 
   /**
+   * Lower a MIR body as an async poll function (Master Plan §17.13).
+   *
+   * Locals live on the frame pointer `_f`. Env-mapped captures already
+   * name `_f->_cap_*`. The return slot is `_f->_result`.
+   *
+   * @param emitter - Poll-function emitter.
+   * @param body    - Async MIR body.
+   */
+  private lowerAsyncPollBody(emitter: CEmitter, body: MirBody): void {
+    for (const local of body.locals) {
+      this.localTypes.set(local.id, local.type);
+      if (local.globalDefId !== undefined) {
+        this.globalDefIds.set(local.id, local.globalDefId);
+        continue;
+      }
+      if (local.envMapping !== undefined) {
+        this.expr.setEnvMapping(local.id, local.envMapping);
+        continue;
+      }
+      const fieldName: string =
+        local.id === 0
+          ? "_result"
+          : mangleLocalName(local.id, this.localNames.get(local.id) ?? null);
+      this.expr.setEnvMapping(local.id, {
+        envVarName: "_f",
+        fieldName,
+        byReference: false,
+      });
+      const record = this.layout.layoutOf(local.type);
+      this.localCTypes.set(local.id, record.cTypeName);
+    }
+    this.refineErrorTypedLocals(body);
+    this.expr.setLocalTypeMap(this.localTypes);
+    this.expr.setGlobalDefIdMap(this.globalDefIds);
+    this.emitBlocks(emitter, body);
+  }
+
+  /**
+   * Replace an `async do` placeholder `Assign Const Null` with a
+   * constructor call, and register the nested state machine
+   * (Master Plan §17.13).
+   *
+   * @param emitter - Enclosing-function emitter.
+   * @param place   - Task local destination.
+   * @param site    - Async-block metadata.
+   */
+  private emitAsyncBlockPlaceholder(
+    emitter: CEmitter,
+    place: Place,
+    site: AsyncBlockSiteMetadata,
+  ): void {
+    const destExpr: string = this.expr.lowerPlace(place);
+    const taskLayout = this.layout.layoutOf(site.taskTypeId);
+    const resultLayout = this.layout.layoutOf(site.resultTypeId);
+    const savedExprState = this.expr.saveExprState();
+    const asyncIndex: number =
+      this.asyncLowering !== null ? this.asyncLowering.allocAsyncIndex() : site.asyncIndex;
+    const collected = collectAsyncSuspendStates(site.bodyMir, asyncIndex);
+    const bodyEmitter: CEmitter = new CEmitter();
+    const bodyStmt: CStmtLowering = new CStmtLowering(
+      this.interner,
+      this.layout,
+      this.checker,
+      this.defTable,
+      { defId: this.defId, signatureType: 0 as unknown as TypeId, body: site.bodyMir },
+      this.expr,
+      this.panic,
+      new Map(),
+      this.interner.resolve(site.resultTypeId),
+      this.interner,
+      this.finalizerMethods,
+      null,
+      this.finalizerNameResolver,
+      [],
+      this.closureLowering,
+      [],
+      [],
+      this.asyncLowering,
+      true,
+      collected.resumeEnumByBlock,
+      asyncIndex,
+    );
+    bodyStmt.lowerBody(bodyEmitter, site.bodyMir);
+    this.expr.restoreExprState(savedExprState);
+    this.expr.setAsyncPollMode(this.asyncPollMode);
+    const pollBodyLines: string[] = bodyEmitter
+      .serialize()
+      .split("\n")
+      .filter((line: string): boolean => line.length > 0);
+    const frameFields: AsyncFrameField[] = [];
+    const paramTypeNames: string[] = [];
+    const paramCopyLines: string[] = [];
+    for (let i: number = 0; i < site.captures.length; i += 1) {
+      const cap = site.captures[i]!;
+      const capLayout = this.layout.layoutOf(
+        cap.byReference
+          ? this.interner.intern({ kind: "Ref", inner: cap.typeId, mutable: false })
+          : cap.typeId,
+      );
+      const fieldName: string = `_cap_${sanitizeCaptureIdentForC(cap.name)}`;
+      frameFields.push({ cTypeName: capLayout.cTypeName, fieldName });
+      paramTypeNames.push(capLayout.cTypeName);
+      paramCopyLines.push(`_frame->${fieldName} = _p${i};`);
+    }
+    for (const local of site.bodyMir.locals) {
+      if (local.id === 0 || local.envMapping !== undefined || local.globalDefId !== undefined) {
+        continue;
+      }
+      const locLayout = this.layout.layoutOf(local.type);
+      const fieldName: string = mangleLocalName(local.id, null);
+      frameFields.push({ cTypeName: locLayout.cTypeName, fieldName });
+    }
+    const constructName: string = `${mangleAsyncFrameName(asyncIndex)}_construct`;
+    if (this.asyncLowering !== null) {
+      const vtablePtrRes = this.layout.namedFieldCTypeName(site.taskTypeId, "vtable");
+      const asyncSite: AsyncSite = {
+        asyncIndex,
+        resultTypeName: resultLayout.cTypeName,
+        paramTypeNames,
+        paramCopyLines,
+        frameFields,
+        states: collected.states,
+        pollBodyLines,
+        constructorCName: constructName,
+        taskCTypeName: taskLayout.cTypeName,
+        vtablePtrCTypeName: vtablePtrRes.ok ? vtablePtrRes.value : "const aster_task_vtable_t*",
+      };
+      this.asyncLowering.registerAsync(asyncSite);
+    }
+    const capArgs: string[] = site.captures.map((cap): string => {
+      const capPlace: Place = { local: cap.captureLocalId, projections: [] };
+      return this.expr.lowerPlace(capPlace);
+    });
+    const argList: string = capArgs.length > 0 ? capArgs.join(", ") : "";
+    emitter.appendLine(`${destExpr} = ${constructName}(${argList});`);
+  }
+
+  /**
+   * Lower a Call to an `async fun` constructor, or an `await` inside
+   * a poll function (Master Plan §17.13).
+   *
+   * @returns `true` when this Call was fully emitted.
+   */
+  private tryLowerAsyncCallOrAwait(
+    emitter: CEmitter,
+    dest: Place,
+    destExpr: string,
+    calleeDefId: DefId | undefined,
+    coercedArgs: readonly string[],
+    callExpr: string,
+    resultTypeId: TypeId | undefined,
+    next: import("../mir/MirNodes").BlockId,
+  ): boolean {
+    if (calleeDefId === undefined) {
+      return false;
+    }
+    const awaitDefId: DefId | null = builtinDefIdByName("await");
+    if (
+      this.asyncPollMode &&
+      awaitDefId !== null &&
+      calleeDefId === awaitDefId &&
+      coercedArgs.length === 1
+    ) {
+      const taskExpr: string = coercedArgs[0]!;
+      const destTypeRes: LookupResult<TypeId> = this.placeTypeId(dest);
+      const destCType: string = destTypeRes.ok
+        ? this.layout.layoutOf(destTypeRes.value).cTypeName
+        : resultTypeId !== undefined
+          ? this.layout.layoutOf(resultTypeId).cTypeName
+          : "void*";
+      emitter.appendLine("{");
+      emitter.pushIndent();
+      emitter.appendLine("int32_t _pr;");
+      emitter.appendLine(`if ((${taskExpr}).is_spawned) {`);
+      emitter.pushIndent();
+      emitter.appendLine(`_pr = aster_poll_spawned((${taskExpr}).coro_ptr, _waker);`);
+      emitter.popIndent();
+      emitter.appendLine("} else {");
+      emitter.pushIndent();
+      emitter.appendLine(
+        `_pr = ((const aster_task_vtable_t*)(${taskExpr}).vtable)->poll((${taskExpr}).coro_ptr, _waker);`,
+      );
+      emitter.popIndent();
+      emitter.appendLine("}");
+      emitter.appendLine("if (_pr == ASTER_POLL_PENDING) { return ASTER_POLL_PENDING; }");
+      if (destCType !== "void" && destCType !== "aster_Void_ret_t") {
+        emitter.appendLine(
+          `${destExpr} = *((${destCType}*)((const aster_task_vtable_t*)(${taskExpr}).vtable)->get_result((${taskExpr}).coro_ptr));`,
+        );
+      }
+      emitter.appendLine(`(${taskExpr}).consumed = 1;`);
+      emitter.popIndent();
+      emitter.appendLine("}");
+      emitter.appendLine(`goto ${mangleBlockLabel(next)};`);
+      return true;
+    }
+    if (!this.checker.isAsyncFunction(calleeDefId)) {
+      return false;
+    }
+    const destTypeRes: LookupResult<TypeId> = this.placeTypeId(dest);
+    const destIsTask: boolean = destTypeRes.ok && this.expr.isTaskTypeId(destTypeRes.value);
+    if (destIsTask || this.asyncPollMode) {
+      emitter.appendLine(`${destExpr} = ${callExpr};`);
+      emitter.appendLine(`goto ${mangleBlockLabel(next)};`);
+      return true;
+    }
+    const payloadCType: string = destTypeRes.ok
+      ? this.layout.layoutOf(destTypeRes.value).cTypeName
+      : "void*";
+    const payloadTid: TypeId = destTypeRes.ok
+      ? destTypeRes.value
+      : this.interner.intern({ kind: "Void" });
+    const taskTid: TypeId = this.interner.intern({ kind: "Task", result: payloadTid });
+    const taskCType: string = this.layout.layoutOf(taskTid).cTypeName;
+    emitter.appendLine("{");
+    emitter.pushIndent();
+    emitter.appendLine(`${taskCType} _async_ctor = ${callExpr};`);
+    if (payloadCType === "void" || payloadCType === "aster_Void_ret_t") {
+      emitter.appendLine(
+        "(void)_aster_await_task(_async_ctor.coro_ptr, (void*)_async_ctor.vtable, (int)_async_ctor.is_spawned);",
+      );
+    } else {
+      emitter.appendLine(
+        `${destExpr} = *((${payloadCType}*)_aster_await_task(_async_ctor.coro_ptr, (void*)_async_ctor.vtable, (int)_async_ctor.is_spawned));`,
+      );
+    }
+    emitter.appendLine("_async_ctor.consumed = 1;");
+    emitter.popIndent();
+    emitter.appendLine("}");
+    emitter.appendLine(`goto ${mangleBlockLabel(next)};`);
+    return true;
+  }
+
+  /**
    * Lower the closure body MirBody to C statement lines.
    *
    * This is a thin wrapper around {@link lowerBody} that uses the
@@ -2417,13 +2857,45 @@ export class CStmtLowering {
   }
 
   /**
+   * Scalar `aster_*` typedefs from {@link RuntimeHeaders} / Master Plan
+   * §17.1. These are C integer/float aliases, not structs, so a prefix
+   * match on `aster_` must not treat them as composites.
+   */
+  private static readonly SCALAR_ASTER_TYPEDEFS: ReadonlySet<string> = new Set<string>([
+    "aster_Bool_t",
+    "aster_I8_t",
+    "aster_I16_t",
+    "aster_I32_t",
+    "aster_I64_t",
+    "aster_U8_t",
+    "aster_U16_t",
+    "aster_U32_t",
+    "aster_U64_t",
+    "aster_Isize_t",
+    "aster_Usize_t",
+    "aster_F32_t",
+    "aster_F64_t",
+    "aster_Char_t",
+    "aster_Nat_t",
+    "aster_Byte_t",
+    "aster_Void_ret_t",
+  ]);
+
+  /**
    * Determine whether a C type name represents a compiler-
    * generated composite (struct/enum/union typedef), even if the
    * TypeRepr is `Opaque` (which {@link isCompositeType} does NOT
    * cover). This catches external-module types whose layout
    * falls through to the opaque byte-array typedef.
+   *
+   * Primitive aliases (`aster_Bool_t`, …) are excluded: they are
+   * `uint8_t` / `intN_t` typedefs, and assigning `0` (Bool false) is
+   * well-defined C.
    */
   private isCompilerCompositeType(cTypeName: string): boolean {
+    if (CStmtLowering.SCALAR_ASTER_TYPEDEFS.has(cTypeName)) {
+      return false;
+    }
     return (
       (cTypeName.startsWith("_aster_") || cTypeName.startsWith("aster_")) &&
       !cTypeName.includes("*")
@@ -2445,18 +2917,15 @@ export class CStmtLowering {
     // an lvalue (e.g. `&0` where `0` is a literal constant emitted
     // by the CfgBuilder for unresolved field accesses on pointers).
     // gcc rejects `&0` with `lvalue required as unary '&' operand`.
-    // Emit `NULL` instead — the runtime loses the borrow address,
-    // but the C compiles. The proper fix is in the CfgBuilder's
-    // `lowerPathExpr` 2-segment handler, which should emit a `Field`
-    // projection for `r.left` instead of falling through to the
-    // Null constant when the base local is a `ptr T` (not a `ref T`).
+    // That is `fatal` `F0903`: the MIR asked for a borrow of a
+    // non-place.
     const isNonLvalue: boolean =
       placeExpr === "0" ||
       placeExpr === "NULL" ||
       /^-?\d+$/.test(placeExpr) ||
       placeExpr.includes("NULL");
     if (isNonLvalue) {
-      emitter.appendLine(`${destExpr} = NULL; /* ${mode} (non-lvalue place) */`);
+      this.expr.reportIce("F0903", `Borrow of non-lvalue place (${mode}): ${placeExpr}`);
       return;
     }
     emitter.appendLine(`${destExpr} = &${placeExpr}; /* ${mode} */`);
@@ -2612,14 +3081,10 @@ export class CStmtLowering {
    * interception; the statement lowering just emits the assignment
    * (with a type-aware cast to the destination's type).
    *
-   * Argument coercion: when an argument's declared type doesn't match
-   * the callee's parameter type (e.g. a `uint8_t` argument for a
-   * `Span[U8]` parameter, or a struct argument for a pointer
-   * parameter), the raw C expression would trigger gcc errors. To
-   * produce compilable C, we coerce mismatched arguments by emitting
-   * a zero value of the parameter's type. The runtime value is lost;
-   * the proper fix is in Phase 7/8 to propagate the correct argument
-   * types.
+   * Argument coercion: C types that do not match after analysis are
+   * `fatal` `F0903` (Master Plan §17), not a silent zero/NULL. Pointer
+   * ← composite still takes the address of a materialised temporary
+   * (existential coercion, §17.8).
    */
   private lowerCallInstr(
     emitter: CEmitter,
@@ -2632,7 +3097,7 @@ export class CStmtLowering {
     const destExpr: string = this.expr.lowerPlace(dest);
     const calleeDefIdRes: LookupResult<DefId> = this.extractCalleeDefId(func);
     const calleeDefId: DefId | undefined = calleeDefIdRes.ok ? calleeDefIdRes.value : undefined;
-    // Per EVEN_NEWER_ISSUES.md Issue 3: collect temporary declarations
+    // Per Master Plan §17 Issue 3: collect temporary declarations
     // for compound literal arguments that are passed by pointer. A C
     // compound literal has automatic storage duration only until the
     // end of the full-expression. Passing its address into a callee
@@ -2769,10 +3234,18 @@ export class CStmtLowering {
         // emit NULL. For primitive parameters, keep the raw argument
         // expression (it is likely already a compatible scalar).
         if (paramIsComposite) {
-          return `(${paramLayout.cTypeName}){ 0 }`;
+          this.expr.reportIce(
+            "F0903",
+            `call argument type could not be determined for composite parameter ${paramLayout.cTypeName}`,
+          );
+          return "";
         }
         if (paramIsPointer) {
-          return "NULL";
+          this.expr.reportIce(
+            "F0903",
+            `call argument type could not be determined for pointer parameter ${paramLayout.cTypeName}`,
+          );
+          return "";
         }
         return argExpr;
       }
@@ -2815,20 +3288,25 @@ export class CStmtLowering {
       // a typechecker defect (the call should have been rejected), and
       // a downstream warning will surface it.
       if (paramIsComposite && !argIsComposite) {
-        return `(${paramLayout.cTypeName}){ 0 }`;
+        this.expr.reportIce(
+          "F0903",
+          `scalar argument passed where composite parameter ${paramLayout.cTypeName} is required`,
+        );
+        return "";
       }
-      // Primitive parameter expects a scalar. If the argument is a
-      // composite (struct/enum/union, including Void→aster_void_t),
-      // a cast is invalid C (gcc rejects `((uint32_t)some_struct)`);
-      // emit the parameter's zero value to preserve compilability.
       if (!paramIsComposite && !paramIsPointer && argIsComposite) {
-        return this.expr.lowerZeroValue(paramTypeId);
+        this.expr.reportIce(
+          "F0903",
+          `composite argument passed where scalar parameter ${paramLayout.cTypeName} is required`,
+        );
+        return "";
       }
-      // Pointer ← primitive-non-pointer is invalid C (gcc rejects
-      // `((void*)1U)`). Emit NULL. This is a typechecker defect; the
-      // call should have been rejected.
       if (paramIsPointer && !argIsPointer && !argIsComposite) {
-        return "NULL";
+        this.expr.reportIce(
+          "F0903",
+          `non-pointer argument passed where pointer parameter ${paramLayout.cTypeName} is required`,
+        );
+        return "";
       }
       // Pointer ← composite: the source passes a struct value
       // where the parameter expects a pointer (e.g. existential
@@ -2838,7 +3316,7 @@ export class CStmtLowering {
       // `&(arg)` so the callee receives a valid pointer to a
       // stack-allocated copy.
       //
-      // Per EVEN_NEWER_ISSUES.md Issue 3: when the argument
+      // Per Master Plan §17 Issue 3: when the argument
       // expression is a compound literal (contains `{`), taking
       // `&(compound_literal)` creates a pointer to a temporary whose
       // lifetime ends at the semicolon. Materialise the compound
@@ -2849,7 +3327,7 @@ export class CStmtLowering {
       if (paramIsPointer && argIsComposite) {
         if (argExpr.includes("{")) {
           // Materialise the compound literal into a named temporary.
-          // Per EVEN_NEWER_ISSUES.md Issue 3: the temp must be declared
+          // Per Master Plan §17 Issue 3: the temp must be declared
           // with the ARGUMENT's (composite) type, not the parameter's
           // (pointer) type. The parameter expects a pointer to the
           // composite; taking `&(temp)` of a composite-typed local
@@ -2881,10 +3359,11 @@ export class CStmtLowering {
         !paramLayout.cTypeName.endsWith("*") &&
         paramLayout.cTypeName !== "void*"
       ) {
-        return paramLayout.cTypeName.startsWith("float") ||
-          paramLayout.cTypeName.startsWith("double")
-          ? "0.0"
-          : "0";
+        this.expr.reportIce(
+          "F0903",
+          "unresolved callee expression passed as a non-pointer argument",
+        );
+        return argExpr;
       }
       if (!paramIsPointer && argIsPointer) {
         return `((${paramLayout.cTypeName})((uintptr_t)(${argExpr})))`;
@@ -2894,7 +3373,7 @@ export class CStmtLowering {
       }
       return `((${paramLayout.cTypeName})(${argExpr}))`;
     });
-    // Per EVEN_NEWER_ISSUES.md Issue 3: emit any compound-literal
+    // Per Master Plan §17 Issue 3: emit any compound-literal
     // temporary declarations that were materialised during argument
     // coercion. These must appear before the call statement so the
     // named locals are in scope and have proper block lifetime.
@@ -2923,6 +3402,20 @@ export class CStmtLowering {
       argTypeIds,
       resultTypeId,
     );
+    if (
+      this.tryLowerAsyncCallOrAwait(
+        emitter,
+        dest,
+        destExpr,
+        calleeDefId,
+        coercedArgs,
+        callExpr,
+        resultTypeId,
+        next,
+      )
+    ) {
+      return;
+    }
     let calleeRaises = false;
     let resultCTypeName = "";
     let calleeErrTid: TypeId = this.interner.intern({ kind: "Void" });
@@ -2958,7 +3451,9 @@ export class CStmtLowering {
       } else {
         const outerSig = this.checker.signatureOf(this.defId);
         if (outerSig.raises.length > 0) {
-          const outerOkTid = this.interner.intern(outerSig.returnType ?? { kind: "Void" });
+          const outerOkTid = this.interner.intern(
+            this.returnType ?? outerSig.returnType ?? { kind: "Void" },
+          );
           const outerErrTid = this.interner.intern(outerSig.raises[0]!);
           const outerResultRecord = this.layout.registerResultType(outerOkTid, outerErrTid);
           const outerCType = outerResultRecord.cTypeName;
@@ -3053,15 +3548,11 @@ export class CStmtLowering {
             valExprToAssign.startsWith("((void*)") ||
             valExprToAssign === "0"
           ) {
-            // Meta-fun / `@const` calls lower to the bare scalar `"0"`
-            // (see CExprLowering.lowerCall). A direct assignment
-            // `_l = 0;` to a composite destination is invalid C
-            // (`incompatible types when assigning to type 'struct …'
-            // from type 'int'`). Emit a zero-initialized compound
-            // literal `((dest_type){ 0 })` instead — the runtime
-            // value is zero, matching the CTFE semantics of an
-            // unexpanded meta/const call.
-            wrapped = `(${destRecord.cTypeName}){ 0 }`;
+            this.expr.reportIce(
+              "F0903",
+              "Call result is unresolved/NULL/0 assigned to a composite destination",
+            );
+            wrapped = valExprToAssign;
           } else if (isBracedInit) {
             wrapped = `(${destRecord.cTypeName})${innerExpr}`;
           } else {
@@ -3091,7 +3582,10 @@ export class CStmtLowering {
           fbIsCompilerComposite &&
           !fbRecord.cTypeName.includes("*")
         ) {
-          emitter.appendLine(`${destExpr} = (${fbRecord.cTypeName}){ 0 };`);
+          this.expr.reportIce(
+            "F0903",
+            `Call result assigned to untyped compiler composite ${fbRecord.cTypeName}`,
+          );
         } else {
           emitter.appendLine(`${destExpr} = ${valExprToAssign};`);
         }
@@ -3217,6 +3711,41 @@ export class CStmtLowering {
       return ar.enumDefId === br.enumDefId;
     }
     return false;
+  }
+
+  /**
+   * Builtin `{ kind: "Task", result: T }` and `struct Task[T]` share one
+   * C layout (Master Plan §15.4 / §17.13). Assignments between them
+   * are the same Task value, not a type mapping hole.
+   *
+   * @param a - First type.
+   * @param b - Second type.
+   * @returns `true` when both are Task wrappers of the same payload.
+   */
+  private taskReprCompatible(a: TypeId, b: TypeId): boolean {
+    const payloadA: LookupResult<TypeId> = this.taskPayloadTypeId(a);
+    const payloadB: LookupResult<TypeId> = this.taskPayloadTypeId(b);
+    return payloadA.ok && payloadB.ok && (payloadA.value as number) === (payloadB.value as number);
+  }
+
+  /**
+   * Payload `T` of a Task wrapper.
+   *
+   * @param typeId - Candidate type.
+   * @returns `ok(T)` when `typeId` is `Task[T]` or `struct Task[T]`.
+   */
+  private taskPayloadTypeId(typeId: TypeId): LookupResult<TypeId> {
+    const repr: TypeRepr = this.interner.resolve(typeId);
+    if (repr.kind === "Task") {
+      return ok<TypeId, NotFound>(repr.result);
+    }
+    if ((repr.kind === "Struct" || repr.kind === "Opaque") && repr.args.length > 0) {
+      const entry: SymbolEntry | undefined = this.checker.defTableRef.lookup(repr.defId);
+      if (entry !== undefined && entry.name === "Task") {
+        return ok<TypeId, NotFound>(repr.args[0]!);
+      }
+    }
+    return notFound<TypeId>();
   }
 
   /**
@@ -3541,9 +4070,9 @@ export class CStmtLowering {
     // destination as a composite array and emit an invalid
     // `array[i] = ((array_type){ 0 })` compound-literal assignment.
     //
-    // When a projection is unsupported (e.g. `Downcast`), fall back
-    // to the most-specific type determined so far. This preserves
-    // the previous behavior for those cases.
+    // When a projection cannot be typed, that is `fatal` `F0903`
+    // (unlowered `Downcast` or other missing projection). The MIR is
+    // not inexpressible C; the lowering is missing.
     const baseType: TypeId | undefined = this.localTypes.get(p.local);
     if (baseType === undefined) {
       return notFound<TypeId>();
@@ -3811,6 +4340,33 @@ export class CStmtLowering {
    * the function returns `size_t`).
    */
   private lowerReturn(emitter: CEmitter, value: Operand): void {
+    if (this.asyncPollMode) {
+      if (this.operandIsNever(value)) {
+        emitter.appendLine(emitPanicCall('"panic"'));
+        return;
+      }
+      const frameName: string = mangleAsyncFrameName(this.asyncIndex);
+      if (value.kind === "Use" && value.place.local === 0 && value.place.projections.length === 0) {
+        emitter.appendLine(`_f->_state = ${frameName}_state_DONE;`);
+        emitter.appendLine("return ASTER_POLL_READY;");
+        return;
+      }
+      const retExpr: string = this.expr.lowerOperand(value);
+      emitter.appendLine(`_f->_result = ${retExpr};`);
+      emitter.appendLine(`_f->_state = ${frameName}_state_DONE;`);
+      emitter.appendLine("return ASTER_POLL_READY;");
+      return;
+    }
+    // `panic` lowers to `Return` of a `Never` Null (CfgBuilder). That is
+    // an abort, not a value of the function's declared return type
+    // (Master Plan §17.9). Treating it as `return NULL;` for a struct
+    // is F0903; emit `aster_panic` instead so every function that
+    // panics — including helpers used from expanded `meta fun` output —
+    // is representable in C.
+    if (this.operandIsNever(value)) {
+      emitter.appendLine(emitPanicCall('"panic"'));
+      return;
+    }
     // Phase 7 closure isolation: when lowering a closure body's `Return`,
     // use the closure's own `raises` list (passed via `closureRaises`)
     // instead of the enclosing function's signature. Without this, a
@@ -3820,15 +4376,25 @@ export class CStmtLowering {
     const sig = this.checker.signatureOf(this.defId);
     const raisesList: readonly import("../common/Types").TypeRepr[] =
       this.closureRaises !== null ? this.closureRaises : sig.raises;
+    // Prefer the specialized return type passed into this lowering
+    // (MonoIr locals[0] after subst). `signatureOf(sourceDefId)` is the
+    // generic template and may still be TypeVar `T` (Master Plan §16).
     const returnTypeForRaises: import("../common/Types").TypeRepr | null =
-      this.closureRaises !== null ? this.returnType : sig.returnType;
+      this.returnType ?? sig.returnType;
     if (raisesList.length > 0) {
       const okTid = this.interner.intern(returnTypeForRaises ?? { kind: "Void" });
       const errTid = this.interner.intern(raisesList[0]!);
       const resultRecord = this.layout.registerResultType(okTid, errTid);
 
       if (value.kind === "Use" && value.place.local === 0 && value.place.projections.length === 0) {
-        emitter.appendLine(this.panic.translateReturn(`(${resultRecord.cTypeName}){ 0 }`));
+        if (resultRecord.isZst) {
+          emitter.appendLine(this.panic.translateReturn(`(${resultRecord.cTypeName}){}`));
+          return;
+        }
+        this.expr.reportIce(
+          "F0903",
+          "Return of unassigned slot 0 as a non-ZST Result (inexpressible MIR→C mapping)",
+        );
         return;
       }
 
@@ -3887,7 +4453,8 @@ export class CStmtLowering {
           let valExpr = this.expr.lowerOperand(value);
           const okIsPointer = okLayout.cTypeName === "void*" || okLayout.cTypeName.endsWith("*");
           if (!okIsPointer && (valExpr === "NULL" || valExpr.startsWith("((void*)"))) {
-            valExpr = this.expr.lowerZeroValue(okTid);
+            this.expr.reportIce("F0903", "NULL/void* returned as a non-pointer Result ok payload");
+            return;
           }
           // Issue 4: When returning a string/bytes literal into a Result
           // whose ok field is a Span/Text type, wrap the raw pointer
@@ -3963,10 +4530,20 @@ export class CStmtLowering {
           returnRepr.kind === "Task" ||
           returnRepr.kind === "Sum";
         const zstInit1 = returnTypeRecord.isZst ? "{}" : "{0}";
-        const zeroExpr: string = isComposite
-          ? `((${returnTypeRecord.cTypeName})${zstInit1})`
-          : `((${returnTypeRecord.cTypeName})(0))`;
-        emitter.appendLine(this.panic.translateReturn(zeroExpr));
+        if (!isComposite && returnTypeRecord.isZst) {
+          emitter.appendLine(this.panic.translateReturn(null));
+          return;
+        }
+        if (isComposite && returnTypeRecord.isZst) {
+          emitter.appendLine(
+            this.panic.translateReturn(`((${returnTypeRecord.cTypeName})${zstInit1})`),
+          );
+          return;
+        }
+        this.expr.reportIce(
+          "F0903",
+          "Return of unassigned slot 0 for a non-ZST function (inexpressible MIR→C mapping)",
+        );
         return;
       }
     }
@@ -4008,13 +4585,11 @@ export class CStmtLowering {
       returnRepr.kind === "Maybe" ||
       returnRepr.kind === "Task" ||
       returnRepr.kind === "Sum";
-    // Detect the NULL-to-primitive case: when the return value is
-    // `Const(Null)` and the return type is a non-pointer primitive
-    // (e.g. `double`, `int64_t`), the cast `((double)(NULL))` is
-    // invalid C — gcc rejects it as `pointer value used where a
-    // floating-point was expected`. Emit the type's zero value
-    // instead via `lowerZeroValue`.
-    const isNullValue: boolean = value.kind === "Const" && value.value.kind === "Null";
+    // Const Null as a non-pointer primitive return is F0903 (Issue 4).
+    // `ref`/`ptr` returns of Const Null are well-defined C (`NULL`).
+    const isPointerReturn: boolean = returnRepr.kind === "Ref" || returnRepr.kind === "Ptr";
+    const isNullValue: boolean =
+      value.kind === "Const" && value.value.kind === "Null" && !isPointerReturn;
     // Detect the composite-source-to-primitive-destination case: when
     // the return type is a non-pointer primitive AND the value is a
     // `Use(place)` of a local whose C type is an aggregate (struct/
@@ -4061,13 +4636,50 @@ export class CStmtLowering {
       valueTypeRes.ok && this.expr.isCompositeType(valueTypeRes.value);
 
     const zstInit2 = returnTypeRecord.isZst ? "{}" : "{0}";
+    if (isComposite && !isValueComposite) {
+      if (returnTypeRecord.isZst) {
+        emitter.appendLine(
+          this.panic.translateReturn(`((${returnTypeRecord.cTypeName})${zstInit2})`),
+        );
+        return;
+      }
+      this.expr.reportIce(
+        "F0903",
+        `non-composite value returned from a composite-returning function (${this.defTable.lookup(this.defId)?.name ?? "?"} DefId ${this.defId as number} return=${
+          returnRepr.kind === "Struct" ||
+          returnRepr.kind === "Enum" ||
+          returnRepr.kind === "Union" ||
+          returnRepr.kind === "Opaque"
+            ? `${returnRepr.kind} ${this.defTable.lookup(returnRepr.defId)?.name ?? "?"} args=${returnRepr.args.length}`
+            : returnRepr.kind
+        } value=${value.kind})`,
+      );
+      return;
+    }
+    if (!isComposite && needsZeroValue) {
+      const why: string = isNullValue
+        ? "Const Null"
+        : isCompositeToPrimitive
+          ? "aggregate"
+          : "void*";
+      let valueDesc: string = `value=${value.kind}`;
+      if (value.kind === "Use") {
+        const vt: TypeId | undefined = this.localTypes.get(value.place.local);
+        if (vt === undefined) {
+          valueDesc = `value _l${value.place.local} kind=missing`;
+        } else {
+          valueDesc = `value _l${value.place.local} kind=${this.interner.resolve(vt).kind} ${this.layout.layoutOf(vt).cTypeName}`;
+        }
+      }
+      this.expr.reportIce(
+        "F0903",
+        `${why} returned as a non-pointer primitive (return=${returnRepr.kind} ${this.defTable.lookup(this.defId)?.name ?? "?"} DefId ${this.defId as number}; ${valueDesc})`,
+      );
+      return;
+    }
     const castedExpr: string = isComposite
-      ? isValueComposite
-        ? valueExpr
-        : `((${returnTypeRecord.cTypeName})${zstInit2})`
-      : needsZeroValue
-        ? this.expr.lowerZeroValue(this.interner.intern(this.returnType))
-        : `((${returnTypeRecord.cTypeName})(${valueExpr}))`;
+      ? valueExpr
+      : `((${returnTypeRecord.cTypeName})(${valueExpr}))`;
     emitter.appendLine(this.panic.translateReturn(castedExpr));
   }
 

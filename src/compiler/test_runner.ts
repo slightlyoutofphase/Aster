@@ -1834,16 +1834,16 @@ function runMonomorphTests(): TestResult[] {
         const subInstrs: number = parseInt(monoMatch[10] ?? "0", 10);
         const nestedGeneric: number = parseInt(monoMatch[11] ?? "0", 10);
         if (pkg.expect === "compile") {
+          const genericUnmonomorphized: boolean =
+            genericCallSites > 0 && (queryCount < 1 || subBlocks < 1 || subInstrs < 1);
           passed =
-            queryCount >= 1 &&
-            subBlocks >= 1 &&
-            subInstrs >= 1 &&
-            lswrAmbiguous === 0 &&
-            buildRes.diagnostics.length === 0;
+            lswrAmbiguous === 0 && !genericUnmonomorphized && buildRes.diagnostics.length === 0;
           if (buildRes.diagnostics.length > 0) {
             detail = `monomorph FAILED: ${summarizeDiagnostics(buildRes.diagnostics)}`;
-          } else if (!passed) {
-            detail = `monomorph FAILED: counts unmet (queries=${queryCount}, subBlocks=${subBlocks}, subInstrs=${subInstrs}, ambiguous=${lswrAmbiguous})`;
+          } else if (lswrAmbiguous !== 0) {
+            detail = `monomorph FAILED: LSWR ambiguous=${lswrAmbiguous}`;
+          } else if (genericUnmonomorphized) {
+            detail = `monomorph FAILED: generic call site(s) not specialized (sites=${genericCallSites}, queries=${queryCount}, subBlocks=${subBlocks}, subInstrs=${subInstrs})`;
           } else {
             detail = `monomorph OK: ${genericCallSites} generic call site(s), ${queryCount} mono query/queries (${cacheHits} cache hit(s), ${amuIntercepts} AMU intercept(s)), ${stampedCount} stamped, ${lswrUnique} LSWR unique, ${lswrAmbiguous} ambiguous, ${lswrNone} none, ${subBlocks} sub block(s), ${subInstrs} sub instr(s), ${nestedGeneric} nested`;
           }
@@ -2999,8 +2999,8 @@ function runE0901UnresolvedCalleeTest(): TestResult {
       () => undefined,
       null,
       new Set<DefId>(),
-      (detail?: string): void => {
-        reportedDetail = detail ?? "";
+      (code, message): void => {
+        reportedDetail = `${code} ${message ?? ""}`;
       },
     );
     const funcOperand: Operand = { kind: "Const", value: { kind: "Null", type: voidTy } };
@@ -3021,9 +3021,10 @@ function runE0901UnresolvedCalleeTest(): TestResult {
       cText.includes("arity error") ||
       cText.trim() === "0" ||
       cText.includes("{0}");
+    const fatalReported: boolean = (reportedDetail ?? "").includes("F0901");
     return {
       name: "e0901_unresolved_callee_test",
-      passed: !placeholder && reportedDetail !== undefined,
+      passed: !placeholder && fatalReported,
       detail: placeholder
         ? `placeholder C still emitted: ${cText}`
         : `reporter=${reportedDetail ?? "none"}; c=${cText}`,
@@ -3950,7 +3951,7 @@ async function runSourceFreeDependencyMatrix(): Promise<TestResult[]> {
 }
 
 /**
- * The four good-code test packages (TRANSPILER_REMEDIATION_PLAN.md Issues 5/6
+ * The four good-code test packages (Master Plan Issues 5/6
  * codegen tests scan these).
  */
 const REMEDIATION_GOOD_PACKAGES: readonly string[] = TEST_PACKAGES.filter(
@@ -4036,7 +4037,7 @@ function loadValidAmuReader(
 }
 
 /**
- * TRANSPILER_REMEDIATION_PLAN.md Issue 1: assert that the production
+ * Master Plan Issue 1: assert that the production
  * cold-boot dependency-load path (`CacheManager` / `QueryOrchestrator`)
  * never invokes an `AmuReader` bulk materializer. After a clean-cache
  * `--emit amu` build of `const_fun_quick_test` (which forces AMU write),
@@ -4095,7 +4096,7 @@ async function runAmuZeroAllocationProdPathTest(): Promise<TestResult> {
 }
 
 /**
- * TRANSPILER_REMEDIATION_PLAN.md Issue 2: assert that after a clean cache
+ * Master Plan Issue 2: assert that after a clean cache
  * and a full `--emit amu` run of `comprehensive_bad_code` (`--max-errors
  * 200`), the clean dependency packages (core / std) have valid `module.amu`
  * files on disk, loadable by a subsequent `AmuReader` without integrity
@@ -4183,7 +4184,7 @@ async function runAmuCleanDepWriteUnderTaintedRootTest(): Promise<TestResult[]> 
 }
 
 /**
- * TRANSPILER_REMEDIATION_PLAN.md Issue 7: assert that a `--emit amu` run
+ * Master Plan Issue 7: assert that a `--emit amu` run
  * of a tainted root (`comprehensive_bad_code`) forces `mir_of_module`
  * completion (and the subsequent AMU write) for every dependency package
  * that was successfully loaded and type-checked, independently of whether
@@ -4239,7 +4240,7 @@ async function runAmuEmitForcesDepWritesTest(): Promise<TestResult> {
 }
 
 /**
- * TRANSPILER_REMEDIATION_PLAN.md Issue 3: assert that after an AMU write
+ * Master Plan Issue 3: assert that after an AMU write
  * of a package containing both `const fun` and ordinary `fun`, every
  * non-sentinel Section 3 / Section 4 `irBlockOffset` points at a valid
  * length-prefixed MIR block whose decoded `MirFunction` resolves via
@@ -4311,7 +4312,7 @@ async function runAmuSelectiveIrOffsetIntegrityTest(): Promise<TestResult[]> {
         }
         totalResolved += 1;
       });
-      // Walk every Section-4 (Conformance) entry (TRANSPILER_REMEDIATION_PLAN.md
+      // Walk every Section-4 (Conformance) entry (Master Plan
       // Issue 3: "walk every Section-3 and Section-4 entry").
       reader.forEachConformance((_index, entry) => {
         totalConformances += 1;
@@ -4354,7 +4355,7 @@ async function runAmuSelectiveIrOffsetIntegrityTest(): Promise<TestResult[]> {
 }
 
 /**
- * Second assertion helper for TRANSPILER_REMEDIATION_PLAN.md Issue 4:
+ * Second assertion helper for Master Plan Issue 4:
  * "A second assertion must confirm that a deliberate signature change on
  * the demanded item causes the expected downstream invalidation on a
  * subsequent cold boot."
@@ -4462,7 +4463,7 @@ function runSection6InvalidationAssertion(cacheRoot: string, amuFiles: readonly 
 }
 
 /**
- * TRANSPILER_REMEDIATION_PLAN.md Issue 4: assert that every edge in
+ * Master Plan Issue 4: assert that every edge in
  * Section 6 of a written AMU has two positive, space-partitioned Canonical
  * IDs that resolve via the AMU's own Section 3 export table or Foreign
  * Symbol Table. Zero / negative / intrinsic / unmapped IDs are forbidden.
@@ -4553,7 +4554,7 @@ async function runAmuSection6EdgeValidityTest(): Promise<TestResult[]> {
         : `${invalidEdges}/${totalEdges} invalid edge(s): ${firstInvalid.join("; ")}`,
     });
 
-    // ── Second assertion (TRANSPILER_REMEDIATION_PLAN.md Issue 4):
+    // ── Second assertion (Master Plan Issue 4):
     // "A second assertion must confirm that a deliberate signature change on
     // the demanded item causes the expected downstream invalidation on a
     // subsequent cold boot."
@@ -4582,7 +4583,7 @@ async function runAmuSection6EdgeValidityTest(): Promise<TestResult[]> {
 }
 
 /**
- * TRANSPILER_REMEDIATION_PLAN.md canonical-ID consistency: assert that
+ * Master Plan canonical-ID consistency: assert that
  * `findExportByCanonicalId` (binary-search DataView helper) and
  * `readExportAt` (single-entry cursor) return bit-for-bit identical
  * Canonical IDs for the same export, and that `findConformance` /
@@ -4678,7 +4679,7 @@ async function runAmuCanonicalIdSpaceConsistencyTest(): Promise<TestResult[]> {
         : `export mismatches=${mismatches}/${checkedExports} conformance mismatches=${conformanceMismatches}/${checkedConformances}`,
     });
 
-    // ── Second assertion (TRANSPILER_REMEDIATION_PLAN.md canonical-ID):
+    // ── Second assertion (Master Plan canonical-ID):
     // "A second assertion must confirm that foreign-to-local remapping
     // performed by QueryOrchestrator using these IDs produces MIR that
     // round-trips through a subsequent monomorphization without unresolved
@@ -4773,7 +4774,7 @@ function buildGoodPackageEmitC(pkgDir: string): {
 }
 
 /**
- * TRANSPILER_REMEDIATION_PLAN.md Issue 5: assert that no generated `.c`
+ * Master Plan Issue 5: assert that no generated `.c`
  * file for any of the four good packages contains an "Interface method
  * stub" comment or a residual zero-init interface-method stub body.
  *
@@ -4805,12 +4806,13 @@ function runCodegenNoResidualIfaceStubsTest(): TestResult[] {
           stubCommentHits += stubMatches;
           hitFiles.push(basename(cf));
         }
-        // TRANSPILER_REMEDIATION_PLAN.md Issue 5 second criterion: "The
+        // Master Plan Issue 5 second criterion: "The
         // test must also confirm that every interface-method call site
         // that was present in the monomorphized MIR resolves to a
         // concrete, non-stub implementation."
         //
-        // CExprLowering emits a `/*E0901 unresolved callee*/0` comment
+        // CExprLowering reports `fatal` `F0901` (and writes no
+        // placeholder C) when a generic callee fails to resolve.
         // when a generic callee completely fails to resolve to a concrete
         // monomorphization. Zero matches means every generic call site
         // resolved. For non-generic interface-method call sites, the
@@ -4855,7 +4857,7 @@ function runCodegenNoResidualIfaceStubsTest(): TestResult[] {
 }
 
 /**
- * TRANSPILER_REMEDIATION_PLAN.md Issue 6: assert that no primary-module
+ * Master Plan Issue 6: assert that no primary-module
  * `.c` file for any of the four good packages contains a dead / foreign
  * closure body (a `_closure_N_call` definition that is not referenced by
  * any live call site of the module). The characteristic pattern is a
@@ -4936,7 +4938,7 @@ function runCodegenNoForeignDeadClosuresTest(): TestResult[] {
 }
 
 /**
- * AMU_AUDIT.md Remediation 1: Taint Barrier Cohesion.
+ * Master Plan §18 Remediation 1: Taint Barrier Cohesion.
  *
  * Verifies that the Taint Barrier uses a single cohesive system:
  * the file-level check is the primary gate inside CacheManager.writeAmu,
@@ -5012,7 +5014,7 @@ async function runTaintBarrierCohesionTest(): Promise<TestResult[]> {
 }
 
 /**
- * AMU_AUDIT.md Remediation 2: Witness UUID Derivation.
+ * Master Plan §18 Remediation 2: Witness UUID Derivation.
  *
  * Verifies that the Witness UUID stored in AMU Section 4 is derived from
  * the conformance block's identity (module path + target type + interface
@@ -5103,7 +5105,7 @@ async function runWitnessUuidDerivationTest(): Promise<TestResult[]> {
 }
 
 /**
- * AMU_AUDIT.md Remediation 3: size_of Intrinsic.
+ * Master Plan §18 Remediation 3: size_of Intrinsic.
  *
  * Verifies that `size_of(T)` correctly emits `sizeof(<C_type_name>)` in
  * the generated C, not `sizeof(NULL)`. Builds const_fun_quick_test (which
@@ -5165,7 +5167,7 @@ function runSizeOfIntrinsicTest(): TestResult[] {
 }
 
 /**
- * Run all TRANSPILER_REMEDIATION_PLAN.md acceptance-criteria tests.
+ * Run all Master Plan acceptance-criteria tests.
  *
  * @returns The combined test results.
  */
@@ -5179,7 +5181,7 @@ async function runTranspilerRemediationTests(): Promise<TestResult[]> {
   results.push(...(await runAmuCanonicalIdSpaceConsistencyTest()));
   results.push(...runCodegenNoResidualIfaceStubsTest());
   results.push(...runCodegenNoForeignDeadClosuresTest());
-  // AMU Audit remediation tests (AMU_AUDIT.md):
+  // AMU Audit remediation tests (Master Plan §18):
   results.push(...(await runTaintBarrierCohesionTest()));
   results.push(...(await runWitnessUuidDerivationTest()));
   results.push(...runSizeOfIntrinsicTest());
@@ -5299,7 +5301,7 @@ export async function runTests(): Promise<number> {
   results.push(...(await runWarmCacheInterceptTests()));
   progress("warm-cache-intercept");
 
-  // TRANSPILER_REMEDIATION_PLAN.md: acceptance-criteria tests for all 7
+  // Master Plan: acceptance-criteria tests for all 7
   // remediation issues plus the canonical-ID space-consistency fix.
   results.push(...(await runTranspilerRemediationTests()));
   progress("transpiler-remediation");

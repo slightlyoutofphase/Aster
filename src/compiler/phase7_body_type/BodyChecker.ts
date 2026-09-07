@@ -73,9 +73,15 @@ import {
 import { ExprChecker, type BodyTypeError, formatTypeReprForError } from "./ExprChecker";
 import { StmtChecker } from "./StmtChecker";
 import { LinearTypeChecker } from "./LinearTypeChecker";
-import { WhereSolver } from "./WhereSolver";
+import {
+  WhereSolver,
+  type WhereCtfeHost,
+  type WhereCtfeRequest,
+  whereCtfeCacheKey,
+} from "./WhereSolver";
 import { isBuiltinDefId, BUILTINS_BY_NAME } from "../common/Builtins";
 import { type LookupResult, notFound, ok, type NotFound } from "../common/Result";
+import type { MetaValue } from "../phase6_meta_ctfe/MetaVm";
 import { resolveTypeNodeWithScope } from "./TypeNodeResolver";
 import {
   E0502_CONST_VALUE_LEAKS_CTFE_PTR,
@@ -294,6 +300,35 @@ export class BodyChecker {
   private readonly inProgress: Set<number> = new Set();
   /** The accumulated body-typecheck diagnostics. */
   private readonly diagnostics: BodyTypeError[] = [];
+  /**
+   * Completed `ctfe_eval` results for `where` predicates, keyed by
+   * {@link whereCtfeCacheKey}. Filled by the `typecheck_body` provider
+   * after `ctx.demand("ctfe_eval", …)`.
+   */
+  private readonly whereCtfeResults: Map<string, MetaValue> = new Map();
+  /** Pending `ctfe_eval` demands recorded during the last typecheck pass. */
+  private pendingWhereCtfe: WhereCtfeRequest[] = [];
+  /** Shared `where` CTFE host passed into {@link WhereSolver}. */
+  private readonly whereCtfeHost: WhereCtfeHost = {
+    lookup: (targetDefId: DefId, args: readonly MetaValue[]): LookupResult<MetaValue> => {
+      const key: string = whereCtfeCacheKey(targetDefId, args);
+      const hit: MetaValue | undefined = this.whereCtfeResults.get(key);
+      if (hit === undefined) {
+        return notFound<MetaValue>();
+      }
+      return ok<MetaValue, NotFound>(hit);
+    },
+    notePending: (request: WhereCtfeRequest): void => {
+      const key: string = whereCtfeCacheKey(request.targetDefId, request.args);
+      if (this.whereCtfeResults.has(key)) {
+        return;
+      }
+      if (this.pendingWhereCtfe.some((p) => whereCtfeCacheKey(p.targetDefId, p.args) === key)) {
+        return;
+      }
+      this.pendingWhereCtfe.push(request);
+    },
+  };
   /** The accumulated effect-validation diagnostics. */
   private readonly effectDiagnostics: EffectError[] = [];
   /** The lookup from DefId -> FunDecl AST node (registered by main.ts). */
@@ -729,6 +764,60 @@ export class BodyChecker {
   }
 
   /**
+   * Drop a cached typed body so `typecheck_body` can re-run after
+   * pending `where` CTFE demands complete.
+   *
+   * @param defId - The function DefId.
+   */
+  public uncacheBody(defId: DefId): void {
+    this.cache.delete(defId);
+  }
+
+  /**
+   * Take and clear pending `where` CTFE demands from the last pass.
+   *
+   * @returns The pending requests.
+   */
+  public takePendingWhereCtfe(): WhereCtfeRequest[] {
+    const pending: WhereCtfeRequest[] = this.pendingWhereCtfe;
+    this.pendingWhereCtfe = [];
+    return pending;
+  }
+
+  /**
+   * Record a completed `ctfe_eval` result for a `where` predicate.
+   *
+   * @param request - The demand that completed.
+   * @param value   - The MetaValue, or `null` on evaluation failure.
+   */
+  public recordWhereCtfeResult(request: WhereCtfeRequest, value: MetaValue | null): void {
+    if (value === null) {
+      return;
+    }
+    this.whereCtfeResults.set(whereCtfeCacheKey(request.targetDefId, request.args), value);
+  }
+
+  /**
+   * Current diagnostic list length (for truncating a failed CTFE pass).
+   *
+   * @returns The diagnostic count.
+   */
+  public diagnosticsLength(): number {
+    return this.diagnostics.length;
+  }
+
+  /**
+   * Truncate diagnostics to `length` (discard a pass that must be retried).
+   *
+   * @param length - Kept prefix length.
+   */
+  public truncateDiagnostics(length: number): void {
+    if (length < this.diagnostics.length) {
+      this.diagnostics.splice(length);
+    }
+  }
+
+  /**
    * Demand the typed body for a given `DefId`. Returns the cached
    * `TypedBody` if already computed; otherwise resolves and caches it.
    *
@@ -861,6 +950,7 @@ export class BodyChecker {
     );
     bodyContext.isConstFun = isConstFun;
     bodyContext.isMetaFun = isMetaFun;
+    bodyContext.whereCtfeHost = this.whereCtfeHost;
     // Phase 6 item 8: free names in expanded quote AST resolve against the
     // synthesizing macro's origin module (e.g. `stdout` from `std.println`).
     bodyContext.resolveOriginModuleName = this.originModuleNameResolver;
@@ -894,6 +984,7 @@ export class BodyChecker {
         this.signatureChecker,
         moduleScope,
         conformanceEnv ?? null,
+        this.whereCtfeHost,
       );
       whereSolver.solve(sig.whereClauses, whereSubsts, decl.span);
       for (const d of whereSolver.diagnosticsRef) {
@@ -1334,6 +1425,11 @@ export interface BodyContext {
    */
   readonly isMetaFun: boolean;
   /**
+   * Driver-memoized `ctfe_eval` host for `where` expression predicates
+   * (Master Plan §13.7). `null` in tests that do not wire CTFE.
+   */
+  readonly whereCtfeHost: WhereCtfeHost | null;
+  /**
    * Resolve a name in the value or type namespace of a macro-defining
    * origin module (Phase 6 item 8 / Spec §12.3.1). Used when expanded
    * quote paths carry `originModuleId` so free names like `stdout` bind
@@ -1560,6 +1656,10 @@ class BodyContextImpl implements BodyContext {
    */
   isMetaFun: boolean;
   /**
+   * Driver-memoized `ctfe_eval` host for `where` expression predicates.
+   */
+  whereCtfeHost: WhereCtfeHost | null;
+  /**
    * Origin-module name resolver for expanded quote free names
    * (Phase 6 item 8). Defaults to `notFound<DefId>()` until wired by
    * BodyChecker.
@@ -1654,6 +1754,7 @@ class BodyContextImpl implements BodyContext {
     this.initialContext = makeFunctionEffectContext(raisesSet, isAsync, isUnsafe);
     this.isConstFun = false;
     this.isMetaFun = false;
+    this.whereCtfeHost = null;
     this.funKindOf = (_id: DefId): "meta" | "const" | "runtime" | "extern" => {
       void _id;
       return "runtime";

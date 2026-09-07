@@ -485,15 +485,20 @@ export class EffectChecker {
   /**
    * Validate an `await expr` expression.
    *
-   * Per Spec §12.1: "await is only permitted inside an async context.
-   * E0607: await outside async context."
-   *
    * Per Spec §7.4: an `await` inside a `defer` body is forbidden;
    * emit `E0604`.
    *
-   * @param span - The source span of the `await` expression.
+   * Master Plan §17.13 requires a blocking wait on `Task[T]` in
+   * synchronous functions (including `main`) so the process does not
+   * exit while a root task is PENDING. `await` of a `Task[T]` is
+   * therefore legal in ordinary function bodies (blocking poll).
+   * `await` of a non-Task value outside `async fun` / `async do` is
+   * still `E0607` (Spec §12.1 / comprehensive_bad_code case 66).
+   *
+   * @param span          - The source span of the `await` expression.
+   * @param operandIsTask - Whether the awaited operand's type is `Task[_]`.
    */
-  public validateAwait(span: SourceSpan): void {
+  public validateAwait(span: SourceSpan, operandIsTask: boolean): void {
     const ctx: EffectContext = this.current;
     if (ctx.inDefer) {
       this.errors.push({
@@ -503,14 +508,15 @@ export class EffectChecker {
       });
       return;
     }
-    if (!ctx.inAsync) {
-      this.errors.push({
-        code: E0607_AWAIT_OUTSIDE_ASYNC,
-        message:
-          "await outside async context (await is only permitted inside an async fun or async do block)",
-        span,
-      });
+    if (ctx.inAsync || operandIsTask) {
+      return;
     }
+    this.errors.push({
+      code: E0607_AWAIT_OUTSIDE_ASYNC,
+      message:
+        "await outside async context (await is only permitted inside an async fun or async do block, or as a blocking wait on Task[T])",
+      span,
+    });
   }
 
   /**

@@ -167,7 +167,7 @@ export class CClosureLowering {
   /**
    * Clear all accumulated closure sites (and trampolines) so the next
    * translation unit starts with an empty closure set
-   * (TRANSPILER_REMEDIATION_PLAN.md Issue 6).
+   * (Master Plan §17.7 Issue 6).
    *
    * The {@link CClosureLowering} instance is shared across every module
    * translation unit in a compilation. Without a per-module reset, closure

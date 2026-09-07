@@ -227,7 +227,7 @@ export class TaintRegistry {
    * Called by {@link DiagnosticEngine.emit} for every non-deduplicated
    * error diagnostic. The AMU writer consults {@link isFileDirty} /
    * {@link anyFileDirty} to scope the Taint Barrier to the package being
-   * written (TRANSPILER_REMEDIATION_PLAN.md Issue 2).
+   * written (Master Plan §14.10 Issue 2).
    *
    * @param fileId - The {@link FileId} of the offending source file.
    */
@@ -251,7 +251,7 @@ export class TaintRegistry {
    *
    * Used by the AMU writer to decide whether a package's own source is clean
    * (no errors) and therefore safe to serialize to `.amu` even when other
-   * packages in the workspace are tainted (TRANSPILER_REMEDIATION_PLAN.md
+   * packages in the workspace are tainted (Master Plan §14.10
    * Issue 2). An empty file list is treated as clean.
    *
    * @param fileIds - The {@link FileId}s of a package's modules' source files.
@@ -372,6 +372,10 @@ export class DiagnosticEngine {
     if (d.severity === "fatal") {
       this.diagnostics.push(d);
       this.fatalEmitted = true;
+      if (d.module !== null) {
+        this.taint.taint(d.module, dependentModuleIds);
+      }
+      this.taint.markFileDirty(d.span.file);
       return { halted: true, fatal: true };
     }
     // §6.3 Memoization of Poison: deduplicate identical diagnostics.
@@ -403,7 +407,7 @@ export class DiagnosticEngine {
       }
     }
     if (d.severity === "error") {
-      // TRANSPILER_REMEDIATION_PLAN.md Issue 2: record the offending source
+      // Master Plan §14.10 Issue 2: record the offending source
       // file so the AMU writer can scope the Taint Barrier to the package
       // being written (file-anchored, robust to cross-module attribution
       // drift in the `Diagnostic.module` field).

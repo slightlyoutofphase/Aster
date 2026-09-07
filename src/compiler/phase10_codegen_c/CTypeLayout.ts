@@ -25,12 +25,15 @@ import { makeTypeId } from "../common/Types";
 import type { DefId, SymbolEntry } from "../common/Symbol";
 import type { DefTable } from "../phase4_resolve/DefTable";
 import type { MetaValue } from "../phase6_meta_ctfe/MetaVm";
-import type {
-  SignatureChecker,
-  Signature,
-  FieldInfo,
-  LayoutInfo,
+import {
+  type SignatureChecker,
+  type Signature,
+  type FieldInfo,
+  type LayoutInfo,
+  signatureHasCAbiLayout,
 } from "../phase5_signature_type/SignatureCheck";
+import type { CodegenIceReporter } from "./CodegenIce";
+import { ok, notFound, type LookupResult, type NotFound } from "../common/Result";
 import {
   mangleTypeNameWithArgs,
   mangleName,
@@ -122,6 +125,14 @@ export class CTypeLayout {
    * chain when undefined or when the lookup misses.
    */
   private readonly namespaceResolver: ((defId: DefId) => string | undefined) | undefined;
+  /**
+   * Optional ICE reporter. `layoutOf` of `Error`, unsubstituted
+   * `TypeVar`, or associated-type / generic-param / `Self` / `Nat`
+   * Opaque is always `F0906` / `F0907` (Master Plan §17 / Issue 6).
+   * There is no header/vtable exemption: if C is demanded for those
+   * types, codegen is incomplete and must ICE.
+   */
+  private readonly ice: CodegenIceReporter | undefined;
   /** The cache of computed CTypeRecords, keyed by TypeId numeric value. */
   private readonly cache: Map<number, CTypeRecord> = new Map();
   /**
@@ -163,6 +174,12 @@ export class CTypeLayout {
    * produce `aster_MutBypass_T_t`).
    */
   private readonly emittedTypedefs: Set<string> = new Set();
+  /**
+   * Human-readable layout walk for `F0906` / `F0907` messages
+   * (aggregate name and field), so an unsubstituted hole names the
+   * instantiation that demanded C layout.
+   */
+  private readonly layoutWalk: string[] = [];
 
   /**
    * Construct a `CTypeLayout`.
@@ -177,6 +194,7 @@ export class CTypeLayout {
    *                            provided, modulePathOf() consults it first
    *                            so that vtable and existential typedef
    *                            names match CCodegen's emission.
+   * @param ice               - Optional ICE reporter for `F0906`/`F0907`.
    */
   public constructor(
     interner: TypeInterner,
@@ -184,12 +202,103 @@ export class CTypeLayout {
     defTable: DefTable,
     constValues?: Map<number, MetaValue>,
     namespaceResolver?: (defId: DefId) => string | undefined,
+    ice?: CodegenIceReporter,
   ) {
     this.interner = interner;
     this.checker = checker;
     this.defTable = defTable;
     this.constValues = constValues;
     this.namespaceResolver = namespaceResolver;
+    this.ice = ice;
+  }
+
+  /**
+   * Whether {@link layoutOf} would ICE because `typeId` is `Error`, an
+   * unsubstituted `TypeVar`, or an associated-type / generic-param /
+   * `Self` / `Nat` Opaque (Master Plan §17 / Issue 6).
+   *
+   * Callers use this to skip unspecialized generic templates rather than
+   * demanding C layout for types that are not C symbols. If layout is
+   * still demanded, {@link layoutOf} ICEs.
+   *
+   * @param typeId - Type to inspect without computing C layout.
+   * @returns `true` when the type is a codegen hole.
+   */
+  public isUnsubstitutedHole(typeId: TypeId): boolean {
+    return this.isUnsubstitutedHoleId(typeId, new Set<number>());
+  }
+
+  /**
+   * Whether `typeId` is an unspecialized generic template (TypeVar /
+   * generic-param / associated-type / `Self` / `Nat`), as opposed to a
+   * poisoned `{ kind: "Error" }` type.
+   *
+   * Templates are not C symbols (Master Plan §15.4). `Error` is not a
+   * template: laying it out is `F0906`.
+   *
+   * @param typeId - Type to inspect without computing C layout.
+   * @returns `true` when this is a generic template, not a C type.
+   */
+  public isGenericTemplateType(typeId: TypeId): boolean {
+    return this.isGenericTemplateTypeId(typeId, new Set<number>());
+  }
+
+  /**
+   * C type name for an interface-vtable operand (Master Plan §17.8).
+   *
+   * `Self` / `ref Self` / `ptr Self` erase to `void*` / `const void*`
+   * without demanding layout (the existential ABI). Any other
+   * unsubstituted hole returns `null` so the caller can skip this
+   * unspecialized interface template instead of emitting incorrect C.
+   *
+   * @param typeId - Method parameter, return, or `raises` type.
+   * @returns The C type name, or `NotFound` when the type is not representable.
+   */
+  public vtableOperandCType(typeId: TypeId): LookupResult<string> {
+    const erased: LookupResult<string> = this.vtableSelfEraseCType(typeId);
+    if (erased.ok) {
+      return erased;
+    }
+    if (this.isUnsubstitutedHole(typeId)) {
+      return notFound<string>();
+    }
+    const record: CTypeRecord = this.layoutOf(typeId);
+    return ok<string, NotFound>(record.cTypeName === "aster_void_t" ? "void" : record.cTypeName);
+  }
+
+  /**
+   * Whether an interface's method signatures can be written as a shared
+   * C vtable using only §17.8 `Self` erasure plus concrete layouts.
+   *
+   * Generic operator interfaces (`Add[Rhs]` with associated `Output`)
+   * return `false`: they are templates, not C vtables, until associated
+   * types and generic arguments are substituted.
+   *
+   * @param sig - Interface signature (`fields` are method `Fn` types).
+   * @returns `true` when a complete vtable typedef may be emitted.
+   */
+  public interfaceVtableIsCRepresentable(sig: Signature): boolean {
+    for (const field of sig.fields) {
+      if (field.ty.kind !== "Fn") {
+        continue;
+      }
+      const fn: TypeRepr = field.ty;
+      if (!this.vtableOperandCType(fn.ret).ok) {
+        return false;
+      }
+      for (let i = 1; i < fn.params.length; i += 1) {
+        const paramTid: TypeId | undefined = fn.params[i];
+        if (paramTid !== undefined && !this.vtableOperandCType(paramTid).ok) {
+          return false;
+        }
+      }
+      for (const raisesTid of fn.raises) {
+        if (!this.vtableOperandCType(raisesTid).ok) {
+          return false;
+        }
+      }
+    }
+    return true;
   }
 
   /**
@@ -242,6 +351,83 @@ export class CTypeLayout {
   }
 
   /**
+   * Whether `typeId` is a `@repr(C)` struct (after peeling `Ref`/`Ptr`
+   * and canonicalizing `Task[T]` to `struct Task`).
+   *
+   * @param typeId - Type of a value or pointer to a struct.
+   * @returns `true` when the struct uses the C ABI layout.
+   */
+  public isReprCStruct(typeId: TypeId): boolean {
+    const structReprRes: LookupResult<TypeRepr> = this.peelToStructRepr(typeId);
+    if (!structReprRes.ok || structReprRes.value.kind !== "Struct") {
+      return false;
+    }
+    const sig: Signature = this.checker.signatureOf(structReprRes.value.defId);
+    return signatureHasCAbiLayout(sig);
+  }
+
+  /**
+   * Whether field `fieldIndex` of `ownerTypeId` is a `@repr(C)`
+   * function-typed field, lowered as a C function pointer rather than
+   * a §17.7 closure struct.
+   *
+   * @param ownerTypeId - Struct (or Ref/Ptr to it) that owns the field.
+   * @param fieldIndex  - MIR / signature field index.
+   * @returns `true` when calls must use `field(args)`, not `._fn`/`._env`.
+   */
+  public isReprCFunctionPointerField(ownerTypeId: TypeId, fieldIndex: number): boolean {
+    const structReprRes: LookupResult<TypeRepr> = this.peelToStructRepr(ownerTypeId);
+    if (!structReprRes.ok || structReprRes.value.kind !== "Struct") {
+      return false;
+    }
+    const structRepr: TypeRepr & { readonly kind: "Struct" } = structReprRes.value;
+    const sig: Signature = this.checker.signatureOf(structRepr.defId);
+    if (!signatureHasCAbiLayout(sig)) {
+      return false;
+    }
+    const field: FieldInfo | undefined = sig.fields[fieldIndex];
+    if (field === undefined) {
+      return false;
+    }
+    const subst: Map<number, TypeId> = this.buildGenericSubst(sig, structRepr.args);
+    const fieldTy: TypeRepr = this.substituteTypeVars(field.ty, subst);
+    return fieldTy.kind === "Fn";
+  }
+
+  /**
+   * C type name of a named field on a struct (including `Task[T]`).
+   *
+   * @param typeId    - Struct or `Task` TypeId.
+   * @param fieldName - Source field name (e.g. `vtable`).
+   * @returns The field's C type name, or `NotFound`.
+   */
+  public namedFieldCTypeName(typeId: TypeId, fieldName: string): LookupResult<string> {
+    const structReprRes: LookupResult<TypeRepr> = this.peelToStructRepr(typeId);
+    if (!structReprRes.ok || structReprRes.value.kind !== "Struct") {
+      return notFound<string>();
+    }
+    const structRepr: TypeRepr & { readonly kind: "Struct" } = structReprRes.value;
+    const sig: Signature = this.checker.signatureOf(structRepr.defId);
+    for (let i: number = 0; i < sig.fields.length; i += 1) {
+      const f: FieldInfo = sig.fields[i]!;
+      if (f.name !== fieldName) {
+        continue;
+      }
+      const fieldTy: TypeRepr = this.instantiatedFieldType(
+        structRepr.defId,
+        structRepr.args,
+        f.ty,
+        i,
+      );
+      if (fieldTy.kind === "Fn" && signatureHasCAbiLayout(sig)) {
+        return notFound<string>();
+      }
+      return ok<string, NotFound>(this.layoutOf(this.interner.intern(fieldTy)).cTypeName);
+    }
+    return notFound<string>();
+  }
+
+  /**
    * Compute the **instantiated** field type for a struct/union field,
    * applying TypeVar substitution AND const-generic-dependent array
    * length re-evaluation (Phase 4).
@@ -254,20 +440,52 @@ export class CTypeLayout {
    * 0n sentinel length), so the C struct body's field-type reference
    * resolves to a defined typedef.
    *
-   * @param defId    - The struct/union's DefId.
-   * @param args     - The concrete generic argument `TypeId`s.
-   * @param fieldTy  - The field's generic (pre-substitution) `TypeRepr`.
+   * @param defId      - The struct/union's DefId.
+   * @param args       - The concrete generic argument `TypeId`s.
+   * @param fieldTy    - The field's generic (pre-substitution) `TypeRepr`.
+   * @param fieldIndex - Optional signature field index; used to look up
+   *                     instantiation-time type-unquote results (Spec §11.9).
    * @returns The instantiated field `TypeRepr` (with TypeVars substituted
    *          and const-dependent array lengths folded).
    */
-  public instantiatedFieldType(defId: DefId, args: readonly TypeId[], fieldTy: TypeRepr): TypeRepr {
+  public instantiatedFieldType(
+    defId: DefId,
+    args: readonly TypeId[],
+    fieldTy: TypeRepr,
+    fieldIndex?: number,
+  ): TypeRepr {
+    const spec: LookupResult<readonly TypeRepr[]> = this.checker.specializedStructFieldsOf(
+      defId,
+      args,
+    );
+    if (spec.ok) {
+      if (fieldIndex !== undefined) {
+        const specialized: TypeRepr | undefined = spec.value[fieldIndex];
+        if (specialized !== undefined && specialized.kind !== "Error") {
+          return specialized;
+        }
+      } else {
+        const sig: Signature = this.checker.signatureOf(defId);
+        const want: TypeId = this.interner.intern(fieldTy);
+        const matches: TypeRepr[] = [];
+        for (let i: number = 0; i < sig.fields.length; i += 1) {
+          if (this.interner.intern(sig.fields[i]!.ty) === want) {
+            const t: TypeRepr | undefined = spec.value[i];
+            if (t !== undefined && t.kind !== "Error") {
+              matches.push(t);
+            }
+          }
+        }
+        if (matches.length === 1) {
+          return matches[0]!;
+        }
+      }
+    }
     if (args.length === 0) {
       return fieldTy;
     }
     const sig: Signature = this.checker.signatureOf(defId);
-    const subst: Map<number, TypeId> = new Map(
-      sig.genericParams.map((gp, i) => [gp as number, args[i]!]),
-    );
+    const subst: Map<number, TypeId> = this.buildGenericSubst(sig, args);
     let result: TypeRepr = this.substituteTypeVars(fieldTy, subst);
     if (result.kind === "Array" && result.length === 0n) {
       const constNameToValue: Map<string, bigint> = this.buildConstNameToValue(
@@ -334,16 +552,18 @@ export class CTypeLayout {
         alignOf: 1,
       };
     }
-    // For non-aggregate types in a cycle, fall back to a void* placeholder.
+    // For non-aggregate types in a cycle, this is an ICE: a well-typed
+    // program never needs a void* stand-in (Master Plan §17 / F0903).
+    this.ice?.("F0903", `non-aggregate recursive type cycle in C layout (${repr.kind})`);
     return {
       typeId,
       repr,
-      cTypeName: "void*",
+      cTypeName: "aster_ice_cycle_t",
       isZst: false,
       requiresTypedef: false,
       typedefText: null,
-      sizeOf: 8,
-      alignOf: 8,
+      sizeOf: 0,
+      alignOf: 1,
     };
   }
 
@@ -352,6 +572,31 @@ export class CTypeLayout {
    * dispatching on the {@link TypeRepr} discriminant.
    */
   private computeLayout(typeId: TypeId, repr: TypeRepr): CTypeRecord {
+    const walkLabel: string =
+      repr.kind === "Struct" ||
+      repr.kind === "Enum" ||
+      repr.kind === "Union" ||
+      repr.kind === "Opaque"
+        ? `${repr.kind} ${this.defTable.lookup(repr.defId)?.name ?? "?"}`
+        : repr.kind === "TypeVar"
+          ? `TypeVar ${repr.id}`
+          : repr.kind;
+    this.layoutWalk.push(walkLabel);
+    try {
+      return this.computeLayoutDispatch(typeId, repr);
+    } finally {
+      this.layoutWalk.pop();
+    }
+  }
+
+  /**
+   * Discriminant dispatch for {@link computeLayout}.
+   *
+   * @param typeId - Interned type.
+   * @param repr   - Resolved representation.
+   * @returns Layout record.
+   */
+  private computeLayoutDispatch(typeId: TypeId, repr: TypeRepr): CTypeRecord {
     switch (repr.kind) {
       case "Primitive":
         return this.layoutPrimitive(typeId, repr.prim);
@@ -444,12 +689,6 @@ export class CTypeLayout {
     const sig: Signature = this.checker.signatureOf(defId);
     const fields: readonly FieldInfo[] = sig.fields;
     const layout: LayoutInfo | null = sig.layout;
-    // Build a TypeVar→concrete substitution map from the generic
-    // signature's genericParams to the concrete type arguments, so
-    // generic struct fields like Matrix[F32,4,4].data: [T; N*M]
-    // resolve T→F32 instead of falling through to void*.
-    const subst: Map<number, TypeId> | null =
-      args.length > 0 ? new Map(sig.genericParams.map((gp, i) => [gp as number, args[i]!])) : null;
     // Phase 4: build a {genericParamName → const bigint} map by
     // decoding the const-generic arguments encoded in `args`. This lets
     // us re-evaluate const-dependent array length expressions at layout
@@ -462,14 +701,16 @@ export class CTypeLayout {
     // distinct instantiations produce distinct C typedefs.
     const typeArgFingerprints: string[] = this.computeTypeArgFingerprints(args);
     const cTypeName: string = mangleTypeNameWithArgs(modulePath, name, typeArgFingerprints);
+    const isReprC: boolean = signatureHasCAbiLayout(sig);
     this.defIdsInProgress.add(defId);
     try {
       const fieldDecls: string[] = [];
       let totalSize: number = 0;
       let maxAlign: number = 1;
       let hasNonZstField: boolean = false;
-      for (const f of fields) {
-        let fieldTy: TypeRepr = subst !== null ? this.substituteTypeVars(f.ty, subst) : f.ty;
+      for (let fi: number = 0; fi < fields.length; fi += 1) {
+        const f: FieldInfo = fields[fi]!;
+        let fieldTy: TypeRepr = this.instantiatedFieldType(defId, args, f.ty, fi);
         // Phase 4: re-evaluate const-generic-dependent array lengths.
         // When a field's array length is the 0n sentinel (because the
         // length expression referenced const-generic params that were
@@ -488,7 +729,23 @@ export class CTypeLayout {
             }
           }
         }
+        this.layoutWalk.push(`struct ${name} field ${f.name}`);
+        // Spec §13.2 `@repr(C)` maps function-typed fields to C function
+        // pointers so `TaskVTable` / `Waker` match `aster_task_vtable_t`
+        // / `aster_waker_t` (Master Plan §17.13, `aster_executor.h`).
+        if (isReprC && fieldTy.kind === "Fn") {
+          const fp = this.cAbiFunctionPointerField(f.name, fieldTy, cTypeName, defId);
+          this.layoutWalk.pop();
+          fieldDecls.push(fp.decl);
+          hasNonZstField = true;
+          totalSize += fp.sizeOf;
+          if (fp.alignOf > maxAlign) {
+            maxAlign = fp.alignOf;
+          }
+          continue;
+        }
         const fieldLayout: CTypeRecord = this.layoutOf(this.interner.intern(fieldTy));
+        this.layoutWalk.pop();
         if (fieldLayout.isZst) {
           // §16.2.1 #2: ZST fields are stripped from composite layouts.
           continue;
@@ -519,6 +776,95 @@ export class CTypeLayout {
     } finally {
       this.defIdsInProgress.delete(defId);
     }
+  }
+
+  /**
+   * Peel `Ref`/`Ptr` and canonicalize `Task[T]` to the `struct Task`
+   * TypeRepr stored on the layout record.
+   *
+   * @param typeId - Starting type.
+   * @returns The struct TypeRepr, or `NotFound`.
+   */
+  private peelToStructRepr(typeId: TypeId): LookupResult<TypeRepr> {
+    let repr: TypeRepr = this.interner.resolve(typeId);
+    while (repr.kind === "Ref" || repr.kind === "Ptr") {
+      repr = this.interner.resolve(repr.inner);
+    }
+    if (repr.kind === "Task") {
+      repr = this.layoutOf(this.interner.intern(repr)).repr;
+    }
+    if (repr.kind === "Struct") {
+      return ok<TypeRepr, NotFound>(repr);
+    }
+    return notFound<TypeRepr>();
+  }
+
+  /**
+   * Emit a `@repr(C)` function-typed field as a C function pointer
+   * (Spec §13.2 / Master Plan §17.13). `Waker.wake_fn` takes `Waker`
+   * by value, so the parameter uses the incomplete struct tag.
+   *
+   * @param fieldName            - Source field name.
+   * @param fnTy                 - Substituted `Fn` TypeRepr.
+   * @param enclosingStructCName - Mangled typedef name of the owner.
+   * @param enclosingDefId       - Owner struct DefId.
+   * @returns Field declaration text and pointer size/alignment.
+   */
+  private cAbiFunctionPointerField(
+    fieldName: string,
+    fnTy: TypeRepr & { readonly kind: "Fn" },
+    enclosingStructCName: string,
+    enclosingDefId: DefId,
+  ): { readonly decl: string; readonly sizeOf: number; readonly alignOf: number } {
+    const paramCTypes: string[] = fnTy.params.map((p: TypeId): string =>
+      this.cAbiFunctionPointerParamOrRet(p, enclosingStructCName, enclosingDefId, false),
+    );
+    const params: string = paramCTypes.length > 0 ? paramCTypes.join(", ") : "void";
+    const retC: string = this.cAbiFunctionPointerParamOrRet(
+      fnTy.ret,
+      enclosingStructCName,
+      enclosingDefId,
+      true,
+    );
+    let effectiveRet: string = retC;
+    if (fnTy.raises.length > 0) {
+      const errLayout: CTypeRecord = this.layoutOf(fnTy.raises[0]!);
+      const okRet: string = retC === "void" ? this.layoutOf(fnTy.ret).cTypeName : retC;
+      effectiveRet = mangleResultTypeName(okRet, errLayout.cTypeName);
+    }
+    const ident: string = sanitizeCIdent(fieldName);
+    return {
+      decl: `    ${effectiveRet} (*${ident})(${params});`,
+      sizeOf: 8,
+      alignOf: 8,
+    };
+  }
+
+  /**
+   * C type of one parameter or the return of a `@repr(C)` function
+   * pointer. The enclosing struct is named via its incomplete tag
+   * when it appears by value (recursive `Waker.wake_fn`).
+   *
+   * @param typeId               - Parameter or return TypeId.
+   * @param enclosingStructCName - Mangled owner typedef name.
+   * @param enclosingDefId       - Owner DefId.
+   * @param isReturn             - `true` to map Void/Never to `void`.
+   * @returns A C type expression.
+   */
+  private cAbiFunctionPointerParamOrRet(
+    typeId: TypeId,
+    enclosingStructCName: string,
+    enclosingDefId: DefId,
+    isReturn: boolean,
+  ): string {
+    const repr: TypeRepr = this.interner.resolve(typeId);
+    if (repr.kind === "Void" || repr.kind === "Never") {
+      return isReturn ? "void" : "aster_void_t";
+    }
+    if ((repr.kind === "Struct" || repr.kind === "Opaque") && repr.defId === enclosingDefId) {
+      return `struct ${enclosingStructCName}_s`;
+    }
+    return this.layoutOf(typeId).cTypeName;
   }
 
   /**
@@ -755,8 +1101,7 @@ export class CTypeLayout {
     const tagTypeName: string = mangleEnumTagName(modulePath, name, typeArgFingerprints);
     const sig: Signature = this.checker.signatureOf(defId);
     const fields: readonly FieldInfo[] = sig.fields;
-    const subst: Map<number, TypeId> | null =
-      args.length > 0 ? new Map(sig.genericParams.map((gp, i) => [gp as number, args[i]!])) : null;
+    const subst: Map<number, TypeId> = this.buildGenericSubst(sig, args);
     this.defIdsInProgress.add(defId);
     try {
       const variantDecls: string[] = [];
@@ -780,7 +1125,8 @@ export class CTypeLayout {
         // structs (ZSTs) emit only the ASTER_ZST_MEMBER.
         const variantCName: string = `${mangleName({ modulePath, itemName: name, typeArgFingerprints, witnessShort: null })}_${sanitizedVariantName}_t`;
         const payloadDecls: string[] = [];
-        const payloadTy: TypeRepr = subst !== null ? this.substituteTypeVars(f.ty, subst) : f.ty;
+        const payloadTy: TypeRepr = this.substituteTypeVars(f.ty, subst);
+        this.layoutWalk.push(`enum ${name} variant ${f.name}`);
         if (payloadTy.kind === "StructRecord") {
           for (const [fname, ftid] of payloadTy.fields) {
             const fl: CTypeRecord = this.layoutOf(ftid);
@@ -808,8 +1154,7 @@ export class CTypeLayout {
             hasPayload = true;
           }
         } else {
-          const payloadFieldTy: TypeRepr =
-            subst !== null ? this.substituteTypeVars(payloadTy, subst) : payloadTy;
+          const payloadFieldTy: TypeRepr = this.substituteTypeVars(payloadTy, subst);
           const fieldLayout: CTypeRecord = this.layoutOf(this.interner.intern(payloadFieldTy));
           if (!fieldLayout.isZst) {
             // Single anonymous payload (tuple-of-one stored as bare type).
@@ -821,6 +1166,7 @@ export class CTypeLayout {
             hasPayload = true;
           }
         }
+        this.layoutWalk.pop();
         const body: string =
           payloadDecls.length > 0 ? payloadDecls.join("\n") : "    ASTER_ZST_MEMBER;";
         // Use a UNIQUE struct tag for each variant (derived from the
@@ -886,16 +1232,17 @@ export class CTypeLayout {
     const cTypeName: string = mangleTypeNameWithArgs(modulePath, name, typeArgFingerprints);
     const sig: Signature = this.checker.signatureOf(defId);
     const fields: readonly FieldInfo[] = sig.fields;
-    const subst: Map<number, TypeId> | null =
-      args.length > 0 ? new Map(sig.genericParams.map((gp, i) => [gp as number, args[i]!])) : null;
     this.defIdsInProgress.add(defId);
     try {
       const fieldDecls: string[] = [];
       let maxSize: number = 0;
       let maxAlign: number = 1;
-      for (const f of fields) {
-        const fieldTy: TypeRepr = subst !== null ? this.substituteTypeVars(f.ty, subst) : f.ty;
+      for (let fi: number = 0; fi < fields.length; fi += 1) {
+        const f: FieldInfo = fields[fi]!;
+        const fieldTy: TypeRepr = this.instantiatedFieldType(defId, args, f.ty, fi);
+        this.layoutWalk.push(`union ${name} field ${f.name}`);
         const fieldLayout: CTypeRecord = this.layoutOf(this.interner.intern(fieldTy));
+        this.layoutWalk.pop();
         if (fieldLayout.isZst) {
           continue;
         }
@@ -946,31 +1293,34 @@ export class CTypeLayout {
     const entry: SymbolEntry | undefined = this.defTable.lookup(defId);
     const name: string = entry !== undefined ? entry.name : `anon_${defId as number}`;
     if (entry !== undefined && (entry.kind === "associatedType" || entry.kind === "genericParam")) {
+      this.ice?.(
+        "F0907",
+        `layoutOf unsubstituted associatedType/genericParam Opaque ${name} (DefId ${defId as number})`,
+      );
       return {
         typeId,
         repr: { kind: "Opaque", defId, args: [...args] },
-        cTypeName: "void*",
+        cTypeName: "aster_ice_typevar_t",
         isZst: false,
         requiresTypedef: false,
         typedefText: null,
-        sizeOf: 8,
-        alignOf: 8,
+        sizeOf: 0,
+        alignOf: 1,
       };
     }
     // `Self` and `Nat` are compile-time-only intrinsic types that
-    // must never appear as concrete C types.  If they reach codegen
-    // (e.g. leaked through an un-substituted generic signature),
-    // emit `void*` to avoid generating a bogus typedef.
+    // must never appear as concrete C types.
     if (name === "Self" || name === "Nat") {
+      this.ice?.("F0907", `layoutOf unsubstituted ${name} Opaque (DefId ${defId as number})`);
       return {
         typeId,
         repr: { kind: "Opaque", defId, args: [...args] },
-        cTypeName: "void*",
+        cTypeName: "aster_ice_typevar_t",
         isZst: false,
         requiresTypedef: false,
         typedefText: null,
-        sizeOf: 8,
-        alignOf: 8,
+        sizeOf: 0,
+        alignOf: 1,
       };
     }
     // Dispatch to the dedicated layout for builtin intrinsic types.
@@ -1388,7 +1738,7 @@ export class CTypeLayout {
     }
     tagDecls.push(`} ${cTypeName}_tag_t;`);
     // Union arm *field* names must NOT reuse the arm's C type name
-    // (`_Bool _Bool;`, `uint32_t uint32_t;`). Those are keywords /
+    // (`aster_Bool_t aster_Bool_t;`, `uint32_t uint32_t;`). Those are keywords /
     // typedef names and are illegal as identifiers in ISO C11.
     // Positional `_arm_N` names stay valid and stable across arms.
     const unionDecls: string[] = [];
@@ -1723,16 +2073,442 @@ export class CTypeLayout {
     }
   }
 
+  /**
+   * Recursively detect codegen holes without calling {@link layoutOf}.
+   *
+   * @param typeId   - Type under inspection.
+   * @param visiting - TypeIds on the current walk (cycle breaker).
+   * @returns `true` if a hole is reachable from `typeId`.
+   */
+  private isUnsubstitutedHoleId(typeId: TypeId, visiting: Set<number>): boolean {
+    const key: number = typeId;
+    if (visiting.has(key)) {
+      return false;
+    }
+    visiting.add(key);
+    const repr: TypeRepr = this.interner.resolve(typeId);
+    switch (repr.kind) {
+      case "Error":
+        return true;
+      case "TypeVar":
+        return true;
+      case "Primitive":
+      case "Never":
+      case "Void":
+        return false;
+      case "Opaque": {
+        const entry: SymbolEntry | undefined = this.defTable.lookup(repr.defId);
+        if (
+          entry !== undefined &&
+          (entry.kind === "associatedType" || entry.kind === "genericParam")
+        ) {
+          return true;
+        }
+        if (entry !== undefined && (entry.name === "Self" || entry.name === "Nat")) {
+          return true;
+        }
+        return repr.args.some((arg: TypeId): boolean => this.isUnsubstitutedHoleId(arg, visiting));
+      }
+      case "Ref":
+        return this.isUnsubstitutedHoleId(repr.inner, visiting);
+      case "Ptr":
+        return this.isUnsubstitutedHoleId(repr.inner, visiting);
+      case "Span":
+        return this.isUnsubstitutedHoleId(repr.elem, visiting);
+      case "Array":
+        return this.isUnsubstitutedHoleId(repr.elem, visiting);
+      case "Task":
+        return this.isUnsubstitutedHoleId(repr.result, visiting);
+      case "MutBypass":
+        return this.isUnsubstitutedHoleId(repr.inner, visiting);
+      case "Maybe":
+        return this.isUnsubstitutedHoleId(repr.inner, visiting);
+      case "Tuple":
+        return repr.elems.some((elem: TypeId): boolean =>
+          this.isUnsubstitutedHoleId(elem, visiting),
+        );
+      case "Sum":
+        return repr.arms.some((arm: TypeId): boolean => this.isUnsubstitutedHoleId(arm, visiting));
+      case "Fn":
+        if (this.isUnsubstitutedHoleId(repr.ret, visiting)) {
+          return true;
+        }
+        if (repr.params.some((p: TypeId): boolean => this.isUnsubstitutedHoleId(p, visiting))) {
+          return true;
+        }
+        return repr.raises.some((r: TypeId): boolean => this.isUnsubstitutedHoleId(r, visiting));
+      case "Struct":
+      case "Enum":
+      case "Union":
+        return repr.args.some((arg: TypeId): boolean => this.isUnsubstitutedHoleId(arg, visiting));
+      case "EnumVariant":
+        return repr.args.some((arg: TypeId): boolean => this.isUnsubstitutedHoleId(arg, visiting));
+      case "StructRecord":
+        return Array.from(repr.fields.values()).some((fieldTid: TypeId): boolean =>
+          this.isUnsubstitutedHoleId(fieldTid, visiting),
+        );
+      case "Any":
+        for (const iface of repr.interfaces) {
+          if (
+            iface.args.some((arg: TypeId): boolean => this.isUnsubstitutedHoleId(arg, visiting))
+          ) {
+            return true;
+          }
+        }
+        return repr.assocBounds.some((bound): boolean =>
+          this.isUnsubstitutedHoleId(bound.type, visiting),
+        );
+    }
+  }
+
+  /**
+   * Unspecialized generic template (not `{ kind: "Error" }`).
+   *
+   * @param typeId   - Type under inspection.
+   * @param visiting - Cycle breaker.
+   * @returns `true` when this is a generic template type.
+   */
+  private isGenericTemplateTypeId(typeId: TypeId, visiting: Set<number>): boolean {
+    const key: number = typeId;
+    if (visiting.has(key)) {
+      return false;
+    }
+    visiting.add(key);
+    const repr: TypeRepr = this.interner.resolve(typeId);
+    switch (repr.kind) {
+      case "Error":
+        return false;
+      case "TypeVar": {
+        const sym: SymbolEntry | undefined = this.defTable.lookup(repr.id as DefId);
+        return sym !== undefined && (sym.kind === "genericParam" || sym.kind === "associatedType");
+      }
+      case "Primitive":
+      case "Never":
+      case "Void":
+        return false;
+      case "Opaque": {
+        const entry: SymbolEntry | undefined = this.defTable.lookup(repr.defId);
+        if (
+          entry !== undefined &&
+          (entry.kind === "associatedType" || entry.kind === "genericParam")
+        ) {
+          return true;
+        }
+        if (entry !== undefined && (entry.name === "Self" || entry.name === "Nat")) {
+          return true;
+        }
+        return this.isGenericNominalTemplate(repr.defId, repr.args, visiting);
+      }
+      case "Ref":
+        return this.isGenericTemplateTypeId(repr.inner, visiting);
+      case "Ptr":
+        return this.isGenericTemplateTypeId(repr.inner, visiting);
+      case "Span":
+        return this.isGenericTemplateTypeId(repr.elem, visiting);
+      case "Array":
+        return this.isGenericTemplateTypeId(repr.elem, visiting);
+      case "Task":
+        return this.isGenericTemplateTypeId(repr.result, visiting);
+      case "MutBypass":
+        return this.isGenericTemplateTypeId(repr.inner, visiting);
+      case "Maybe":
+        return this.isGenericTemplateTypeId(repr.inner, visiting);
+      case "Tuple":
+        return repr.elems.some((elem: TypeId): boolean =>
+          this.isGenericTemplateTypeId(elem, visiting),
+        );
+      case "Sum":
+        return repr.arms.some((arm: TypeId): boolean =>
+          this.isGenericTemplateTypeId(arm, visiting),
+        );
+      case "Fn":
+        if (this.isGenericTemplateTypeId(repr.ret, visiting)) {
+          return true;
+        }
+        if (repr.params.some((p: TypeId): boolean => this.isGenericTemplateTypeId(p, visiting))) {
+          return true;
+        }
+        return repr.raises.some((r: TypeId): boolean => this.isGenericTemplateTypeId(r, visiting));
+      case "Struct":
+      case "Enum":
+      case "Union":
+        return this.isGenericNominalTemplate(repr.defId, repr.args, visiting);
+      case "EnumVariant":
+        return this.isGenericNominalTemplate(repr.enumDefId, repr.args, visiting);
+      case "StructRecord":
+        return Array.from(repr.fields.values()).some((fieldTid: TypeId): boolean =>
+          this.isGenericTemplateTypeId(fieldTid, visiting),
+        );
+      case "Any":
+        for (const iface of repr.interfaces) {
+          if (
+            iface.args.some((arg: TypeId): boolean => this.isGenericTemplateTypeId(arg, visiting))
+          ) {
+            return true;
+          }
+        }
+        return repr.assocBounds.some((bound): boolean =>
+          this.isGenericTemplateTypeId(bound.type, visiting),
+        );
+    }
+  }
+
+  /**
+   * A nominal type is an unspecialized generic template when any
+   * argument is still a TypeVar / `Self` hole, or when the definition
+   * has generic parameters but this TypeRepr carries no arguments
+   * (`Counted` meaning `Counted[T]`, Master Plan §15.4).
+   *
+   * @param defId    - Struct / enum / union / opaque DefId.
+   * @param args     - Instantiation arguments (empty = unspecialized).
+   * @param visiting - Cycle breaker.
+   * @returns `true` when this is not a C-representable instantiation.
+   */
+  private isGenericNominalTemplate(
+    defId: DefId,
+    args: readonly TypeId[],
+    visiting: Set<number>,
+  ): boolean {
+    if (args.some((arg: TypeId): boolean => this.isGenericTemplateTypeId(arg, visiting))) {
+      return true;
+    }
+    if (args.length > 0) {
+      return false;
+    }
+    return this.checker.signatureOf(defId).genericParams.length > 0;
+  }
+
+  /**
+   * Map a generic instantiation's type arguments onto every TypeVar id
+   * that appears in the template signature (DefId, name, and position).
+   *
+   * AMU reload allocates fresh generic-param DefIds; field TypeVars may
+   * still carry the encode-time ids. Matching only `genericParams[i]`
+   * would leave `T` unsubstituted in `Maybe[Usize]` and ICE `F0907`.
+   *
+   * @param sig  - Aggregate signature.
+   * @param args - Concrete type arguments (`Maybe[Usize]` → `[Usize]`).
+   * @returns Substitution map (empty when `args` is empty).
+   */
+  private buildGenericSubst(sig: Signature, args: readonly TypeId[]): Map<number, TypeId> {
+    const subst: Map<number, TypeId> = new Map();
+    if (args.length === 0) {
+      return subst;
+    }
+    const n: number = Math.min(sig.genericParams.length, args.length);
+    for (let i: number = 0; i < n; i += 1) {
+      subst.set(sig.genericParams[i]!, args[i]!);
+    }
+    for (let i: number = 0; i < n; i += 1) {
+      const gpSym: SymbolEntry | undefined = this.defTable.lookup(sig.genericParams[i]!);
+      if (gpSym === undefined) {
+        continue;
+      }
+      for (const f of sig.fields) {
+        this.bindTypeVarsByName(f.ty, gpSym.name, args[i]!, subst);
+      }
+    }
+    if (sig.genericParams.length === 0) {
+      subst.set(0, args[0]!);
+      const ids: number[] = [];
+      for (const f of sig.fields) {
+        this.collectTypeVarIds(f.ty, ids);
+      }
+      const unique: number[] = [];
+      for (const id of ids) {
+        if (!subst.has(id) && !unique.includes(id)) {
+          unique.push(id);
+        }
+      }
+      if (unique.length === args.length) {
+        for (let i: number = 0; i < unique.length; i += 1) {
+          subst.set(unique[i]!, args[i]!);
+        }
+      } else if (unique.length > 0 && args.length === 1) {
+        for (const id of unique) {
+          subst.set(id, args[0]!);
+        }
+      }
+    }
+    return subst;
+  }
+
+  /**
+   * Bind TypeVars in `repr` whose DefTable name equals `paramName`.
+   *
+   * @param repr      - Type that may mention TypeVars.
+   * @param paramName - Generic parameter source name (`T`).
+   * @param arg       - Concrete argument for that parameter.
+   * @param subst     - Map to extend.
+   */
+  private bindTypeVarsByName(
+    repr: TypeRepr,
+    paramName: string,
+    arg: TypeId,
+    subst: Map<number, TypeId>,
+  ): void {
+    if (repr.kind === "TypeVar") {
+      const sym: SymbolEntry | undefined = this.defTable.lookup(repr.id as DefId);
+      if (sym !== undefined && sym.name === paramName) {
+        subst.set(repr.id, arg);
+      }
+      return;
+    }
+    const ids: number[] = [];
+    this.collectTypeVarIds(repr, ids);
+    for (const id of ids) {
+      const sym: SymbolEntry | undefined = this.defTable.lookup(id as DefId);
+      if (sym !== undefined && sym.name === paramName) {
+        subst.set(id, arg);
+      }
+    }
+  }
+
+  /**
+   * Collect TypeVar ids reachable from `repr`.
+   *
+   * @param repr - Type to walk.
+   * @param out  - Accumulator.
+   */
+  private collectTypeVarIds(repr: TypeRepr, out: number[]): void {
+    switch (repr.kind) {
+      case "TypeVar":
+        out.push(repr.id);
+        return;
+      case "Ref":
+      case "Ptr":
+      case "MutBypass":
+      case "Maybe":
+        this.collectTypeVarIds(this.interner.resolve(repr.inner), out);
+        return;
+      case "Span":
+      case "Array":
+        this.collectTypeVarIds(this.interner.resolve(repr.elem), out);
+        return;
+      case "Task":
+        this.collectTypeVarIds(this.interner.resolve(repr.result), out);
+        return;
+      case "Tuple":
+        for (const e of repr.elems) {
+          this.collectTypeVarIds(this.interner.resolve(e), out);
+        }
+        return;
+      case "Sum":
+        for (const a of repr.arms) {
+          this.collectTypeVarIds(this.interner.resolve(a), out);
+        }
+        return;
+      case "Fn":
+        this.collectTypeVarIds(this.interner.resolve(repr.ret), out);
+        for (const p of repr.params) {
+          this.collectTypeVarIds(this.interner.resolve(p), out);
+        }
+        for (const r of repr.raises) {
+          this.collectTypeVarIds(this.interner.resolve(r), out);
+        }
+        return;
+      case "Struct":
+      case "Enum":
+      case "Union":
+      case "Opaque":
+        for (const a of repr.args) {
+          this.collectTypeVarIds(this.interner.resolve(a), out);
+        }
+        return;
+      case "EnumVariant":
+        for (const a of repr.args) {
+          this.collectTypeVarIds(this.interner.resolve(a), out);
+        }
+        return;
+      case "StructRecord":
+        for (const tid of repr.fields.values()) {
+          this.collectTypeVarIds(this.interner.resolve(tid), out);
+        }
+        return;
+      case "Any":
+        for (const iface of repr.interfaces) {
+          for (const a of iface.args) {
+            this.collectTypeVarIds(this.interner.resolve(a), out);
+          }
+        }
+        for (const bound of repr.assocBounds) {
+          this.collectTypeVarIds(this.interner.resolve(bound.type), out);
+        }
+        return;
+      case "Primitive":
+      case "Never":
+      case "Void":
+      case "Error":
+        return;
+    }
+  }
+
+  /**
+   * Whether `repr` is the interface `Self` type (Opaque or TypeVar).
+   *
+   * @param repr - Resolved type.
+   * @returns `true` when this is unsubstituted `Self`.
+   */
+  private isSelfTypeRepr(repr: TypeRepr): boolean {
+    if (repr.kind === "Opaque") {
+      const entry: SymbolEntry | undefined = this.defTable.lookup(repr.defId);
+      return entry !== undefined && entry.name === "Self";
+    }
+    if (repr.kind === "TypeVar") {
+      const entry: SymbolEntry | undefined = this.defTable.lookup(repr.id as DefId);
+      return entry !== undefined && entry.kind === "genericParam" && entry.name === "Self";
+    }
+    return false;
+  }
+
+  /**
+   * §17.8 `Self` erasure for a vtable operand: `void*` / `const void*`,
+   * or `null` when the type is not `Self` / `ref Self` / `ptr Self`.
+   *
+   * @param typeId - Vtable method operand type.
+   * @returns Erased C type, or `NotFound` when the operand is not `Self`.
+   */
+  private vtableSelfEraseCType(typeId: TypeId): LookupResult<string> {
+    const repr: TypeRepr = this.interner.resolve(typeId);
+    if (this.isSelfTypeRepr(repr)) {
+      return ok<string, NotFound>("void*");
+    }
+    if (repr.kind === "Ref" && this.isSelfTypeRepr(this.interner.resolve(repr.inner))) {
+      return ok<string, NotFound>(repr.mutable ? "void*" : "const void*");
+    }
+    if (repr.kind === "Ptr" && this.isSelfTypeRepr(this.interner.resolve(repr.inner))) {
+      return ok<string, NotFound>("void*");
+    }
+    return notFound<string>();
+  }
+
+  /**
+   * Unsubstituted `TypeVar` has no C layout (Master Plan §17 / F0907).
+   * The dummy record exists only so the current walk can unwind after
+   * the ICE; aborted compilations discard every translation unit.
+   *
+   * @param typeId - Interned TypeVar TypeId.
+   * @param id     - TypeVar id.
+   * @returns A dummy record after firing `F0907`.
+   */
   private layoutTypeVar(typeId: TypeId, id: number): CTypeRecord {
+    const sym: SymbolEntry | undefined = this.defTable.lookup(id as DefId);
+    const name: string = sym !== undefined ? sym.name : "?";
+    const kind: string = sym !== undefined ? sym.kind : "unknown";
+    const walk: string = this.layoutWalk.length > 0 ? ` during ${this.layoutWalk.join(" / ")}` : "";
+    this.ice?.(
+      "F0907",
+      `layoutOf unsubstituted TypeVar id=${id} name=${name} kind=${kind} (TypeId ${typeId as number})${walk}`,
+    );
     return {
       typeId,
       repr: { kind: "TypeVar", id },
-      cTypeName: "void*",
+      cTypeName: "aster_ice_typevar_t",
       isZst: false,
       requiresTypedef: false,
       typedefText: null,
-      sizeOf: 8,
-      alignOf: 8,
+      sizeOf: 0,
+      alignOf: 1,
     };
   }
 
@@ -1844,19 +2620,21 @@ export class CTypeLayout {
   /**
    * Compute the layout for the `Error` (poison) type.
    *
-   * The Error type should never reach codegen; if it does, emit a
-   * placeholder `void*` to avoid blocking codegen.
+   * Poisoned `{ kind: "Error" }` structures must never reach C
+   * lowering (Master Plan §6.3). If they do, this is `fatal` `F0906`.
    */
   private layoutError(typeId: TypeId): CTypeRecord {
+    const walk: string = this.layoutWalk.length > 0 ? ` during ${this.layoutWalk.join(" / ")}` : "";
+    this.ice?.("F0906", `layoutOf Error type (TypeId ${typeId as number})${walk}`);
     return {
       typeId,
       repr: { kind: "Error" },
-      cTypeName: "void*",
+      cTypeName: "aster_ice_error_t",
       isZst: false,
       requiresTypedef: false,
       typedefText: null,
-      sizeOf: 8,
-      alignOf: 8,
+      sizeOf: 0,
+      alignOf: 1,
     };
   }
 
@@ -1958,6 +2736,17 @@ export class CTypeLayout {
    * @returns The CTypeRecord describing the result struct.
    */
   public registerResultType(okTypeId: TypeId, errTypeId: TypeId): CTypeRecord {
+    if (
+      this.interner.resolve(okTypeId).kind === "TypeVar" ||
+      this.interner.resolve(errTypeId).kind === "TypeVar" ||
+      this.isGenericTemplateType(okTypeId) ||
+      this.isGenericTemplateType(errTypeId)
+    ) {
+      this.ice?.(
+        "F0907",
+        `registerResultType demanded C layout of generic template ok=${this.interner.resolve(okTypeId).kind} err=${this.interner.resolve(errTypeId).kind}`,
+      );
+    }
     const okLayout = this.layoutOf(okTypeId);
     const errLayout = this.layoutOf(errTypeId);
     const cTypeName = mangleResultTypeName(okLayout.cTypeName, errLayout.cTypeName);
@@ -1995,7 +2784,7 @@ export class CTypeLayout {
 export function primitiveCName(prim: PrimitiveType): string {
   switch (prim) {
     case "Bool":
-      return "_Bool";
+      return "aster_Bool_t";
     case "I8":
       return "int8_t";
     case "I16":

@@ -1270,7 +1270,7 @@ export function writeAmu(module: MirModule): Uint8Array {
   );
 
   // Patch Sec3 absolute offsets.
-  // TRANSPILER_REMEDIATION_PLAN.md Issue 3: every export/conformance entry
+  // Master Plan §15.1 Issue 3: every export/conformance entry
   // must carry either a correct absolute byte offset into Section 5 (for
   // items that retain an IR block / signature blob) or the exact sentinel
   // `0xFFFFFFFF` (for ordinary functions / conformances that are

@@ -60,10 +60,10 @@ import { ok, err, notFound, type Result, type NotFound, type LookupResult } from
  * execution of `typecheck_body(A)`, the manager records a directed edge
  * `A -> depends_on -> B`. These edges are serialized into AMU Section 6.
  *
- * Per TRANSPILER_AUDIT_REPORT.md Issue 3.5, the edge also records the
- * `queryKind` so that IR-only changes can limit invalidation to
- * IR-body dependents (mir_of / ctfe_eval / monomorphize) without
- * forcing signature-only downstream work to re-run.
+ * Per Master Plan §18.5, the edge also records the
+ * `queryKind` so that IR-only Section 5 changes can limit invalidation
+ * to IR-body dependents (`mir_of` / `ctfe_eval` / `monomorphize`)
+ * without forcing `signature_of` dependents to re-run (Master Plan §18.5).
  */
 export interface DemandEdge {
   /** The caller canonical ID. */
@@ -74,7 +74,7 @@ export interface DemandEdge {
    * The query kind that created this edge (e.g. "signature_of",
    * "mir_of", "ctfe_eval", "monomorphize"). Used by Issue 3.5
    * to distinguish signature-only dependents from IR-body dependents
-   * during incremental invalidation.
+   * during incremental invalidation (Master Plan §18.5).
    */
   readonly queryKind: string;
 }
@@ -187,7 +187,7 @@ export class CacheManager {
    * `AmuWriter` so that cold-boot incremental invalidation can reconstruct the
    * reverse-dependency DAG.
    *
-   * Per TRANSPILER_AUDIT_REPORT.md Issue 3.5, the `queryKind` enables
+   * Per Master Plan §18.5, the `queryKind` enables
    * `invalidateByIrChange` to restrict invalidation to IR-body dependents
    * only, leaving signature-only dependents untouched on IR-only changes.
    *
@@ -439,7 +439,7 @@ export class CacheManager {
     if (previous === null) {
       return [];
     }
-    // TRANSPILER_REMEDIATION_PLAN.md Issue 1: zero-allocation production
+    // Master Plan §18.4: zero-allocation production
     // path. Walk both AMUs' Section 3 export tables via the cursor API
     // (`forEachExport`) instead of materializing the full export arrays
     // (`readExports`). The `prevById` map is a per-entry lookup, not a
@@ -472,7 +472,7 @@ export class CacheManager {
     if (previous === null) {
       return [];
     }
-    // TRANSPILER_REMEDIATION_PLAN.md Issue 1: zero-allocation production
+    // Master Plan §18.4: zero-allocation production
     // path. Walk the previous reader's Section 3 via `forEachExport` and
     // resolve each non-sentinel IR block via `hashIrPayloadAt` (a DataView
     // helper). Never materialize `readExports()`.
@@ -509,9 +509,9 @@ export class CacheManager {
 
   /**
    * Invalidate only reverse dependents of IR-body Canonical IDs
-   * (Phase 8 item 13). Per TRANSPILER_AUDIT_REPORT.md Issue 3.5,
-   * IR-only changes must NOT force downstream modules that only
-   * depend on signatures to re-run AST/MIR. This method restricts
+   * (Phase 8 item 13). Per Master Plan §18.5,
+   * IR-only Section 5 changes must NOT force downstream modules that only
+   * depend on `signature_of` to re-run AST/MIR. This method restricts
    * invalidation to callers that demanded the changed canonical ID
    * via IR-body queries (`mir_of`, `ctfe_eval`, `monomorphize`,
    * `typecheck_body`), excluding signature-only dependents
@@ -582,7 +582,7 @@ export class CacheManager {
       return { irChanged, uuidChanged };
     }
     const prevMap: Map<string, { irHash: bigint; uuid: string }> = new Map();
-    // TRANSPILER_REMEDIATION_PLAN.md Issue 1: zero-allocation production
+    // Master Plan §18.4: zero-allocation production
     // path. Walk the previous reader's Section 4 via `forEachConformance`
     // instead of materializing `readConformances()`.
     previous.forEachConformance((_index: number, c: AmuConformanceEntry): void => {
@@ -759,7 +759,7 @@ export class CacheManager {
         continue;
       }
       this.hotReadersByHash.set(this.hashKey(packageHash), reader);
-      // TRANSPILER_REMEDIATION_PLAN.md Issue 1: zero-allocation production
+      // Master Plan §18.4: zero-allocation production
       // path. Walk Section 6 via `forEachQueryEdge` instead of
       // materializing `readQueryEdges()`.
       reader.forEachQueryEdge((_index: number, edge: AmuQueryEdge): void => {

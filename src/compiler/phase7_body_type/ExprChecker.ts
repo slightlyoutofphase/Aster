@@ -87,7 +87,8 @@ import { ok, err, notFound, type Result, type LookupResult, type NotFound } from
 import type { EffectChecker } from "./EffectChecker";
 import type { BodyContext } from "./BodyChecker";
 import { resolveTypeNodeWithScope } from "./TypeNodeResolver";
-import { WhereSolver } from "./WhereSolver";
+import { WhereSolver, type WhereCtfeHost } from "./WhereSolver";
+import { TypeUnifier } from "./TypeUnifier";
 import { E0611_TASK_INTO_MUTBYPASS } from "../phase8_borrow/LoanTracker";
 import { E0801_AMBIGUOUS_CONFORMANCE } from "../phase9_mono/LswrResolver";
 import { E0404_DECL_SITE_VISIBILITY_VIOLATION } from "../phase6_meta_ctfe/HygieneContext";
@@ -349,6 +350,12 @@ export class ExprChecker {
   /** The cached Never TypeId. */
   private readonly neverTypeId: TypeId;
   /**
+   * Union-find unifier for TypeVar ids (Master Plan §13.1). Fresh per
+   * function body because {@link ExprChecker} is constructed once per
+   * `typecheckBody` demand.
+   */
+  private readonly unifier: TypeUnifier;
+  /**
    * A stack of loop contexts, tracking the unified type of
    * `break` / `break 'label value` expressions for each enclosing loop.
    * Used to compute a labeled loop's result type and to emit
@@ -405,6 +412,7 @@ export class ExprChecker {
     this.errorTypeId = makeErrorTypeId(interner);
     this.voidTypeId = makeVoidTypeId(interner);
     this.neverTypeId = makeNeverTypeId(interner);
+    this.unifier = new TypeUnifier();
   }
 
   /**
@@ -837,12 +845,39 @@ export class ExprChecker {
       }
       return tid;
     }
-    // No suffix: fit to expected type if it's a primitive integer type.
+    // No suffix: fit to expected type if it's a primitive integer type
+    // or an anonymous sum containing a unique fitting integer arm
+    // (Spec §4.7 numeric literal fitting at argument/let sites, e.g.
+    // `flow_i32(8)` where the parameter is `I32 | Bool`).
     if (expected !== null) {
       const repr: TypeRepr = this.interner.resolve(expected);
       if (repr.kind === "Primitive") {
         if (isIntegerPrimitive(repr.prim) && this.intLiteralFits(expr.value, repr.prim)) {
           return expected;
+        }
+      } else if (repr.kind === "Sum") {
+        const fittingArms: TypeId[] = [];
+        for (const arm of repr.arms) {
+          const armRepr: TypeRepr = this.interner.resolve(arm);
+          if (
+            armRepr.kind === "Primitive" &&
+            isIntegerPrimitive(armRepr.prim) &&
+            this.intLiteralFits(expr.value, armRepr.prim)
+          ) {
+            fittingArms.push(arm);
+          }
+        }
+        if (fittingArms.length === 1) {
+          return fittingArms[0]!;
+        }
+        if (fittingArms.length > 1) {
+          for (const arm of fittingArms) {
+            const armRepr: TypeRepr = this.interner.resolve(arm);
+            if (armRepr.kind === "Primitive" && armRepr.prim === "I64") {
+              return arm;
+            }
+          }
+          return fittingArms[0]!;
         }
       }
     }
@@ -1775,13 +1810,31 @@ export class ExprChecker {
     // substituted before checking initializers. Without this,
     // `MutexGuard[T] { mutex: self }` compares `ref Mutex[?T_guard]`
     // against `ref Mutex[?T_extend]` and falsely rejects equal types.
-    const structTypeArgs: TypeId[] = lastSegment.generics.map((g) => {
-      if (g.kind === "Type") {
-        return this.resolveTypeNodeInBodyScope(g.ty);
+    const structTypeArgs: TypeId[] = lastSegment.generics.map((g) =>
+      this.resolveGenericArgInBody(g),
+    );
+    if (
+      this.signatureChecker.defHasPendingTypeUnquotes(typeBinding.defId) &&
+      structTypeArgs.length > 0 &&
+      !this.signatureChecker.specializedStructFieldsOf(typeBinding.defId, structTypeArgs).ok
+    ) {
+      const argsConcrete: boolean = structTypeArgs.every((tid: TypeId): boolean => {
+        const repr: TypeRepr = this.interner.resolve(tid);
+        return repr.kind !== "TypeVar" && repr.kind !== "Error";
+      });
+      if (argsConcrete) {
+        this.signatureChecker.notePendingUnquoteInstantiation(typeBinding.defId, structTypeArgs);
       }
-      return this.errorTypeId;
-    });
-    const substFieldTy = (ty: TypeRepr): TypeRepr => {
+    }
+    const specializedFields: LookupResult<readonly TypeRepr[]> =
+      this.signatureChecker.specializedStructFieldsOf(typeBinding.defId, structTypeArgs);
+    const substFieldTy = (ty: TypeRepr, fieldIndex: number): TypeRepr => {
+      if (specializedFields.ok) {
+        const specTy: TypeRepr | undefined = specializedFields.value[fieldIndex];
+        if (specTy !== undefined && specTy.kind !== "Error") {
+          return specTy;
+        }
+      }
       if (sig.genericParams.length > 0 && structTypeArgs.length > 0) {
         return this.signatureChecker.substituteTypeVars(ty, sig.genericParams, structTypeArgs);
       }
@@ -1795,8 +1848,8 @@ export class ExprChecker {
         continue;
       }
       providedNames.add(fieldName);
-      const fieldInfo = sig.fields.find((fi) => fi.name === fieldName);
-      if (fieldInfo === undefined) {
+      const fieldIndex: number = sig.fields.findIndex((fi) => fi.name === fieldName);
+      if (fieldIndex < 0) {
         this.diagnostics.push({
           code: E0621_NO_SUCH_FIELD,
           message: `struct "${this.formatPath(path)}" has no field "${fieldName}"`,
@@ -1804,7 +1857,8 @@ export class ExprChecker {
         });
         continue;
       }
-      const fieldTypeTid: TypeId = this.interner.intern(substFieldTy(fieldInfo.ty));
+      const fieldInfo = sig.fields[fieldIndex]!;
+      const fieldTypeTid: TypeId = this.interner.intern(substFieldTy(fieldInfo.ty, fieldIndex));
       void this.checkExpr(f.value ?? this.pathToExpr(f.name, f.span), fieldTypeTid);
     }
     // Spec §6.5: every field without a default must appear in the
@@ -1853,7 +1907,7 @@ export class ExprChecker {
         }
       }
       if (name === "Task") {
-        return this.interner.intern({ kind: "Task", result: innerType });
+        return this.internTaskType(innerType);
       }
       if (name === "Maybe") {
         return this.interner.intern({ kind: "Maybe", inner: innerType });
@@ -1881,14 +1935,9 @@ export class ExprChecker {
         sig.selfType.kind === "Enum" ||
         sig.selfType.kind === "Union")
     ) {
-      const resolvedArgs: TypeId[] = [];
-      for (const arg of lastSegment.generics) {
-        if (arg.kind === "Type") {
-          resolvedArgs.push(this.resolveTypeNodeInBodyScope(arg.ty));
-        } else {
-          resolvedArgs.push(this.errorTypeId);
-        }
-      }
+      const resolvedArgs: TypeId[] = lastSegment.generics.map((arg) =>
+        this.resolveGenericArgInBody(arg),
+      );
       return this.interner.intern({
         ...sig.selfType,
         args: resolvedArgs,
@@ -1931,6 +1980,23 @@ export class ExprChecker {
       this.signatureChecker,
       this.interner,
     );
+  }
+
+  /**
+   * Resolve a path-segment generic argument in the current body scope.
+   *
+   * Type arguments are resolved as types. Const-generic (Expr) arguments
+   * are folded and encoded via {@link SignatureChecker.encodeConstArgValue}
+   * so distinct const values intern as distinct `TypeId`s (Spec §11.9).
+   *
+   * @param g - The generic argument AST node.
+   * @returns The argument's `TypeId`.
+   */
+  private resolveGenericArgInBody(g: GenericArg): TypeId {
+    if (g.kind === "Type") {
+      return this.resolveTypeNodeInBodyScope(g.ty);
+    }
+    return this.signatureChecker.encodeConstGenericExprArg(g.expr);
   }
 
   /**
@@ -2196,7 +2262,55 @@ export class ExprChecker {
     // E0619 because `ref U64 !== U64`.
     const lhsDeref: TypeId = this.autoDerefTypeId(lhsType);
     const rhsDeref: TypeId = this.autoDerefTypeId(rhsType);
-    return this.checkBinOpTypes(expr.op, lhsDeref, rhsDeref, expr.span);
+    const resultType: TypeId = this.checkBinOpTypes(expr.op, lhsDeref, rhsDeref, expr.span);
+    // Master Plan §13.3 / Spec §7.7: when a non-primitive operator
+    // desugars to an interface method, record that method DefId so
+    // CfgBuilder emits a MIR `Call` rather than a primitive `BinOp`.
+    const lhsRepr: TypeRepr = this.interner.resolve(lhsDeref);
+    if (lhsRepr.kind !== "Primitive" && lhsRepr.kind !== "Error") {
+      const methodRes: LookupResult<DefId> = this.resolveOverloadedOperatorMethod(
+        expr.op,
+        lhsDeref,
+      );
+      if (methodRes.ok) {
+        this.noteResolvedCallee(expr, methodRes.value);
+      }
+    }
+    return resultType;
+  }
+
+  /**
+   * Resolve the interface method DefId for an overloaded binary operator
+   * (Master Plan §13.3 / Spec §7.7).
+   *
+   * Looks up `${lhsTypeDefId}::${methodName}` in the enclosing module's
+   * `extendInstanceMethods` map (conformance methods are registered
+   * there by Phase 4).
+   *
+   * @param op      - The source binary operator.
+   * @param lhsType - The (auto-dereferenced) LHS operand type.
+   * @returns `LookupResult<DefId>` — the method DefId when an overload
+   *          applies, or `NotFound`.
+   */
+  private resolveOverloadedOperatorMethod(op: BinOp, lhsType: TypeId): LookupResult<DefId> {
+    const methodNameRes: LookupResult<string> = binOpMethodName(op);
+    if (!methodNameRes.ok) {
+      return notFound<DefId>();
+    }
+    let lhsRepr: TypeRepr = this.interner.resolve(lhsType);
+    while (lhsRepr.kind === "Ref" || lhsRepr.kind === "MutBypass") {
+      lhsRepr = this.interner.resolve(lhsRepr.inner);
+    }
+    const typeDefIdRes: LookupResult<DefId> = this.typeDefIdOfRepr(lhsRepr);
+    if (!typeDefIdRes.ok || this.bodyContext.extendInstanceMethods === null) {
+      return notFound<DefId>();
+    }
+    const key: string = `${typeDefIdRes.value as number}::${methodNameRes.value}`;
+    const methodDefId: DefId | undefined = this.bodyContext.extendInstanceMethods.get(key);
+    if (methodDefId === undefined) {
+      return notFound<DefId>();
+    }
+    return ok<DefId, NotFound>(methodDefId);
   }
 
   /**
@@ -2227,8 +2341,17 @@ export class ExprChecker {
     if (lhsRepr.kind === "Error" || rhsRepr.kind === "Error") {
       return this.errorTypeId;
     }
-    // Comparison operators return Bool.
+    // Comparison operators return Bool. Primitive operands stay MIR
+    // `BinOp`; non-primitive operands desugar to Equatable/Less/… calls
+    // (Master Plan §13.3 / Spec §7.7) — the callee is recorded by
+    // {@link checkBinOp}.
     if (op === "==" || op === "!=" || op === "<" || op === ">" || op === "<=" || op === ">=") {
+      if (!isNumericRepr(lhsRepr) && lhsRepr.kind !== "Primitive") {
+        const ifaceNameRes: LookupResult<string> = binOpInterfaceName(op);
+        if (ifaceNameRes.ok) {
+          void this.resolveOperatorConformance(lhsType, lhsRepr, ifaceNameRes.value, rhsType);
+        }
+      }
       return makePrimTypeId(this.interner, "Bool");
     }
     // Logical operators require Bool operands and return Bool.
@@ -2477,26 +2600,30 @@ export class ExprChecker {
   private checkSpawnExpr(expr: Extract<Expr, { kind: "UnaryOp" }>, operandType: TypeId): TypeId {
     this.checkSpawnCaptureThreadSafety(expr.operand, expr.span);
     const operandRepr: TypeRepr = this.interner.resolve(operandType);
-    if (operandRepr.kind === "Task") {
+    if (this.isTaskType(operandType)) {
       // The operand is already a `Task[T]` (e.g. from an `async` block
       // or a `move async` block). `spawn` only marks it as eagerly
       // started; it does not change the type.
       return operandType;
     }
     if (operandRepr.kind === "Fn") {
-      return this.interner.intern({ kind: "Task", result: operandRepr.ret });
+      return this.internTaskType(operandRepr.ret);
     }
-    return this.interner.intern({ kind: "Task", result: operandType });
+    return this.internTaskType(operandType);
   }
 
   /**
    * Typecheck an `await` unary operator.
    */
   private checkAwaitExpr(expr: Extract<Expr, { kind: "UnaryOp" }>, operandType: TypeId): TypeId {
-    this.effectChecker.validateAwait(expr.span);
+    this.effectChecker.validateAwait(expr.span, this.isTaskType(operandType));
     const operandRepr: TypeRepr = this.interner.resolve(operandType);
     if (operandRepr.kind === "Task") {
       return operandRepr.result;
+    }
+    const taskElem: LookupResult<TypeId> = this.intrinsicElemTypeId(operandRepr, "Task");
+    if (taskElem.ok) {
+      return taskElem.value;
     }
     return operandType;
   }
@@ -2565,7 +2692,10 @@ export class ExprChecker {
    *          project's eslint rules ban `return null` as an error
    *          sentinel.)
    */
-  private tryIntrinsicCall(expr: Extract<Expr, { kind: "Call" }>): {
+  private tryIntrinsicCall(
+    expr: Extract<Expr, { kind: "Call" }>,
+    expected: TypeId | null = null,
+  ): {
     handled: boolean;
     typeId: TypeId;
   } {
@@ -2600,54 +2730,98 @@ export class ExprChecker {
       };
       return unhandled;
     }
-    // Dispatch to the per-intrinsic handler. Each handler is
-    // responsible for arity validation, argument typechecking, and
-    // computing the result type. The handlers always produce a
-    // `TypeId` (possibly `Error` on a type error within the
-    // intrinsic's arguments).
+    const intrinsicType: LookupResult<TypeId> = this.typeCLikeIntrinsicByName(
+      expr,
+      name,
+      expected,
+    );
+    if (!intrinsicType.ok) {
+      const unhandledDefault: { handled: boolean; typeId: TypeId } = {
+        handled: false,
+        typeId: this.errorTypeId,
+      };
+      return unhandledDefault;
+    }
+    return { handled: true, typeId: intrinsicType.value };
+  }
+
+  /**
+   * Typecheck a recognized C-like intrinsic by operator name.
+   *
+   * Used both for a bare `mut_bypass_new(...)` Path and for a resolved
+   * `@intrinsic("mut_bypass_new")` callee such as `core.MutBypass.new`.
+   * `expected` is pushed inward so untyped literals fit (Spec §4.7).
+   *
+   * @param expr     - The Call expression.
+   * @param name     - Intrinsic operator name (`mut_bypass_new`, …).
+   * @param expected - Expected result type, or `null` in pull mode.
+   * @returns `ok(TypeId)` for a recognized C-like intrinsic, or
+   *          `NotFound` when `name` is not one.
+   */
+  private typeCLikeIntrinsicByName(
+    expr: Extract<Expr, { kind: "Call" }>,
+    name: string,
+    expected: TypeId | null,
+  ): LookupResult<TypeId> {
     switch (name) {
       case "addr":
-        return { handled: true, typeId: this.typeIntrinsicAddr(expr) };
+        return ok<TypeId, NotFound>(this.typeIntrinsicAddr(expr));
       case "size_of":
-        return { handled: true, typeId: this.typeIntrinsicSizeOf(expr) };
+        return ok<TypeId, NotFound>(this.typeIntrinsicSizeOf(expr));
       case "align_of":
-        return { handled: true, typeId: this.typeIntrinsicAlignOf(expr) };
+        return ok<TypeId, NotFound>(this.typeIntrinsicAlignOf(expr));
       case "offset_of":
-        return { handled: true, typeId: this.typeIntrinsicOffsetOf(expr) };
+        return ok<TypeId, NotFound>(this.typeIntrinsicOffsetOf(expr));
       case "volatile_read":
-        return { handled: true, typeId: this.typeIntrinsicVolatileRead(expr) };
+        return ok<TypeId, NotFound>(this.typeIntrinsicVolatileRead(expr));
       case "volatile_write":
-        return { handled: true, typeId: this.typeIntrinsicVolatileWrite(expr) };
+        return ok<TypeId, NotFound>(this.typeIntrinsicVolatileWrite(expr));
       case "mut_bypass_new":
-        return { handled: true, typeId: this.typeIntrinsicMutBypassNew(expr) };
+        return ok<TypeId, NotFound>(this.typeIntrinsicMutBypassNew(expr, expected));
       case "panic":
-        return { handled: true, typeId: this.typeIntrinsicPanic(expr) };
+        return ok<TypeId, NotFound>(this.typeIntrinsicPanic(expr));
       case "array_len":
       case "span_len":
-        return { handled: true, typeId: this.typeIntrinsicLen(expr) };
+        return ok<TypeId, NotFound>(this.typeIntrinsicLen(expr));
       case "span_ptr":
-        return { handled: true, typeId: this.typeIntrinsicSpanPtr(expr) };
+        return ok<TypeId, NotFound>(this.typeIntrinsicSpanPtr(expr));
       case "type_info":
-        return { handled: true, typeId: this.typeIntrinsicTypeInfo(expr) };
+        return ok<TypeId, NotFound>(this.typeIntrinsicTypeInfo(expr));
       case "spawn":
-        return { handled: true, typeId: this.typeIntrinsicSpawn(expr) };
+        return ok<TypeId, NotFound>(this.typeIntrinsicSpawn(expr));
       case "await":
-        return { handled: true, typeId: this.typeIntrinsicAwait(expr) };
+        return ok<TypeId, NotFound>(this.typeIntrinsicAwait(expr));
       case "yield_now":
-        return { handled: true, typeId: this.typeIntrinsicYieldNow(expr) };
-      default: {
-        // Unreachable: the `C_LIKE_INTRINSIC_NAMES` set is the
-        // exhaustive source of truth for the switch above. If a name
-        // is in the set but not in the switch, that is a compile-time
-        // logic error in this method; fall through to general call
-        // handling by marking unhandled.
-        const unhandledDefault: { handled: boolean; typeId: TypeId } = {
-          handled: false,
-          typeId: this.errorTypeId,
-        };
-        return unhandledDefault;
+        return ok<TypeId, NotFound>(this.typeIntrinsicYieldNow(expr));
+      default:
+        return notFound<TypeId>();
+    }
+  }
+
+  /**
+   * Read the `@intrinsic("…")` operator name from a function signature.
+   *
+   * @param sig - The callee signature.
+   * @returns `ok(name)` when the function is an `@intrinsic`, otherwise
+   *          `NotFound`.
+   */
+  private intrinsicNameFromSignature(sig: Signature): LookupResult<string> {
+    for (const attr of sig.attributes) {
+      if (attr.name !== "intrinsic" || attr.args.length === 0) {
+        continue;
+      }
+      const a0 = attr.args[0]!;
+      if (a0.kind === "StringLit") {
+        return ok<string, NotFound>(a0.value);
+      }
+      if (a0.kind === "Path") {
+        const lastSeg = a0.path.segments[a0.path.segments.length - 1];
+        if (lastSeg !== undefined) {
+          return ok<string, NotFound>(lastSeg.name);
+        }
       }
     }
+    return notFound<string>();
   }
 
   /**
@@ -2916,12 +3090,18 @@ export class ExprChecker {
    * Typecheck `mut_bypass_new(val)` — the interior-mutability cell
    * constructor (Spec §6.7, Master Plan §16.3.1, §17.20).
    *
-   * Returns `MutBypass T` where `T` is the type of `val`.
+   * Returns `MutBypass T` where `T` is the type of `val`. When the
+   * call site supplies an expected `MutBypass[U]` (struct field init),
+   * `val` is checked against `U` so untyped literals fit (Spec §4.7).
    *
-   * @param expr - The Call expression.
+   * @param expr     - The Call expression.
+   * @param expected - Expected result type, or `null` in pull mode.
    * @returns The `MutBypass T` TypeId.
    */
-  private typeIntrinsicMutBypassNew(expr: Extract<Expr, { kind: "Call" }>): TypeId {
+  private typeIntrinsicMutBypassNew(
+    expr: Extract<Expr, { kind: "Call" }>,
+    expected: TypeId | null = null,
+  ): TypeId {
     if (expr.args.length !== 1) {
       this.diagnostics.push({
         code: E0622_ARG_ARITY_MISMATCH,
@@ -2933,7 +3113,19 @@ export class ExprChecker {
       }
       return this.errorTypeId;
     }
-    const argType: TypeId = this.checkExpr(expr.args[0]!.expr, null);
+    let innerExpected: TypeId | null = null;
+    if (expected !== null) {
+      const expectedRepr: TypeRepr = this.interner.resolve(expected);
+      if (expectedRepr.kind === "MutBypass") {
+        innerExpected = expectedRepr.inner;
+      } else {
+        const elem: LookupResult<TypeId> = this.intrinsicElemTypeId(expectedRepr, "MutBypass");
+        if (elem.ok) {
+          innerExpected = elem.value;
+        }
+      }
+    }
+    const argType: TypeId = this.checkExpr(expr.args[0]!.expr, innerExpected);
     const argRepr: TypeRepr = this.interner.resolve(argType);
     if (argRepr.kind === "Error") {
       return this.errorTypeId;
@@ -3657,9 +3849,9 @@ export class ExprChecker {
       return argType;
     }
     if (argRepr.kind === "Fn") {
-      return this.interner.intern({ kind: "Task", result: argRepr.ret });
+      return this.internTaskType(argRepr.ret);
     }
-    return this.interner.intern({ kind: "Task", result: argType });
+    return this.internTaskType(argType);
   }
 
   /**
@@ -3743,7 +3935,10 @@ export class ExprChecker {
     // the `BUILTINS` table in `common/Builtins.ts`; the body
     // typechecker is permitted to recognize them syntactically because
     // they have no user-overridable signature.
-    const intrinsicResult: { handled: boolean; typeId: TypeId } = this.tryIntrinsicCall(expr);
+    const intrinsicResult: { handled: boolean; typeId: TypeId } = this.tryIntrinsicCall(
+      expr,
+      expected,
+    );
     if (intrinsicResult.handled) {
       return intrinsicResult.typeId;
     }
@@ -3839,6 +4034,21 @@ export class ExprChecker {
       if (path.segments.length === 2) {
         const enumName: string = path.segments[0]!.name;
         const variantName: string = path.segments[1]!.name;
+        // Spec §6.2: `Package::name` disambiguates against same-named
+        // items in the current module (e.g. `core::open` vs `File.open`).
+        // Resolve the package-qualified free function before treating
+        // the first segment as a local type name.
+        const packageFnDefId: DefId | null = this.bodyContext.crossModuleStaticMethodResolver(
+          enumName,
+          "",
+          variantName,
+        );
+        if (packageFnDefId !== null) {
+          const calleeSig: Signature = this.signatureChecker.signatureOf(packageFnDefId);
+          if (calleeSig.kind === "function") {
+            return this.applyResolvedFunctionCall(expr, packageFnDefId, calleeSig, expected);
+          }
+        }
         const typeBinding =
           lookupInScopeChain(this.bodyContext.currentScope, "type", enumName) ??
           this.bodyContext.moduleScope.lookupLocal("type", enumName);
@@ -3917,70 +4127,7 @@ export class ExprChecker {
           if (staticDefId !== null) {
             const calleeSig: Signature = this.signatureChecker.signatureOf(staticDefId);
             if (calleeSig.kind === "function") {
-              const params: readonly ParamInfo[] = calleeSig.params;
-              if (expr.args.length !== params.length) {
-                this.diagnostics.push({
-                  code: E0622_ARG_ARITY_MISMATCH,
-                  message: `function expects ${params.length} argument(s) but got ${expr.args.length}`,
-                  span: expr.span,
-                });
-              }
-              // Typecheck each argument WITHOUT an expected type first
-              // so we can capture its inferred TypeId. This is needed
-              // for generic method type inference: we match the
-              // argument's inferred type against the parameter's
-              // declared type (which may contain TypeVars) to infer
-              // the generic type arguments.
-              //
-              // For `type T` parameters (isTypeParam: true, §11),
-              // the argument is a type expression, not a value
-              // expression. Type-check it as a type and use the
-              // resulting TypeId directly. This handles meta function
-              // calls like `select_type_by_size(CompactStruct)`.
-              const argTypeIds: TypeId[] = [];
-              for (let i: number = 0; i < expr.args.length; i++) {
-                const arg: Arg = expr.args[i]!;
-                const param: ParamInfo | undefined = params[i];
-                if (param !== undefined && param.isTypeParam) {
-                  // Type argument: resolve the expression as a type.
-                  // For a Path expression like `CompactStruct`, this
-                  // resolves to the struct/enum/union type.
-                  const argTypeId: TypeId = this.checkExpr(arg.expr, null);
-                  argTypeIds.push(argTypeId);
-                } else {
-                  const argTypeId: TypeId = this.checkExpr(arg.expr, null);
-                  argTypeIds.push(argTypeId);
-                }
-              }
-              // If the callee is generic, infer the type arguments
-              // by unifying each parameter's declared type with the
-              // corresponding argument's inferred type. Then
-              // substitute the inferred type arguments into the
-              // declared return type to produce the call's result
-              // type.
-              let returnType: TypeRepr | null = calleeSig.returnType;
-              if (calleeSig.genericParams.length > 0 && calleeSig.returnType !== null) {
-                const inferredArgs: TypeId[] = this.inferTypeArgs(calleeSig, argTypeIds);
-                if (inferredArgs.length > 0) {
-                  returnType = this.signatureChecker.substituteTypeVars(
-                    calleeSig.returnType,
-                    calleeSig.genericParams,
-                    inferredArgs,
-                  );
-                  this.validateCalleeWhereClauses(calleeSig, inferredArgs, expr.span);
-                } else {
-                  this.validateCalleeWhereClauses(calleeSig, null, expr.span);
-                }
-              } else {
-                this.validateCalleeWhereClauses(calleeSig, null, expr.span);
-              }
-              this.effectChecker.propagateCallRaises(
-                calleeSig.raises.map((r): TypeId => this.interner.intern(r)),
-                expr.span,
-              );
-              return returnType !== null
-                ? this.interner.intern(returnType)
-                : this.interner.intern({ kind: "Void" });
+              return this.applyResolvedFunctionCall(expr, staticDefId, calleeSig, expected);
             }
           }
         }
@@ -4007,48 +4154,7 @@ export class ExprChecker {
           if (crossFnDefId !== null) {
             const calleeSig: Signature = this.signatureChecker.signatureOf(crossFnDefId);
             if (calleeSig.kind === "function") {
-              const params: readonly ParamInfo[] = calleeSig.params;
-              if (expr.args.length !== params.length) {
-                this.diagnostics.push({
-                  code: E0622_ARG_ARITY_MISMATCH,
-                  message: `function expects ${params.length} argument(s) but got ${expr.args.length}`,
-                  span: expr.span,
-                });
-              }
-              // Typecheck each argument without an expected type
-              // first to capture its inferred TypeId for generic
-              // function type inference.
-              const argTypeIds: TypeId[] = [];
-              for (let i: number = 0; i < expr.args.length; i++) {
-                const arg: Arg = expr.args[i]!;
-                const argTypeId: TypeId = this.checkExpr(arg.expr, null);
-                argTypeIds.push(argTypeId);
-              }
-              // If the callee is generic, infer the type arguments
-              // and substitute them into the declared return type.
-              let returnType: TypeRepr | null = calleeSig.returnType;
-              if (calleeSig.genericParams.length > 0 && calleeSig.returnType !== null) {
-                const inferredArgs: TypeId[] = this.inferTypeArgs(calleeSig, argTypeIds);
-                if (inferredArgs.length > 0) {
-                  returnType = this.signatureChecker.substituteTypeVars(
-                    calleeSig.returnType,
-                    calleeSig.genericParams,
-                    inferredArgs,
-                  );
-                  this.validateCalleeWhereClauses(calleeSig, inferredArgs, expr.span);
-                } else {
-                  this.validateCalleeWhereClauses(calleeSig, null, expr.span);
-                }
-              } else {
-                this.validateCalleeWhereClauses(calleeSig, null, expr.span);
-              }
-              this.effectChecker.propagateCallRaises(
-                calleeSig.raises.map((r): TypeId => this.interner.intern(r)),
-                expr.span,
-              );
-              return returnType !== null
-                ? this.interner.intern(returnType)
-                : this.interner.intern({ kind: "Void" });
+              return this.applyResolvedFunctionCall(expr, crossFnDefId, calleeSig, expected);
             }
           }
         }
@@ -4077,48 +4183,7 @@ export class ExprChecker {
         if (crossDefId !== null) {
           const calleeSig: Signature = this.signatureChecker.signatureOf(crossDefId);
           if (calleeSig.kind === "function") {
-            const params: readonly ParamInfo[] = calleeSig.params;
-            if (expr.args.length !== params.length) {
-              this.diagnostics.push({
-                code: E0622_ARG_ARITY_MISMATCH,
-                message: `function expects ${params.length} argument(s) but got ${expr.args.length}`,
-                span: expr.span,
-              });
-            }
-            // Typecheck each argument without an expected type first
-            // to capture its inferred TypeId for generic method type
-            // inference.
-            const argTypeIds: TypeId[] = [];
-            for (let i: number = 0; i < expr.args.length; i++) {
-              const arg: Arg = expr.args[i]!;
-              const argTypeId: TypeId = this.checkExpr(arg.expr, null);
-              argTypeIds.push(argTypeId);
-            }
-            // If the callee is generic, infer the type arguments and
-            // substitute them into the declared return type.
-            let returnType: TypeRepr | null = calleeSig.returnType;
-            if (calleeSig.genericParams.length > 0 && calleeSig.returnType !== null) {
-              const inferredArgs: TypeId[] = this.inferTypeArgs(calleeSig, argTypeIds);
-              if (inferredArgs.length > 0) {
-                returnType = this.signatureChecker.substituteTypeVars(
-                  calleeSig.returnType,
-                  calleeSig.genericParams,
-                  inferredArgs,
-                );
-                this.validateCalleeWhereClauses(calleeSig, inferredArgs, expr.span);
-              } else {
-                this.validateCalleeWhereClauses(calleeSig, null, expr.span);
-              }
-            } else {
-              this.validateCalleeWhereClauses(calleeSig, null, expr.span);
-            }
-            this.effectChecker.propagateCallRaises(
-              calleeSig.raises.map((r): TypeId => this.interner.intern(r)),
-              expr.span,
-            );
-            return returnType !== null
-              ? this.interner.intern(returnType)
-              : this.interner.intern({ kind: "Void" });
+            return this.applyResolvedFunctionCall(expr, crossDefId, calleeSig, expected);
           }
         }
         // Fall back to cross-module interface method resolution. The
@@ -4151,6 +4216,7 @@ export class ExprChecker {
                 return this.interner.intern({ kind: "Error" });
               });
               return this.applyInterfaceMethodSignature(
+                expr,
                 methodLookup.value,
                 receiverArgTypeIds,
                 expr.args,
@@ -4211,7 +4277,7 @@ export class ExprChecker {
           args: expr.args,
           span: expr.span,
         };
-        return this.checkMethodCall(methodCall);
+        return this.checkDesugaredMethodCall(expr, methodCall);
       }
     }
 
@@ -4279,7 +4345,7 @@ export class ExprChecker {
           args: expr.args,
           span: expr.span,
         };
-        return this.checkMethodCall(methodCall);
+        return this.checkDesugaredMethodCall(expr, methodCall);
       }
       // Qualified interface method call (Spec §8.4):
       // `Interface::method(receiver, args...)` — the first segment
@@ -4310,6 +4376,7 @@ export class ExprChecker {
               return this.interner.intern({ kind: "Error" });
             });
             return this.applyInterfaceMethodSignature(
+              expr,
               methodLookup.value,
               receiverArgTypeIds,
               expr.args,
@@ -4400,6 +4467,7 @@ export class ExprChecker {
     let instantiatedParams: readonly TypeId[] = calleeRepr.params;
     let instantiatedRet: TypeId = calleeRepr.ret;
     let inferredArgsForWhere: readonly TypeId[] | null = null;
+    let constSubstsForWhere: Map<DefId, bigint> | null = null;
     let calleeSigForWhere: Signature | null = null;
     if (expr.callee.kind === "Path") {
       const calleeDefIdRes: LookupResult<DefId> = this.resolveValuePathDefId(expr.callee.path);
@@ -4411,8 +4479,11 @@ export class ExprChecker {
           calleeSigForWhere = calleeSig;
           const pathGenerics = expr.callee.path.segments[0]!.generics;
           let typeArgs: TypeId[] = [];
+          const constSubsts: Map<DefId, bigint> = new Map();
           if (pathGenerics.length > 0) {
-            for (const g of pathGenerics) {
+            for (let gi: number = 0; gi < pathGenerics.length; gi += 1) {
+              const g = pathGenerics[gi]!;
+              const gp: DefId | undefined = calleeSig.genericParams[gi];
               if (g.kind === "Type") {
                 typeArgs.push(
                   resolveTypeNodeWithScope(
@@ -4423,21 +4494,59 @@ export class ExprChecker {
                   ),
                 );
               } else {
-                typeArgs.push(this.errorTypeId);
+                // Const-generic argument (e.g. `gated[7]`). Keep a Usize
+                // TypeId in the type-arg list for substitution; the
+                // integer value is recorded for `where` CTFE.
+                typeArgs.push(this.interner.intern({ kind: "Primitive", prim: "Usize" }));
+                if (gp !== undefined && g.expr.kind === "IntLit") {
+                  constSubsts.set(gp, g.expr.value);
+                }
               }
             }
           } else {
-            // Infer from arguments (pull mode first).
-            const pulledArgTypes: TypeId[] = expr.args.map((a) => this.checkExpr(a.expr, null));
-            typeArgs = this.inferTypeArgs(calleeSig, pulledArgTypes);
-            // Re-check below with substituted expected types; stash
-            // pulled types so we do not double-emit on the first pass
-            // by resetting — instead we only use inference here and
-            // still typecheck against substituted params below.
-            void pulledArgTypes;
+            // Bidirectional inference (Spec §4.7): unify the expected
+            // return type into generic params before pulling from
+            // untyped arguments, so `MutBypass.new(0)` in a
+            // `MutBypass[U64]` field fits `0` as `U64` rather than
+            // defaulting the literal to `I64`.
+            const expectedBindings: Map<number, TypeId> = new Map();
+            if (expected !== null && calleeSig.returnType !== null) {
+              this.unifyForInference(
+                calleeSig.returnType,
+                expected,
+                calleeSig.genericParams,
+                expectedBindings,
+              );
+            }
+            const fromExpected: TypeId[] = calleeSig.genericParams.map((gp: DefId): TypeId => {
+              const bound: TypeId | undefined = expectedBindings.get(gp);
+              return bound ?? this.errorTypeId;
+            });
+            const expectedComplete: boolean =
+              fromExpected.length === calleeSig.genericParams.length &&
+              fromExpected.every((t: TypeId): boolean => this.interner.resolve(t).kind !== "Error");
+            if (expectedComplete) {
+              typeArgs = fromExpected;
+            } else {
+              const pulledArgTypes: TypeId[] = expr.args.map((a) => this.checkExpr(a.expr, null));
+              typeArgs = this.inferTypeArgs(calleeSig, pulledArgTypes);
+              for (let ai: number = 0; ai < typeArgs.length; ai += 1) {
+                if (this.interner.resolve(typeArgs[ai]!).kind !== "Error") {
+                  continue;
+                }
+                const overlay: TypeId | undefined = fromExpected[ai];
+                if (overlay !== undefined && this.interner.resolve(overlay).kind !== "Error") {
+                  typeArgs[ai] = overlay;
+                }
+              }
+              void pulledArgTypes;
+            }
           }
           if (typeArgs.length === calleeSig.genericParams.length) {
             inferredArgsForWhere = typeArgs;
+            if (constSubsts.size > 0) {
+              constSubstsForWhere = constSubsts;
+            }
             instantiatedParams = calleeSig.params.map((p) =>
               this.interner.intern(
                 this.signatureChecker.substituteTypeVars(p.ty, calleeSig.genericParams, typeArgs),
@@ -4553,7 +4662,12 @@ export class ExprChecker {
     // Spec §11.2 / audit §2.22: verify callee where clauses at the call site.
     if (expr.callee.kind === "Path") {
       if (calleeSigForWhere !== null) {
-        this.validateCalleeWhereClauses(calleeSigForWhere, inferredArgsForWhere, expr.span);
+        this.validateCalleeWhereClauses(
+          calleeSigForWhere,
+          inferredArgsForWhere,
+          expr.span,
+          constSubstsForWhere,
+        );
       } else {
         const calleeDefIdRes: LookupResult<DefId> = this.resolveValuePathDefId(expr.callee.path);
         const calleeDefId: DefId | null = calleeDefIdRes.ok ? calleeDefIdRes.value : null;
@@ -4635,6 +4749,171 @@ export class ExprChecker {
       });
       return;
     }
+  }
+
+  /**
+   * Typecheck a Call whose callee DefId is already resolved (package-
+   * qualified free function, static method, or `pkg.Type.method`).
+   *
+   * Bidirectional inference (Spec §4.7) unifies `expected` into the
+   * callee's generic params before arguments are pulled, so
+   * `core.MutBypass.new(0)` in a `MutBypass[U64]` field fits `0` as
+   * `U64` rather than defaulting the literal to `I64`. An
+   * `@intrinsic("mut_bypass_new")` (and the other C-like operators)
+   * is typed through the same intrinsic handlers as a bare name.
+   *
+   * @param expr      - The Call expression.
+   * @param defId     - Resolved callee DefId.
+   * @param calleeSig - Function signature of `defId`.
+   * @param expected  - Expected result type, or `null` in pull mode.
+   * @returns The call's result `TypeId`.
+   */
+  private applyResolvedFunctionCall(
+    expr: Extract<Expr, { kind: "Call" }>,
+    defId: DefId,
+    calleeSig: Signature,
+    expected: TypeId | null,
+  ): TypeId {
+    this.noteResolvedCallee(expr, defId);
+    const intrinsicName: LookupResult<string> = this.intrinsicNameFromSignature(calleeSig);
+    if (intrinsicName.ok) {
+      const intrinsicType: LookupResult<TypeId> = this.typeCLikeIntrinsicByName(
+        expr,
+        intrinsicName.value,
+        expected,
+      );
+      if (intrinsicType.ok) {
+        return intrinsicType.value;
+      }
+    }
+    const params: readonly ParamInfo[] = calleeSig.params;
+    const isVariadic: boolean = this.signatureChecker.isVariadicFunction(defId);
+    if (
+      (!isVariadic && expr.args.length !== params.length) ||
+      (isVariadic && expr.args.length < params.length)
+    ) {
+      this.diagnostics.push({
+        code: E0622_ARG_ARITY_MISMATCH,
+        message: isVariadic
+          ? `variadic function expects at least ${params.length} argument(s) but got ${expr.args.length}`
+          : `function expects ${params.length} argument(s) but got ${expr.args.length}`,
+        span: expr.span,
+      });
+    }
+    let typeArgs: TypeId[] = [];
+    if (calleeSig.genericParams.length > 0) {
+      const expectedBindings: Map<number, TypeId> = new Map();
+      if (expected !== null && calleeSig.returnType !== null) {
+        this.unifyForInference(
+          calleeSig.returnType,
+          expected,
+          calleeSig.genericParams,
+          expectedBindings,
+        );
+      }
+      const fromExpected: TypeId[] = calleeSig.genericParams.map((gp: DefId): TypeId => {
+        const bound: TypeId | undefined = expectedBindings.get(gp);
+        return bound ?? this.errorTypeId;
+      });
+      const expectedComplete: boolean =
+        fromExpected.length === calleeSig.genericParams.length &&
+        fromExpected.every((t: TypeId): boolean => this.interner.resolve(t).kind !== "Error");
+      if (expectedComplete) {
+        typeArgs = fromExpected;
+      } else {
+        const pulledArgTypes: TypeId[] = expr.args.map((a) => this.checkExpr(a.expr, null));
+        typeArgs = this.inferTypeArgs(calleeSig, pulledArgTypes);
+        for (let ai: number = 0; ai < typeArgs.length; ai += 1) {
+          if (this.interner.resolve(typeArgs[ai]!).kind !== "Error") {
+            continue;
+          }
+          const overlay: TypeId | undefined = fromExpected[ai];
+          if (overlay !== undefined && this.interner.resolve(overlay).kind !== "Error") {
+            typeArgs[ai] = overlay;
+          }
+        }
+      }
+    }
+    const instantiatedParams: TypeId[] = params.map((p: ParamInfo): TypeId => {
+      if (typeArgs.length === calleeSig.genericParams.length && typeArgs.length > 0) {
+        return this.interner.intern(
+          this.signatureChecker.substituteTypeVars(p.ty, calleeSig.genericParams, typeArgs),
+        );
+      }
+      return this.interner.intern(p.ty);
+    });
+    const argLimit: number = Math.min(expr.args.length, instantiatedParams.length);
+    for (let i: number = 0; i < expr.args.length; i += 1) {
+      const arg: Arg = expr.args[i]!;
+      if (i >= argLimit) {
+        void this.checkExpr(arg.expr, null);
+        continue;
+      }
+      if (params[i]!.isTypeParam) {
+        void this.checkExpr(arg.expr, null);
+        continue;
+      }
+      const paramType: TypeId = instantiatedParams[i]!;
+      const diagStart: number = this.diagnostics.length;
+      const argType: TypeId = this.checkExpr(arg.expr, paramType);
+      if (this.typesCompatible(argType, paramType)) {
+        continue;
+      }
+      if (this.tryViewCoerceArgument(argType, paramType, arg.expr.span)) {
+        this.suppressMismatchDiagnosticsSince(diagStart, arg.expr.span);
+        continue;
+      }
+      if (!this.hasMismatchDiagnosticSince(diagStart, arg.expr.span)) {
+        void this.coerceOrCheck(argType, paramType, arg.expr.span);
+      }
+    }
+    if (typeArgs.length === calleeSig.genericParams.length && typeArgs.length > 0) {
+      this.validateCalleeWhereClauses(calleeSig, typeArgs, expr.span);
+    } else {
+      this.validateCalleeWhereClauses(calleeSig, null, expr.span);
+    }
+    this.effectChecker.propagateCallRaises(
+      calleeSig.raises.map((r): TypeId => this.interner.intern(r)),
+      expr.span,
+    );
+    if (calleeSig.returnType === null) {
+      return this.interner.intern({ kind: "Void" });
+    }
+    if (typeArgs.length === calleeSig.genericParams.length && typeArgs.length > 0) {
+      return this.interner.intern(
+        this.signatureChecker.substituteTypeVars(
+          calleeSig.returnType,
+          calleeSig.genericParams,
+          typeArgs,
+        ),
+      );
+    }
+    return this.interner.intern(calleeSig.returnType);
+  }
+
+  /**
+   * Typecheck a Path-shaped `receiver.method(args)` Call after
+   * desugaring it to a {@link MethodCall}.
+   *
+   * The parser emits `Call(Path(receiver, method), args)` for
+   * `rx.recv()`. Recording the resolved callee on the original Call
+   * (not only the synthetic MethodCall) lets Phase 8 emit a
+   * `GlobalRef` instead of `Const(Null)` (Spec §8.4 / Master Plan §14.1).
+   *
+   * @param originalCall - The source Call expression.
+   * @param methodCall   - The synthetic MethodCall.
+   * @returns The method's result type.
+   */
+  private checkDesugaredMethodCall(
+    originalCall: Extract<Expr, { kind: "Call" }>,
+    methodCall: Extract<Expr, { kind: "MethodCall" }>,
+  ): TypeId {
+    const result: TypeId = this.checkMethodCall(methodCall);
+    const methodTyping = this.exprTyping.get(methodCall);
+    if (methodTyping !== undefined && methodTyping.resolvedCalleeDefId !== null) {
+      this.noteResolvedCallee(originalCall, methodTyping.resolvedCalleeDefId);
+    }
+    return result;
   }
 
   /**
@@ -4896,6 +5175,7 @@ export class ExprChecker {
       if (matchingIfaces.length === 1) {
         const match = matchingIfaces[0]!;
         return this.applyInterfaceMethodSignature(
+          expr,
           match.methodSig,
           match.ifaceInstance.args,
           expr.args,
@@ -4913,6 +5193,7 @@ export class ExprChecker {
         );
         if (methodLookup.ok) {
           return this.applyInterfaceMethodSignature(
+            expr,
             methodLookup.value,
             interfaceProbe.args,
             expr.args,
@@ -4953,6 +5234,7 @@ export class ExprChecker {
         methodName,
         expr.args,
         expr.span,
+        expr,
       );
       if (tier3Result.ok) {
         return tier3Result.value;
@@ -5037,6 +5319,7 @@ export class ExprChecker {
    * @param methodName  - The method name to resolve.
    * @param callArgs    - The call's argument list (after `self`).
    * @param span        - Source span of the method call.
+   * @param callExpr    - The `MethodCall` AST node (for callee DefId facts).
    * @returns `Ok` with the resolved return type, or `Err` with the
    *          skip reason if Tier 3 does not apply.
    */
@@ -5045,6 +5328,7 @@ export class ExprChecker {
     methodName: string,
     callArgs: readonly Arg[],
     span: SourceSpan,
+    callExpr: Expr,
   ): Result<TypeId, Tier3SkipReason> {
     const clauses: readonly WhereClause[] = this.bodyContext.whereClauses;
     if (clauses.length === 0) {
@@ -5150,6 +5434,7 @@ export class ExprChecker {
           // stays as the TypeVar (already the concrete Self stand-in).
           return ok(
             this.applyInterfaceMethodSignature(
+              callExpr,
               methodLookup.value,
               boundGenericArgs,
               callArgs,
@@ -5199,6 +5484,11 @@ export class ExprChecker {
    * (e.g. `[U64]` for `ChannelReceiver[U64]`) so the returned type
    * reflects the concrete receiver.
    *
+   * @param callExpr      - The `Call` / `MethodCall` AST node. Records
+   *                        {@link TypedExprInfo.resolvedCalleeDefId} so
+   *                        `mir_of` can read `raises` from the method
+   *                        signature (source-present InterfaceDecl or
+   *                        AMU-primed contract) without re-guessing.
    * @param methodSig     - The interface method's resolved signature
    *                        (returned by `lookupInterfaceMethod`).
    * @param receiverArgs  - The receiver's instantiated generic args
@@ -5219,6 +5509,7 @@ export class ExprChecker {
    * @returns The method's (substituted) return type as a TypeId.
    */
   private applyInterfaceMethodSignature(
+    callExpr: Expr,
     methodSig: Signature,
     receiverArgs: readonly TypeId[],
     callArgs: readonly Arg[],
@@ -5226,6 +5517,7 @@ export class ExprChecker {
     includeSelf: boolean,
     concreteSelf: TypeId | null,
   ): TypeId {
+    this.noteResolvedCallee(callExpr, methodSig.defId);
     const params: readonly ParamInfo[] = methodSig.params;
     // Per the receiver-form convention (`recv.method(args...)`), the
     // method's first parameter is `self` and is NOT included in the
@@ -5608,6 +5900,7 @@ export class ExprChecker {
     calleeSig: Signature,
     inferredArgs: readonly TypeId[] | null,
     span: SourceSpan,
+    constSubsts: ReadonlyMap<DefId, bigint> | null = null,
   ): void {
     if (calleeSig.whereClauses.length === 0) {
       return;
@@ -5621,13 +5914,15 @@ export class ExprChecker {
         substs.set(gp, this.interner.intern({ kind: "TypeVar", id: gp }));
       }
     }
+    const host: WhereCtfeHost | null = this.bodyContext.whereCtfeHost ?? null;
     const solver: WhereSolver = new WhereSolver(
       this.interner,
       this.signatureChecker,
       this.bodyContext.moduleScope,
       this.bodyContext.conformanceEnv,
+      host,
     );
-    solver.solve(calleeSig.whereClauses, substs, span);
+    solver.solve(calleeSig.whereClauses, substs, span, constSubsts ?? new Map());
     for (const d of solver.diagnosticsRef) {
       this.diagnostics.push(d);
     }
@@ -5658,10 +5953,12 @@ export class ExprChecker {
       const varId: number = paramRepr.id;
       const isGenericParam: boolean = genericParams.some((p: DefId) => (p as number) === varId);
       if (isGenericParam) {
-        // Don't overwrite an existing binding (first binding wins).
-        if (!bindings.has(varId)) {
-          bindings.set(varId, argTypeId);
+        const argRepr: TypeRepr = this.interner.resolve(argTypeId);
+        if (argRepr.kind === "TypeVar") {
+          this.unifier.unionVars(varId, argRepr.id);
         }
+        this.unifier.bind(varId, argTypeId);
+        this.unifier.collectBindings(genericParams, bindings);
       }
       return;
     }
@@ -5805,6 +6102,48 @@ export class ExprChecker {
   }
 
   /**
+   * Whether `typeId` is `Task[_]` (intrinsic or `struct Task`).
+   *
+   * @param typeId - Type to test.
+   * @returns `true` when the type is a Task wrapper.
+   */
+  private isTaskType(typeId: TypeId): boolean {
+    return this.intrinsicElemTypeId(this.interner.resolve(typeId), "Task").ok;
+  }
+
+  /**
+   * Intern `Task[payload]`, preferring `core`'s concrete `struct Task`
+   * so spawn/await/async-block types share one DefId with `extend Task`
+   * (Master Plan §15.4).
+   *
+   * @param payload - Task result type `T`.
+   * @returns Interned Task type.
+   */
+  private internTaskType(payload: TypeId): TypeId {
+    const coreScope = this.signatureChecker.defTableRef.lookupModuleNamespace("core");
+    if (coreScope !== undefined) {
+      const taskBinding = coreScope.lookupLocal("type", "Task");
+      if (taskBinding !== null && !isBuiltinDefId(taskBinding.defId)) {
+        const entry = this.signatureChecker.defTableRef.lookup(taskBinding.defId);
+        if (
+          entry !== undefined &&
+          (entry.kind === "struct" ||
+            entry.kind === "opaqueType" ||
+            entry.kind === "enum" ||
+            entry.kind === "union")
+        ) {
+          return this.interner.intern({
+            kind: "Struct",
+            defId: taskBinding.defId,
+            args: [payload],
+          });
+        }
+      }
+    }
+    return this.interner.intern({ kind: "Task", result: payload });
+  }
+
+  /**
    * Element type of a builtin wrapper (`Task[T]`, `Maybe[T]`, `MutBypass[T]`)
    * whether encoded as a dedicated TypeRepr or as a Struct with that name.
    *
@@ -5911,6 +6250,36 @@ export class ExprChecker {
    * Typecheck a field access `expr.field`.
    */
   private checkFieldAccess(expr: Extract<Expr, { kind: "FieldAccess" }>): TypeId {
+    // Quote splice `EnumName.#{ident}` is a FieldAccess, not a Path
+    // (Master Plan §12.3.1 / `Alignment.#{align_ident}` in `std.print`).
+    // Resolve as variant injection, including origin-module tags, before
+    // treating `EnumName` as a value expression (which would be E0620).
+    if (
+      expr.base.kind === "Path" &&
+      expr.field.kind === "Name" &&
+      expr.base.path.segments.length >= 1
+    ) {
+      const segs: readonly PathSegment[] = expr.base.path.segments;
+      const enumName: string = segs[segs.length - 1]!.name;
+      const originId: number | undefined =
+        segs[segs.length - 1]!.originModuleId ??
+        segs[0]!.originModuleId ??
+        expr.field.originModuleId;
+      const originTypeDefRes: LookupResult<DefId> =
+        originId !== undefined
+          ? this.bodyContext.resolveOriginModuleName(originId, enumName, "type")
+          : notFound<DefId>();
+      const typeBinding =
+        lookupInScopeChain(this.bodyContext.currentScope, "type", enumName) ??
+        this.bodyContext.moduleScope.lookupLocal("type", enumName) ??
+        (originTypeDefRes.ok ? { defId: originTypeDefRes.value } : null);
+      if (typeBinding !== null) {
+        const sig: Signature = this.signatureChecker.signatureOf(typeBinding.defId);
+        if (sig.kind === "enum") {
+          return this.interner.intern(sig.selfType);
+        }
+      }
+    }
     const baseType: TypeId = this.checkExpr(expr.base, null);
     const baseRepr: TypeRepr = this.interner.resolve(baseType);
     if (baseRepr.kind === "Error") {
@@ -7292,10 +7661,14 @@ export class ExprChecker {
    */
   private checkAwait(expr: Extract<Expr, { kind: "Await" }>): TypeId {
     const innerType: TypeId = this.checkExpr(expr.expr, null);
-    this.effectChecker.validateAwait(expr.span);
+    this.effectChecker.validateAwait(expr.span, this.isTaskType(innerType));
     const innerRepr: TypeRepr = this.interner.resolve(innerType);
     if (innerRepr.kind === "Task") {
       return innerRepr.result;
+    }
+    const taskElem: LookupResult<TypeId> = this.intrinsicElemTypeId(innerRepr, "Task");
+    if (taskElem.ok) {
+      return taskElem.value;
     }
     return innerType;
   }
@@ -7324,10 +7697,13 @@ export class ExprChecker {
     if (innerRepr.kind === "Task") {
       return innerType;
     }
-    if (innerRepr.kind === "Fn") {
-      return this.interner.intern({ kind: "Task", result: innerRepr.ret });
+    if (this.isTaskType(innerType)) {
+      return innerType;
     }
-    return this.interner.intern({ kind: "Task", result: innerType });
+    if (innerRepr.kind === "Fn") {
+      return this.internTaskType(innerRepr.ret);
+    }
+    return this.internTaskType(innerType);
   }
 
   /**
@@ -7492,7 +7868,7 @@ export class ExprChecker {
     this.effectChecker.pushContext(this.bodyContext.enterAsync(this.effectChecker.current));
     const bodyType: TypeId = this.checkStmtList(expr.body, null);
     this.effectChecker.popContext();
-    return this.interner.intern({ kind: "Task", result: bodyType });
+    return this.internTaskType(bodyType);
   }
 
   /**
@@ -9571,32 +9947,47 @@ export class ExprChecker {
       }
       return expected !== null && this.typesCompatible(a, expected) ? expected : a;
     }
-    const aRepr: TypeRepr = this.interner.resolve(a);
-    const bRepr: TypeRepr = this.interner.resolve(b);
+    let aRepr: TypeRepr = this.interner.resolve(a);
+    let bRepr: TypeRepr = this.interner.resolve(b);
+    if (aRepr.kind === "TypeVar" && bRepr.kind === "TypeVar") {
+      this.unifier.unionVars(aRepr.id, bRepr.id);
+    } else if (aRepr.kind === "TypeVar") {
+      this.unifier.bind(aRepr.id, b);
+    } else if (bRepr.kind === "TypeVar") {
+      this.unifier.bind(bRepr.id, a);
+    }
+    const aBound: TypeId | undefined =
+      aRepr.kind === "TypeVar" ? this.unifier.resolved(aRepr.id) : undefined;
+    const bBound: TypeId | undefined =
+      bRepr.kind === "TypeVar" ? this.unifier.resolved(bRepr.id) : undefined;
+    const aEff: TypeId = aBound ?? a;
+    const bEff: TypeId = bBound ?? b;
+    aRepr = this.interner.resolve(aEff);
+    bRepr = this.interner.resolve(bEff);
     if (aRepr.kind === "Never") {
-      return b;
+      return bEff;
     }
     if (bRepr.kind === "Never") {
-      return a;
+      return aEff;
     }
     if (aRepr.kind === "Error" || bRepr.kind === "Error") {
       return this.errorTypeId;
     }
     // Same type: identity (possibly coerced to expected).
-    if (this.typesCompatible(a, b)) {
-      if (expected !== null && !this.typesCompatible(a, expected)) {
-        return this.coerceOrCheck(a, expected, span);
+    if (this.typesCompatible(aEff, bEff)) {
+      if (expected !== null && !this.typesCompatible(aEff, expected)) {
+        return this.coerceOrCheck(aEff, expected, span);
       }
-      return expected !== null && this.typesCompatible(a, expected) ? expected : a;
+      return expected !== null && this.typesCompatible(aEff, expected) ? expected : aEff;
     }
     // Differing branch types → candidate sum T | U (Spec §7.1).
-    const sumType: TypeId = this.interner.intern({ kind: "Sum", arms: [a, b] });
+    const sumType: TypeId = this.interner.intern({ kind: "Sum", arms: [aEff, bEff] });
     if (expected === null) {
       return sumType;
     }
     // Both arms already match the expected type (e.g. after push-mode
     // checking of each arm) → expression type is expected.
-    if (this.typesCompatible(a, expected) && this.typesCompatible(b, expected)) {
+    if (this.typesCompatible(aEff, expected) && this.typesCompatible(bEff, expected)) {
       return expected;
     }
     // Context accepts the inferred sum (e.g. expected is itself a Sum).
@@ -9788,10 +10179,22 @@ export class ExprChecker {
       }
       return notFound<DefId>();
     }
-    // Multi-segment package-qualified value (`core.unsafe_detach`):
-    // look up the final segment in the MODULE scope (imports flatten
-    // to the last name in the module scope for most packages).
-    // Same rationale as above: do not resolve locals here.
+    // Multi-segment package-qualified value (`core::open`): look up the
+    // last segment in that package's value namespace (Spec §6.2). Do
+    // not use the current module's `open` / `read` / `write` (those
+    // names are File methods in `std`).
+    if (path.segments.length >= 2) {
+      const packageName: string = path.segments[0]!.name;
+      const lastName: string = path.segments[path.segments.length - 1]!.name;
+      const packageFnDefId: DefId | null = this.bodyContext.crossModuleStaticMethodResolver(
+        packageName,
+        "",
+        lastName,
+      );
+      if (packageFnDefId !== null) {
+        return ok<DefId, NotFound>(packageFnDefId);
+      }
+    }
     const lastName: string = path.segments[path.segments.length - 1]!.name;
     const lastBinding = this.bodyContext.moduleScope.lookupLocal("value", lastName);
     if (lastBinding === null) {
@@ -10949,15 +11352,72 @@ function binOpInterfaceName(op: BinOp): LookupResult<string> {
       return ok<string, NotFound>("Shr");
     case "==":
     case "!=":
-    case "<":
-    case ">":
-    case "<=":
-    case ">=":
       return ok<string, NotFound>("Equatable");
+    case "<":
+      return ok<string, NotFound>("Less");
+    case ">":
+      return ok<string, NotFound>("Greater");
+    case "<=":
+      return ok<string, NotFound>("LessEq");
+    case ">=":
+      return ok<string, NotFound>("GreaterEq");
     case "and":
     case "or":
       // Logical operators do not desugar to interface method calls;
       // they always return Bool and require Bool operands.
+      return notFound<string>();
+  }
+}
+
+/**
+ * Map a source binary operator to the Spec §7.7 interface method name
+ * (`Add::add`, `Equatable::eq`, `Less::lt`, …).
+ *
+ * @param op - The binary operator.
+ * @returns `LookupResult<string>` — succeeds with the method name, or
+ *          fails with `NotFound` for logical `and`/`or`.
+ */
+function binOpMethodName(op: BinOp): LookupResult<string> {
+  switch (op) {
+    case "+":
+      return ok<string, NotFound>("add");
+    case "-":
+      return ok<string, NotFound>("sub");
+    case "*":
+      return ok<string, NotFound>("mul");
+    case "/":
+      return ok<string, NotFound>("div");
+    case "%":
+      return ok<string, NotFound>("rem");
+    case "+%":
+      return ok<string, NotFound>("wrap_add");
+    case "-%":
+      return ok<string, NotFound>("wrap_sub");
+    case "*%":
+      return ok<string, NotFound>("wrap_mul");
+    case "&":
+      return ok<string, NotFound>("bit_and");
+    case "|":
+      return ok<string, NotFound>("bit_or");
+    case "^":
+      return ok<string, NotFound>("bit_xor");
+    case "<<":
+      return ok<string, NotFound>("shl");
+    case ">>":
+      return ok<string, NotFound>("shr");
+    case "==":
+    case "!=":
+      return ok<string, NotFound>("eq");
+    case "<":
+      return ok<string, NotFound>("lt");
+    case ">":
+      return ok<string, NotFound>("gt");
+    case "<=":
+      return ok<string, NotFound>("le");
+    case ">=":
+      return ok<string, NotFound>("ge");
+    case "and":
+    case "or":
       return notFound<string>();
   }
 }
