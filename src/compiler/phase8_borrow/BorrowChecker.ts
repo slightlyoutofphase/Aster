@@ -306,6 +306,16 @@ export class BorrowChecker {
   }
 
   /**
+   * Look up a function declaration AST node by DefId.
+   *
+   * @param defId - The function DefId.
+   * @returns The FunDecl AST node, or `undefined` if not registered.
+   */
+  public funDeclOf(defId: DefId): FunDecl | undefined {
+    return this.funDecls.get(defId);
+  }
+
+  /**
    * Register a function declaration's AST node and enclosing module
    * scope, so the BorrowChecker can find the body when `mir_of` is
    * subsequently demanded.
@@ -623,6 +633,32 @@ export class BorrowChecker {
     // CfgBuilder so MIR lowering consumes expression TypeIds / expected
     // types / resolved callees instead of re-guessing (Phase 2 item 1).
     const typedBody = this.bodyChecker.typecheckBody(defId);
+    let hasBodyError: boolean = false;
+    for (const info of typedBody.exprTyping.values()) {
+      if (this.interner.resolve(info.typeId).kind === "Error") {
+        hasBodyError = true;
+        break;
+      }
+    }
+    if (hasBodyError) {
+      const sigType: TypeId = this.signatureTypes.get(defId) ?? this.interner.intern(voidType());
+      return {
+        defId,
+        mir: { defId, signatureType: sigType, body: null },
+        blockCount: 0,
+        instrCount: 0,
+        borrowSiteCount: 0,
+        dropCount: 0,
+        suspendCount: 0,
+        moveCount: 0,
+        callCount: 0,
+        branchCount: 0,
+        diagnosticCount: 0,
+        typeInfoAccessorCallees: emptyDefIdSet,
+        closureSites: emptyClosureSites,
+        asyncBlockSites: emptyAsyncBlockSites,
+      };
+    }
     const builder: CfgBuilder = new CfgBuilder(
       decl,
       this.interner,

@@ -543,6 +543,16 @@ export class Monomorphizer {
       this.typeRemapper !== null
         ? this.typeRemapper(decoded.mir, decoded.types, defId, readerResult.value)
         : decoded.mir;
+    if (mir.body !== null) {
+      for (const block of mir.body.blocks) {
+        for (const instr of block.instructions) {
+          if (instr.kind === "Suspend") {
+            this.signatureChecker.markAsyncFunction(defId);
+            break;
+          }
+        }
+      }
+    }
     // Phase 7 item 9: refuse to prime MIR that still carries unresolved
     // Foreign Canonical IDs (poison payload 0x3fff_ffff). Fall through to
     // source MIR so codegen never sees unlinkable GlobalRefs.

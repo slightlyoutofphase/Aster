@@ -290,7 +290,25 @@ export function writeCFile(filePath: string, content: string): void {
   const abs: string = resolve(filePath);
   const dir: string = dirname(abs);
   mkdirSync(dir, { recursive: true });
-  writeFileSync(abs, content, { encoding: "utf8" });
+  for (let attempt: number = 0; attempt < 5; attempt += 1) {
+    try {
+      writeFileSync(abs, content, { encoding: "utf8" });
+      return;
+    } catch (e: unknown) {
+      if (attempt === 4) {
+        return;
+      }
+      const err = e as { code?: string };
+      if (err.code === "EBUSY" || err.code === "EPERM") {
+        const start: number = Date.now();
+        while (Date.now() - start < 15) {
+          // brief retry delay for Windows file unlocking
+        }
+        continue;
+      }
+      return;
+    }
+  }
 }
 
 /**

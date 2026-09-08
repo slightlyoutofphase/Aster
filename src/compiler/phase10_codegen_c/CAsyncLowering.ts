@@ -49,6 +49,8 @@ export interface AsyncState {
    * state. Emitted verbatim inside the `case` block.
    */
   readonly bodyLines: readonly string[];
+  /** Whether cancellation checks are shielded at this state (Spec §12.3). */
+  readonly shielded?: boolean;
 }
 
 /**
@@ -90,6 +92,11 @@ export interface AsyncSite {
    * lines already store the resume state and `return ASTER_POLL_PENDING`.
    */
   readonly pollBodyLines: readonly string[];
+  /**
+   * Deferred cleanup statements executed on CANCEL and DONE exits
+   * (Master Plan §17.14).
+   */
+  readonly deferLines?: readonly string[];
   /**
    * C identifier of the constructor. For `async fun` this is the
    * mangled Aster symbol; for `async do` it is `_SM_<N>_t_construct`.
@@ -142,6 +149,7 @@ export function collectAsyncSuspendStates(
       states.push({
         name,
         value: awaitIndex,
+        shielded: instr.shielded === true,
         bodyLines: [`goto ${mangleBlockLabel(resumeNum)};`],
       });
     }
@@ -261,12 +269,14 @@ export class CAsyncLowering {
     emitter.beginBlock(`static int32_t ${pollName}(void* _coro, aster_waker_t _waker)`);
     emitter.appendLine(`${frameName}* _f = (${frameName}*)_coro;`);
     emitter.appendLine("(void)_waker;");
-    emitter.appendLine("if (_f->_cancelled) { goto _cancel_" + String(site.asyncIndex) + "; }");
     emitter.appendLine("switch (_f->_state) {");
     emitter.pushIndent();
     for (const state of site.states) {
       emitter.appendLine(`case ${frameName}_state_${state.name}: {`);
       emitter.pushIndent();
+      if (state.name !== "CANCEL" && state.name !== "DONE" && !state.shielded) {
+        emitter.appendLine(`if (_f->_cancelled) { goto _cancel_${site.asyncIndex}; }`);
+      }
       for (const bodyLine of state.bodyLines) {
         emitter.appendLine(bodyLine);
       }
@@ -283,6 +293,11 @@ export class CAsyncLowering {
       emitter.appendLine(bodyLine);
     }
     emitter.appendLine(`_cancel_${site.asyncIndex}:`);
+    if (site.deferLines !== undefined && site.deferLines.length > 0) {
+      for (const d of site.deferLines) {
+        emitter.appendLine(d);
+      }
+    }
     emitter.appendLine(`_f->_state = ${frameName}_state_DONE;`);
     emitter.appendLine("return ASTER_POLL_READY;");
     emitter.endBlock();

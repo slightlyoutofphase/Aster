@@ -210,6 +210,9 @@ export class CTypeLayout {
     this.constValues = constValues;
     this.namespaceResolver = namespaceResolver;
     this.ice = ice;
+    this.emittedTypedefs.add("aster_span_uint8_t_t");
+    this.emittedTypedefs.add("aster_text_t");
+    this.emittedTypedefs.add("aster_bytes_t");
   }
 
   /**
@@ -247,23 +250,96 @@ export class CTypeLayout {
    * C type name for an interface-vtable operand (Master Plan §17.8).
    *
    * `Self` / `ref Self` / `ptr Self` erase to `void*` / `const void*`
-   * without demanding layout (the existential ABI). Any other
-   * unsubstituted hole returns `null` so the caller can skip this
+   * without demanding layout (the existential ABI). Any associated
+   * types (e.g. `Element` in `Maybe[Element]`) are also erased to `void*`.
+   * Any other unsubstituted hole returns `null` so the caller can skip this
    * unspecialized interface template instead of emitting incorrect C.
    *
    * @param typeId - Method parameter, return, or `raises` type.
    * @returns The C type name, or `NotFound` when the type is not representable.
    */
   public vtableOperandCType(typeId: TypeId): LookupResult<string> {
-    const erased: LookupResult<string> = this.vtableSelfEraseCType(typeId);
-    if (erased.ok) {
-      return erased;
+    const erasedSelf: LookupResult<string> = this.vtableSelfEraseCType(typeId);
+    if (erasedSelf.ok) {
+      return erasedSelf;
     }
-    if (this.isUnsubstitutedHole(typeId)) {
+    const erasedAssoc: TypeId = this.eraseAssociatedTypesForVtable(typeId);
+    if (this.isUnsubstitutedHole(erasedAssoc)) {
       return notFound<string>();
     }
-    const record: CTypeRecord = this.layoutOf(typeId);
+    const record: CTypeRecord = this.layoutOf(erasedAssoc);
     return ok<string, NotFound>(record.cTypeName === "aster_void_t" ? "void" : record.cTypeName);
+  }
+
+  /**
+   * Erase associated types in an interface method return/parameter type to `void*`.
+   *
+   * Per Master Plan §17.8, the type-erased vtable ABI erases abstract associated
+   * types (such as `Element` in `Seq::next(self) -> Maybe[Element]`) to `void*`.
+   *
+   * @param typeId - The type to erase.
+   * @returns The type with associated types replaced by `void*`.
+   */
+  public eraseAssociatedTypesForVtable(typeId: TypeId): TypeId {
+    const repr = this.interner.resolve(typeId);
+    switch (repr.kind) {
+      case "TypeVar":
+        return this.interner.intern({
+          kind: "Ptr",
+          inner: this.interner.intern({ kind: "Void" }),
+        });
+      case "Opaque": {
+        const entry = this.defTable.lookup(repr.defId);
+        if (
+          entry !== undefined &&
+          (entry.kind === "associatedType" || entry.kind === "genericParam")
+        ) {
+          return this.interner.intern({
+            kind: "Ptr",
+            inner: this.interner.intern({ kind: "Void" }),
+          });
+        }
+        return typeId;
+      }
+      case "Ref":
+        return this.interner.intern({
+          kind: "Ref",
+          inner: this.eraseAssociatedTypesForVtable(repr.inner),
+          mutable: repr.mutable,
+        });
+      case "Ptr":
+        return this.interner.intern({
+          kind: "Ptr",
+          inner: this.eraseAssociatedTypesForVtable(repr.inner),
+        });
+      case "Maybe":
+        return this.interner.intern({
+          kind: "Maybe",
+          inner: this.eraseAssociatedTypesForVtable(repr.inner),
+        });
+      case "Task":
+        return this.interner.intern({
+          kind: "Task",
+          result: this.eraseAssociatedTypesForVtable(repr.result),
+        });
+      case "Primitive":
+      case "Struct":
+      case "Enum":
+      case "Union":
+      case "Tuple":
+      case "Array":
+      case "Span":
+      case "Fn":
+      case "Sum":
+      case "Never":
+      case "Void":
+      case "MutBypass":
+      case "EnumVariant":
+      case "Error":
+      case "Any":
+      case "StructRecord":
+        return typeId;
+    }
   }
 
   /**
@@ -2193,10 +2269,8 @@ export class CTypeLayout {
     switch (repr.kind) {
       case "Error":
         return false;
-      case "TypeVar": {
-        const sym: SymbolEntry | undefined = this.defTable.lookup(repr.id as DefId);
-        return sym !== undefined && (sym.kind === "genericParam" || sym.kind === "associatedType");
-      }
+      case "TypeVar":
+        return true;
       case "Primitive":
       case "Never":
       case "Void":

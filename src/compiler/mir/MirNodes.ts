@@ -259,7 +259,12 @@ export type MirInstr =
     }
   | { readonly kind: "Return"; readonly value: Operand; readonly span?: SourceSpan }
   | { readonly kind: "Drop"; readonly place: Place; readonly span?: SourceSpan }
-  | { readonly kind: "Suspend"; readonly resumeBlock: BlockId; readonly span?: SourceSpan };
+  | {
+      readonly kind: "Suspend";
+      readonly resumeBlock: BlockId;
+      readonly shielded?: boolean;
+      readonly span?: SourceSpan;
+    };
 
 /**
  * The discriminant string of a {@link MirInstr}.

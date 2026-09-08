@@ -408,7 +408,6 @@ const INTRINSIC_FN_NAMES: readonly string[] = [
   "type_info",
   "spawn",
   "await",
-  "yield_now",
 ];
 
 /**

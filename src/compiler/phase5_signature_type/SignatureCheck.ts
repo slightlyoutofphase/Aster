@@ -4270,10 +4270,9 @@ export class SignatureChecker {
   private substOpaque(repr: TypeRepr, targetDefId: DefId, replacement: TypeRepr): TypeRepr {
     switch (repr.kind) {
       case "Opaque":
-        // Top-level Opaque (not nested inside Ptr/Ref) — do NOT
-        // substitute. This case is reached when the Opaque is the
-        // direct field type (not wrapped in a pointer). The
-        // codegen's `layoutOpaque` recovery handles it.
+        if (repr.defId === targetDefId) {
+          return replacement;
+        }
         return repr;
       case "Ptr": {
         const inner: TypeRepr = this.interner.resolve(repr.inner);
@@ -4385,10 +4384,42 @@ export class SignatureChecker {
         }
         return { kind: "Span", elem: this.interner.intern(newElem) };
       }
-      case "Fn":
-        // Intentionally do NOT recurse into Fn params/ret/raises.
-        // See the method doc for the rationale.
-        return repr;
+      case "Fn": {
+        let changed: boolean = false;
+        const newParams: TypeId[] = repr.params.map((t) => {
+          const r: TypeRepr = this.substOpaque(this.interner.resolve(t), targetDefId, replacement);
+          if (r !== this.interner.resolve(t)) {
+            changed = true;
+          }
+          return this.interner.intern(r);
+        });
+        const retR: TypeRepr = this.substOpaque(
+          this.interner.resolve(repr.ret),
+          targetDefId,
+          replacement,
+        );
+        let newRet: TypeId = repr.ret;
+        if (retR !== this.interner.resolve(repr.ret)) {
+          changed = true;
+          newRet = this.interner.intern(retR);
+        }
+        const newRaises: TypeId[] = repr.raises.map((t) => {
+          const r: TypeRepr = this.substOpaque(this.interner.resolve(t), targetDefId, replacement);
+          if (r !== this.interner.resolve(t)) {
+            changed = true;
+          }
+          return this.interner.intern(r);
+        });
+        if (!changed) {
+          return repr;
+        }
+        return {
+          kind: "Fn",
+          params: newParams,
+          ret: newRet,
+          raises: newRaises,
+        };
+      }
       case "Sum": {
         let changed: boolean = false;
         const arms: TypeId[] = repr.arms.map((t) => {
@@ -4949,6 +4980,15 @@ export class SignatureChecker {
    */
   public isUnsafeFunction(defId: DefId): boolean {
     return this.unsafeFunctionDefIds.has(defId);
+  }
+
+  /**
+   * Explicitly mark a DefId as an async function (e.g. when loaded from AMU).
+   *
+   * @param defId - The DefId to mark.
+   */
+  public markAsyncFunction(defId: DefId): void {
+    this.asyncFunctionDefIds.add(defId);
   }
 
   /**

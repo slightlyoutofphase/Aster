@@ -1815,6 +1815,9 @@ export class QueryOrchestrator {
       typedBody = this.bodyChecker.typecheckBody(defId as DefId);
     }
     this.bodyChecker.setExpansionDiagnosticContext(notFound<ExpansionContext>(), null);
+    this.bodyTypecheckCount += 1;
+    this.bodyExprCount += typedBody.exprCount;
+    this.bodyStmtCount += typedBody.stmtCount;
     return ok<{ exprCount: number; stmtCount: number }, readonly Diagnostic[]>({
       exprCount: typedBody.exprCount,
       stmtCount: typedBody.stmtCount,
@@ -1903,6 +1906,12 @@ export class QueryOrchestrator {
       return err<readonly Diagnostic[], MirOfResult>([diag]);
     }
     const result: MirOfResult = this.borrowChecker.mirOf(defId as DefId);
+    if (result.mir.body === null && !isBuiltinDefId(defId as DefId)) {
+      const decl = this.borrowChecker.funDeclOf(defId as DefId);
+      if (decl !== undefined && decl.body !== null) {
+        return err<readonly Diagnostic[], MirOfResult>([]);
+      }
+    }
     return ok<MirOfResult, readonly Diagnostic[]>(result);
   };
 
@@ -1962,6 +1971,12 @@ export class QueryOrchestrator {
         continue;
       }
       await ctx.demand<number, Signature>("signature_of", exportDefId);
+      if (
+        exportEntry.kind === "constant" &&
+        (this.constDeclByDefId.has(exportDefId) || this.ephemeralUnquoteExprs.has(exportDefId))
+      ) {
+        await this.demandCtfeEvalKey(ctx, exportDefId);
+      }
     }
     // Demand mir_of for every exportable fun in this module (Promise.all).
     const mirDemands: Array<Promise<Result<MirOfResult, readonly Diagnostic[]>>> = [];
@@ -2421,6 +2436,30 @@ export class QueryOrchestrator {
         summary,
         exitCode: this.engine.hasErrors() ? 1 : 0,
       });
+    }
+
+    if (this.checker !== null && this.borrowChecker !== null) {
+      const outputDir: string = this.defaultOutputDir(dag);
+      const monomorphizersByModuleId: Map<number, Monomorphizer> = new Map();
+      for (const [midNum, mono] of this.monomorphizerRegistry.entries()) {
+        monomorphizersByModuleId.set(midNum, mono);
+      }
+      const codegenForConsts: CCodegen = new CCodegen(
+        this.interner,
+        this.checker,
+        this.defTable,
+        this.borrowChecker,
+        monomorphizersByModuleId,
+        dag,
+        this.workspace,
+        this.engine,
+        outputDir,
+        this.resolvedModules,
+        this.constValuesByDefId,
+      );
+      for (const constDefId of codegenForConsts.collectEmittedConstStaticDefIds()) {
+        await this.demandCtfeEvalKey(ctx, constDefId);
+      }
     }
 
     // ── Phase 10: C codegen ──
@@ -6052,6 +6091,9 @@ export class QueryOrchestrator {
       }
     }
     const outputDir: string = this.defaultOutputDir(dag);
+    for (const midNum of this.resolvedModules.keys()) {
+      this.ensureMonoInfrastructure(midNum);
+    }
     const monomorphizersByModuleId: Map<number, Monomorphizer> = new Map();
     for (const [midNum, mono] of this.monomorphizerRegistry.entries()) {
       monomorphizersByModuleId.set(midNum, mono);
@@ -7627,6 +7669,13 @@ export class QueryOrchestrator {
       blockCount = mir.body.blocks.length;
       for (const block of mir.body.blocks) {
         instrCount += block.instructions.length;
+        if (this.checker !== null) {
+          for (const instr of block.instructions) {
+            if (instr.kind === "Suspend") {
+              this.checker.markAsyncFunction(liveDefId);
+            }
+          }
+        }
       }
     }
     const result: MirOfResult = {
@@ -7872,12 +7921,12 @@ export class QueryOrchestrator {
         return {
           kind: "Ref",
           mutable: repr.mutable,
-          inner: this.typeReprToAmuTypeNode(interner.resolve(repr.inner), interner),
+          inner: nest(repr.inner),
         };
       case "Ptr":
         return {
           kind: "Ptr",
-          inner: this.typeReprToAmuTypeNode(interner.resolve(repr.inner), interner),
+          inner: nest(repr.inner),
         };
       case "Tuple":
         return {
@@ -7888,18 +7937,18 @@ export class QueryOrchestrator {
         return {
           kind: "Array",
           length: repr.length,
-          elem: this.typeReprToAmuTypeNode(interner.resolve(repr.elem), interner),
+          elem: nest(repr.elem),
         };
       case "Span":
         return {
           kind: "Span",
-          elem: this.typeReprToAmuTypeNode(interner.resolve(repr.elem), interner),
+          elem: nest(repr.elem),
         };
       case "Fn":
         return {
           kind: "Fn",
           params: repr.params.map((p) => nest(p)),
-          ret: this.typeReprToAmuTypeNode(interner.resolve(repr.ret), interner),
+          ret: nest(repr.ret),
           raises: repr.raises.map((r) => nest(r)),
         };
       case "Sum":
@@ -7916,22 +7965,22 @@ export class QueryOrchestrator {
       case "Task":
         return {
           kind: "Task",
-          result: this.typeReprToAmuTypeNode(interner.resolve(repr.result), interner),
+          result: nest(repr.result),
         };
       case "MutBypass":
         return {
           kind: "MutBypass",
-          inner: this.typeReprToAmuTypeNode(interner.resolve(repr.inner), interner),
+          inner: nest(repr.inner),
         };
       case "Maybe":
         return {
           kind: "Maybe",
-          inner: this.typeReprToAmuTypeNode(interner.resolve(repr.inner), interner),
+          inner: nest(repr.inner),
         };
       case "EnumVariant":
         return {
           kind: "EnumVariant",
-          enumDefId: repr.enumDefId,
+          enumDefId: mapDef(repr.enumDefId),
           variantName: repr.variantName,
           args: repr.args.map((a) => nest(a)),
         };
@@ -7939,7 +7988,7 @@ export class QueryOrchestrator {
         return {
           kind: "Any",
           interfaces: repr.interfaces.map((i) => ({
-            defId: i.defId,
+            defId: mapDef(i.defId),
             name: this.defName(i.defId),
             args: i.args.map((a) => nest(a)),
           })),
@@ -8009,28 +8058,30 @@ export class QueryOrchestrator {
      * the name lookup fails and the raw value is a genuine canonical ID.
      */
     const nom = (rawId: number, name: string, kinds: readonly SymbolKind[]): DefId => {
-      // 1) Name-based remap: find the current session's DefId for
-      //    this name.  This handles cross-session DefId changes when
-      //    the AMU stores bare session-DefIds (the common case for
-      //    same-write-session reads).
-      const remapped: DefId = this.remapNominalDefId(rawId, name, kinds);
-      if (remapped !== rawId) {
-        return remapped;
-      }
-      // 2) resolveCanon: the caller may supply a canonical-ID →
-      //    session-DefId mapping (e.g. for Intrinsic Space builtins).
-      const viaCanon: DefId = resolveCanon(makeDefId(rawId));
+      // 1) Canonical-ID handling: if rawId has partitioned bits, resolve via resolveCanon first.
       if (
-        (viaCanon as number) !== rawId ||
         isIntrinsicCanonicalId(rawId) ||
         isLocalCanonicalId(rawId) ||
         isForeignCanonicalId(rawId)
       ) {
+        const viaCanon: DefId = resolveCanon(makeDefId(rawId));
+        if ((viaCanon as number) !== rawId) {
+          return viaCanon;
+        }
+      }
+      // 2) Name-based remap: find the current session's DefId for
+      //    this name.
+      if (name.length > 0) {
+        const remapped: DefId = this.remapNominalDefId(rawId, name, kinds);
+        if (remapped !== rawId) {
+          return remapped;
+        }
+      }
+      // 3) Fallback resolveCanon
+      const viaCanon: DefId = resolveCanon(makeDefId(rawId));
+      if ((viaCanon as number) !== rawId) {
         return viaCanon;
       }
-      // 3) Fallback: return the raw ID (current session may not have
-      //    the type registered yet — the writer's session-DefId is
-      //    structurally the same value).
       return rawId as DefId;
     };
     switch (node.kind) {
@@ -8116,45 +8167,38 @@ export class QueryOrchestrator {
       case "Task":
         return {
           kind: "Task",
-          result: interner.intern(this.amuTypeNodeToTypeRepr(node.result, interner, typeVarRemap)),
+          result: nest(node.result),
         };
       case "MutBypass":
         return {
           kind: "MutBypass",
-          inner: interner.intern(this.amuTypeNodeToTypeRepr(node.inner, interner, typeVarRemap)),
+          inner: nest(node.inner),
         };
       case "Maybe":
         return {
           kind: "Maybe",
-          inner: interner.intern(this.amuTypeNodeToTypeRepr(node.inner, interner, typeVarRemap)),
+          inner: nest(node.inner),
         };
       case "EnumVariant":
         return {
           kind: "EnumVariant",
-          enumDefId: node.enumDefId as DefId,
+          enumDefId: nom(node.enumDefId, "", ["enum"]),
           variantName: node.variantName,
-          args: node.args.map((a) =>
-            interner.intern(this.amuTypeNodeToTypeRepr(a, interner, typeVarRemap)),
-          ),
+          args: node.args.map((a) => nest(a)),
         };
       case "Any":
         return {
           kind: "Any",
           interfaces: node.interfaces.map((i) => ({
-            defId: this.remapNominalDefId(i.defId, i.name, ["interface"]),
-            args: i.args.map((a) =>
-              interner.intern(this.amuTypeNodeToTypeRepr(a, interner, typeVarRemap)),
-            ),
+            defId: nom(i.defId, i.name, ["interface"]),
+            args: i.args.map((a) => nest(a)),
           })),
           assocBounds: [],
         };
       case "StructRecord": {
         const fields: Map<string, TypeId> = new Map();
         for (const f of node.fields) {
-          fields.set(
-            f.name,
-            interner.intern(this.amuTypeNodeToTypeRepr(f.ty, interner, typeVarRemap)),
-          );
+          fields.set(f.name, nest(f.ty));
         }
         return { kind: "StructRecord", fields, open: node.open };
       }
@@ -8812,13 +8856,97 @@ export class QueryOrchestrator {
           gpsByName.set(gpEntry.name, gp);
         }
       }
-      for (const t of types) {
-        if (t.kind === "TypeVar") {
-          const liveGp: DefId | undefined = gpsByName.get(t.name);
-          if (liveGp !== undefined) {
-            typeVarRemap.set(t.id, liveGp);
+      let extendTarget: DefId | undefined = this.checker.extendMethodToTypeMap.get(liveDefId);
+      if (extendTarget === undefined) {
+        for (const [, resolved] of this.resolvedModules) {
+          extendTarget =
+            resolved.extendMethodToType.get(liveDefId) ??
+            resolved.extendInstanceMethodToType.get(liveDefId);
+          if (extendTarget !== undefined) {
+            break;
           }
         }
+      }
+      if (extendTarget !== undefined) {
+        const targetSig: Signature = this.checker.signatureOf(extendTarget);
+        for (const gp of targetSig.genericParams) {
+          const gpEntry: SymbolEntry | undefined = this.defTable.lookup(gp);
+          if (gpEntry !== undefined) {
+            gpsByName.set(gpEntry.name, gp);
+          }
+        }
+      }
+      const collectTypeVars = (node: AmuTypeNode): void => {
+        if (node.kind === "TypeVar") {
+          const liveGp: DefId | undefined = gpsByName.get(node.name);
+          if (liveGp !== undefined) {
+            typeVarRemap.set(node.id, liveGp);
+          }
+          return;
+        }
+        switch (node.kind) {
+          case "Ref":
+          case "Ptr":
+          case "MutBypass":
+          case "Maybe":
+            collectTypeVars(node.inner);
+            break;
+          case "Task":
+            collectTypeVars(node.result);
+            break;
+          case "Array":
+          case "Span":
+            collectTypeVars(node.elem);
+            break;
+          case "Tuple":
+            for (const e of node.elems) {
+              collectTypeVars(e);
+            }
+            break;
+          case "Fn":
+            for (const p of node.params) {
+              collectTypeVars(p);
+            }
+            collectTypeVars(node.ret);
+            for (const r of node.raises) {
+              collectTypeVars(r);
+            }
+            break;
+          case "Sum":
+            for (const a of node.arms) {
+              collectTypeVars(a);
+            }
+            break;
+          case "Struct":
+          case "Enum":
+          case "Union":
+          case "Opaque":
+          case "EnumVariant":
+            for (const a of node.args) {
+              collectTypeVars(a);
+            }
+            break;
+          case "Any":
+            for (const i of node.interfaces) {
+              for (const a of i.args) {
+                collectTypeVars(a);
+              }
+            }
+            break;
+          case "StructRecord":
+            for (const f of node.fields) {
+              collectTypeVars(f.ty);
+            }
+            break;
+          case "Primitive":
+          case "Never":
+          case "Void":
+          case "Error":
+            break;
+        }
+      };
+      for (const t of types) {
+        collectTypeVars(t);
       }
     }
     const resolveCanon = (canon: DefId): DefId =>

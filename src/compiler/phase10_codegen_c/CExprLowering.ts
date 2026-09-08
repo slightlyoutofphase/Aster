@@ -313,7 +313,7 @@ export class CExprLowering {
     { readonly envVarName: string; readonly fieldName: string; readonly byReference: boolean }
   > = new Map();
   /**
-   * When true, intrinsic `await` / `yield_now` / `spawn` lower for a
+   * When true, intrinsic `await` / `spawn` lower for a
    * poll function (Master Plan §17.13) rather than a synchronous body.
    */
   private asyncPollMode: boolean = false;
@@ -719,10 +719,11 @@ export class CExprLowering {
   private lowerFloatConstant(value: number, type: TypeId): string {
     const record = this.layout.layoutOf(type);
     const cTypeName: string = record.cTypeName;
+    const strVal = Number.isInteger(value) ? `${value}.0` : `${value}`;
     if (cTypeName === "float") {
-      return `${value}f`;
+      return `${strVal}f`;
     }
-    return `${value}`;
+    return `${strVal}`;
   }
 
   /**
@@ -3375,7 +3376,28 @@ export class CExprLowering {
               ? `(${recvArg})->${vtField}`
               : `(${recvArg}).${vtField}`;
             const callArgs: string = [dataExpr, ...args.slice(1)].join(", ");
-            return `${vtableExpr}->${methodName}(${callArgs})`;
+            const rawCall: string = `${vtableExpr}->${methodName}(${callArgs})`;
+            if (resultTypeId !== undefined) {
+              const expectedCType: string = this.layout.layoutOf(resultTypeId).cTypeName;
+              const retTid: TypeId =
+                methodSig.returnType !== null
+                  ? this.interner.intern(methodSig.returnType)
+                  : this.interner.intern({ kind: "Void" });
+              const slotRetRes = this.layout.vtableOperandCType(retTid);
+              const slotCType: string = slotRetRes.ok ? slotRetRes.value : expectedCType;
+              if (
+                expectedCType !== "void" &&
+                expectedCType !== "aster_Void_ret_t" &&
+                expectedCType !== "aster_void_t" &&
+                slotCType !== "void" &&
+                slotCType !== "aster_Void_ret_t" &&
+                slotCType !== "aster_void_t" &&
+                slotCType !== expectedCType
+              ) {
+                return `({ ${expectedCType} _res; ${slotCType} _tmp = ${rawCall}; memcpy(&_res, &_tmp, sizeof(_res)); _res; })`;
+              }
+            }
+            return rawCall;
           }
           // Non-existential interface-method call (Issue 1: per
           // Master Plan §18.5, every interface-method call
@@ -3607,16 +3629,6 @@ export class CExprLowering {
             }
             this.reportUnresolvedCallee?.("F0904", `@intrinsic("await") missing type information`);
             return "";
-          }
-          if (entry.name === "yield_now") {
-            // Inside poll, `yield_now` is a MIR `Suspend` that stores
-            // resume state and `return ASTER_POLL_PENDING` (CfgBuilder +
-            // CStmtLowering). A leftover Call in poll mode must not
-            // become a host-thread yield.
-            if (this.asyncPollMode) {
-              return "ASTER_POLL_PENDING";
-            }
-            return `(aster_thread_yield(), (void)0)`;
           }
           // §17.11 Checked arithmetic intrinsics: intercept `+`, `-`,
           // `*`, `/`, `%`, `<<`, `>>` BEFORE the IntrinsicRegistry

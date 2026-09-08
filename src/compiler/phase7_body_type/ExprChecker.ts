@@ -720,7 +720,7 @@ export class ExprChecker {
       case "Array":
         return this.checkArray(expr, expected);
       case "ArrayComprehension":
-        return this.checkArrayComprehension(expr);
+        return this.checkArrayComprehension(expr, expected);
       case "AnonStruct":
         return this.checkAnonStruct(expr);
       case "StructExpr":
@@ -1632,7 +1632,12 @@ export class ExprChecker {
    * unification treats as compatible with any array length per Spec
    * §6.3's error-recovery rule.
    */
-  private checkArrayComprehension(expr: Extract<Expr, { kind: "ArrayComprehension" }>): TypeId {
+  private checkArrayComprehension(
+    expr: Extract<Expr, { kind: "ArrayComprehension" }>,
+    expected: TypeId | null,
+  ): TypeId {
+    const expectedElemRes: LookupResult<TypeId> = this.unpackArrayElemExpected(expected);
+    const expectedElem: TypeId | null = expectedElemRes.ok ? expectedElemRes.value : null;
     // Typecheck the iterable.
     const iterType: TypeId = this.checkExpr(expr.iterable, null);
     const iterRepr: TypeRepr = this.interner.resolve(iterType);
@@ -1657,7 +1662,7 @@ export class ExprChecker {
     // Bind the pattern variable in a child scope.
     this.bodyContext.pushScope();
     this.bindPattern(expr.pattern, bindType);
-    const bodyType: TypeId = this.checkExpr(expr.body, null);
+    const bodyType: TypeId = this.checkExpr(expr.body, expectedElem);
     this.bodyContext.popScope();
     // Attempt to statically compute the array length from the iterable.
     // When the iterable is a range literal with integer-literal
@@ -2657,7 +2662,6 @@ export class ExprChecker {
     "type_info",
     "spawn",
     "await",
-    "yield_now",
   ]);
 
   /**
@@ -2786,8 +2790,6 @@ export class ExprChecker {
         return ok<TypeId, NotFound>(this.typeIntrinsicSpawn(expr));
       case "await":
         return ok<TypeId, NotFound>(this.typeIntrinsicAwait(expr));
-      case "yield_now":
-        return ok<TypeId, NotFound>(this.typeIntrinsicYieldNow(expr));
       default:
         return notFound<TypeId>();
     }
@@ -3888,29 +3890,6 @@ export class ExprChecker {
   }
 
   /**
-   * Typecheck `yield_now()` — the async-task yield intrinsic (Spec
-   * §2.1 line 52, Master Plan §16.3.1, §17.20).
-   *
-   * Returns `Void`.
-   *
-   * @param expr - The Call expression.
-   * @returns The `Void` TypeId.
-   */
-  private typeIntrinsicYieldNow(expr: Extract<Expr, { kind: "Call" }>): TypeId {
-    if (expr.args.length !== 0) {
-      this.diagnostics.push({
-        code: E0622_ARG_ARITY_MISMATCH,
-        message: `yield_now expects 0 arguments but got ${expr.args.length}`,
-        span: expr.span,
-      });
-      for (const arg of expr.args) {
-        void this.checkExpr(arg.expr, null);
-      }
-    }
-    return this.voidTypeId;
-  }
-
-  /**
    * Typecheck a function call.
    */
   private checkCall(expr: Extract<Expr, { kind: "Call" }>, expected: TypeId | null = null): TypeId {
@@ -3919,7 +3898,7 @@ export class ExprChecker {
     // intrinsic (`addr`, `size_of`, `align_of`, `offset_of`,
     // `volatile_read`, `volatile_write`, `mut_bypass_new`, `panic`,
     // `array_len`, `span_len`, `span_ptr`,
-    // `type_info`, `spawn`, `await`, `yield_now`) is
+    // `type_info`, `spawn`, `await`) is
     // intercepted and typed here directly, rather than being routed
     // through the value-namespace lookup (which would otherwise emit
     // spurious `E0620 "cannot find value"` diagnostics).
@@ -4936,6 +4915,7 @@ export class ExprChecker {
     if (methodTyping !== undefined && methodTyping.resolvedCalleeDefId !== null) {
       this.noteResolvedCallee(originalCall, methodTyping.resolvedCalleeDefId);
     }
+    this.exprTyping.delete(methodCall);
     return result;
   }
 
@@ -6775,7 +6755,13 @@ export class ExprChecker {
         args: newArgs,
         span: expr.span,
       };
-      return this.checkCall(desugaredCall);
+      const res: TypeId = this.checkCall(desugaredCall);
+      const callTyping = this.exprTyping.get(desugaredCall);
+      if (callTyping !== undefined && callTyping.resolvedCalleeDefId !== null) {
+        this.noteResolvedCallee(expr, callTyping.resolvedCalleeDefId);
+      }
+      this.exprTyping.delete(desugaredCall);
+      return res;
     }
     // The rhs is a bare function-typed expression: synthesize a call
     // with the lhs as the sole argument.
@@ -7280,7 +7266,10 @@ export class ExprChecker {
   private checkFor(expr: Extract<Expr, { kind: "For" }>): TypeId {
     this.effectChecker.pushContext(this.bodyContext.enterLoop(this.effectChecker.current));
     const iterType: TypeId = this.checkExpr(expr.iterable, null);
-    const iterRepr: TypeRepr = this.interner.resolve(iterType);
+    let iterRepr: TypeRepr = this.interner.resolve(iterType);
+    while (iterRepr.kind === "Ref" || iterRepr.kind === "MutBypass") {
+      iterRepr = this.interner.resolve(iterRepr.inner);
+    }
     let elemType: TypeId = this.errorTypeId;
     if (iterRepr.kind === "Array") {
       elemType = iterRepr.elem;
@@ -7780,10 +7769,20 @@ export class ExprChecker {
     }
     // Quote category is selected by the expected Phase-7 type
     // (DeclHandle / ExprHandle / TypeHandle / PatHandle / AstList).
-    // When no expected type is available, record Error so MIR lowering
-    // fails closed rather than guessing from quote syntax.
+    // When no expected type is available, determine category from quote syntax.
     if (expected !== null) {
       return expected;
+    }
+    const hasDecl: boolean = expr.body.some((s) => s.kind === "Decl");
+    if (hasDecl) {
+      const declTypeRes: LookupResult<TypeId> = this.lookupNamedTypeId("Decl");
+      if (declTypeRes.ok) {
+        return declTypeRes.value;
+      }
+    }
+    const exprTypeRes: LookupResult<TypeId> = this.lookupNamedTypeId("Expr");
+    if (exprTypeRes.ok) {
+      return exprTypeRes.value;
     }
     return this.errorTypeId;
   }

@@ -320,20 +320,18 @@ const PRELUDE_SPAN_TEXT_BYTES: string = `
  * Aster borrow without a cast (Spec §17.2). Owned / mutable views keep
  * the non-const \`aster_text_t\` / \`aster_bytes_t\` forms.
  * ========================================================================== */
-typedef struct {
+typedef struct aster_span_uint8_t_t_s {
     uint8_t* data_ptr;
     size_t   len;
-} aster_text_t;
+} aster_span_uint8_t_t;
+
+typedef aster_span_uint8_t_t aster_text_t;
+typedef aster_span_uint8_t_t aster_bytes_t;
 
 typedef struct {
     const uint8_t* data_ptr;
     size_t         len;
 } aster_text_ref_t;
-
-typedef struct {
-    uint8_t* data_ptr;
-    size_t   len;
-} aster_bytes_t;
 
 typedef struct {
     const uint8_t* data_ptr;
@@ -938,6 +936,26 @@ static const aster_task_vtable_t _aster_ready_task_vtable = {
     _aster_ready_task_destroy,
 };
 
+static inline int32_t _aster_cancellation_poll(void* coro, aster_waker_t waker) {
+    return aster_poll_spawned(coro, waker);
+}
+static inline void* _aster_cancellation_get_result(void* coro) {
+    (void)coro;
+    return NULL;
+}
+static inline void _aster_cancellation_cancel(void* coro) {
+    (void)coro;
+}
+static inline void _aster_cancellation_destroy(void* coro) {
+    (void)coro;
+}
+static const aster_task_vtable_t _aster_cancellation_vtable = {
+    _aster_cancellation_poll,
+    _aster_cancellation_get_result,
+    _aster_cancellation_cancel,
+    _aster_cancellation_destroy,
+};
+
 /* ---------------------------------------------------------------------------
  * _aster_spawn_value — allocates a ready-task frame holding a copy of the
  * given value, registers it with the executor via aster_spawn_task, and
@@ -987,7 +1005,7 @@ static inline void* _aster_await_task(void* coro_ptr, void* vtable_ptr, int is_s
             aster_thread_yield();
         }
     }
-    return vt->get_result(coro_ptr);
+    return vt ? vt->get_result(coro_ptr) : NULL;
 }`;
 
 const PRELUDE_FOOTER: string = `

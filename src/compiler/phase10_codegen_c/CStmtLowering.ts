@@ -1492,10 +1492,10 @@ export class CStmtLowering {
           if (enumConst !== undefined) {
             emitter.appendLine(`_f->_state = ${enumConst};`);
           }
-          // Await: the resume block's `await` Call polls the subtask and
-          // returns PENDING if needed. Falling through in this poll
-          // registers the parent waker before yielding (Master Plan §17.13).
-          // `yield_now` has no await Call on resume and must yield here.
+          // Await / aster_await_cancellation: the resume block's Call
+          // polls the subtask (or cancellation) and returns PENDING if
+          // needed. Falling through in this poll registers the parent
+          // waker before yielding (Master Plan §17.13).
           if (this.resumeBlockStartsWithAwait(resumeNum)) {
             emitter.appendLine(`goto ${mangleBlockLabel(resumeNum)};`);
           } else {
@@ -1522,16 +1522,13 @@ export class CStmtLowering {
    * parent waker is registered before yielding (Master Plan §17.13).
    *
    * @param resumeBlockId - Suspend resume block id.
-   * @returns `true` when the block starts with `await`.
+   * @returns `true` when the block starts with `await` or `aster_await_cancellation`.
    */
   private resumeBlockStartsWithAwait(resumeBlockId: number): boolean {
     if (this.mirBody === null) {
       return false;
     }
     const awaitDefId: DefId | null = builtinDefIdByName("await");
-    if (awaitDefId === null) {
-      return false;
-    }
     let block: BasicBlock | undefined = undefined;
     for (const b of this.mirBody.blocks) {
       if ((b.id as number) === resumeBlockId) {
@@ -1547,9 +1544,31 @@ export class CStmtLowering {
       return false;
     }
     const func: Operand = first.func;
-    return (
-      func.kind === "Const" && func.value.kind === "GlobalRef" && func.value.defId === awaitDefId
-    );
+    if (func.kind !== "Const" || func.value.kind !== "GlobalRef") {
+      return false;
+    }
+    const targetDefId: DefId = func.value.defId;
+    if (awaitDefId !== null && targetDefId === awaitDefId) {
+      return true;
+    }
+    return this.defIdHasIntrinsic(targetDefId, "aster_await_cancellation");
+  }
+
+  /**
+   * Check whether the given DefId is annotated with `@intrinsic(name)`.
+   *
+   * @param defId - The candidate function DefId.
+   * @param intrinsicName - The intrinsic name to match.
+   * @returns `true` if the function signature carries the matching `@intrinsic` attribute.
+   */
+  private defIdHasIntrinsic(defId: DefId, intrinsicName: string): boolean {
+    const sig: Signature = this.checker.signatureOf(defId);
+    const attr = sig.attributes.find((a) => a.name === "intrinsic" && a.args.length > 0);
+    if (attr === undefined) {
+      return false;
+    }
+    const arg = attr.args[0]!;
+    return arg.kind === "StringLit" && arg.value === intrinsicName;
   }
 
   /**
@@ -1939,6 +1958,10 @@ export class CStmtLowering {
           // underlying struct layout, so use `memcpy` to sidestep the
           // C type system. This preserves the runtime value.
           emitter.appendLine(`memcpy(&${dest}, &${value}, sizeof(${destRecord.cTypeName}));`);
+          if (this.expr.isTaskTypeId(destType)) {
+            emitter.appendLine(`${value}.consumed = 1;`);
+            emitter.appendLine(`${value}.coro_ptr = NULL;`);
+          }
           return;
         }
         // Async Task[T] value-propagation fix: when the source and
@@ -2632,6 +2655,7 @@ export class CStmtLowering {
         frameFields,
         states: collected.states,
         pollBodyLines,
+        deferLines: this.panic.getDeferredStatements(),
         constructorCName: constructName,
         taskCTypeName: taskLayout.cTypeName,
         vtablePtrCTypeName: vtablePtrRes.ok ? vtablePtrRes.value : "const aster_task_vtable_t*",
@@ -2665,9 +2689,16 @@ export class CStmtLowering {
     if (calleeDefId === undefined) {
       return false;
     }
-    const yieldNowDefId: DefId | null = builtinDefIdByName("yield_now");
-    if (this.asyncPollMode && yieldNowDefId !== null && calleeDefId === yieldNowDefId) {
-      emitter.appendLine("return ASTER_POLL_PENDING;");
+    if (this.defIdHasIntrinsic(calleeDefId, "aster_await_cancellation")) {
+      const coroExpr: string = coercedArgs.length > 0 ? coercedArgs[0]! : "NULL";
+      const destTypeRes: LookupResult<TypeId> = this.placeTypeId(dest);
+      const destCType: string = destTypeRes.ok
+        ? this.layout.layoutOf(destTypeRes.value).cTypeName
+        : "_aster_core__Task__Void_t";
+      emitter.appendLine(
+        `${destExpr} = ((${destCType}){ .coro_ptr = (void*)(${coroExpr}), .vtable = (void*)&_aster_cancellation_vtable, .consumed = 0, .is_spawned = 1 });`,
+      );
+      emitter.appendLine(`goto ${mangleBlockLabel(next)};`);
       return true;
     }
     const awaitDefId: DefId | null = builtinDefIdByName("await");
@@ -2699,7 +2730,11 @@ export class CStmtLowering {
       emitter.popIndent();
       emitter.appendLine("}");
       emitter.appendLine("if (_pr == ASTER_POLL_PENDING) { return ASTER_POLL_PENDING; }");
-      if (destCType !== "void" && destCType !== "aster_Void_ret_t") {
+      if (
+        destCType !== "void" &&
+        destCType !== "aster_Void_ret_t" &&
+        destCType !== "aster_void_t"
+      ) {
         emitter.appendLine(
           `${destExpr} = *((${destCType}*)((const aster_task_vtable_t*)(${taskExpr}).vtable)->get_result((${taskExpr}).coro_ptr));`,
         );
@@ -3027,6 +3062,14 @@ export class CStmtLowering {
         );
       } else {
         emitter.appendLine(`${destExpr} = ((${destRecord.cTypeName})(${srcExpr})); /* move */`);
+      }
+      const srcTypeRes: LookupResult<TypeId> = this.placeTypeId(src);
+      const isTask: boolean =
+        this.expr.isTaskTypeId(destType) ||
+        (srcTypeRes.ok && this.expr.isTaskTypeId(srcTypeRes.value));
+      if (isTask) {
+        emitter.appendLine(`${srcExpr}.consumed = 1;`);
+        emitter.appendLine(`${srcExpr}.coro_ptr = NULL;`);
       }
     } else {
       emitter.appendLine(`${destExpr} = ${srcExpr}; /* move */`);
@@ -4190,6 +4233,18 @@ export class CStmtLowering {
     ) {
       return ok<DefId, NotFound>(repr.defId);
     }
+    if (repr.kind === "Task") {
+      const defId: DefId | null = builtinDefIdByName("Task");
+      return defId !== null ? ok<DefId, NotFound>(defId) : notFound<DefId>();
+    }
+    if (repr.kind === "Maybe") {
+      const defId: DefId | null = builtinDefIdByName("Maybe");
+      return defId !== null ? ok<DefId, NotFound>(defId) : notFound<DefId>();
+    }
+    if (repr.kind === "MutBypass") {
+      const defId: DefId | null = builtinDefIdByName("MutBypass");
+      return defId !== null ? ok<DefId, NotFound>(defId) : notFound<DefId>();
+    }
     return notFound<DefId>();
   }
 
@@ -4352,12 +4407,24 @@ export class CStmtLowering {
       }
       const frameName: string = mangleAsyncFrameName(this.asyncIndex);
       if (value.kind === "Use" && value.place.local === 0 && value.place.projections.length === 0) {
+        for (const d of this.panic.getDeferredStatements()) {
+          emitter.appendLine(d);
+        }
         emitter.appendLine(`_f->_state = ${frameName}_state_DONE;`);
         emitter.appendLine("return ASTER_POLL_READY;");
         return;
       }
-      const retExpr: string = this.expr.lowerOperand(value);
-      emitter.appendLine(`_f->_result = ${retExpr};`);
+      const isVoidOrZst: boolean =
+        this.returnType !== null &&
+        (this.returnType.kind === "Void" ||
+          this.layout.layoutOf(this.interner.intern(this.returnType)).isZst);
+      if (!isVoidOrZst) {
+        const retExpr: string = this.expr.lowerOperand(value);
+        emitter.appendLine(`_f->_result = ${retExpr};`);
+      }
+      for (const d of this.panic.getDeferredStatements()) {
+        emitter.appendLine(d);
+      }
       emitter.appendLine(`_f->_state = ${frameName}_state_DONE;`);
       emitter.appendLine("return ASTER_POLL_READY;");
       return;

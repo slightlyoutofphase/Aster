@@ -97,16 +97,51 @@ end
 
 async fun pair_across_await(a: I32, b: I32) -> I32 do
     let left = a * 3
-    let parked = spawn nop()
-    let _n: U32 = await parked
-    left + b
+
+    // 1. Cooperative cancellation of an asynchronous task
+    let cancel_target = spawn nop()
+    await cancel_target.cancel()
+
+    // 2. Concurrent fan-out: multiple background tasks spawned simultaneously
+    let t1 = spawn nop()
+    let t2 = spawn nop()
+    let r1: U32 = await t1
+    let r2: U32 = await t2
+    let fan_sum = (r1 + r2) as I32
+
+    // 3. Branching await: awaiting inside conditional branches
+    let branched: I32 = if a > 0 then
+        let bt = spawn nop()
+        let bv: U32 = await bt
+        (bv as I32) + 7
+    else
+        let bt2 = spawn nop()
+        let bv2: U32 = await bt2
+        bv2 as I32
+    end
+
+    // 4. Loop-resident await: awaiting across loop iterations
+    var count: I32 = 0
+    var loop_acc: I32 = 0
+    while count < 3 do
+        let lt = spawn nop()
+        let lv: U32 = await lt
+        loop_acc = loop_acc + (lv as I32) + 1
+        count = count + 1
+    end
+
+    left + b + fan_sum + branched - loop_acc - 4
 end
 
 async fun read_after_suspend(c: ref Cell) -> U64 do
     let stamp: U64 = 100
-    let parked = spawn nop()
-    let _n: U32 = await parked
-    c.get() + stamp
+    var current: U64 = c.get()
+    while current < (1 as U64) do
+        let parked = spawn nop()
+        let _n: U32 = await parked
+        current = c.get()
+    end
+    current + stamp
 end
 
 async fun orchestrate() -> U64 do

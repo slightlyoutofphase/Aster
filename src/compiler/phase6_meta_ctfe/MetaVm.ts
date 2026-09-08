@@ -2984,7 +2984,6 @@ export class MetaVm {
         return ok<MetaValue, NotFound>(metaUnit());
       case "spawn":
       case "await":
-      case "yield_now":
         this.emitError(
           E0403_META_CALLS_NON_CONST,
           `CTFE: async intrinsic "${name}" cannot be invoked at compile time`,

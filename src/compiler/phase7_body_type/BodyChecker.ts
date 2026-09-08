@@ -50,6 +50,7 @@ import type {
   TypeNode,
   WhereClause,
   Path,
+  Param,
 } from "../phase3_parser/AstNodes";
 import type { SourceSpan } from "../common/Span";
 import type { DefId, SymbolKind } from "../common/Symbol";
@@ -58,7 +59,11 @@ import { TypeInterner, voidType, neverType } from "../common/Types";
 import type { Scope } from "../phase4_resolve/DefTable";
 import { Scope as ScopeClass, lookupInScopeChain } from "../phase4_resolve/DefTable";
 import { ConformanceEnv } from "../phase4_resolve/ConformanceEnv";
-import type { SignatureChecker, Signature } from "../phase5_signature_type/SignatureCheck";
+import type {
+  SignatureChecker,
+  Signature,
+  ParamInfo,
+} from "../phase5_signature_type/SignatureCheck";
 import type { EffectChecker, EffectContext, EffectError } from "./EffectChecker";
 import { EffectChecker as EffectCheckerClass } from "./EffectChecker";
 import {
@@ -1110,10 +1115,15 @@ export class BodyChecker {
     // Use `bodyContext.currentScope` (not the bare moduleScope) so the
     // parameter type annotations can resolve generic type variables
     // bound above (e.g. `device: mut T` finds `T` in the current scope).
-    for (const p of decl.params.params) {
+    for (let i: number = 0; i < decl.params.params.length; i += 1) {
+      const p: Param = decl.params.params[i]!;
       if (p.kind === "Regular") {
         const name: string = p.name.kind === "Name" ? p.name.name : "_";
-        const paramType: TypeId = this.resolveTypeNode(p.ty, bodyContext.currentScope);
+        const sigParam: ParamInfo | undefined = sig.params[i];
+        const paramType: TypeId =
+          sigParam !== undefined && sigParam.ty.kind !== "Error"
+            ? this.interner.intern(sigParam.ty)
+            : this.resolveTypeNode(p.ty, bodyContext.currentScope);
         if (isNatTypeRepr(this.interner.resolve(paramType))) {
           this.diagnostics.push({
             code: E0424_NAT_RUNTIME_TYPE,

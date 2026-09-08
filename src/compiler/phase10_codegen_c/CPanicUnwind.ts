@@ -166,10 +166,9 @@ export class CPanicUnwind {
     for (let i: number = this.defers.length - 1; i >= 0; i -= 1) {
       const d: DeferredExpression = this.defers[i]!;
       if (d.async) {
-        // Async defers are emitted as flag-set checks, not as direct
-        // statement emissions. The CAsyncLowering handles the flag
-        // emission inside the state-machine poll function.
-        emitter.appendComment(`async defer: ${d.statementText}`);
+        // Plan §17.14: async defers run on the poll CANCEL/DONE paths
+        // (CAsyncLowering.emitSite). They must not use setjmp here.
+        continue;
       } else {
         emitter.appendLine(d.statementText);
       }
@@ -246,6 +245,22 @@ export class CPanicUnwind {
    */
   public get deferCount(): number {
     return this.defers.length;
+  }
+
+  /**
+   * Return the list of deferred statements (in reverse declaration order / LIFO).
+   *
+   * Per Master Plan §17.14, async state machines execute these cleanup
+   * operations on the poll CANCEL branch and DONE exit.
+   *
+   * @returns Array of deferred C statement strings.
+   */
+  public getDeferredStatements(): readonly string[] {
+    const list: string[] = [];
+    for (let i: number = this.defers.length - 1; i >= 0; i -= 1) {
+      list.push(this.defers[i]!.statementText);
+    }
+    return list;
   }
 }
 

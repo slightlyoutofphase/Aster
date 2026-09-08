@@ -258,7 +258,6 @@ const INTRINSIC_FN_NAMES: readonly string[] = [
   "type_info",
   "spawn",
   "await",
-  "yield_now",
   // C-like intrinsics (Master Plan §16.3.1). These are recognized by
   // the parser and typechecker inherently (registered as builtin DefIds
   // in BUILTINS_BY_NAME and bound in the prelude module scope by

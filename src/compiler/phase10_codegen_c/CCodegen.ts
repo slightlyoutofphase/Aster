@@ -117,7 +117,7 @@ import {
   mangleLocalName,
 } from "./CMangler";
 import { isExternallyDeclaredName } from "./CStdlibNames";
-import { builtinDefIdForPrim } from "../common/Builtins";
+import { builtinDefIdForPrim, BUILTINS_BY_NAME } from "../common/Builtins";
 import { ok, notFound, type NotFound, type LookupResult } from "../common/Result";
 
 /**
@@ -240,6 +240,8 @@ export class CCodegen {
   private readonly pendingMonoDemands: { readonly defId: DefId; readonly substs: Substs }[] = [];
   /** Keys of MonoIr function definitions written to a translation unit. */
   private readonly emittedMonoKeys: Set<string> = new Set();
+  /** Module namespaces whose translation unit .c files have already been emitted to disk. */
+  private readonly emittedModuleNamespaces: Set<string> = new Set();
 
   /**
    * Construct a codegen orchestrator.
@@ -367,11 +369,14 @@ export class CCodegen {
   private resolveFinalizerName(methodDefId: DefId, placeTypeId: TypeId): LookupResult<string> {
     const placeRepr: TypeRepr = this.interner.resolve(this.stripTypeWrappers(placeTypeId));
     const placeHasTypeArgs: boolean =
-      (placeRepr.kind === "Struct" ||
+      ((placeRepr.kind === "Struct" ||
         placeRepr.kind === "Enum" ||
         placeRepr.kind === "Union" ||
         placeRepr.kind === "Opaque") &&
-      placeRepr.args.length > 0;
+        placeRepr.args.length > 0) ||
+      placeRepr.kind === "Task" ||
+      placeRepr.kind === "Maybe" ||
+      placeRepr.kind === "MutBypass";
     // Generic places must use MonoIr §19 symbols — never the unspecialized
     // template name (Master Plan §15.4 / §17.9 / §19).
     if (placeHasTypeArgs) {
@@ -398,6 +403,12 @@ export class CCodegen {
   private buildDefIdNamespaceIndex(): void {
     for (const resolved of this.resolvedModules.values()) {
       for (const defId of resolved.topLevelDefIds) {
+        this.defIdToNamespace.set(defId, resolved.namespace);
+      }
+      for (const defId of resolved.extendStaticMethodDecls.keys()) {
+        this.defIdToNamespace.set(defId, resolved.namespace);
+      }
+      for (const defId of resolved.extendInstanceMethodDecls.keys()) {
         this.defIdToNamespace.set(defId, resolved.namespace);
       }
     }
@@ -1358,6 +1369,70 @@ export class CCodegen {
         this.queuePendingMono(site.calleeDefId, substs);
       }
     }
+    for (const block of body.blocks) {
+      for (const instr of block.instructions) {
+        if (instr.kind === "Drop") {
+          const local = body.locals.find((l) => l.id === instr.place.local);
+          if (local !== undefined) {
+            const rawTid: TypeId = local.type;
+            const strippedRepr: TypeRepr = this.interner.resolve(this.stripTypeWrappers(rawTid));
+            const isGenericPlace: boolean =
+              ((strippedRepr.kind === "Struct" ||
+                strippedRepr.kind === "Enum" ||
+                strippedRepr.kind === "Union" ||
+                strippedRepr.kind === "Opaque") &&
+                strippedRepr.args.length > 0) ||
+              strippedRepr.kind === "Task" ||
+              strippedRepr.kind === "Maybe" ||
+              strippedRepr.kind === "MutBypass";
+            if (isGenericPlace) {
+              const nomRes: LookupResult<DefId> = this.nominalDefIdOfRepr(strippedRepr);
+              if (nomRes.ok) {
+                const finEntry = this.finalizerMethods.get(nomRes.value);
+                if (finEntry !== undefined) {
+                  const finMono = this.monomorphizerForDef(finEntry.methodDefId);
+                  if (finMono.ok) {
+                    const substs = finMono.value.inferSubstsFromArgTypes(finEntry.methodDefId, [
+                      rawTid,
+                    ]);
+                    if (Monomorphizer.isSpecialized(substs)) {
+                      this.queuePendingMono(finEntry.methodDefId, substs);
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  /**
+   * Extract the nominal DefId from a TypeRepr.
+   */
+  private nominalDefIdOfRepr(repr: TypeRepr): LookupResult<DefId> {
+    if (
+      repr.kind === "Struct" ||
+      repr.kind === "Enum" ||
+      repr.kind === "Union" ||
+      repr.kind === "Opaque"
+    ) {
+      return ok<DefId, NotFound>(repr.defId);
+    }
+    if (repr.kind === "Task") {
+      const entry = BUILTINS_BY_NAME.get("Task");
+      return entry !== undefined ? ok<DefId, NotFound>(entry.defId) : notFound<DefId>();
+    }
+    if (repr.kind === "Maybe") {
+      const entry = BUILTINS_BY_NAME.get("Maybe");
+      return entry !== undefined ? ok<DefId, NotFound>(entry.defId) : notFound<DefId>();
+    }
+    if (repr.kind === "MutBypass") {
+      const entry = BUILTINS_BY_NAME.get("MutBypass");
+      return entry !== undefined ? ok<DefId, NotFound>(entry.defId) : notFound<DefId>();
+    }
+    return notFound<DefId>();
   }
 
   /**
@@ -1520,21 +1595,19 @@ export class CCodegen {
       this.emitModuleForwardDecls(emitter, resolvedModule);
     }
     emitter.appendBlank();
-    // Pass 0.5: emit all interface vtable typedefs so any code that
-    // uses existential fat pointers (`any Interface`) can resolve the
-    // vtable struct type at C compile time. This MUST run BEFORE Pass 1
-    // (module typedefs) because the existential typedefs emitted in
-    // Pass 1 reference the vtable typedef by name; emitting the vtable
-    // typedefs after the existential typedefs would cause the C
-    // compiler to report "unknown type name" for the vtable struct.
-    emitter.appendComment("=== Interface vtable typedefs ===");
-    this.emitInterfaceVtableTypedefs(emitter);
-    emitter.appendBlank();
     // Pass 1: emit all struct/enum/union/opaque typedefs.
     emitter.appendComment("=== Type definitions (structs, enums, unions, opaque types) ===");
     for (const resolvedModule of this.resolvedModules.values()) {
       this.emitModuleTypedefs(emitter, resolvedModule);
     }
+    emitter.appendBlank();
+    // Pass 1b: emit dependent typedefs for all specialized monomorphizations.
+    emitter.appendComment("=== Specialized monomorphization typedefs ===");
+    this.emitSpecializedMonoTypedefs(emitter);
+    emitter.appendBlank();
+    // Pass 1c: emit all interface vtable typedefs.
+    emitter.appendComment("=== Interface vtable typedefs ===");
+    this.emitInterfaceVtableTypedefs(emitter);
     emitter.appendBlank();
     // Pass 2: emit all function extern prototypes.
     emitter.appendComment("=== Function prototypes (all modules) ===");
@@ -1627,6 +1700,13 @@ export class CCodegen {
             this.forwardDeclared.add(cTypeName);
             emitter.appendLine(`typedef struct ${cTypeName}_s ${cTypeName};`);
           }
+        }
+        const ns: string | undefined = this.namespaceOf(defId);
+        const modulePath: string = ns ?? entry.name;
+        const vtableTypeName: string = mangleVtableTypeName(modulePath, entry.name);
+        if (!this.forwardDeclared.has(vtableTypeName)) {
+          this.forwardDeclared.add(vtableTypeName);
+          emitter.appendLine(`typedef struct ${vtableTypeName}_s ${vtableTypeName};`);
         }
         continue;
       }
@@ -1820,11 +1900,36 @@ export class CCodegen {
           this.emitInstrDependentTypedefs(emitter, instr);
         }
       }
-    }
-    for (const specialized of this.specializedMonoResults) {
-      if ((this.namespaceOf(specialized.sourceDefId) ?? "") !== resolved.namespace) {
-        continue;
+      for (const closure of mirResult.closureSites) {
+        for (const local of closure.bodyMir.locals) {
+          this.emitDependentTypedefs(emitter, local.type);
+        }
+        for (const block of closure.bodyMir.blocks) {
+          for (const instr of block.instructions) {
+            this.emitInstrDependentTypedefs(emitter, instr);
+          }
+        }
       }
+      for (const blk of mirResult.asyncBlockSites) {
+        for (const local of blk.bodyMir.locals) {
+          this.emitDependentTypedefs(emitter, local.type);
+        }
+        for (const block of blk.bodyMir.blocks) {
+          for (const instr of block.instructions) {
+            this.emitInstrDependentTypedefs(emitter, instr);
+          }
+        }
+      }
+    }
+  }
+
+  /**
+   * Emit dependent typedefs for all specialized monomorphizations.
+   *
+   * @param emitter - Workspace header emitter.
+   */
+  private emitSpecializedMonoTypedefs(emitter: CEmitter): void {
+    for (const specialized of this.specializedMonoResults) {
       if (!this.shouldEmitSpecializedMono(specialized)) {
         continue;
       }
@@ -1843,9 +1948,11 @@ export class CCodegen {
           return;
         }
         if (localRepr.kind === "TypeVar" || this.layout.isGenericTemplateType(local.type)) {
+          const monoEntry: SymbolEntry | undefined = this.defTable.lookup(specialized.sourceDefId);
+          const monoName: string = monoEntry?.name ?? "?";
           this.reportIce(
             "F0907",
-            `generic-template MIR local _l${local.id} kind=${localRepr.kind} in monomorphized DefId ${specialized.sourceDefId as number}`,
+            `generic-template MIR local _l${local.id} kind=${localRepr.kind} in monomorphized ${monoName} (DefId ${specialized.sourceDefId as number})`,
           );
           return;
         }
@@ -1854,6 +1961,26 @@ export class CCodegen {
       for (const block of specialized.mir.body.blocks) {
         for (const instr of block.instructions) {
           this.emitInstrDependentTypedefs(emitter, instr);
+        }
+      }
+      for (const closure of specialized.closureSites) {
+        for (const local of closure.bodyMir.locals) {
+          this.emitDependentTypedefs(emitter, local.type);
+        }
+        for (const block of closure.bodyMir.blocks) {
+          for (const instr of block.instructions) {
+            this.emitInstrDependentTypedefs(emitter, instr);
+          }
+        }
+      }
+      for (const blk of specialized.asyncBlockSites) {
+        for (const local of blk.bodyMir.locals) {
+          this.emitDependentTypedefs(emitter, local.type);
+        }
+        for (const block of blk.bodyMir.blocks) {
+          for (const instr of block.instructions) {
+            this.emitInstrDependentTypedefs(emitter, instr);
+          }
         }
       }
     }
@@ -2210,17 +2337,18 @@ export class CCodegen {
       if (!this.shouldEmitSpecializedMono(mono)) {
         continue;
       }
-      this.emitMonoPrototype(emitter, mono);
+      this.emitMonoPrototype(emitter, mono, true);
     }
   }
 
   /**
    * Emit an `extern` prototype for a specialized MonoIr function.
    *
-   * @param emitter - Workspace header emitter.
-   * @param mono    - Specialized monomorphization result.
+   * @param emitter  - Workspace header or TU emitter.
+   * @param mono     - Specialized monomorphization result.
+   * @param isHeader - Whether emitter is the shared workspace header.
    */
-  private emitMonoPrototype(emitter: CEmitter, mono: MonoResult): void {
+  private emitMonoPrototype(emitter: CEmitter, mono: MonoResult, isHeader: boolean = false): void {
     if (mono.mir.body === null) {
       return;
     }
@@ -2236,10 +2364,12 @@ export class CCodegen {
         body.locals.length > 0
           ? body.locals[0]!.type
           : this.interner.intern(sig.returnType ?? { kind: "Void" });
-      this.emitDependentTypedefs(
-        emitter,
-        this.interner.intern({ kind: "Task", result: payloadTid }),
-      );
+      if (isHeader) {
+        this.emitDependentTypedefs(
+          emitter,
+          this.interner.intern({ kind: "Task", result: payloadTid }),
+        );
+      }
       returnType = this.taskCTypeForPayload(payloadTid);
     } else if (sig.raises.length > 0) {
       const okTid =
@@ -2247,15 +2377,19 @@ export class CCodegen {
           ? body.locals[0]!.type
           : this.interner.intern(sig.returnType ?? { kind: "Void" });
       const errTid = this.interner.intern(sig.raises[0]!);
-      this.emitDependentTypedefs(emitter, okTid);
-      this.emitDependentTypedefs(emitter, errTid);
+      if (isHeader) {
+        this.emitDependentTypedefs(emitter, okTid);
+        this.emitDependentTypedefs(emitter, errTid);
+      }
       const resultRecord = this.layout.registerResultType(okTid, errTid);
       returnType = resultRecord.cTypeName;
     } else if (body.locals.length > 0) {
-      this.emitDependentTypedefs(emitter, body.locals[0]!.type);
+      if (isHeader) {
+        this.emitDependentTypedefs(emitter, body.locals[0]!.type);
+      }
       returnType = this.returnTypeNameOf(this.interner.resolve(body.locals[0]!.type));
     } else {
-      if (sig.returnType !== null) {
+      if (isHeader && sig.returnType !== null) {
         this.emitDependentTypedefs(emitter, this.interner.intern(sig.returnType));
       }
       returnType = this.returnTypeNameOf(sig.returnType);
@@ -2808,23 +2942,29 @@ export class CCodegen {
         }
         const fnFields = sig.fields.filter((f) => f.ty.kind === "Fn");
         if (fnFields.length === 0) {
-          emitter.appendLine(`typedef struct { int _unused; } ${vtableTypeName};`);
+          emitter.appendLine(
+            `typedef struct ${vtableTypeName}_s { int _unused; } ${vtableTypeName};`,
+          );
         } else {
           for (const field of fnFields) {
             const fieldRepr: TypeRepr = field.ty;
             if (fieldRepr.kind === "Fn") {
-              if (!this.layout.isUnsubstitutedHole(fieldRepr.ret)) {
-                this.emitDependentTypedefs(emitter, fieldRepr.ret);
+              const erasedRet = this.layout.eraseAssociatedTypesForVtable(fieldRepr.ret);
+              if (!this.layout.isUnsubstitutedHole(erasedRet)) {
+                this.emitDependentTypedefs(emitter, erasedRet);
               }
               for (let i = 1; i < fieldRepr.params.length; i++) {
                 const pType: TypeId | undefined = fieldRepr.params[i];
-                if (pType !== undefined && !this.layout.isUnsubstitutedHole(pType)) {
-                  this.emitDependentTypedefs(emitter, pType);
+                if (pType !== undefined) {
+                  const erasedParam = this.layout.eraseAssociatedTypesForVtable(pType);
+                  if (!this.layout.isUnsubstitutedHole(erasedParam)) {
+                    this.emitDependentTypedefs(emitter, erasedParam);
+                  }
                 }
               }
               if (fieldRepr.raises.length > 0) {
-                const okTid = fieldRepr.ret;
-                const errTid = fieldRepr.raises[0]!;
+                const okTid = this.layout.eraseAssociatedTypesForVtable(fieldRepr.ret);
+                const errTid = this.layout.eraseAssociatedTypesForVtable(fieldRepr.raises[0]!);
                 if (
                   !this.layout.isUnsubstitutedHole(okTid) &&
                   !this.layout.isUnsubstitutedHole(errTid)
@@ -3071,6 +3211,14 @@ export class CCodegen {
           this.emittedMonoKeys.add(mono.key);
           continue;
         }
+        const monoNs: string = this.namespaceOf(mono.sourceDefId) ?? "";
+        const isOwnModule: boolean = monoNs === moduleEntry.namespace;
+        const isOrphan: boolean =
+          (!this.isModuleNamespaceEmitted(monoNs) || this.emittedModuleNamespaces.has(monoNs)) &&
+          _pkg.name === this.workspaceDag.rootPackage;
+        if (!isOwnModule && !isOrphan) {
+          continue;
+        }
         this.emittedMonoKeys.add(mono.key);
         progress = true;
         this.emitMonoFunctionDefinition(bodyEmitter, mono, moduleEntry, boundIfaceCallees);
@@ -3108,6 +3256,7 @@ export class CCodegen {
     const filePath: string = outputFilePath(this.outputDir, fileName);
     writeEmitter(filePath, emitter);
     this.cFiles.push(filePath);
+    this.emittedModuleNamespaces.add(moduleEntry.namespace);
   }
 
   /**
@@ -4363,6 +4512,21 @@ export class CCodegen {
   }
 
   /**
+   * Whether a module namespace has source that will be emitted as a `.c` file.
+   *
+   * @param ns - The module namespace path.
+   * @returns `true` if the module has source and is not AMU-only.
+   */
+  private isModuleNamespaceEmitted(ns: string): boolean {
+    for (const resolved of this.resolvedModules.values()) {
+      if (resolved.namespace === ns && resolved.rawModules.length > 0) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
    * Whether a MonoIr specialization is a runtime C symbol (Master Plan
    * §15.4 / §16 / §17.20).
    *
@@ -4733,6 +4897,7 @@ export class CCodegen {
       frameFields,
       states: collected.states,
       pollBodyLines,
+      deferLines: panic.getDeferredStatements(),
       constructorCName,
       taskCTypeName,
       vtablePtrCTypeName,

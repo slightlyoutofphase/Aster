@@ -519,8 +519,6 @@ export class CfgBuilder {
   private readonly awaitIntrinsicDefId: DefId | null;
   /** The reserved DefId of the `spawn` intrinsic (resolved once at construction). */
   private readonly spawnIntrinsicDefId: DefId | null;
-  /** The reserved DefId of the `yield_now` intrinsic. */
-  private readonly yieldNowIntrinsicDefId: DefId | null;
   /** The enclosing module scope (for resolving paths to DefIds). */
   private readonly moduleScope: Scope;
   /**
@@ -630,6 +628,8 @@ export class CfgBuilder {
   private dropCount: number;
   /** The number of `Suspend` instructions emitted (await points). */
   private suspendCount: number;
+  /** The nesting depth of active `with cancel_shield()` blocks (Spec §12.3). */
+  private cancelShieldDepth: number;
   /** The number of `Move` instructions emitted. */
   private moveCount: number;
   /** The number of `Copy` instructions emitted. */
@@ -758,7 +758,6 @@ export class CfgBuilder {
     this.signatureChecker = signatureChecker;
     this.awaitIntrinsicDefId = builtinDefIdByName("await");
     this.spawnIntrinsicDefId = builtinDefIdByName("spawn");
-    this.yieldNowIntrinsicDefId = builtinDefIdByName("yield_now");
     this.moduleScope = moduleScope;
     this.extendStaticMethods = extendStaticMethods;
     this.crossModuleStaticMethodResolver = crossModuleStaticMethodResolver;
@@ -804,6 +803,7 @@ export class CfgBuilder {
     this.nextBlockId = 0;
     this.dropCount = 0;
     this.suspendCount = 0;
+    this.cancelShieldDepth = 0;
     this.moveCount = 0;
     this.copyInstrEmittedCount = 0;
     this.callCount = 0;
@@ -4803,32 +4803,6 @@ export class CfgBuilder {
           resultType = retRepr;
         }
       }
-    }
-    // `yield_now()` inside an async body is a suspend point (Master
-    // Plan §17.13): store resume state and return PENDING from poll.
-    // The Call to the intrinsic is elided; resume falls through.
-    // In a synchronous function the Call is kept so C lowering can
-    // emit `aster_thread_yield()`.
-    if (
-      this.currentFunctionIsAsync() &&
-      calleeDefId !== null &&
-      this.yieldNowIntrinsicDefId !== null &&
-      calleeDefId === this.yieldNowIntrinsicDefId
-    ) {
-      const resumeBlock: number = this.allocBlockId();
-      this.suspendCount += 1;
-      this.pushInstr({
-        kind: "Suspend",
-        resumeBlock: makeBlockId(resumeBlock),
-        span: expr.span,
-      });
-      this.finishBlock();
-      this.currentBlockId = resumeBlock;
-      this.currentInstrs = [];
-      return this.makeConstOperand({
-        kind: "Null",
-        type: this.interner.intern(voidType()),
-      });
     }
     const payloadTypeId: TypeId = this.interner.intern(resultType);
     const destTypeId: TypeId = ((): TypeId => {
@@ -9352,6 +9326,7 @@ export class CfgBuilder {
       this.pushInstr({
         kind: "Suspend",
         resumeBlock: makeBlockId(resumeBlock),
+        shielded: this.cancelShieldDepth > 0,
         span: expr.span,
       });
       this.finishBlock();
@@ -10577,6 +10552,46 @@ export class CfgBuilder {
   }
 
   /**
+   * Determine whether an expression in a `with` clause injects `CancelShield` (Spec §12.3).
+   *
+   * @param expr - The candidate capability expression.
+   * @returns `true` iff the expression provides `CancelShield`.
+   */
+  private isCancelShieldExpr(expr: Expr): boolean {
+    if (expr.kind === "Call") {
+      const callee: Expr = expr.callee;
+      if (callee.kind === "Path") {
+        const segs = callee.path.segments;
+        if (segs.length > 0 && segs[segs.length - 1]!.name === "cancel_shield") {
+          return true;
+        }
+      }
+      const typedCallee: DefId | null =
+        this.typedBody?.exprTyping.get(expr)?.resolvedCalleeDefId ?? null;
+      if (typedCallee !== null) {
+        const sig: Signature = this.signatureChecker.signatureOf(typedCallee);
+        const attr = sig.attributes.find((a) => a.name === "intrinsic" && a.args.length > 0);
+        if (
+          attr !== undefined &&
+          attr.args[0]?.kind === "StringLit" &&
+          attr.args[0].value === "aster_cancel_shield"
+        ) {
+          return true;
+        }
+      }
+    }
+    const typeId: TypeId = this.inferExprType(expr);
+    const repr: TypeRepr = this.interner.resolve(typeId);
+    if (repr.kind === "Opaque" || repr.kind === "Struct") {
+      const entry = this.signatureChecker.defTableRef.lookup(repr.defId);
+      if (entry !== undefined && entry.name === "CancelShield") {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
    * Lower a `With` expression.
    *
    * @param expr - The expression.
@@ -10587,10 +10602,23 @@ export class CfgBuilder {
     readonly body: readonly Stmt[];
     readonly span: SourceSpan;
   }): Operand {
+    let hasCancelShield: boolean = false;
     for (const e of expr.exprs) {
+      if (this.isCancelShieldExpr(e)) {
+        hasCancelShield = true;
+      }
       this.lowerExpr(e);
     }
-    return this.lowerBlockExpr({ stmts: expr.body, span: expr.span });
+    if (hasCancelShield) {
+      this.cancelShieldDepth += 1;
+    }
+    try {
+      return this.lowerBlockExpr({ stmts: expr.body, span: expr.span });
+    } finally {
+      if (hasCancelShield) {
+        this.cancelShieldDepth -= 1;
+      }
+    }
   }
 
   /**

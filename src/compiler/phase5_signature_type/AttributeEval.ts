@@ -162,7 +162,6 @@ const RECOGNIZED_INTRINSIC_OPS: ReadonlySet<string> = new Set<string>([
   "volatile_write",
   "spawn",
   "await",
-  "yield_now",
   "array_len",
   "span_len",
   "span_ptr",
