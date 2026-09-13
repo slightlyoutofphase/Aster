@@ -17,6 +17,7 @@
 
 import type {
   BasicBlock,
+  BlockId,
   LocalDecl,
   LocalId,
   MirBody,
@@ -70,9 +71,412 @@ export function cleanupMirBody(
   closureCaptureLocalIds: ReadonlySet<number> = new Set<number>(),
 ): MirBody {
   let cleaned: MirBody = cloneMirBody(body);
+  cleaned = dedupeConsecutiveDrops(cleaned);
   cleaned = propagateCopies(cleaned, interner, layout, checker);
+  cleaned = sinkSingleUseRvalues(cleaned, interner, layout, checker, closureCaptureLocalIds);
   cleaned = eliminateDeadAndZstLocals(cleaned, interner, layout, checker, closureCaptureLocalIds);
   return cleaned;
+}
+
+/**
+ * Pass 0 — Consecutive duplicate-Drop elimination (codegen improvement
+ * review Finding 9 item 3).
+ *
+ * Scope-exit emission can register the same local in nested scopes, so
+ * the CfgBuilder emits the same bare-local `Drop` twice in a row on the
+ * shared cleanup path. For trivially-dropped types this is just a
+ * duplicated `// drop` comment; for a `Finalizer`-conforming type it
+ * would be a **double finalization** — the exact hazard the review
+ * flagged for verification.
+ *
+ * Deduplication is restricted to *adjacent* duplicate drops of the same
+ * bare local. With no intervening instruction there can be no
+ * intervening reassignment, so the second `Drop` targets a value already
+ * logically destroyed: removing it cannot change observable behavior and
+ * eliminates the double-finalize risk outright. Drops separated by any
+ * other instruction are preserved untouched (a re-drop after a
+ * reassignment path is left to the borrow checker's domain).
+ *
+ * @param body - Cloned body (mutated in place as a working copy).
+ * @returns Body with adjacent duplicate bare-local drops removed.
+ */
+function dedupeConsecutiveDrops(body: MirBody): MirBody {
+  for (let bi: number = 0; bi < body.blocks.length; bi += 1) {
+    const block: BasicBlock = body.blocks[bi]!;
+    const instrs: readonly MirInstr[] = block.instructions;
+    let removed: boolean = false;
+    const kept: MirInstr[] = [];
+    for (let ii: number = 0; ii < instrs.length; ii += 1) {
+      const instr: MirInstr = instrs[ii]!;
+      const prev: MirInstr | undefined = kept[kept.length - 1];
+      if (
+        instr.kind === "Drop" &&
+        isBareLocal(instr.place) &&
+        prev !== undefined &&
+        prev.kind === "Drop" &&
+        isBareLocal(prev.place) &&
+        (prev.place.local as number) === (instr.place.local as number)
+      ) {
+        removed = true;
+        continue;
+      }
+      kept.push(instr);
+    }
+    if (removed) {
+      (body.blocks as BasicBlock[])[bi] = { id: block.id, instructions: kept };
+    }
+  }
+  return body;
+}
+
+/**
+ * Pass 1.5 — Single-use rvalue sink (codegen improvement review Finding 5).
+ *
+ * Rewrites the ubiquitous loop-increment / temp-forwarding shapes
+ *
+ * ```text
+ * _l5 = Add(_l2, 1)      // writer: temp produced by a pure rvalue
+ * _l2 = _l5              // consumer: bare-local Assign(Use) transfer
+ * ```
+ *
+ * into the direct form `_l2 = Add(_l2, 1)` by moving the writer's
+ * rvalue into the consumer and deleting the writer. The existing copy
+ * propagation cannot handle this shape: renaming `dest → src` would
+ * rewrite the writer into a self-referential `_l5 = Add(_l5, 1)` while
+ * the writer also *reads* the copied local, which `isPropagatable`
+ * (correctly) rejects.
+ *
+ * Safety discipline (all conditions must hold for a sink):
+ *
+ * 1. The temp `_lN` is written exactly once (this writer) and mentioned
+ *    exactly once apart from trivial drops (the consumer operand). Its
+ *    type is Copy-safe, so any `Drop` instructions that mention it are
+ *    C-level no-ops (`// drop` comments) and never observe values.
+ * 2. The consumer is the **immediately following instruction in the
+ *    same block**, so moving the rvalue's evaluation point cannot
+ *    reorder it across any side effect and cannot cross a `Suspend`
+ *    (async resumption always re-enters at a block boundary, which
+ *    would re-execute the writer anyway).
+ * 3. The rvalue is side-effect-pure with respect to its operands
+ *    (`Use`/`BinOp`/`UnaryOp`/`Cast`/`Len`/`Discriminant`/`Aggregate`/
+ *    `Repeat` — never `Ref`/`Ptr`, which carry borrow semantics).
+ *    Bounds checks inside `Index` projections may still panic, but at
+ *    the identical instruction position, so observable behavior —
+ *    including panic ordering — is unchanged.
+ * 4. The temp is not the return slot, a parameter, a global-alias
+ *    local (§17.18 file-scope storage), an env-mapped closure capture
+ *    (§17.7), or a closure capture temp.
+ * 5. The consumer is a bare-place `Assign` whose destination type
+ *    equals the temp's type, so the C cast chain emitted for the store
+ *    is identical before and after the rewrite.
+ *
+ * The pass never touches AMU / CTFE-cached bodies: it operates on the
+ * deep clone produced by {@link cloneMirBody}.
+ *
+ * @param body                     - Cloned body (mutated in place).
+ * @param interner                 - Type interner.
+ * @param layout                   - Layout computer.
+ * @param checker                  - Signature checker (`@derive(Copy)` lookup).
+ * @param closureCaptureLocalIds   - Closure capture temp local ids (§17.7).
+ * @returns Body after sinking (same object, rewritten).
+ */
+function sinkSingleUseRvalues(
+  body: MirBody,
+  interner: TypeInterner,
+  layout: CTypeLayout,
+  checker: SignatureChecker,
+  closureCaptureLocalIds: ReadonlySet<number>,
+): MirBody {
+  const typeOf: (id: number) => TypeId | undefined = (id: number): TypeId | undefined => {
+    const decl: LocalDecl | undefined = body.locals.find((l: LocalDecl) => (l.id as number) === id);
+    return decl?.type;
+  };
+
+  let changed: boolean = true;
+  let guard: number = 0;
+  while (changed && guard < 32) {
+    guard += 1;
+    changed = false;
+    const defs: Map<number, InstrLoc[]> = collectDefs(body);
+    for (let bi: number = 0; bi < body.blocks.length; bi += 1) {
+      const block: BasicBlock = body.blocks[bi]!;
+      const instrs: readonly MirInstr[] = block.instructions;
+      for (let ii: number = 0; ii + 1 < instrs.length; ii += 1) {
+        const writer: MirInstr = instrs[ii]!;
+        const consumer: MirInstr = instrs[ii + 1]!;
+        if (
+          !sinkTargetOf(
+            body,
+            writer,
+            consumer,
+            defs,
+            typeOf,
+            interner,
+            layout,
+            checker,
+            closureCaptureLocalIds,
+          )
+        ) {
+          continue;
+        }
+        // Move the writer's rvalue into the consumer's top-level Use
+        // slot and delete the writer. The consumer keeps its own place
+        // (dest), so the store target is unchanged; the writer and the
+        // consumer are adjacent, so the rvalue's evaluation point moves
+        // by zero instructions.
+        if (writer.kind !== "Assign") {
+          continue;
+        }
+        const writerRvalue: Rvalue = writer.rvalue;
+        const kept: MirInstr[] = instrs.filter((_instr: MirInstr, idx: number) => idx !== ii);
+        const target: MirInstr | undefined = kept[ii];
+        if (target === undefined || target.kind !== "Assign") {
+          continue;
+        }
+        const base = { kind: "Assign" as const, place: target.place, rvalue: writerRvalue };
+        const updatedConsumer: MirInstr =
+          target.span === undefined ? base : { ...base, span: target.span };
+        kept[ii] = updatedConsumer;
+        (body.blocks as BasicBlock[])[bi] = { id: block.id, instructions: kept };
+        changed = true;
+        break; // rebuild defs after each rewrite
+      }
+      if (changed) {
+        break;
+      }
+    }
+  }
+  return body;
+}
+
+/**
+ * Whether the (writer, immediately-following consumer) pair forms a
+ * sound single-use rvalue sink (all five conditions of the pass
+ * contract documented on {@link sinkSingleUseRvalues}).
+ *
+ * @param body                     - Cloned body.
+ * @param writer                   - Candidate writer instruction.
+ * @param consumer                 - The next instruction in the block.
+ * @param defs                     - Def sites per local (freshly built).
+ * @param typeOf                   - Local type lookup.
+ * @param interner                 - Type interner.
+ * @param layout                   - Layout computer.
+ * @param checker                  - Signature checker.
+ * @param closureCaptureLocalIds   - Closure capture temp ids (§17.7).
+ * @returns `true` when the pair may be sunk.
+ */
+function sinkTargetOf(
+  body: MirBody,
+  writer: MirInstr,
+  consumer: MirInstr,
+  defs: Map<number, InstrLoc[]>,
+  typeOf: (id: number) => TypeId | undefined,
+  interner: TypeInterner,
+  layout: CTypeLayout,
+  checker: SignatureChecker,
+  closureCaptureLocalIds: ReadonlySet<number>,
+): boolean {
+  if (writer.kind !== "Assign" || !isBareLocal(writer.place)) {
+    return false;
+  }
+  const destId: number = writer.place.local;
+  // Return slot, parameters, global aliases (§17.18), env-mapped and
+  // closure-capture temps (§17.7) are never sunk.
+  if (destId === 0 || (destId >= 1 && destId <= body.argCount)) {
+    return false;
+  }
+  const decl: LocalDecl | undefined = body.locals.find(
+    (l: LocalDecl) => (l.id as number) === destId,
+  );
+  if (decl === undefined || decl.globalDefId !== undefined || decl.envMapping !== undefined) {
+    return false;
+  }
+  if (closureCaptureLocalIds.has(destId)) {
+    return false;
+  }
+  const destTy: TypeId | undefined = typeOf(destId);
+  if (destTy === undefined || !isCopySafeType(destTy, interner, layout, checker)) {
+    return false;
+  }
+  // Rvalue purity discipline (condition 3 of the pass contract).
+  const rv: Rvalue = writer.rvalue;
+  if (!isSinkableRvalue(rv)) {
+    return false;
+  }
+  // Unique def: the writer must be the temp's only def site.
+  const destDefs: InstrLoc[] = defs.get(destId) ?? [];
+  if (destDefs.length !== 1) {
+    return false;
+  }
+  // Consumer shape: the very next instruction is a bare-place Assign
+  // whose rvalue is a bare-local Use of the temp.
+  if (consumer.kind !== "Assign" || !isBareLocal(consumer.place)) {
+    return false;
+  }
+  if (
+    consumer.rvalue.kind !== "Use" ||
+    consumer.rvalue.operand.kind !== "Use" ||
+    !isBareLocal(consumer.rvalue.operand.place) ||
+    (consumer.rvalue.operand.place.local as number) !== destId
+  ) {
+    return false;
+  }
+  const consumerId: number = consumer.place.local;
+  if ((consumer.place.local as number) === destId) {
+    return false;
+  }
+  // Consumer destination type must match the temp's type so the C cast
+  // chain for the store is unchanged.
+  const consumerTy: TypeId | undefined = typeOf(consumerId);
+  if (consumerTy === undefined || consumerTy !== destTy) {
+    return false;
+  }
+  // The temp must be mentioned exactly once outside the writer and
+  // outside trivial (Copy-safe) drops: by the consumer operand.
+  let mentions: number = 0;
+  const bumpPlaceMention: (p: Place) => void = (p: Place): void => {
+    if ((p.local as number) === destId) {
+      mentions += 1;
+    }
+    for (const proj of p.projections) {
+      walkProjectionOperands(proj, (op: Operand): void => {
+        if (op.kind === "Use" && (op.place.local as number) === destId) {
+          mentions += 1;
+        }
+      });
+    }
+  };
+  const bumpOperandMention: (op: Operand) => void = (op: Operand): void => {
+    if (op.kind === "Use") {
+      bumpPlaceMention(op.place);
+    }
+  };
+  const bumpRvalueMention: (rv2: Rvalue) => void = (rv2: Rvalue): void => {
+    switch (rv2.kind) {
+      case "Use":
+        bumpOperandMention(rv2.operand);
+        break;
+      case "BinOp":
+        bumpOperandMention(rv2.lhs);
+        bumpOperandMention(rv2.rhs);
+        break;
+      case "UnaryOp":
+      case "Cast":
+      case "Len":
+      case "Discriminant":
+        bumpOperandMention(rv2.operand);
+        break;
+      case "Ref":
+      case "Ptr":
+        bumpPlaceMention(rv2.place);
+        break;
+      case "Aggregate":
+        for (const f of rv2.fields) {
+          bumpOperandMention(f);
+        }
+        break;
+      case "Repeat":
+        bumpOperandMention(rv2.operand);
+        break;
+      case "Null":
+        break;
+      default: {
+        const _exhaustive: never = rv2;
+        void _exhaustive;
+        break;
+      }
+    }
+  };
+  for (let bi: number = 0; bi < body.blocks.length; bi += 1) {
+    const block: BasicBlock = body.blocks[bi]!;
+    for (let ii: number = 0; ii < block.instructions.length; ii += 1) {
+      const instr: MirInstr = block.instructions[ii]!;
+      if (instr === writer) {
+        continue;
+      }
+      if (instr.kind === "Drop") {
+        // Copy-safe drops are C-level no-ops and never observe values.
+        continue;
+      }
+      switch (instr.kind) {
+        case "Assign":
+          bumpRvalueMention(instr.rvalue);
+          if (instr.place.projections.length > 0) {
+            bumpPlaceMention(instr.place);
+          }
+          break;
+        case "Borrow":
+          bumpPlaceMention(instr.place);
+          break;
+        case "Move":
+        case "Copy":
+          bumpPlaceMention(instr.src);
+          if (instr.dest.projections.length > 0) {
+            bumpPlaceMention(instr.dest);
+          }
+          break;
+        case "Call":
+          bumpOperandMention(instr.func);
+          for (const a of instr.args) {
+            bumpOperandMention(a);
+          }
+          break;
+        case "Branch":
+          bumpOperandMention(instr.cond);
+          break;
+        case "Return":
+          bumpOperandMention(instr.value);
+          break;
+        case "Goto":
+        case "Suspend":
+          break;
+        default: {
+          const _exhaustive: never = instr;
+          void _exhaustive;
+          break;
+        }
+      }
+      if (mentions > 1) {
+        return false;
+      }
+    }
+  }
+  if (mentions !== 1) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Whether an rvalue is side-effect-pure with respect to its operands
+ * (safe to re-evaluate at the immediately following instruction).
+ * `Ref`/`Ptr` are excluded: borrow expressions carry loan semantics
+ * that this pass does not attempt to reinterpret.
+ *
+ * @param rv - The rvalue to classify.
+ * @returns `true` when the rvalue may be sunk.
+ */
+function isSinkableRvalue(rv: Rvalue): boolean {
+  switch (rv.kind) {
+    case "Use":
+    case "BinOp":
+    case "UnaryOp":
+    case "Cast":
+    case "Len":
+    case "Discriminant":
+    case "Aggregate":
+    case "Repeat":
+      return true;
+    case "Ref":
+    case "Ptr":
+    case "Null":
+      return false;
+    default: {
+      const _exhaustive: never = rv;
+      void _exhaustive;
+      return false;
+    }
+  }
 }
 
 /**
@@ -82,7 +486,7 @@ export function cleanupMirBody(
  * @returns An independent deep copy.
  */
 export function cloneMirBody(body: MirBody): MirBody {
-  return {
+  const base: MirBody = {
     argCount: body.argCount,
     locals: body.locals.map((l: LocalDecl): LocalDecl => {
       // Preserve all optional fields (span, globalDefId). The
@@ -115,6 +519,13 @@ export function cloneMirBody(body: MirBody): MirBody {
       instructions: b.instructions.map((instr: MirInstr) => cloneInstr(instr)),
     })),
   };
+  // Preserve `defer` side blocks (Master Plan §17.14). The deferred
+  // statements must survive cleanup so the C statement lowering can
+  // register them with the panic-unwind machinery.
+  if (body.deferSites !== undefined) {
+    return { ...base, deferSites: body.deferSites };
+  }
+  return base;
 }
 
 /**
@@ -324,6 +735,16 @@ function eliminateDeadAndZstLocals(
   const newLocals: LocalDecl[] = body.locals.filter((l: LocalDecl) =>
     finalKeep.has(l.id as number),
   );
+  // Preserve `defer` side blocks (Master Plan §17.14) through the
+  // dead-local elimination rebuild.
+  if (body.deferSites !== undefined) {
+    return {
+      locals: newLocals,
+      argCount: body.argCount,
+      blocks: body.blocks,
+      deferSites: body.deferSites,
+    };
+  }
   return { locals: newLocals, argCount: body.argCount, blocks: body.blocks };
 }
 
@@ -1239,8 +1660,21 @@ function remapInstrLocal(instr: MirInstr, from: LocalId, to: LocalId): MirInstr 
       return instr.span === undefined ? base : { ...base, span: instr.span };
     }
     case "Suspend": {
-      const base = { kind: "Suspend" as const, resumeBlock: instr.resumeBlock };
-      return instr.span === undefined ? base : { ...base, span: instr.span };
+      // Preserve the cancellation-shielding flag (Spec §12.3). The C
+      // async lowering reads `shielded` AFTER this cleanup clone, so
+      // dropping it here would emit cancellation checks inside shielded
+      // regions of every cleaned async body.
+      const base: {
+        readonly kind: "Suspend";
+        readonly resumeBlock: BlockId;
+        readonly shielded?: boolean;
+      } = { kind: "Suspend", resumeBlock: instr.resumeBlock };
+      const withShielded: {
+        readonly kind: "Suspend";
+        readonly resumeBlock: BlockId;
+        readonly shielded?: boolean;
+      } = instr.shielded === true ? { ...base, shielded: true } : base;
+      return instr.span === undefined ? withShielded : { ...withShielded, span: instr.span };
     }
     default: {
       const _exhaustive: never = instr;

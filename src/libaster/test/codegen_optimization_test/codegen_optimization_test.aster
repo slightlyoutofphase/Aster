@@ -1,0 +1,157 @@
+module codegen_optimization_test
+
+use std.{println}
+
+// ============================================================================
+// CODEGEN OPTIMIZATION SEMANTICS GATE
+// ============================================================================
+// Every value this program prints is fully determined by Aster semantics
+// alone. The output MUST be identical whether or not the transpiler
+//
+//   - CTFE-folds `const fun` calls whose arguments are compile-time
+//     known at runtime call sites (review Finding 2),
+//   - elides bounds checks that provably pass (review Finding 4),
+//   - inlines single-use branch conditions / sinks single-use
+//     temporaries (review Finding 5), or
+//   - withholds C definitions for `const fun`s with no runtime callers
+//     (review Finding 1).
+//
+// The test runner pins the exact stdout of this program.
+
+// Recursive dual-execution function (Spec §6.4.1). Runtime call sites
+// with compile-time-known arguments may be CTFE-folded; sites whose
+// arguments are only known at runtime must execute at runtime.
+pub const fun fib(n: Usize) -> Usize do
+    if n < 2 then
+        return n
+    end
+    return fib(n - 1) + fib(n - 2)
+end
+
+// Const fun returning Bool: exercises scalar Bool folding.
+pub const fun is_even(n: Usize) -> Bool do
+    return n % 2 == 0
+end
+
+// A mutable global (Spec §17.18): reads of BUMP are runtime loads, so
+// any call passing BUMP must NOT be CTFE-folded.
+var static BUMP: Usize = 3
+
+pub fun runtime_fib() -> Usize do
+    return fib(BUMP)
+end
+
+// Fieldless enum for wide tag-dispatch checks.
+pub enum Ink do
+    red
+    green
+    blue
+end
+
+fun ink_value(i: Ink) -> Usize do
+    match i do
+        case Ink.red => 10
+        case Ink.green => 20
+        case Ink.blue => 30
+    end
+end
+
+// ----------------------------------------------------------------------------
+// (7) @inline EXPANSION COVERAGE (codegen improvement review Finding 8)
+// ----------------------------------------------------------------------------
+// The two helpers below carry the explicit `@inline` hint. The conservative
+// MIR inliner may copy their bodies into these call sites; every printed
+// value is fixed by Aster semantics alone and must be identical whether a
+// given site is expanded or kept as a runtime call.
+
+// Scalar arithmetic body: expands to parameter materializations plus a
+// checked-add helper call. Nested calls in one expression exercise the
+// one-call-site-per-block scan without re-scanning expanded copies.
+@inline
+fun inl_add(a: Usize, b: Usize) -> Usize do
+    return a + b
+end
+
+// Branching body: multiple `return` terminators exercise the rewrite of
+// each callee `Return` into `Assign(dest, ..) + Goto(continuation)`.
+@inline
+fun inl_classify(x: I32) -> Usize do
+    if x < 0 then
+        return 0
+    end
+    if x > 100 then
+        return 2
+    end
+    return 1
+end
+
+pub fun main() -> Void do
+    // (1) CTFE-foldable runtime call sites: every argument is a literal.
+    // fib(10) = 55 and fib(12) = 144 must hold whether the calls are
+    // folded to constants or executed.
+    let f1: Usize = fib(10)
+    let f2: Usize = fib(12)
+    // f1 is a local (not an inline constant): this call site executes at
+    // runtime and must observe the same fib semantics.
+    let e1: Bool = is_even(f1)
+
+    println("{}", f1)
+    println("{}", f2)
+    if e1 then
+        println("f1-even")
+    else
+        println("f1-odd")
+    end
+
+    // (2) Runtime call site — must NOT be folded (BUMP is a global load).
+    println("{}", runtime_fib())
+
+    // (3) Constant-index element access and constant subslicing of a
+    // fixed-size array: the bounds checks provably pass and may be
+    // elided; the observable values are fixed by semantics.
+    let data: [Usize; 4] = [5, 10, 15, 20]
+    let pair: Usize = data[0] + data[3]
+    let window: Span[Usize] = data[1..3]
+    println("{}", pair)
+    println("{}", window.len)
+    println("{}", window[0] + window[1])
+
+    // (4) Induction-variable loop (single-use increment temporaries) and
+    // a runtime-varying branch condition.
+    var total: Usize = 0
+    var i: Usize = 0
+    while i < 5 do
+        total += i
+        i += 1
+    end
+    println("{}", total)
+    let total_even: Bool = is_even(total)
+    if total_even then
+        println("total-even")
+    else
+        println("total-odd")
+    end
+
+    // (5) Wide tag dispatch on a fieldless enum.
+    let a: Ink = Ink.red
+    let b: Ink = Ink.green
+    let c: Ink = Ink.blue
+    println("{}", ink_value(a))
+    println("{}", ink_value(b))
+    println("{}", ink_value(c))
+
+    // (6) A folded call and a runtime call in the same expression must
+    // compose to the arithmetic sum of their semantic values.
+    println("{}", fib(10) + runtime_fib())
+
+    // (7) @inline expansion sites. The arguments are locals and literals:
+    // every site qualifies for the conservative inliner, and the printed
+    // values pin the expanded bodies' semantics.
+    let a1: Usize = 7
+    let b1: Usize = 35
+    println("{}", inl_add(a1, b1))
+    println("{}", inl_classify(-5_i32))
+    println("{}", inl_classify(42_i32))
+    println("{}", inl_classify(1000_i32))
+    println("{}", inl_add(inl_add(1, 2), inl_add(3, 4)))
+end

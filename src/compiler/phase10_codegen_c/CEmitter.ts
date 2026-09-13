@@ -46,14 +46,24 @@ export const STANDARD_C_INCLUDES: readonly string[] = [
  * The Aster runtime headers that every generated `.c` file MUST include
  * after the standard C includes (Master Plan §16.1).
  *
+ * Only `aster_executor.h` belongs in this preamble set. It must precede
+ * `aster_workspace.h` because `aster_prelude.h` (reached through the
+ * workspace header) references the executor's task/waker types while
+ * deliberately not including the executor itself (the executor's
+ * implementation section lives outside its include guard and is selected
+ * by `ASTER_EXECUTOR_IMPL` in `aster_main_wrapper.c`).
+ *
+ * `aster_atomics.h` is intentionally NOT part of this list: its C11
+ * helpers are typed against `aster_Bool_t`, which is typedef'd in
+ * `aster_prelude.h`. It is therefore emitted immediately after the
+ * `aster_workspace.h` include (see `CCodegen.emitModuleTranslationUnit`)
+ * so the prelude typedefs are already visible.
+ *
  * The codegen physically copies these runtime headers into the output
  * directory at the start of every build so the C compiler can find them
  * via the local `#include "..."` path.
  */
-export const ASTER_RUNTIME_INCLUDES: readonly string[] = [
-  '"aster_executor.h"',
-  '"aster_atomics.h"',
-];
+export const ASTER_RUNTIME_INCLUDES: readonly string[] = ['"aster_executor.h"'];
 
 /**
  * The text-emission buffer for a single C translation unit.
@@ -250,7 +260,9 @@ export class CEmitter {
  *
  *  1. A header comment identifying the file as compiler-generated.
  *  2. The standard C system includes.
- *  3. The Aster runtime includes.
+ *  3. The Aster runtime includes (`aster_executor.h` only — see
+ *     {@link ASTER_RUNTIME_INCLUDES} for why `aster_atomics.h` is
+ *     emitted after the workspace header instead of here).
  *  4. A rationale comment for the `-fno-strict-aliasing` flag.
  *
  * @param moduleName - The module name for the file header comment.

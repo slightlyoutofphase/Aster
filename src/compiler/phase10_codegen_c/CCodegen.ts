@@ -10,7 +10,12 @@
  *  1. `aster_prelude.h` — the master header (forward declarations,
  *     type definitions, panic/unwind runtime).
  *  2. `aster_executor.h` + `aster_atomics.h` — the runtime headers
- *     copied verbatim from `src/libaster/c_runtime/`.
+ *     copied verbatim from `src/libaster/c_runtime/`. Every module TU
+ *     includes `aster_executor.h` from the standard preamble (before
+ *     the prelude, which references executor types) and
+ *     `aster_atomics.h` only after `aster_workspace.h`, because the
+ *     atomic helpers are typed against `aster_Bool_t` from
+ *     `aster_prelude.h`.
  *  3. `aster_workspace.h` — the shared workspace header containing
  *     ALL typedefs (structs, enums, unions, type aliases) and ALL
  *     function `extern` prototypes declared across the entire
@@ -54,6 +59,7 @@ import type {
   MirFunction,
   MirInstr,
   BasicBlock,
+  Constant,
   Operand,
   LocalDecl,
 } from "../mir/MirNodes";
@@ -83,7 +89,15 @@ import { CTypeLayout, sanitizeCIdent } from "./CTypeLayout";
 import { CExprLowering } from "./CExprLowering";
 import { codegenIceMessage, type CodegenIceCode, type CodegenIceReporter } from "./CodegenIce";
 import { CStmtLowering, type FinalizerMethodEntry, type FinalizerMethodMap } from "./CStmtLowering";
-import { cleanupMirBody } from "./MirCleanup";
+import { cleanupMirBody, cloneMirBody } from "./MirCleanup";
+import {
+  applyConstFunFolds,
+  constFunFoldKey,
+  isFoldableConstArg,
+  type ConstFunFoldCandidate,
+} from "./CtfeFold";
+import { applyInlineExpansion, bodyHasInlineCallSite } from "./CInline";
+import { WorkspaceLiteralPool } from "./CExprLowering";
 import { CPanicUnwind } from "./CPanicUnwind";
 import { CVtableBuilder } from "./CVtableBuilder";
 import { CClosureLowering } from "./CClosureLowering";
@@ -118,7 +132,7 @@ import {
 } from "./CMangler";
 import { isExternallyDeclaredName } from "./CStdlibNames";
 import { builtinDefIdForPrim, BUILTINS_BY_NAME } from "../common/Builtins";
-import { ok, notFound, type NotFound, type LookupResult } from "../common/Result";
+import { ok, err, notFound, type NotFound, type LookupResult, type Result } from "../common/Result";
 
 /**
  * The name of the shared workspace header emitted into the output
@@ -223,6 +237,52 @@ export class CCodegen {
    */
   private readonly constValues: Map<number, MetaValue>;
   /**
+   * Precomputed CTFE fold results for `const fun` calls with all-const
+   * arguments (codegen improvement review Finding 2), keyed by
+   * {@link constFunFoldKey}. Populated by the driver (which owns the
+   * async `ctfe_eval` demands) before `run()`; the per-body rewrite
+   * ({@link prepareCloneForEmission}) consults it synchronously on a clone
+   * of each body. Absent keys keep the runtime call — the defined
+   * fallback behavior for any CTFE failure or unsupported result kind.
+   */
+  private constFunFoldResults: ReadonlyMap<string, Constant> = new Map<string, Constant>();
+  /**
+   * The translation-unit-wide shared string-literal pool (codegen
+   * improvement review Finding 9 item 2). Created at the start of each
+   * `emitModuleTranslationUnit` and passed to every `CExprLowering`
+   * constructed while that TU is being emitted, so identical literal
+   * text across all of the TU's functions collapses to one file-scope
+   * definition. `null` outside TU emission.
+   */
+  private tuLiteralPool: WorkspaceLiteralPool | null = null;
+  /**
+   * Finding 7: full reachability-gated emission. When `--emit bin`
+   * produces a self-contained binary, function definitions for the
+   * whole workspace can be pruned to the runtime closure of `main`
+   * (plus vtable witness methods and address-taken references). All
+   * other emit modes keep whole-module emission: the emitted C is the
+   * deliverable and external consumers may call any exported symbol.
+   */
+  private readonly pruneUnreferencedFns: boolean;
+  /**
+   * Runtime-reachable function DefIds (as raw numbers) computed by
+   * {@link computeRuntimeReachableFunctions} at the start of `run()`
+   * (codegen improvement review Finding 1). Only consulted when
+   * {@link reachabilityComputed} is set, so pre-run queries (mono demand
+   * collection, fold-candidate collection) behave exactly as before.
+   */
+  private runtimeReachableFunctions: ReadonlySet<number> = new Set<number>();
+  /** Whether {@link runtimeReachableFunctions} has been computed. */
+  private reachabilityComputed: boolean = false;
+  /**
+   * Whether the run actually prunes with the Finding-7 main-rooted
+   * closure: `--emit bin` on a workspace whose entry function exists.
+   * Never true for `--emit c` / `--emit obj` / library workspaces — the
+   * emitted C is the deliverable there and external consumers may call
+   * any exported symbol.
+   */
+  private pruneActiveForThisRun: boolean = false;
+  /**
    * Set when a fatal `F09xx` ICE is reported. Remaining lowering is
    * skipped and any translation-unit files already written are deleted
    * (Master Plan §6.3 / §17).
@@ -269,6 +329,7 @@ export class CCodegen {
     outputDir: string,
     resolvedModules: Map<number, ResolvedModule>,
     constValues: Map<number, MetaValue>,
+    pruneUnreferencedFns: boolean = false,
   ) {
     this.interner = interner;
     this.checker = checker;
@@ -281,6 +342,7 @@ export class CCodegen {
     this.outputDir = outputDir;
     this.resolvedModules = resolvedModules;
     this.constValues = constValues;
+    this.pruneUnreferencedFns = pruneUnreferencedFns;
     this.buildDefIdNamespaceIndex();
     this.layout = new CTypeLayout(
       interner,
@@ -1223,6 +1285,13 @@ export class CCodegen {
     this.emitRuntimeHeaders();
     this.emitRuntimeDefinitionsC();
     this.collectVtableConformances();
+    // Finding 1: compute the runtime-reachable function closure BEFORE any
+    // translation unit is emitted, so `shouldEmitRuntimeCFunction` can
+    // withhold C bodies for `const fun`s that no runtime call site can
+    // reach (Spec §6.4.1 dual execution requires the *capability*, not
+    // unconditional emission; CTFE/meta uses interpret Section-5 MIR and
+    // never need the C symbol).
+    this.computeRuntimeReachableFunctions();
     this.emitSharedWorkspaceHeader();
     for (const pkg of this.workspaceDag.packages) {
       for (const moduleId of pkg.moduleIds) {
@@ -1242,6 +1311,148 @@ export class CCodegen {
       vtableCount: this.vtableCount,
       trampolineCount: this.trampolineCount,
     };
+  }
+
+  /**
+   * Compute the set of runtime-reachable function DefIds (codegen
+   * improvement review Finding 1).
+   *
+   * Roots (functions emitted unconditionally, whose callees must
+   * therefore have C symbols):
+   *
+   * - every non-`const`, non-meta/intrinsic/extern/generic top-level
+   *   function with a body (including async poll bodies);
+   * - every conformance witness method (extend-instance method DefIds
+   *   across all resolved modules — vtable trampolines call them
+   *   indirectly, a path the GlobalRef operand walk cannot see);
+   * - every specialized MonoIr body (generic instantiations and witness
+   *   methods emitted this session);
+   * - closure exec bodies and `async do` state-machine bodies attached
+   *   to each walked function.
+   *
+   * From the roots the walk follows **every** `GlobalRef` operand —
+   * `Call.func` edges, function-item references (`@repr(C)` fn-pointer
+   * fields, §17.7 trampolines) — transitively through `const fun` bodies
+   * as they become reachable.
+   *
+   * The result gates ONLY `const fun` definition emission: a `const fun
+   * ` not in the closure has no runtime caller, so its C body is dead
+   * code in every emitted binary. Prototypes remain unconditional (an
+   * unreferenced `extern` declaration costs nothing and keeps the
+   * header stable).
+   *
+   * @returns The reachable function DefIds (as raw numbers).
+   */
+  private computeRuntimeReachableFunctions(): Set<number> {
+    const reachable: Set<number> = new Set<number>();
+    const queue: DefId[] = [];
+    const pushFn: (id: DefId) => void = (id: DefId): void => {
+      if (!reachable.has(id)) {
+        reachable.add(id);
+        queue.push(id);
+      }
+    };
+    const walkBody: (body: MirBody) => void = (body: MirBody): void => {
+      for (const block of body.blocks) {
+        for (const instr of block.instructions) {
+          this.walkInstrForGlobalRef(instr, (op: Operand): void => {
+            if (op.kind === "Const" && op.value.kind === "GlobalRef") {
+              const calleeEntry: SymbolEntry | undefined = this.defTable.lookup(op.value.defId);
+              if (calleeEntry !== undefined && calleeEntry.kind === "function") {
+                pushFn(op.value.defId);
+              }
+            }
+          });
+        }
+      }
+    };
+    const walkFunctionWithSubBodies: (defId: DefId) => void = (defId: DefId): void => {
+      const mirResult = this.borrowChecker.mirOf(defId);
+      if (mirResult.mir.body !== null) {
+        walkBody(mirResult.mir.body);
+      }
+      for (const closure of mirResult.closureSites) {
+        walkBody(closure.bodyMir);
+      }
+      for (const asyncBlock of mirResult.asyncBlockSites) {
+        walkBody(asyncBlock.bodyMir);
+      }
+    };
+    for (const resolved of this.resolvedModules.values()) {
+      // Roots: vtable witness methods (indirect vtable dispatch).
+      for (const methodDefId of resolved.extendInstanceMethods.values()) {
+        pushFn(methodDefId);
+      }
+    }
+    for (const mono of this.specializedMonoResults) {
+      if (!this.shouldEmitSpecializedMono(mono)) {
+        continue;
+      }
+      if (mono.mir.body !== null) {
+        walkBody(mono.mir.body);
+      }
+      for (const closure of mono.closureSites) {
+        walkBody(closure.bodyMir);
+      }
+    }
+    // Root selection (code Gen improvement review Findings 1 and 7):
+    // - `--emit bin` on an executable workspace (Finding 7): the root
+    //   is `main` alone — everything else must be transitively reached
+    //   (vtable witness methods above, mono bodies, and the GlobalRef
+    //   walk supply the indirect edges).
+    // - every other configuration (Finding 1 default): every non-const
+    //   runtime function is a root, so only compile-time-only `const
+    //   fun` bodies can be withheld.
+    const mainDefId: DefId | undefined = this.pruneUnreferencedFns
+      ? this.findMainFunction()
+      : undefined;
+    if (mainDefId !== undefined) {
+      pushFn(mainDefId);
+    } else {
+      for (const resolved of this.resolvedModules.values()) {
+        for (const defId of resolved.topLevelDefIds) {
+          const entry: SymbolEntry | undefined = this.defTable.lookup(defId);
+          if (entry === undefined || entry.kind !== "function") {
+            continue;
+          }
+          if (!this.isEmittableFunctionBase(defId)) {
+            continue;
+          }
+          if (!this.checker.isConstFunction(defId)) {
+            pushFn(defId);
+          }
+        }
+      }
+    }
+    // Transitive closure: walk each newly reached function's body.
+    while (queue.length > 0) {
+      const defId: DefId = queue.pop()!;
+      walkFunctionWithSubBodies(defId);
+    }
+    this.pruneActiveForThisRun = this.pruneUnreferencedFns && mainDefId !== undefined;
+    this.runtimeReachableFunctions = reachable;
+    this.reachabilityComputed = true;
+    return reachable;
+  }
+
+  /**
+   * The ungated emittability classification (the pre-Finding-1
+   * {@link shouldEmitRuntimeCFunction} logic). Used by the reachability
+   * computation itself, which must see through the gate it feeds.
+   *
+   * @param defId - Function DefId.
+   * @returns `true` when the function would be a C definition absent
+   *          the reachability gate.
+   */
+  private isEmittableFunctionBase(defId: DefId): boolean {
+    if (this.checker.isExternFunction(defId)) {
+      return false;
+    }
+    const sig: Signature = this.checker.signatureOf(defId);
+    if (this.isUnspecializedGenericTemplate(sig) || this.isCompileTimeOnlyFunction(defId, sig)) {
+      return false;
+    }
+    return true;
   }
 
   /**
@@ -1880,9 +2091,20 @@ export class CCodegen {
       for (const local of mirFunc.body.locals) {
         const localRepr: TypeRepr = this.interner.resolve(local.type);
         if (localRepr.kind === "Error") {
+          const stringifyReplacer = (_key: string, v: unknown) =>
+            typeof v === "bigint" ? v.toString() : v;
+          const instrsStr = mirFunc.body.blocks
+            .flatMap((b) => b.instructions)
+            .filter(
+              (i) =>
+                JSON.stringify(i, stringifyReplacer).includes(`"local":${local.id}`) ||
+                JSON.stringify(i, stringifyReplacer).includes(`"_l${local.id}"`),
+            )
+            .map((i) => JSON.stringify(i, stringifyReplacer))
+            .join("\n");
           this.reportIce(
             "F0906",
-            `Error-typed MIR local _l${local.id} in non-generic ${entry.name} (DefId ${defId as number})`,
+            `Error-typed MIR local _l${local.id} in non-generic ${entry.name} (DefId ${defId as number}): instrs=\n${instrsStr}`,
           );
           return;
         }
@@ -3100,12 +3322,25 @@ export class CCodegen {
     // primary module's translation unit.
     this.closureLowering.resetForModule();
     this.asyncLowering.resetForModule();
+    // Finding 9 item 2: one content-deduplicated literal pool per TU.
+    // Every CExprLowering constructed below (prescan + real emission)
+    // registers into it; definitions flush at TU top from the prescan.
+    const tuLiteralPool: WorkspaceLiteralPool = new WorkspaceLiteralPool(moduleEntry.namespace);
+    this.tuLiteralPool = tuLiteralPool;
     const resolved: ResolvedModule | undefined = this.resolvedModules.get(moduleId);
     /** Whether this module was AMU-intercepted (no source parsed). */
     const isAmuBackedModule: boolean = resolved !== undefined && resolved.rawModules.length === 0;
     const emitter: CEmitter = new CEmitter();
     emitter.appendRaw(standardPreamble(moduleEntry.namespace));
     emitter.appendDirective(`include "${WORKSPACE_HEADER_NAME}"`);
+    // `aster_atomics.h` types its C11 helpers against `aster_Bool_t` and
+    // is consumed at call sites together with prelude typedefs, so it
+    // must follow `aster_workspace.h` (which pulls in `aster_prelude.h`).
+    // `aster_executor.h` stays in the standard preamble ahead of the
+    // workspace header: `aster_prelude.h` references the executor's
+    // task/waker types but deliberately does not include the executor
+    // itself (RuntimeHeaders.ts notes).
+    emitter.appendDirective(`include "${ATOMICS_HEADER_NAME}"`);
     emitter.appendBlank();
     if (resolved === undefined) {
       emitter.appendComment("No resolved module registered for this ID.");
@@ -3113,6 +3348,7 @@ export class CCodegen {
         outputFilePath(this.outputDir, `${this.sanitizeFileName(moduleEntry.namespace)}.c`),
         emitter,
       );
+      this.tuLiteralPool = null;
       return;
     }
     // Pass 1: emit all top-level const/static definitions.
@@ -3257,6 +3493,8 @@ export class CCodegen {
     writeEmitter(filePath, emitter);
     this.cFiles.push(filePath);
     this.emittedModuleNamespaces.add(moduleEntry.namespace);
+    // The shared literal pool is scoped to this TU (Finding 9 item 2).
+    this.tuLiteralPool = null;
   }
 
   /**
@@ -3298,8 +3536,10 @@ export class CCodegen {
         continue;
       }
       // Codegen-only cleanup on a clone — never mutate mir_of / AMU MIR.
+      // The clone first receives the conservative @inline expansion
+      // (Finding 8) and the precomputed CTFE folds (Finding 2).
       const cleanedBody: MirBody = cleanupMirBody(
-        mirFunc.body,
+        this.prepareCloneForEmission(mirFunc.body, defId),
         this.interner,
         this.layout,
         this.checker,
@@ -3324,6 +3564,8 @@ export class CCodegen {
           resultTypeId?: TypeId,
           calleeFnType?: TypeId,
         ) => this.resolveMonoCalleeName(calleeDefId, argTypeIds, resultTypeId, calleeFnType),
+        null,
+        this.tuLiteralPool,
       );
       this.wireFunctionItemTrampolines(expr);
       const stmt: CStmtLowering = new CStmtLowering(
@@ -3361,12 +3603,17 @@ export class CCodegen {
       }
       const count: number = expr.stringLiteralCount;
       if (count > 0) {
-        if (!anyLiterals) {
-          emitter.appendComment("=== String-literal pools (file scope) ===");
-          anyLiterals = true;
+        if (this.tuLiteralPool === null) {
+          if (!anyLiterals) {
+            emitter.appendComment("=== String-literal pools (file scope) ===");
+            anyLiterals = true;
+          }
+          this.stringLiteralCount += count;
         }
+        // With the shared TU pool (Finding 9 item 2) this flushes only
+        // the content-deduplicated definitions not yet written; the
+        // deduped total is accounted once after the walk below.
         expr.emitStringLiteralPool(emitter);
-        this.stringLiteralCount += count;
       }
     }
     // Also collect string literals from specialized MonoIr bodies owned
@@ -3394,7 +3641,7 @@ export class CCodegen {
           continue;
         }
         const cleanedBody: MirBody = cleanupMirBody(
-          mono.mir.body,
+          this.prepareCloneForEmission(mono.mir.body, mono.sourceDefId),
           this.interner,
           this.layout,
           this.checker,
@@ -3416,6 +3663,8 @@ export class CCodegen {
             resultTypeId?: TypeId,
             calleeFnType?: TypeId,
           ) => this.resolveMonoCalleeName(calleeDefId, argTypeIds, resultTypeId, calleeFnType),
+          null,
+          this.tuLiteralPool,
         );
         this.wireFunctionItemTrampolines(expr);
         const stmt: CStmtLowering = new CStmtLowering(
@@ -3452,16 +3701,22 @@ export class CCodegen {
         }
         const count: number = expr.stringLiteralCount;
         if (count > 0) {
-          if (!anyLiterals) {
-            emitter.appendComment("=== String-literal pools (file scope) ===");
-            anyLiterals = true;
+          if (this.tuLiteralPool === null) {
+            if (!anyLiterals) {
+              emitter.appendComment("=== String-literal pools (file scope) ===");
+              anyLiterals = true;
+            }
+            this.stringLiteralCount += count;
           }
           expr.emitStringLiteralPool(emitter);
-          this.stringLiteralCount += count;
         }
       }
     }
-    if (anyLiterals) {
+    if (this.tuLiteralPool !== null) {
+      // Finding 9 item 2: account the deduped entry count once per TU.
+      this.stringLiteralCount += this.tuLiteralPool.entryCount;
+      this.tuLiteralPool.emitPendingDefinitions(emitter);
+    } else if (anyLiterals) {
       emitter.appendBlank();
     }
     void moduleEntry;
@@ -3900,7 +4155,7 @@ export class CCodegen {
       mirResult.asyncBlockSites,
     );
     const cleanedBody: MirBody = cleanupMirBody(
-      mirFunc.body,
+      this.prepareCloneForEmission(mirFunc.body, defId),
       this.interner,
       this.layout,
       this.checker,
@@ -3963,6 +4218,7 @@ export class CCodegen {
       ) => this.resolveMonoCalleeName(calleeDefId, argTypeIds, resultTypeId, calleeFnType),
       (ifaceMethodDefId: DefId, ifaceDefId: DefId, recvTypeId: TypeId) =>
         this.resolveConcreteMethodName(ifaceMethodDefId, ifaceDefId, recvTypeId),
+      this.tuLiteralPool,
     );
     this.wireFunctionItemTrampolines(expr);
     const returnsValue: boolean =
@@ -4330,6 +4586,7 @@ export class CCodegen {
       ) => this.resolveMonoCalleeName(calleeDefId, argTypeIds, resultTypeId, calleeFnType),
       (ifaceMethodDefId: DefId, ifaceDefId: DefId, recvTypeId: TypeId) =>
         this.resolveConcreteMethodName(ifaceMethodDefId, ifaceDefId, recvTypeId),
+      this.tuLiteralPool,
     );
     this.wireFunctionItemTrampolines(expr);
     const returnsValue: boolean =
@@ -4602,6 +4859,278 @@ export class CCodegen {
   }
 
   /**
+   * Install the precomputed CTFE fold results (codegen improvement
+   * review Finding 2). Called by the driver after it awaits
+   * `ctfe_eval` for every candidate reported by
+   * {@link collectConstFunFoldCandidates}.
+   *
+   * @param results - Fold key → folded MIR constant. Keys absent from
+   *                  the map keep their runtime call.
+   */
+  public setConstFunFoldResults(results: ReadonlyMap<string, Constant>): void {
+    this.constFunFoldResults = results;
+  }
+
+  /**
+   * Walk the bodies about to be emitted and report every `const fun`
+   * call whose arguments are all foldable compile-time constants
+   * (codegen improvement review Finding 2). The driver awaits
+   * `ctfe_eval` for each unique {@link constFunFoldKey} and hands the
+   * results back via {@link setConstFunFoldResults}.
+   *
+   * The walk mirrors the emission enumeration: non-generic runtime
+   * function MIR (`topLevelDefIds` per resolved module — including
+   * `const fun` bodies themselves, which may call further `const funs`)
+   * plus this session's specialized MonoIr bodies. Closure / async-block
+   * sub-bodies are not walked; their foldable calls simply keep the
+   * (correct) runtime call.
+   *
+   * @returns The deduplicated candidate list.
+   */
+  public collectConstFunFoldCandidates(): ConstFunFoldCandidate[] {
+    const candidates: ConstFunFoldCandidate[] = [];
+    const seen: Set<string> = new Set<string>();
+    const considerCall = (instr: MirInstr): void => {
+      if (instr.kind !== "Call") {
+        return;
+      }
+      const func: Operand = instr.func;
+      if (func.kind !== "Const" || func.value.kind !== "GlobalRef") {
+        return;
+      }
+      const calleeDefId: DefId = func.value.defId;
+      if (!this.isFoldableConstFunCallee(calleeDefId)) {
+        return;
+      }
+      const args: Constant[] = [];
+      for (const a of instr.args) {
+        if (a.kind !== "Const" || !isFoldableConstArg(a.value)) {
+          return;
+        }
+        args.push(a.value);
+      }
+      const key: string = constFunFoldKey(calleeDefId, args);
+      if (seen.has(key)) {
+        return;
+      }
+      seen.add(key);
+      candidates.push({ calleeDefId, args });
+    };
+    const walkBody = (body: MirBody): void => {
+      for (const block of body.blocks) {
+        for (const instr of block.instructions) {
+          considerCall(instr);
+        }
+      }
+    };
+    for (const resolved of this.resolvedModules.values()) {
+      for (const defId of resolved.topLevelDefIds) {
+        const entry: SymbolEntry | undefined = this.defTable.lookup(defId);
+        if (entry === undefined || entry.kind !== "function") {
+          continue;
+        }
+        // `const fun` bodies themselves are walked: they may call
+        // further const funs with constant arguments, and those calls
+        // fold the same way when the body is emitted.
+        if (!this.shouldEmitRuntimeCFunction(defId) && !this.checker.isConstFunction(defId)) {
+          continue;
+        }
+        const mirResult = this.borrowChecker.mirOf(defId);
+        if (mirResult.mir.body !== null) {
+          walkBody(mirResult.mir.body);
+        }
+      }
+    }
+    for (const mono of this.specializedMonoResults) {
+      if (!this.shouldEmitSpecializedMono(mono)) {
+        continue;
+      }
+      if (mono.mir.body !== null) {
+        walkBody(mono.mir.body);
+      }
+    }
+    return candidates;
+  }
+
+  /**
+   * Whether `defId` names a `const fun` that this fold pass may CTFE:
+   * the callee is `const`, and neither its signature nor its return
+   * type is an unspecialized generic template (the MetaVm executes the
+   * source-level MIR, so TypeVar-bearing bodies are excluded).
+   *
+   * @param defId - Candidate callee DefId.
+   * @returns `true` when the callee may be folded.
+   */
+  private isFoldableConstFunCallee(defId: DefId): boolean {
+    if (!this.checker.isConstFunction(defId)) {
+      return false;
+    }
+    if (this.checker.isMetaFunction(defId)) {
+      return false;
+    }
+    const sig: Signature = this.checker.signatureOf(defId);
+    if (sig.genericParams.length > 0) {
+      return false;
+    }
+    if (
+      sig.returnType !== null &&
+      this.layout.isGenericTemplateType(this.interner.intern(sig.returnType))
+    ) {
+      return false;
+    }
+    return true;
+  }
+
+  /**
+   * Prepare a body clone for emission cleanup: apply the conservative
+   * `@inline` expansion (Finding 8) and then the precomputed CTFE folds
+   * (Finding 2) to a fresh clone and hand the result to
+   * {@link cleanupMirBody}. The inline pass runs first so calls that land
+   * inside expanded regions still see the fold results (their candidates
+   * were collected over the original bodies). When the body has no inline
+   * candidates and no fold results are installed the body is passed
+   * through untouched — `cleanupMirBody` performs its own clone, so the
+   * zero-candidates path adds no overhead.
+   *
+   * @param body        - The cached MIR body (never mutated).
+   * @param callerDefId - The function being emitted (for the
+   *                      no-self-expansion rule), or `null` when unknown.
+   * @returns The clone to feed into {@link cleanupMirBody}.
+   */
+  private prepareCloneForEmission(body: MirBody, callerDefId: DefId | null): MirBody {
+    // Async callers are excluded from expansion (Finding 8 sequencing):
+    // their bodies are re-lowered into poll state machines whose block /
+    // Return conventions the inliner does not perturb by design.
+    const inlineSafeCaller: boolean =
+      callerDefId === null ||
+      (!this.checker.isAsyncFunction(callerDefId) && !mirBodyHasSuspend(body));
+    const hasInlineSites: boolean =
+      inlineSafeCaller &&
+      bodyHasInlineCallSite(body, (calleeDefId: DefId): Result<MirBody, string> =>
+        this.resolveInlineCalleeBody(callerDefId, calleeDefId),
+      );
+    if (!hasInlineSites && this.constFunFoldResults.size === 0) {
+      return body;
+    }
+    const clone: MirBody = cloneMirBody(body);
+    if (hasInlineSites) {
+      applyInlineExpansion(
+        clone,
+        (calleeDefId: DefId): Result<MirBody, string> =>
+          this.resolveInlineCalleeBody(callerDefId, calleeDefId),
+        (typeId: TypeId): boolean => this.interner.resolve(typeId).kind === "Never",
+      );
+    }
+    if (this.constFunFoldResults.size > 0) {
+      applyConstFunFolds(clone, this.constFunFoldResults, (defId: DefId): boolean =>
+        this.isFoldableConstFunCallee(defId),
+      );
+    }
+    return clone;
+  }
+
+  /**
+   * Resolve the MIR body of a direct callee when it satisfies every
+   * eligibility rule of the conservative `@inline` expansion (codegen
+   * improvement review Finding 8). Any disqualifying property — explicit
+   * attribute missing, extern / meta / const fun, generic template,
+   * raising / async / Task-linear signature, closure / async-block /
+   * reflection registrations, `defer` sites, `Suspend`, unwinding calls,
+   * or self-recursion — yields `err` with the reason, which simply keeps
+   * the runtime call (the correct output; ineligibility is a legitimate
+   * outcome, not a failure). The returned body is the cached `mir_of`
+   * body and is never mutated: the expansion copies instructions out of
+   * it into a caller clone.
+   *
+   * @param callerDefId - The function being emitted, or `null`.
+   * @param calleeDefId - The candidate callee DefId.
+   * @returns `ok` with the eligible callee body, or `err` naming the
+   *          disqualifying rule (the call is kept).
+   */
+  private resolveInlineCalleeBody(
+    callerDefId: DefId | null,
+    calleeDefId: DefId,
+  ): Result<MirBody, string> {
+    if (callerDefId !== null && calleeDefId === callerDefId) {
+      return err("self-recursion is never expanded");
+    }
+    const entry: SymbolEntry | undefined = this.defTable.lookup(calleeDefId);
+    if (entry === undefined || entry.kind !== "function") {
+      return err("callee is not a function");
+    }
+    const sig: Signature = this.checker.signatureOf(calleeDefId);
+    if (!sig.attributes.some((a: Attribute): boolean => a.name === "inline")) {
+      return err("no @inline attribute");
+    }
+    if (
+      this.checker.isExternFunction(calleeDefId) ||
+      this.checker.isMetaFunction(calleeDefId) ||
+      this.checker.isConstFunction(calleeDefId)
+    ) {
+      return err("extern / meta / const fun callees use their own compile-time paths");
+    }
+    if (this.checker.isAsyncFunction(calleeDefId)) {
+      return err("async callee");
+    }
+    if (sig.genericParams.length > 0 || this.isUnspecializedGenericTemplate(sig)) {
+      return err("generic-template callee (monomorphized sites keep their calls)");
+    }
+    if (sig.raises.length > 0) {
+      return err("raising callee");
+    }
+    // Review sequencing: reject Task-linear signatures. `Task[T]` moves
+    // are validated by the borrow checker per-function; transplanting a
+    // Task-consuming body into a caller frame is deferred until that
+    // interaction is individually verified.
+    const isTaskRepr = (repr: TypeRepr): boolean => {
+      if (repr.kind === "Task") {
+        return true;
+      }
+      if (repr.kind === "Ref" || repr.kind === "Ptr") {
+        return this.interner.resolve(repr.inner).kind === "Task";
+      }
+      return false;
+    };
+    if (sig.returnType !== null && isTaskRepr(sig.returnType)) {
+      return err("Task-typed return (Task-linear expansion deferred)");
+    }
+    for (const p of sig.params) {
+      if (isTaskRepr(p.ty)) {
+        return err("Task-typed parameter (Task-linear expansion deferred)");
+      }
+    }
+    const mirResult = this.borrowChecker.mirOf(calleeDefId);
+    if (mirResult.mir === null || mirResult.mir.body === null) {
+      return err("no MIR body available");
+    }
+    // Closure / async-block placeholders and reflection accessors are
+    // registered per enclosing function during emission; a body that
+    // owns any cannot be transplanted into a caller.
+    if (
+      mirResult.closureSites.length > 0 ||
+      mirResult.asyncBlockSites.length > 0 ||
+      mirResult.typeInfoAccessorCallees.size > 0
+    ) {
+      return err("owns closure / async-block / reflection registrations");
+    }
+    const body: MirBody = mirResult.mir.body;
+    if (body.deferSites !== undefined && body.deferSites.length > 0) {
+      return err("body carries defer sites");
+    }
+    if (mirBodyHasSuspend(body)) {
+      return err("body contains Suspend");
+    }
+    for (const block of body.blocks) {
+      for (const instr of block.instructions) {
+        if (instr.kind === "Call" && instr.unwind !== null) {
+          return err("body contains a call with an unwind edge");
+        }
+      }
+    }
+    return ok(body);
+  }
+
+  /**
    * Whether this DefId is a runtime C function definition (Master Plan
    * §15.4 / §16 / §17.20 / Spec §6.4.1).
    *
@@ -4620,6 +5149,28 @@ export class CCodegen {
     }
     const sig: Signature = this.checker.signatureOf(defId);
     if (this.isUnspecializedGenericTemplate(sig) || this.isCompileTimeOnlyFunction(defId, sig)) {
+      return false;
+    }
+    // Codegen improvement review Finding 1: `const fun` dual execution
+    // (Spec §6.4.1) requires a C symbol only when a runtime call can
+    // actually reach the function. Const funs whose bodies are not in
+    // the runtime-reachable closure (computed at the start of `run()`
+    // over session bodies, mono bodies, closure/async sub-bodies, and
+    // vtable witness roots) are compile-time-only in practice: every
+    // use is CTFE/meta, which interprets Section-5 MIR and never needs
+    // the C symbol. Their `extern` prototypes remain in the workspace
+    // header (an unreferenced declaration is free), so linkage is
+    // unchanged for anything the walk conservatively missed.
+    //
+    // Finding 7 additionally applies the same closure to EVERY function
+    // when the run prunes (`--emit bin` on an executable workspace):
+    // unreachable definitions are dead weight in a self-contained
+    // binary. Other emit modes keep whole-module emission.
+    if (
+      this.reachabilityComputed &&
+      (this.checker.isConstFunction(defId) || this.pruneActiveForThisRun) &&
+      !this.runtimeReachableFunctions.has(defId)
+    ) {
       return false;
     }
     return true;
@@ -4792,6 +5343,19 @@ export class CCodegen {
       body.locals.length > 0
         ? body.locals[0]!.type
         : this.interner.intern(sig.returnType ?? { kind: "Void" });
+    // Frame `_result` typing (Master Plan §17.9 + §17.13, Spec §12.4):
+    // a raising `async fun` stores a `Result[T, E]` record in its frame
+    // so the raised error survives across the task boundary and is
+    // yielded at the `await` site (the awaiting poll unwraps the record
+    // and re-raises into the enclosing `handle`'s unwind block). A
+    // non-raising async fun stores the bare task payload, unchanged.
+    const frameResultTypeName: string =
+      sig.raises.length > 0
+        ? this.layout.registerResultType(
+            this.interner.intern(sig.returnType ?? { kind: "Void" }),
+            this.interner.intern(sig.raises[0]!),
+          ).cTypeName
+        : this.layout.layoutOf(payloadTid).cTypeName;
     const resultTypeName: string = this.layout.layoutOf(payloadTid).cTypeName;
     const taskCTypeName: string = this.taskCTypeForPayload(payloadTid);
     const taskTid: TypeId = this.interner.intern({ kind: "Task", result: payloadTid });
@@ -4848,6 +5412,7 @@ export class CCodegen {
       ) => this.resolveMonoCalleeName(calleeDefId, argTypeIds, resultTypeId, calleeFnType),
       (ifaceMethodDefId: DefId, ifaceDefId: DefId, recvTypeId: TypeId) =>
         this.resolveConcreteMethodName(ifaceMethodDefId, ifaceDefId, recvTypeId),
+      this.tuLiteralPool,
     );
     this.wireFunctionItemTrampolines(expr);
     const panic: CPanicUnwind = new CPanicUnwind(true, resultTypeName, this.cleanupCounter);
@@ -4891,7 +5456,7 @@ export class CCodegen {
       .filter((line: string): boolean => line.length > 0);
     const site: AsyncSite = {
       asyncIndex,
-      resultTypeName,
+      resultTypeName: frameResultTypeName,
       paramTypeNames,
       paramCopyLines,
       frameFields,

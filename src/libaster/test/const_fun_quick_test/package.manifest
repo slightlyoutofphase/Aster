@@ -1,6 +1,6 @@
 {
     name: "const_fun_quick_test",
-    hash: "0x2fb18d59b800205de9d097947f78682f90a953a49c6953239382742b623a7fa9",
+    hash: "0x20b64c13ecd5db632f03e3eb0be455afc90af231468d3fa1ba10a6df9580e6c6",
     version: "1.0.1",
     target: "executable",
     modules: [

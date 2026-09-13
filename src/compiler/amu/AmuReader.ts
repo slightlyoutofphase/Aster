@@ -57,6 +57,7 @@ import {
   type BasicBlock,
   type BinaryOp,
   type BlockId,
+  type DeferSite,
   makeBlockId,
   makeLocalId,
   type LocalDecl,
@@ -357,22 +358,29 @@ class MirNodeCursor {
  * Decode an operand starting at the current cursor position.
  *
  * @param cur - Node cursor.
- * @returns Operand.
+ * @returns `LookupResult<Operand>` — succeeds with the decoded operand, or
+ *   fails with `NotFound` on a truncated or structurally invalid node
+ *   sequence. Corrupt payloads MUST fail here rather than decode to a
+ *   fabricated value: a silently-wrong operand would flow into MIR and
+ *   produce silently-wrong generated code.
  */
-function decodeOperandFromNodes(cur: MirNodeCursor): Operand {
+function decodeOperandFromNodes(cur: MirNodeCursor): LookupResult<Operand> {
   const headResult = cur.take();
   if (!headResult.ok) {
-    return { kind: "Use", place: { local: makeLocalId(0), projections: [] } };
+    return notFound<Operand>();
   }
   const head: MirNodeView = headResult.value;
   if (head.opcode === 0x20) {
     // Place use: a=local, b=projCount, overflow=proj nodes.
     const projNodes = cur.takeN(head.overflow);
-    const projections = decodeProjectionsFromNodes(projNodes);
-    return {
+    const projectionsRes = decodeProjectionsFromNodes(projNodes);
+    if (!projectionsRes.ok) {
+      return notFound<Operand>();
+    }
+    return ok<Operand, NotFound>({
       kind: "Use",
-      place: { local: makeLocalId(head.a), projections },
-    };
+      place: { local: makeLocalId(head.a), projections: projectionsRes.value },
+    });
   }
   // Const kinds 0x30–0x37.
   switch (head.opcode) {
@@ -382,31 +390,40 @@ function decodeOperandFromNodes(cur: MirNodeCursor): Operand {
       const sign = (hiRaw & 0x8000_0000) !== 0 ? -1n : 1n;
       const hi = BigInt(hiRaw & 0x7fff_ffff);
       const magnitude = lo | (hi << 32n);
-      return {
+      return ok<Operand, NotFound>({
         kind: "Const",
         value: { kind: "Int", value: sign * magnitude, type: makeTypeId(head.a) },
-      };
+      });
     }
     case 0x31: {
       const buf = new ArrayBuffer(8);
       const view = new DataView(buf);
       view.setUint32(0, head.b, true);
       view.setUint32(4, head.c, true);
-      return {
+      return ok<Operand, NotFound>({
         kind: "Const",
         value: { kind: "Float", value: view.getFloat64(0, true), type: makeTypeId(head.a) },
-      };
+      });
     }
     case 0x32:
-      return { kind: "Const", value: { kind: "Bool", value: head.a !== 0 } };
+      return ok<Operand, NotFound>({
+        kind: "Const",
+        value: { kind: "Bool", value: head.a !== 0 },
+      });
     case 0x33:
-      return { kind: "Const", value: { kind: "Char", value: head.a } };
+      return ok<Operand, NotFound>({ kind: "Const", value: { kind: "Char", value: head.a } });
     case 0x34:
-      return { kind: "Const", value: { kind: "Null", type: makeTypeId(head.a) } };
+      return ok<Operand, NotFound>({
+        kind: "Const",
+        value: { kind: "Null", type: makeTypeId(head.a) },
+      });
     case 0x35: {
       if (head.b === 1) {
         // StringIndex form `#sN`.
-        return { kind: "Const", value: { kind: "Str", value: `#s${head.a}` } };
+        return ok<Operand, NotFound>({
+          kind: "Const",
+          value: { kind: "Str", value: `#s${head.a}` },
+        });
       }
       const payload = cur.takeN(head.overflow);
       const bytes: number[] = [];
@@ -418,10 +435,10 @@ function decodeOperandFromNodes(cur: MirNodeCursor): Operand {
         }
       }
       const sliced = new Uint8Array(bytes.slice(0, total));
-      return {
+      return ok<Operand, NotFound>({
         kind: "Const",
         value: { kind: "Str", value: new TextDecoder().decode(sliced) },
-      };
+      });
     }
     case 0x36: {
       const payload = cur.takeN(head.overflow);
@@ -433,22 +450,25 @@ function decodeOperandFromNodes(cur: MirNodeCursor): Operand {
           bytes.push(s & 0xff, (s >>> 8) & 0xff, (s >>> 16) & 0xff, (s >>> 24) & 0xff);
         }
       }
-      return {
+      return ok<Operand, NotFound>({
         kind: "Const",
         value: { kind: "Bytes", value: new Uint8Array(bytes.slice(0, total)) },
-      };
+      });
     }
     case 0x37:
-      return {
+      return ok<Operand, NotFound>({
         kind: "Const",
         value: {
           kind: "GlobalRef",
           defId: makeDefId(head.b),
           type: makeTypeId(head.a),
         },
-      };
+      });
     default:
-      return { kind: "Const", value: { kind: "Null", type: makeTypeId(0) } };
+      // Unknown constant opcode: the payload is corrupt or written by an
+      // incompatible producer. Fail loudly (the caller rejects the cache
+      // chunk and recompiles from source) instead of fabricating a value.
+      return notFound<Operand>();
   }
 }
 
@@ -456,15 +476,18 @@ function decodeOperandFromNodes(cur: MirNodeCursor): Operand {
  * Decode projections from a flat overflow-node sequence.
  *
  * @param nodes - Projection nodes.
- * @returns Projection list.
+ * @returns `LookupResult<Projection[]>` — succeeds with the projection list,
+ *   or fails with `NotFound` on an unknown projection opcode or a corrupt
+ *   nested operand. Silently dropping an unknown projection would change
+ *   the projected place (e.g. lose a `Deref`) and yield wrong code.
  */
-function decodeProjectionsFromNodes(nodes: readonly MirNodeView[]): Projection[] {
+function decodeProjectionsFromNodes(nodes: readonly MirNodeView[]): LookupResult<Projection[]> {
   const cur = new MirNodeCursor(nodes);
   const out: Projection[] = [];
   while (cur.remaining > 0) {
     const headResult = cur.take();
     if (!headResult.ok) {
-      break;
+      return notFound<Projection[]>();
     }
     const head: MirNodeView = headResult.value;
     switch (head.opcode) {
@@ -476,137 +499,207 @@ function decodeProjectionsFromNodes(nodes: readonly MirNodeView[]): Projection[]
         break;
       case 0x42: {
         const nested = new MirNodeCursor(cur.takeN(head.overflow));
-        out.push({ kind: "Index", offset: decodeOperandFromNodes(nested) });
+        const offsetRes = decodeOperandFromNodes(nested);
+        if (!offsetRes.ok) {
+          return notFound<Projection[]>();
+        }
+        out.push({ kind: "Index", offset: offsetRes.value });
         break;
       }
       case 0x43: {
         const nestedNodes = cur.takeN(head.overflow);
         const nested = new MirNodeCursor(nestedNodes);
-        const from = decodeOperandFromNodes(nested);
-        const to = decodeOperandFromNodes(nested);
-        out.push({ kind: "Subslice", from, to });
+        const fromRes = decodeOperandFromNodes(nested);
+        if (!fromRes.ok) {
+          return notFound<Projection[]>();
+        }
+        const toRes = decodeOperandFromNodes(nested);
+        if (!toRes.ok) {
+          return notFound<Projection[]>();
+        }
+        out.push({ kind: "Subslice", from: fromRes.value, to: toRes.value });
         break;
       }
       case 0x44:
         out.push({ kind: "Downcast", variantIndex: head.a });
         break;
       default:
-        break;
+        return notFound<Projection[]>();
     }
   }
-  return out;
+  return ok<Projection[], NotFound>(out);
 }
 
 /**
  * Decode a place from nodes.
  *
  * @param cur - Cursor.
- * @returns Place.
+ * @returns `LookupResult<Place>` — succeeds with the decoded place, or fails
+ *   with `NotFound` when the head node is missing or not a place node.
+ *   Fabricating a local-0 place here would silently redirect every access
+ *   through the corrupt place to the wrong local.
  */
-function decodePlaceFromNodes(cur: MirNodeCursor): Place {
+function decodePlaceFromNodes(cur: MirNodeCursor): LookupResult<Place> {
   const headResult = cur.take();
   if (!headResult.ok || headResult.value.opcode !== 0x50) {
-    return { local: makeLocalId(0), projections: [] };
+    return notFound<Place>();
   }
   const head: MirNodeView = headResult.value;
   const projNodes = cur.takeN(head.overflow);
-  return {
+  const projectionsRes = decodeProjectionsFromNodes(projNodes);
+  if (!projectionsRes.ok) {
+    return notFound<Place>();
+  }
+  return ok<Place, NotFound>({
     local: makeLocalId(head.a),
-    projections: decodeProjectionsFromNodes(projNodes),
-  };
+    projections: projectionsRes.value,
+  });
 }
 
 /**
  * Decode an rvalue from nodes.
  *
  * @param cur - Cursor.
- * @returns Rvalue.
+ * @returns `LookupResult<Rvalue>` — succeeds with the decoded rvalue, or
+ *   fails with `NotFound` on a truncated or structurally invalid node
+ *   sequence (including unknown rvalue / BinOp / UnaryOp opcodes).
+ *   Fabricating a default rvalue (e.g. `Null` or substituting `Add` for
+ *   an unknown operator) would silently change program semantics.
  */
-function decodeRvalueFromNodes(cur: MirNodeCursor): Rvalue {
+function decodeRvalueFromNodes(cur: MirNodeCursor): LookupResult<Rvalue> {
   const headResult = cur.take();
   if (!headResult.ok) {
-    return { kind: "Null", type: makeTypeId(0) };
+    return notFound<Rvalue>();
   }
   const head: MirNodeView = headResult.value;
   switch (head.opcode) {
     case 0x10: {
       const nested = new MirNodeCursor(cur.takeN(head.overflow));
-      return { kind: "Use", operand: decodeOperandFromNodes(nested) };
+      const operandRes = decodeOperandFromNodes(nested);
+      if (!operandRes.ok) {
+        return notFound<Rvalue>();
+      }
+      return ok<Rvalue, NotFound>({ kind: "Use", operand: operandRes.value });
     }
     case 0x11: {
       const nested = new MirNodeCursor(cur.takeN(head.overflow));
-      const lhs = decodeOperandFromNodes(nested);
-      const rhs = decodeOperandFromNodes(nested);
+      const lhsRes = decodeOperandFromNodes(nested);
+      if (!lhsRes.ok) {
+        return notFound<Rvalue>();
+      }
+      const rhsRes = decodeOperandFromNodes(nested);
+      if (!rhsRes.ok) {
+        return notFound<Rvalue>();
+      }
       const opResolved: BinaryOp | undefined = BINARY_OP_FROM_BYTE.get(head.a);
-      return {
+      if (opResolved === undefined) {
+        return notFound<Rvalue>();
+      }
+      return ok<Rvalue, NotFound>({
         kind: "BinOp",
-        op: opResolved === undefined ? "Add" : opResolved,
-        lhs,
-        rhs,
+        op: opResolved,
+        lhs: lhsRes.value,
+        rhs: rhsRes.value,
         type: makeTypeId(head.b),
-      };
+      });
     }
     case 0x12: {
       const nested = new MirNodeCursor(cur.takeN(head.overflow));
-      const operand = decodeOperandFromNodes(nested);
+      const operandRes = decodeOperandFromNodes(nested);
+      if (!operandRes.ok) {
+        return notFound<Rvalue>();
+      }
       const opResolved: UnaryOp | undefined = UNARY_OP_FROM_BYTE.get(head.a);
-      return {
+      if (opResolved === undefined) {
+        return notFound<Rvalue>();
+      }
+      return ok<Rvalue, NotFound>({
         kind: "UnaryOp",
-        op: opResolved === undefined ? "Neg" : opResolved,
-        operand,
+        op: opResolved,
+        operand: operandRes.value,
         type: makeTypeId(head.b),
-      };
+      });
     }
     case 0x13: {
       const nested = new MirNodeCursor(cur.takeN(head.overflow));
-      return {
+      const operandRes = decodeOperandFromNodes(nested);
+      if (!operandRes.ok) {
+        return notFound<Rvalue>();
+      }
+      return ok<Rvalue, NotFound>({
         kind: "Cast",
-        operand: decodeOperandFromNodes(nested),
+        operand: operandRes.value,
         type: makeTypeId(head.a),
-      };
+      });
     }
     case 0x14: {
       const nested = new MirNodeCursor(cur.takeN(head.overflow));
-      return {
+      const placeRes = decodePlaceFromNodes(nested);
+      if (!placeRes.ok) {
+        return notFound<Rvalue>();
+      }
+      return ok<Rvalue, NotFound>({
         kind: "Ref",
-        place: decodePlaceFromNodes(nested),
+        place: placeRes.value,
         mutable: head.a !== 0,
-      };
+      });
     }
     case 0x15: {
       const nested = new MirNodeCursor(cur.takeN(head.overflow));
-      return { kind: "Ptr", place: decodePlaceFromNodes(nested) };
+      const placeRes = decodePlaceFromNodes(nested);
+      if (!placeRes.ok) {
+        return notFound<Rvalue>();
+      }
+      return ok<Rvalue, NotFound>({ kind: "Ptr", place: placeRes.value });
     }
     case 0x16: {
       const nested = new MirNodeCursor(cur.takeN(head.overflow));
-      return { kind: "Len", operand: decodeOperandFromNodes(nested) };
+      const operandRes = decodeOperandFromNodes(nested);
+      if (!operandRes.ok) {
+        return notFound<Rvalue>();
+      }
+      return ok<Rvalue, NotFound>({ kind: "Len", operand: operandRes.value });
     }
     case 0x17: {
       const nested = new MirNodeCursor(cur.takeN(head.overflow));
-      return { kind: "Discriminant", operand: decodeOperandFromNodes(nested) };
+      const operandRes = decodeOperandFromNodes(nested);
+      if (!operandRes.ok) {
+        return notFound<Rvalue>();
+      }
+      return ok<Rvalue, NotFound>({ kind: "Discriminant", operand: operandRes.value });
     }
     case 0x18: {
       const nested = new MirNodeCursor(cur.takeN(head.overflow));
       const fields: Operand[] = [];
       for (let i = 0; i < head.b && nested.remaining > 0; i++) {
-        fields.push(decodeOperandFromNodes(nested));
+        const fieldRes = decodeOperandFromNodes(nested);
+        if (!fieldRes.ok) {
+          return notFound<Rvalue>();
+        }
+        fields.push(fieldRes.value);
       }
-      return { kind: "Aggregate", ty: makeTypeId(head.a), fields };
+      return ok<Rvalue, NotFound>({ kind: "Aggregate", ty: makeTypeId(head.a), fields });
     }
     case 0x19: {
       const nested = new MirNodeCursor(cur.takeN(head.overflow));
       const count = BigInt(head.b >>> 0) | (BigInt(head.c >>> 0) << 32n);
-      return {
+      const operandRes = decodeOperandFromNodes(nested);
+      if (!operandRes.ok) {
+        return notFound<Rvalue>();
+      }
+      return ok<Rvalue, NotFound>({
         kind: "Repeat",
-        operand: decodeOperandFromNodes(nested),
+        operand: operandRes.value,
         count,
         type: makeTypeId(head.a),
-      };
+      });
     }
     case 0x1a:
-      return { kind: "Null", type: makeTypeId(head.a) };
+      return ok<Rvalue, NotFound>({ kind: "Null", type: makeTypeId(head.a) });
     default:
-      return { kind: "Null", type: makeTypeId(0) };
+      // Unknown rvalue opcode: corrupt or incompatible payload. Fail
+      // loudly rather than decoding to a fabricated `Null` rvalue.
+      return notFound<Rvalue>();
   }
 }
 
@@ -626,35 +719,67 @@ function decodeInstrFromNodes(cur: MirNodeCursor): LookupResult<MirInstr> {
   const head: MirNodeView = headResult.value;
   const kind: MirInstr["kind"] | undefined = INSTR_OP_FROM_BYTE.get(head.opcode);
   if (kind === undefined) {
-    return ok<MirInstr, NotFound>({ kind: "Goto", target: makeBlockId(0) });
+    // Unknown instruction opcode: corrupt or incompatible payload. Fail
+    // loudly rather than fabricating a `Goto(0)` — a fabricated block-0
+    // back-edge would silently turn straight-line code into an infinite
+    // loop in the generated C.
+    return notFound<MirInstr>();
   }
   const overflowNodes = cur.takeN(head.overflow);
   const nested = new MirNodeCursor(overflowNodes);
   switch (kind) {
     case "Assign": {
-      const place = decodePlaceFromNodes(nested);
-      const rvalue = decodeRvalueFromNodes(nested);
-      return ok<MirInstr, NotFound>({ kind: "Assign", place, rvalue });
+      const placeRes = decodePlaceFromNodes(nested);
+      if (!placeRes.ok) {
+        return notFound<MirInstr>();
+      }
+      const rvalueRes = decodeRvalueFromNodes(nested);
+      if (!rvalueRes.ok) {
+        return notFound<MirInstr>();
+      }
+      return ok<MirInstr, NotFound>({
+        kind: "Assign",
+        place: placeRes.value,
+        rvalue: rvalueRes.value,
+      });
     }
     case "Borrow": {
-      const dest = decodePlaceFromNodes(nested);
-      const place = decodePlaceFromNodes(nested);
+      const destRes = decodePlaceFromNodes(nested);
+      if (!destRes.ok) {
+        return notFound<MirInstr>();
+      }
+      const placeRes = decodePlaceFromNodes(nested);
+      if (!placeRes.ok) {
+        return notFound<MirInstr>();
+      }
       return ok<MirInstr, NotFound>({
         kind: "Borrow",
-        dest,
-        place,
+        dest: destRes.value,
+        place: placeRes.value,
         mode: head.a !== 0 ? "Unique" : "Shared",
       });
     }
     case "Move": {
-      const dest = decodePlaceFromNodes(nested);
-      const srcPlace = decodePlaceFromNodes(nested);
-      return ok<MirInstr, NotFound>({ kind: "Move", dest, src: srcPlace });
+      const destRes = decodePlaceFromNodes(nested);
+      if (!destRes.ok) {
+        return notFound<MirInstr>();
+      }
+      const srcRes = decodePlaceFromNodes(nested);
+      if (!srcRes.ok) {
+        return notFound<MirInstr>();
+      }
+      return ok<MirInstr, NotFound>({ kind: "Move", dest: destRes.value, src: srcRes.value });
     }
     case "Copy": {
-      const dest = decodePlaceFromNodes(nested);
-      const srcPlace = decodePlaceFromNodes(nested);
-      return ok<MirInstr, NotFound>({ kind: "Copy", dest, src: srcPlace });
+      const destRes = decodePlaceFromNodes(nested);
+      if (!destRes.ok) {
+        return notFound<MirInstr>();
+      }
+      const srcRes = decodePlaceFromNodes(nested);
+      if (!srcRes.ok) {
+        return notFound<MirInstr>();
+      }
+      return ok<MirInstr, NotFound>({ kind: "Copy", dest: destRes.value, src: srcRes.value });
     }
     case "Call": {
       // First overflow node is layout header.
@@ -664,20 +789,30 @@ function decodeInstrFromNodes(cur: MirNodeCursor): LookupResult<MirInstr> {
       const destNodes = nested.takeN(destLen);
       const funcNodes = nested.takeN(funcLen);
       const argNodes = nested.takeN(nested.remaining);
-      const dest = decodePlaceFromNodes(new MirNodeCursor(destNodes));
-      const func = decodeOperandFromNodes(new MirNodeCursor(funcNodes));
+      const destRes = decodePlaceFromNodes(new MirNodeCursor(destNodes));
+      if (!destRes.ok) {
+        return notFound<MirInstr>();
+      }
+      const funcRes = decodeOperandFromNodes(new MirNodeCursor(funcNodes));
+      if (!funcRes.ok) {
+        return notFound<MirInstr>();
+      }
       const argCur = new MirNodeCursor(argNodes);
       const argc = (head.b >>> 8) & 0xff;
       const args: Operand[] = [];
       for (let i = 0; i < argc && argCur.remaining > 0; i++) {
-        args.push(decodeOperandFromNodes(argCur));
+        const argRes = decodeOperandFromNodes(argCur);
+        if (!argRes.ok) {
+          return notFound<MirInstr>();
+        }
+        args.push(argRes.value);
       }
       const unwindFlag = head.b & 0xff;
       const unwind: BlockId | null = unwindFlag === 0 ? null : makeBlockId(head.c);
       return ok<MirInstr, NotFound>({
         kind: "Call",
-        dest,
-        func,
+        dest: destRes.value,
+        func: funcRes.value,
         args,
         next: makeBlockId(head.a),
         unwind,
@@ -686,40 +821,75 @@ function decodeInstrFromNodes(cur: MirNodeCursor): LookupResult<MirInstr> {
     case "Goto":
       return ok<MirInstr, NotFound>({ kind: "Goto", target: makeBlockId(head.a) });
     case "Branch": {
-      const cond = decodeOperandFromNodes(nested);
+      const condRes = decodeOperandFromNodes(nested);
+      if (!condRes.ok) {
+        return notFound<MirInstr>();
+      }
       return ok<MirInstr, NotFound>({
         kind: "Branch",
-        cond,
+        cond: condRes.value,
         then: makeBlockId(head.a),
         else: makeBlockId(head.b),
       });
     }
-    case "Return":
-      return ok<MirInstr, NotFound>({ kind: "Return", value: decodeOperandFromNodes(nested) });
-    case "Drop":
-      return ok<MirInstr, NotFound>({ kind: "Drop", place: decodePlaceFromNodes(nested) });
+    case "Return": {
+      const valueRes = decodeOperandFromNodes(nested);
+      if (!valueRes.ok) {
+        return notFound<MirInstr>();
+      }
+      return ok<MirInstr, NotFound>({ kind: "Return", value: valueRes.value });
+    }
+    case "Drop": {
+      const placeRes = decodePlaceFromNodes(nested);
+      if (!placeRes.ok) {
+        return notFound<MirInstr>();
+      }
+      return ok<MirInstr, NotFound>({ kind: "Drop", place: placeRes.value });
+    }
     case "Suspend":
+      // Slot `b` restores the cancellation-shielding flag (Spec §12.3)
+      // written by AmuWriter's Suspend encoder; see the mirror comment there.
+      if (head.b !== 0) {
+        return ok<MirInstr, NotFound>({
+          kind: "Suspend",
+          resumeBlock: makeBlockId(head.a),
+          shielded: true,
+        });
+      }
       return ok<MirInstr, NotFound>({ kind: "Suspend", resumeBlock: makeBlockId(head.a) });
-    default:
-      return ok<MirInstr, NotFound>({ kind: "Goto", target: makeBlockId(0) });
+    default: {
+      const _e: never = kind;
+      void _e;
+      return notFound<MirInstr>();
+    }
   }
 }
 
 /**
  * Decode a {@link MirBody} from fixed-width 16-byte nodes (Phase 8 items 7–8).
  *
- * Validates block payload lengths, node counts, and overflow counts.
+ * Validates block payload lengths, node counts, and overflow counts. Any
+ * validation failure fails the whole body decode: a partially-decoded body
+ * (truncated block, missing terminator, silently-emptied locals) would
+ * produce silently-wrong generated code downstream.
+ *
+ * Async `defer` sites (Spec §7.4 / Master Plan §17.14) are reconstructed
+ * from the BLOCK_HDR `c`-slot flag written by {@link encodeBody} in
+ * AmuWriter; `MirBody.deferSites` is only set when at least one flag is
+ * present, matching the writer's omission of the field for defer-free
+ * bodies.
  *
  * @param src - The byte source.
- * @returns The decoded body, or an empty body on hard validation failure.
+ * @returns `LookupResult<MirBody>` — succeeds with the decoded body, or
+ *   fails with `NotFound` on hard validation failure.
  */
-function decodeBody(src: ByteSource): MirBody {
+function decodeBody(src: ByteSource): LookupResult<MirBody> {
   const localCount: number = src.readU32();
   const locals: LocalDecl[] = [];
   for (let i: number = 0; i < localCount; i++) {
     const nResult = readMirNode(src);
     if (!nResult.ok || nResult.value.kind !== NODE_KIND_LOCAL) {
-      return { locals: [], argCount: 0, blocks: [] };
+      return notFound<MirBody>();
     }
     const n: MirNodeView = nResult.value;
     locals.push({
@@ -731,28 +901,29 @@ function decodeBody(src: ByteSource): MirBody {
   const argCount: number = src.readU32();
   const blockCount: number = src.readU32();
   const blocks: BasicBlock[] = [];
+  const deferSiteIds: number[] = [];
   for (let bi: number = 0; bi < blockCount; bi++) {
     if (src.remaining < 4) {
-      break;
+      return notFound<MirBody>();
     }
     const payloadByteLen: number = src.readU32();
     // Phase 8 item 8: payload length must be a multiple of the node size.
     if (payloadByteLen % AMU_MIR_NODE_SIZE !== 0 || payloadByteLen > src.remaining) {
-      return { locals, argCount, blocks };
+      return notFound<MirBody>();
     }
     const nodeCount: number = payloadByteLen / AMU_MIR_NODE_SIZE;
     const nodes: MirNodeView[] = [];
     for (let ni: number = 0; ni < nodeCount; ni++) {
       const nResult = readMirNode(src);
       if (!nResult.ok) {
-        return { locals, argCount, blocks };
+        return notFound<MirBody>();
       }
       nodes.push(nResult.value);
     }
     const cur = new MirNodeCursor(nodes);
     const hdrResult = cur.take();
     if (!hdrResult.ok || hdrResult.value.kind !== NODE_KIND_BLOCK_HDR) {
-      return { locals, argCount, blocks };
+      return notFound<MirBody>();
     }
     const hdr: MirNodeView = hdrResult.value;
     const instrCount: number = hdr.b;
@@ -760,13 +931,28 @@ function decodeBody(src: ByteSource): MirBody {
     for (let ii: number = 0; ii < instrCount; ii++) {
       const instr = decodeInstrFromNodes(cur);
       if (!instr.ok) {
-        break;
+        return notFound<MirBody>();
       }
       instructions.push(instr.value);
     }
+    // Reconstruct the async `defer`-site registry from the BLOCK_HDR
+    // flag (Spec §7.4 / Master Plan §17.14). Without it, CStmtLowering
+    // would treat the deferred side block as an ordinary unreachable
+    // block and the deferred cleanup would never execute.
+    if ((hdr.c & 0x1) !== 0) {
+      deferSiteIds.push(hdr.a);
+    }
     blocks.push({ id: makeBlockId(hdr.a), instructions });
   }
-  return { locals, argCount, blocks };
+  if (deferSiteIds.length > 0) {
+    return ok<MirBody, NotFound>({
+      locals,
+      argCount,
+      blocks,
+      deferSites: deferSiteIds.map((id: number): DeferSite => ({ blockId: makeBlockId(id) })),
+    });
+  }
+  return ok<MirBody, NotFound>({ locals, argCount, blocks });
 }
 
 /**
@@ -777,13 +963,16 @@ function decodeBody(src: ByteSource): MirBody {
  * Canonical IDs resolved by the orchestrator through the AMU reader.
  *
  * @param src - The byte source positioned at the type-table count.
- * @returns The decoded function and portable type table. Call linkage uses
- *   partitioned Canonical IDs on `GlobalRef` only (Phase 7 item 5).
+ * @returns `LookupResult` of the decoded function and portable type table.
+ *   Call linkage uses partitioned Canonical IDs on `GlobalRef` only
+ *   (Phase 7 item 5). Fails with `NotFound` when the body or the type
+ *   table is structurally invalid — the caller then rejects the cache
+ *   entry and recompiles from source.
  */
-function decodeMirFunction(src: ByteSource): {
+function decodeMirFunction(src: ByteSource): LookupResult<{
   mir: MirFunction;
   types: AmuTypeNode[];
-} {
+}> {
   const typeCount: number = src.readU32();
   const types: AmuTypeNode[] = [];
   for (let i: number = 0; i < typeCount; i++) {
@@ -792,15 +981,28 @@ function decodeMirFunction(src: ByteSource): {
   const defId: number = src.readU32();
   const signatureType: number = src.readU32();
   const hasBody: number = src.readU8();
-  const body: MirBody | null = hasBody === 0 ? null : decodeBody(src);
-  return {
+  if (hasBody === 0) {
+    return ok<{ mir: MirFunction; types: AmuTypeNode[] }, NotFound>({
+      mir: {
+        defId: makeDefId(defId),
+        signatureType: makeTypeId(signatureType),
+        body: null,
+      },
+      types,
+    });
+  }
+  const bodyRes = decodeBody(src);
+  if (!bodyRes.ok) {
+    return notFound<{ mir: MirFunction; types: AmuTypeNode[] }>();
+  }
+  return ok<{ mir: MirFunction; types: AmuTypeNode[] }, NotFound>({
     mir: {
       defId: makeDefId(defId),
       signatureType: makeTypeId(signatureType),
-      body,
+      body: bodyRes.value,
     },
     types,
-  };
+  });
 }
 
 /**
@@ -1542,7 +1744,16 @@ export class AmuReader {
       return notFound<{ mir: MirFunction; types: AmuTypeNode[] }>();
     }
     const blockStart: number = src.position;
-    const decoded: { mir: MirFunction; types: AmuTypeNode[] } = decodeMirFunction(src);
+    const decodedRes: LookupResult<{ mir: MirFunction; types: AmuTypeNode[] }> =
+      decodeMirFunction(src);
+    if (!decodedRes.ok) {
+      // Structurally invalid MIR payload: the cache chunk is corrupt or
+      // was written by an incompatible producer. Report NotFound so the
+      // query engine recompiles the item from source instead of linking
+      // silently-wrong code.
+      return notFound<{ mir: MirFunction; types: AmuTypeNode[] }>();
+    }
+    const decoded = decodedRes.value;
     const consumed: number = src.position - blockStart;
     // len includes the kind byte already consumed.
     const expectedPayload: number = len - 1;
@@ -1601,13 +1812,19 @@ export class AmuReader {
       const kind: number = src.readU8();
       if (kind === AMU_SEC5_KIND_MIR) {
         const blockStart: number = src.position;
-        const decoded: { mir: MirFunction; types: AmuTypeNode[] } = decodeMirFunction(src);
+        const decodedRes: LookupResult<{ mir: MirFunction; types: AmuTypeNode[] }> =
+          decodeMirFunction(src);
         const consumed: number = src.position - blockStart;
         const expectedPayload: number = len - 1;
         if (consumed !== expectedPayload) {
           src.skip(expectedPayload - consumed);
         }
-        blocks.push(decoded);
+        // Corrupt chunks are skipped (not fabricated) in this bulk path;
+        // the production per-item path (readIrBlockAt) fails loudly so
+        // the query engine recompiles the affected item from source.
+        if (decodedRes.ok) {
+          blocks.push(decodedRes.value);
+        }
       } else {
         // Skip signature (or unknown) payload: len includes kind byte already read.
         src.skip(len - 1);

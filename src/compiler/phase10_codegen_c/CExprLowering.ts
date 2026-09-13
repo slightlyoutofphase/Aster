@@ -236,6 +236,16 @@ export class CExprLowering {
   /** The string-literal dedup map (value → index). */
   private readonly stringLiteralIndex: Map<string, number> = new Map();
   /**
+   * The TU-wide shared literal pool (codegen improvement review Finding
+   * 9 item 2), or `null` for legacy per-function pooling.
+   */
+  private readonly sharedLiterals: WorkspaceLiteralPool | null;
+  /**
+   * Parallel to {@link #stringLiterals}: the shared-pool symbol for each
+   * interned literal, or `null` when no shared pool is installed.
+   */
+  private readonly sharedLiteralSymbols: (string | null)[] = [];
+  /**
    * The namespace resolver callback. Used to recover a callee's
    * canonical module namespace so the mangled C name matches the
    * prototype emission in `aster_workspace.h`.
@@ -368,6 +378,7 @@ export class CExprLowering {
     reportUnresolvedCallee: UnresolvedCalleeReporter | null = null,
     monoCalleeResolver: MonoCalleeResolver | null = null,
     concreteMethodResolver: ConcreteMethodResolver | null = null,
+    sharedLiterals: WorkspaceLiteralPool | null = null,
   ) {
     this.interner = interner;
     this.layout = layout;
@@ -381,6 +392,7 @@ export class CExprLowering {
     this.reportUnresolvedCallee = reportUnresolvedCallee;
     this.monoCalleeResolver = monoCalleeResolver;
     this.concreteMethodResolver = concreteMethodResolver;
+    this.sharedLiterals = sharedLiterals;
   }
 
   /**
@@ -582,6 +594,17 @@ export class CExprLowering {
         // symbol so generated C references the definition directly.
         const entry: SymbolEntry | undefined = this.defTable.lookup(c.defId);
         if (entry === undefined) {
+          // A GlobalRef whose DefId is absent from the DefTable reached
+          // codegen. Emitting a zero constant instead would be silently
+          // wrong output, so this is a fatal Phase 10 ICE (Master Plan
+          // §6.3): the translation unit is discarded and compilation
+          // fails. The zero marker is still returned so dry-run prescan
+          // passes (which carry no ICE reporter) remain side-effect
+          // free; the real emission pass always aborts via the reporter.
+          this.reportIce(
+            "F0901",
+            `GlobalRef DefId ${c.defId as number} is absent from the DefTable at C codegen`,
+          );
           return `((/* unknown GlobalRef DefId ${c.defId} */) 0)`;
         }
         const modulePath: string = this.modulePathOf(c.defId);
@@ -629,11 +652,20 @@ export class CExprLowering {
    * function-pointer field (`Waker.wake_fn`, `TaskVTable.poll`, …).
    *
    * @param defId - Function DefId.
-   * @returns The mangled C identifier, or a zero literal if missing.
+   * @returns The mangled C identifier. Reports a fatal `F0901` ICE when
+   *   the DefId is absent from the DefTable.
    */
   private lowerFunctionItemCSymbol(defId: DefId): string {
     const entry: SymbolEntry | undefined = this.defTable.lookup(defId);
     if (entry === undefined) {
+      // Same hole class as the GlobalRef constant branch: an absent
+      // DefId at codegen is an internal inconsistency, so report the
+      // fatal ICE instead of silently emitting a zero-initialized
+      // function pointer (Master Plan §6.3).
+      this.reportIce(
+        "F0901",
+        `function-item DefId ${defId as number} is absent from the DefTable at C codegen`,
+      );
       return `((/* unknown GlobalRef DefId ${defId as number} */) 0)`;
     }
     const modulePath: string = this.modulePathOf(defId);
@@ -646,6 +678,41 @@ export class CExprLowering {
       typeArgFingerprints: [],
       witnessShort: null,
     });
+  }
+
+  /**
+   * Mangled C symbol name for a top-level const/static item DefId.
+   *
+   * This is the name the const/static definition emitter
+   * (`emitModuleConstStaticDefinitions`) and the `GlobalRef` constant
+   * operand lowering both use, so an emitted `&(_aster_pkg__NAME)`
+   * address-of expression resolves to the same object the value read
+   * does. Used by the statement lowering's const use-site
+   * materialization elision (codegen improvement review Finding 9
+   * item 5).
+   *
+   * @param defId - The const/static DefId.
+   * @returns `ok` with the mangled symbol, or `err` (NotFound) when the
+   *          DefId is absent from the DefTable (the caller keeps its
+   *          fallback lowering).
+   */
+  public globalItemSymbolName(defId: DefId): LookupResult<string> {
+    const entry: SymbolEntry | undefined = this.defTable.lookup(defId);
+    if (entry === undefined) {
+      return notFound<string>();
+    }
+    const modulePath: string = this.modulePathOf(defId);
+    if (this.functionNameMangler !== null) {
+      return ok<string, NotFound>(this.functionNameMangler(defId, modulePath, entry.name));
+    }
+    return ok<string, NotFound>(
+      mangleName({
+        modulePath,
+        itemName: entry.name,
+        typeArgFingerprints: [],
+        witnessShort: null,
+      }),
+    );
   }
 
   /**
@@ -761,10 +828,19 @@ export class CExprLowering {
   /**
    * §19-mangled symbol for a pooled string literal in this function.
    *
+   * When a translation-unit-wide {@link WorkspaceLiteralPool} is
+   * installed (codegen improvement review Finding 9 item 2), the symbol
+   * is the pool's content-deduplicated one, so identical literal text
+   * across every function in the TU resolves to a single definition.
+   *
    * @param index - Literal pool index.
    * @returns Mangled C identifier.
    */
   private stringLiteralSymbol(index: number): string {
+    const shared: string | null | undefined = this.sharedLiteralSymbols[index];
+    if (typeof shared === "string") {
+      return shared;
+    }
     const funcKey: string = `f${this.mirFunc.defId as number}`;
     const modulePath: string = this.namespaceResolver(this.mirFunc.defId) ?? "_";
     return mangleStringLiteralName(modulePath, funcKey, index);
@@ -772,6 +848,11 @@ export class CExprLowering {
 
   /**
    * Intern a string literal into the per-function literal pool.
+   *
+   * When a TU-wide {@link WorkspaceLiteralPool} is installed, the
+   * content is additionally registered there (deduplicated by content
+   * across every function in the translation unit) and the shared
+   * symbol is recorded for {@link stringLiteralSymbol}.
    *
    * @param value - The literal text.
    * @returns The literal's index in the pool.
@@ -784,6 +865,11 @@ export class CExprLowering {
     const index: number = this.stringLiterals.length;
     this.stringLiterals.push(value);
     this.stringLiteralIndex.set(value, index);
+    if (this.sharedLiterals !== null) {
+      this.sharedLiteralSymbols.push(this.sharedLiterals.intern(value));
+    } else {
+      this.sharedLiteralSymbols.push(null);
+    }
     return index;
   }
 
@@ -908,6 +994,50 @@ export class CExprLowering {
   private resolveArrayLength(arrayTypeId: TypeId): bigint {
     const layoutRepr: TypeRepr = this.layout.layoutOf(arrayTypeId).repr;
     return layoutRepr.kind === "Array" ? layoutRepr.length : 0n;
+  }
+
+  /**
+   * Emit a bounds-checked index expression, folding the check away when
+   * both the index and the bound are compile-time integers and the check
+   * provably passes (codegen improvement review Finding 4).
+   *
+   * Semantics preservation argument: `_aster_bounds_check(idx, len)`
+   * panics iff `(size_t)idx >= (size_t)len` and otherwise returns `idx`.
+   * When both values are compile-time known:
+   *
+   * - `0 <= idx < len` — the check always succeeds, so dropping it
+   *   leaves the program's observable behavior identical (the helper
+   *   contributes exactly `idx`, which is what the caller now uses
+   *   directly).
+   * - anything else (negative signed index, or `idx >= len`) — the
+   *   runtime call is preserved verbatim so the defined panic path
+   *   (message, file/line reporting through the prelude helper) is
+   *   bit-identical to the unfavored emission. No panic is ever
+   *   statically redirected, reordered, or dropped.
+   *
+   * @param operand    - The MIR index operand (inspected for an inline
+   *                     integer constant).
+   * @param indexText  - Lowered C text of the index operand.
+   * @param boundText  - Lowered C text of the length bound (as already
+   *                     emitted into the `_aster_bounds_check` call).
+   * @param boundConst - Compile-time bound value, or `undefined` when
+   *                     not compile-time known.
+   * @returns The C subscript expression: either the raw index (check
+   *          folded away) or the `_aster_bounds_check(...)` call.
+   */
+  private boundsCheckCall(
+    operand: Operand,
+    indexText: string,
+    boundText: string,
+    boundConst: bigint | undefined,
+  ): string {
+    if (boundConst !== undefined && operand.kind === "Const") {
+      const constant: Constant = operand.value;
+      if (constant.kind === "Int" && constant.value >= 0n && constant.value < boundConst) {
+        return indexText;
+      }
+    }
+    return `_aster_bounds_check(${indexText}, ${boundText})`;
   }
 
   /**
@@ -1069,8 +1199,18 @@ export class CExprLowering {
             // Use the layout-resolved length so const-generic arrays
             // (e.g. `[T; Rows * Cols]`) are checked against the
             // evaluated constant rather than the raw `0n` sentinel.
-            const arrayLen: string = String(this.resolveArrayLength(currentType));
-            const checkedIdx: string = `_aster_bounds_check(${rawIndexExpr}, ${arrayLen})`;
+            // When the index is itself a compile-time integer strictly
+            // below N, the check provably passes and is folded away
+            // (Finding 4); a failing constant index keeps the runtime
+            // call so the defined panic path is unchanged.
+            const arrayLenBig: bigint = this.resolveArrayLength(currentType);
+            const arrayLen: string = String(arrayLenBig);
+            const checkedIdx: string = this.boundsCheckCall(
+              proj.offset,
+              rawIndexExpr,
+              arrayLen,
+              arrayLenBig,
+            );
             // When the array's C layout uses `void*` elements
             // (unsubstituted generic struct) but the type system
             // knows the concrete element type, cast the base to the
@@ -1109,8 +1249,16 @@ export class CExprLowering {
             if (innerRepr.kind === "Array") {
               // Ref<[T; N]>: bounds-check against the compile-time length N.
               // Use the layout-resolved length for const-generic arrays.
-              const arrayLen: string = String(this.resolveArrayLength(innerTypeId));
-              const checkedIdx: string = `_aster_bounds_check(${rawIndexExpr}, ${arrayLen})`;
+              // Constant in-bounds indices fold the check away exactly
+              // as for the direct-array case above (Finding 4).
+              const arrayLenBig: bigint = this.resolveArrayLength(innerTypeId);
+              const arrayLen: string = String(arrayLenBig);
+              const checkedIdx: string = this.boundsCheckCall(
+                proj.offset,
+                rawIndexExpr,
+                arrayLen,
+                arrayLenBig,
+              );
               const innerElemLayout = this.layout.layoutOf(innerRepr.elem);
               if (innerElemLayout.cTypeName !== "void*") {
                 return {
@@ -1186,12 +1334,26 @@ export class CExprLowering {
             // Array length is a compile-time constant N. Use the
             // layout-resolved length so const-generic arrays are
             // checked against the evaluated constant, not the raw 0n.
-            const arrayLen: string =
-              innerTypeId !== undefined
-                ? String(this.resolveArrayLength(innerTypeId))
-                : String(innerRepr.length);
-            const checkedFrom: string = `_aster_bounds_check(${fromExpr}, ${arrayLen} + 1)`;
-            const checkedTo: string = `_aster_bounds_check(${toExpr}, ${arrayLen} + 1)`;
+            // Both endpoints are validated against `N + 1` (a [from, to)
+            // range allows from/to == N for an empty tail slice); when
+            // both bounds are compile-time integers inside `[0, N]` the
+            // checks provably pass and fold away (Finding 4).
+            const arrayLenBig: bigint =
+              innerTypeId !== undefined ? this.resolveArrayLength(innerTypeId) : innerRepr.length;
+            const arrayLen: string = String(arrayLenBig);
+            const subsliceBound: bigint = arrayLenBig + 1n;
+            const checkedFrom: string = this.boundsCheckCall(
+              proj.from,
+              fromExpr,
+              `${arrayLen} + 1`,
+              subsliceBound,
+            );
+            const checkedTo: string = this.boundsCheckCall(
+              proj.to,
+              toExpr,
+              `${arrayLen} + 1`,
+              subsliceBound,
+            );
             return {
               expr: `((${spanType}){ .data_ptr = &${dataAccess}[${checkedFrom}], .len = (${checkedTo} - ${checkedFrom}) })`,
               projectedType: this.interner.intern({ kind: "Span", elem: innerRepr.elem }),
@@ -1630,6 +1792,36 @@ export class CExprLowering {
   }
 
   /**
+   * The C type name of an operand when it can be determined statically
+   * (codegen improvement review Finding 9 item 1).
+   *
+   * Used to skip provably no-op casts: when an operand's C type already
+   * equals the cast target, the C cast is a no-op and the operand is
+   * emitted bare. `err` (NotFound) means "unknown" — every cast site
+   * keeps the cast for unknown operand types (the conservative
+   * fallback).
+   *
+   * @param op - The operand to inspect.
+   * @returns `ok` with the operand's C type name, or `err` when unknown.
+   */
+  private operandCTypeNameIfKnown(op: Operand): LookupResult<string> {
+    const res: LookupResult<TypeId> = this.operandTypeIdStrict(op);
+    if (!res.ok) {
+      return notFound<string>();
+    }
+    const repr: TypeRepr = this.interner.resolve(res.value);
+    if (repr.kind === "Error") {
+      return notFound<string>();
+    }
+    // Unsubstituted generic templates must never reach C layout (F0907);
+    // their operands keep the conservative cast.
+    if (this.layout.isGenericTemplateType(res.value)) {
+      return notFound<string>();
+    }
+    return ok<string, NotFound>(this.layout.layoutOf(res.value).cTypeName);
+  }
+
+  /**
    * Lower a binary operator.
    *
    * Per §17.11, default integer operations use GCC/Clang builtins to
@@ -1839,8 +2031,8 @@ export class CExprLowering {
         );
         return "";
       }
-      lhsExpr = `((${cTypeName})(${lhsExpr}))`;
-      rhsExpr = `((${cTypeName})(${rhsExpr}))`;
+      lhsExpr = this.castToTypeUnlessNoop(lhs, lhsExpr, cTypeName);
+      rhsExpr = this.castToTypeUnlessNoop(rhs, rhsExpr, cTypeName);
     }
     switch (op) {
       case "Add":
@@ -2505,7 +2697,43 @@ export class CExprLowering {
     if (!isTargetPointer && isOpPointer && !this.isCompositeType(type)) {
       return `((${record.cTypeName})((uintptr_t)(${expr})))`;
     }
+    // Finding 9 item 1: a cast whose source C type already equals the
+    // target C type is a semantic no-op — emit the operand bare. This
+    // sits after every validation branch above, all of which compare
+    // against DIFFERENT C types (float→pointer, aggregate→primitive,
+    // NULL markers) and therefore can never be bypassed by an
+    // equal-C-type skip.
+    if (operand.kind === "Use" || operand.kind === "Const") {
+      const opCTypeRes: LookupResult<string> = this.operandCTypeNameIfKnown(operand);
+      if (opCTypeRes.ok && opCTypeRes.value === record.cTypeName) {
+        return expr;
+      }
+    }
     return `((${record.cTypeName})${expr})`;
+  }
+
+  /**
+   * Wrap an expression in a C cast to `cTypeName` unless the operand's
+   * own C type is already exactly that type (codegen improvement review
+   * Finding 9 item 1).
+   *
+   * The cast is load-bearing whenever the widths differ (narrowing /
+   * widening), when the operand type is unknown (the conservative
+   * fallback keeps the cast), and for pointer↔integer conversions —
+   * all of which have distinct C type names, so the exact-equality
+   * check cannot elide a conversion that changes representation.
+   *
+   * @param operand   - The MIR operand (for C-type lookup).
+   * @param expr      - The already-lowered operand expression.
+   * @param cTypeName - The target C type name.
+   * @returns The (possibly un-wrapped) expression.
+   */
+  private castToTypeUnlessNoop(operand: Operand, expr: string, cTypeName: string): string {
+    const opCTypeRes: LookupResult<string> = this.operandCTypeNameIfKnown(operand);
+    if (opCTypeRes.ok && opCTypeRes.value === cTypeName) {
+      return expr;
+    }
+    return `((${cTypeName})(${expr}))`;
   }
 
   /**
@@ -3894,9 +4122,18 @@ export class CExprLowering {
    * terminated) so they are directly usable with `printf`/`puts`/`fprintf`
    * without triggering GCC's `-Wformat` or `-Wpointer-type` warnings.
    *
+   * When a TU-wide {@link WorkspaceLiteralPool} is installed, emission
+   * is delegated to the pool, which writes only the content-
+   * deduplicated definitions not yet emitted at file scope (codegen
+   * improvement review Finding 9 item 2).
+   *
    * @param emitter - The C emitter to write to.
    */
   public emitStringLiteralPool(emitter: import("./CEmitter").CEmitter): void {
+    if (this.sharedLiterals !== null) {
+      this.sharedLiterals.emitPendingDefinitions(emitter);
+      return;
+    }
     if (this.stringLiterals.length === 0) {
       return;
     }
@@ -3905,49 +4142,10 @@ export class CExprLowering {
     emitter.appendComment(`String-literal pool for function ${funcKey} (§19 mangled).`);
     for (let i: number = 0; i < this.stringLiterals.length; i += 1) {
       const value: string = this.stringLiterals[i]!;
-      const escaped: string = this.escapeCString(value);
+      const escaped: string = escapeCStringLiteral(value);
       const symbol: string = this.stringLiteralSymbol(i);
       emitter.appendLine(`static const char ${symbol}[] __attribute__((unused)) = ${escaped};`);
     }
-  }
-
-  /**
-   * Escape a string for inclusion in a C string-literal initializer.
-   *
-   * Per Issue 16, string literals are emitted as `static const char[]`
-   * initialized with a proper C string literal (e.g. `"hello"`) rather
-   * than a numeric byte array. This makes the literal directly usable
-   * with `printf`/`puts`/`fprintf` and produces clean, warning-free C.
-   *
-   * Special characters are escaped using standard C escape sequences
-   * (`\n`, `\t`, `\"`, `\\`, `\0`). Non-ASCII bytes are emitted as
-   * `\xHH` hex escapes.
-   *
-   * @param s - The string to escape.
-   * @returns The C string-literal text (including surrounding double quotes).
-   */
-  private escapeCString(s: string): string {
-    const bytes: number[] = Array.from(new TextEncoder().encode(s));
-    let out: string = '"';
-    for (const b of bytes) {
-      if (b === 0x22) {
-        out += '\\"';
-      } else if (b === 0x5c) {
-        out += "\\\\";
-      } else if (b === 0x0a) {
-        out += "\\n";
-      } else if (b === 0x0d) {
-        out += "\\r";
-      } else if (b === 0x09) {
-        out += "\\t";
-      } else if (b >= 0x20 && b < 0x7f) {
-        out += String.fromCharCode(b);
-      } else {
-        out += `\\x${b.toString(16).padStart(2, "0")}`;
-      }
-    }
-    out += '"';
-    return out;
   }
 
   /**
@@ -3969,3 +4167,128 @@ export class CExprLowering {
  * The exported block-label mangler, for use by the statement lowering.
  */
 export { mangleBlockLabel };
+
+/**
+ * Escape a string for inclusion in a C string-literal initializer
+ * (module-level form shared by the per-function pool and the TU-wide
+ * {@link WorkspaceLiteralPool}).
+ *
+ * @param s - The string to escape.
+ * @returns The C string-literal text (including surrounding quotes).
+ */
+function escapeCStringLiteral(s: string): string {
+  const bytes: number[] = Array.from(new TextEncoder().encode(s));
+  let out: string = '"';
+  for (const b of bytes) {
+    if (b === 0x22) {
+      out += '\\"';
+    } else if (b === 0x5c) {
+      out += "\\\\";
+    } else if (b === 0x0a) {
+      out += "\\n";
+    } else if (b === 0x0d) {
+      out += "\\r";
+    } else if (b === 0x09) {
+      out += "\\t";
+    } else if (b >= 0x20 && b < 0x7f) {
+      out += String.fromCharCode(b);
+    } else {
+      out += `\\x${b.toString(16).padStart(2, "0")}`;
+    }
+  }
+  out += '"';
+  return out;
+}
+
+/**
+ * Translation-unit-wide string-literal pool keyed by literal content
+ * (codegen improvement review Finding 9 item 2).
+ *
+ * Every `CExprLowering` in one module TU that is constructed with the
+ * same pool instance registers its literals here instead of defining a
+ * per-function `_aster_…_str_literal_f<DefId>_<i>` array. Identical
+ * text across functions therefore collapses to ONE file-scope
+ * `static const char[]` definition per TU:
+ *
+ * ```text
+ * _aster_<module>__str_literal_ws_<poolIndex>
+ * ```
+ *
+ * The pool preserves first-intern emission order and hands out symbols
+ * lazily, so definitions can be flushed incrementally at any point
+ * while guaranteeing every referenced symbol is defined before any
+ * function body that uses it (the prescan walk flushes at TU top).
+ * Pooling is scoped per TU: cross-TU deduplication would require
+ * external linkage and is deliberately not attempted (the review
+ * notes the host compiler merges identical `.rodata` at -O1+ anyway).
+ */
+export class WorkspaceLiteralPool {
+  /** Content → assigned symbol (dedup map). */
+  private readonly symbolByContent: Map<string, string> = new Map();
+  /** Contents in first-intern order (drives deterministic emission). */
+  private readonly contents: string[] = [];
+  /** Symbols parallel to {@link #contents}. */
+  private readonly symbols: string[] = [];
+  /** How many leading entries have been emitted at file scope. */
+  private definedUpTo: number = 0;
+  /** The owning module namespace (§19 symbol prefix). */
+  private readonly modulePath: string;
+
+  /**
+   * @param modulePath - The module namespace the TU belongs to.
+   */
+  public constructor(modulePath: string) {
+    this.modulePath = modulePath;
+  }
+
+  /**
+   * Register a literal and return its (content-deduplicated) symbol.
+   *
+   * @param content - The literal text.
+   * @returns The mangled C identifier for the shared definition.
+   */
+  public intern(content: string): string {
+    const existing: string | undefined = this.symbolByContent.get(content);
+    if (existing !== undefined) {
+      return existing;
+    }
+    const index: number = this.contents.length;
+    const symbol: string = mangleStringLiteralName(this.modulePath, "ws", index);
+    this.symbolByContent.set(content, symbol);
+    this.contents.push(content);
+    this.symbols.push(symbol);
+    return symbol;
+  }
+
+  /**
+   * Emit definitions for every interned literal not yet written at
+   * file scope. Safe to call any number of times; each call flushes
+   * only the pending suffix, keeping definition-before-use ordering.
+   *
+   * @param emitter - The C emitter to write to.
+   */
+  public emitPendingDefinitions(emitter: import("./CEmitter").CEmitter): void {
+    if (this.definedUpTo >= this.contents.length) {
+      return;
+    }
+    if (this.definedUpTo === 0) {
+      emitter.appendBlank();
+      emitter.appendComment(
+        "=== Shared string-literal pool (content-deduplicated, file scope) ===",
+      );
+    }
+    while (this.definedUpTo < this.contents.length) {
+      const i: number = this.definedUpTo;
+      this.definedUpTo += 1;
+      const escaped: string = escapeCStringLiteral(this.contents[i]!);
+      emitter.appendLine(
+        `static const char ${this.symbols[i]}[] __attribute__((unused)) = ${escaped};`,
+      );
+    }
+  }
+
+  /** The number of distinct literals registered so far. */
+  public get entryCount(): number {
+    return this.contents.length;
+  }
+}

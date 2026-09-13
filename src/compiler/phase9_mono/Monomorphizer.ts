@@ -639,6 +639,18 @@ export class Monomorphizer {
       id: b.id,
       instructions: b.instructions.map((instr: MirInstr) => this.substituteInstr(instr, substs)),
     }));
+    // Preserve the async `defer`-site registry (Spec §7.4 / Master Plan
+    // §17.14) so deferred cleanup survives monomorphization. Dropping it
+    // would silently strip `defer` semantics from every specialized copy
+    // of a generic async function.
+    if (body.deferSites !== undefined) {
+      return {
+        locals: newLocals,
+        argCount: body.argCount,
+        blocks: newBlocks,
+        deferSites: body.deferSites,
+      };
+    }
     return {
       locals: newLocals,
       argCount: body.argCount,
@@ -701,7 +713,12 @@ export class Monomorphizer {
         };
       }
       if (instr.kind === "Suspend") {
-        return { kind: "Suspend", resumeBlock: instr.resumeBlock };
+        // Preserve the cancellation-shielding flag (Spec §12.3) across
+        // generic substitution; dropping it would unshield awaited
+        // regions in every monomorphized copy of an async function.
+        return instr.shielded === true
+          ? { kind: "Suspend", resumeBlock: instr.resumeBlock, shielded: true }
+          : { kind: "Suspend", resumeBlock: instr.resumeBlock };
       }
       if (instr.kind === "Return") {
         return {
@@ -878,6 +895,16 @@ export class Monomorphizer {
         };
       }),
     }));
+    // Preserve the async `defer`-site registry (Spec §7.4 / Master Plan
+    // §17.14) across witness-method binding, matching substituteMirBody.
+    if (body.deferSites !== undefined) {
+      return {
+        locals: body.locals,
+        argCount: body.argCount,
+        blocks: newBlocks,
+        deferSites: body.deferSites,
+      };
+    }
     return {
       locals: body.locals,
       argCount: body.argCount,

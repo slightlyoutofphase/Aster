@@ -9,6 +9,7 @@
  * ```text
  * asterc build <package.manifest | single.aster>
  *   [--output <dir>] [--emit c|amu|obj|bin|ast-json|ir-json] [--cc <path>]
+ *   [--c-opt 0|1|2|3|s|z]
  *   [--panic abort|unwind] [--profile-meta] [--allow-meta-*]
  *   [--ctfe-step-limit <number>] [--max-errors <number>]
  *   [-Werror] [-Wno-<warning-code>] [--format human|json]
@@ -69,6 +70,27 @@ export type OutputFormat = "human" | "json";
 export type PanicStrategy = "abort" | "unwind";
 
 /**
+ * The host C compiler optimization level (`--c-opt`).
+ *
+ * These values are passed through verbatim as `-O<level>` to the host C
+ * compiler for `--emit obj` / `--emit bin` invocations (Master Plan
+ * §6.2.1 / §17.17 define the mandatory flags; the optimization level is a
+ * quality-of-implementation knob that changes no emitted C text and no
+ * Aster semantics).
+ */
+export type COptLevel = "0" | "1" | "2" | "3" | "s" | "z";
+
+/**
+ * The optimization level applied when `--c-opt` is not given explicitly.
+ *
+ * `--emit bin` binaries are end products, so they default to `-O2` (which
+ * enables the prelude's `static inline` checked-arithmetic helpers to
+ * actually inline, per the codegen improvement review Finding 3). Every
+ * every other emit mode preserves the unoptimized invocation.
+ */
+export const DEFAULT_BIN_C_OPT_LEVEL: COptLevel = "2";
+
+/**
  * The fully-parsed CLI configuration value object.
  */
 export interface CompilerConfig {
@@ -87,6 +109,14 @@ export interface CompilerConfig {
   readonly emit: EmitMode;
   /** The `--cc` C-compiler path. */
   readonly cc: string | null;
+  /**
+   * The `--c-opt` host C compiler optimization level, or `null` when not
+   * given (the effective level is then emit-mode dependent: `--emit bin`
+   * defaults to `-O2`, everything else to `-O0` — see
+   * {@link DEFAULT_BIN_C_OPT_LEVEL} and the QueryOrchestrator host-CC
+   * invocation sites).
+   */
+  readonly cOpt: COptLevel | null;
   /** The `--panic` strategy. */
   readonly panic: PanicStrategy;
   /** The `--profile-meta` flag. */
@@ -154,6 +184,7 @@ export const DEFAULT_CONFIG: CompilerConfig = {
   output: null,
   emit: "c",
   cc: "gcc",
+  cOpt: null,
   panic: "unwind",
   profileMeta: false,
   allowMetaReadEnv: false,
@@ -315,6 +346,15 @@ export function parseArgs(
         cfg.cc = next;
         i += 1;
         break;
+      case "--c-opt": {
+        const res: Result<COptLevel, string> = parseCOpt(next);
+        if (!res.ok) {
+          return { ok: false, error: res.error, code: "F0012" };
+        }
+        cfg.cOpt = res.value;
+        i += 1;
+        break;
+      }
       case "--panic":
         if (next !== "abort" && next !== "unwind") {
           return {
@@ -398,6 +438,29 @@ export function parseArgs(
     }
   }
   return { ok: true, config: cfg };
+}
+
+/**
+ * Parse a `--c-opt` value.
+ *
+ * @param v - The raw string.
+ * @returns An `ok` with {@link COptLevel}, or an `err` with error message.
+ */
+function parseCOpt(v: string | undefined): Result<COptLevel, string> {
+  if (v === undefined) {
+    return err("missing value for --c-opt");
+  }
+  switch (v) {
+    case "0":
+    case "1":
+    case "2":
+    case "3":
+    case "s":
+    case "z":
+      return ok(v);
+    default:
+      return err(`unrecognised --c-opt value "${v}"; expected 0|1|2|3|s|z`);
+  }
 }
 
 /**
@@ -1110,6 +1173,8 @@ function printHelp(): void {
     "                      ir-json   dump MIR / mono IR JSON to stdout",
     "  --output <dir>    Output directory (default: <package>/build)",
     "  --cc <path>       Host C compiler (default: gcc)",
+    "  --c-opt <level>   Host C compiler optimization (0|1|2|3|s|z).",
+    "                    Default: 2 for --emit bin, 0 otherwise.",
     "  --panic abort|unwind",
     "  --profile-meta    Profile meta / CTFE evaluation (per-function steps,",
     "                    elapsed ms, call counts, step-limit failures;",

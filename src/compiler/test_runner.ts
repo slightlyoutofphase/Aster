@@ -160,6 +160,7 @@ export const TEST_PACKAGES: readonly {
   { dir: "comprehensive_good_code_part_two", expect: "compile" },
   { dir: "guessing_game", expect: "compile" },
   { dir: "const_fun_quick_test", expect: "compile" },
+  { dir: "codegen_optimization_test", expect: "compile" },
   { dir: "task_smoke_test", expect: "compile" },
   { dir: "codegen_semantics_smoke", expect: "compile" },
   { dir: "comprehensive_bad_code", expect: "fail" },
@@ -2139,9 +2140,18 @@ function runLinkTests(): TestResult[] {
         // is semantically checked. Each entry maps the package dir
         // to the exact expected stdout string.
         const runGates: ReadonlyMap<string, string> = new Map([
-          ["const_fun_quick_test", "42\n42\n"],
+          ["const_fun_quick_test", "42\n42\n24\n24\n4\n"],
           ["task_smoke_test", "105\n"],
-          ["codegen_semantics_smoke", "6009421431351632101\n"],
+          ["codegen_semantics_smoke", "10331142550104\n"],
+          // Codegen-optimization semantics gate (CTFE folding, bounds-check
+          // elision, condition inlining, temp sinking, tag dispatch,
+          // @inline expansion): the printed values are fixed by Aster
+          // semantics alone and must be identical with every optimization
+          // enabled or disabled.
+          [
+            "codegen_optimization_test",
+            "55\n144\nf1-odd\n2\n25\n2\n25\n10\ntotal-even\n10\n20\n30\n57\n42\n0\n1\n2\n10\n",
+          ],
         ]);
         const exitZeroOnly: ReadonlySet<string> = new Set([
           "comprehensive_good_code",

@@ -37,6 +37,7 @@ import {
   type AmuWhereClause,
 } from "./AmuFormat";
 import {
+  type DeferSite,
   type MirBody,
   type MirFunction,
   type MirInstr,
@@ -609,7 +610,13 @@ function encodeInstrNodes(instr: MirInstr): MirNodeSlots[] {
       return [mirNode(NODE_KIND_INSTR, opcode, pl.length, 0, 0, 0), ...pl];
     }
     case "Suspend":
-      return [mirNode(NODE_KIND_INSTR, opcode, 0, instr.resumeBlock, 0, 0)];
+      // Slot `b` carries the cancellation-shielding flag (Spec §12.3).
+      // `Suspend.shielded` gates CAsyncLowering's cancellation-check
+      // emission; dropping it through Section 5 would silently unshield
+      // the awaited region in every AMU-loaded async body.
+      return [
+        mirNode(NODE_KIND_INSTR, opcode, 0, instr.resumeBlock, instr.shielded === true ? 1 : 0, 0),
+      ];
     default: {
       const _e: never = instr;
       void _e;
@@ -640,9 +647,21 @@ function encodeBody(sink: ByteSink, body: MirBody): void {
   }
   sink.writeU32(body.argCount);
   sink.writeU32(body.blocks.length);
+  // Async `defer` sites (Spec §7.4 / Master Plan §17.14) are flagged
+  // per-block in the BLOCK_HDR node's otherwise-zero `c` slot. The
+  // flag is additive: a reader without slot-`c` support decodes the
+  // body unchanged (the defer side block is then an ordinary
+  // unreachable block), while conformant readers reconstruct
+  // `MirBody.deferSites` exactly. Without this flag, async `defer`
+  // semantics are silently lost for every function reloaded from an
+  // AMU dependency cache.
+  const deferBlockIds: ReadonlySet<number> = new Set(
+    (body.deferSites ?? []).map((s: DeferSite): number => s.blockId),
+  );
   for (const block of body.blocks) {
+    const isDeferSite: boolean = deferBlockIds.has(block.id);
     const nodes: MirNodeSlots[] = [
-      mirNode(NODE_KIND_BLOCK_HDR, 0, 0, block.id, block.instructions.length, 0),
+      mirNode(NODE_KIND_BLOCK_HDR, 0, 0, block.id, block.instructions.length, isDeferSite ? 1 : 0),
     ];
     for (const instr of block.instructions) {
       nodes.push(...encodeInstrNodes(instr));

@@ -1,5 +1,6 @@
 module const_fun_quick_test
 
+use core.meta.ast.{TypeNode}
 use std.{println}
 
 pub const fun try_it(a: Usize) -> Usize do
@@ -11,7 +12,72 @@ const T: Usize = S + 2
 static U: Usize = try_it(19)
 static V: Usize = U + 2
 
-pub fun main() -> Void do
+meta fun select_type_by_size(type T) -> TypeNode do
+    // size_of and align_of introspection dynamically evaluated at compile-time
+    if size_of(T) <= 4 then
+        quote do U32 end
+    else
+        quote do U64 end
+    end
+end
+
+pub struct CompactStruct do
+    pub a: U16
+    pub b: U16
+end
+
+pub struct LargeStruct do
+    pub a: U64
+    pub b: U64
+end
+
+pub struct IntrospectiveStruct do
+    pub field_small: #{select_type_by_size(CompactStruct)} // Evaluates to #{U32} because size_of is 4
+    pub field_large: #{select_type_by_size(LargeStruct)}   // Evaluates to #{U64} because size_of is 16
+end
+
+pub const fun demo_introspection() -> Usize do
+    const inst: IntrospectiveStruct = IntrospectiveStruct { field_small: 0, field_large: 0 }
+    const sz_s: Usize = size_of(inst)
+    const al_s: Usize = align_of(inst)
+    return sz_s + al_s
+end
+
+const Z: Usize = demo_introspection()
+
+pub const fun demo_loops_and_ranges() -> {a: U32, b: [U32; 5]} do
+    let array: [U32; 5] = [1, 2, 3, 4, 5]
+    var sum: U32 = 0
+
+    // Slicing utilizing an inclusive range (..=)
+    let sub_slice: ref Span[U32] = array[0..=3]
+
+    // Labeled loop ('outer) combined with standard loop continuation (continue)
+    // and early labeled value breaks.
+    'outer loop do
+        for ref val in sub_slice do
+            if *val == 2 then
+                continue // Skips current iteration, stays within 'outer loop
+            end
+            if *val == 4 then
+                break 'outer {sum, array} // Breaks the labeled outer loop, returning 'sum'
+            end
+            sum += *val
+        end
+    end
+end
+
+const loopy: {a: U32, b: [U32; 5]} = demo_loops_and_ranges()
+
+pub fun main() -> I32 do
   println("{}", T)
   println("{}", V)
+  let ZZ = demo_introspection()
+  println("{}", ZZ)
+  println("{}", Z)
+  println("{}", loopy.a)
+  for move val in loopy.b do
+      println("{}", val)
+  end
+  return 0
 end

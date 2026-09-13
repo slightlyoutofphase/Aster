@@ -347,6 +347,25 @@ export interface BasicBlock {
 }
 
 /**
+ * A registered `defer` site in an async function body (Spec §7.4,
+ * Master Plan §17.14).
+ *
+ * In async bodies, `defer expr` lowers its expression into a side block
+ * that is deliberately unreachable from the entry block: the C-emitter
+ * intercepts the block, registers its statements with the panic-unwind
+ * machinery, and executes them immediately prior to the `DONE` state
+ * and on the `CANCEL` branch (Master Plan §17.14). Synchronous bodies
+ * do not use this record — their deferred expressions are lowered
+ * inline at every MIR scope-exit path.
+ */
+export interface DeferSite {
+  /** The side block holding the deferred expression's instructions. */
+  readonly blockId: BlockId;
+  /** The source span of the `defer` expression. */
+  readonly span?: SourceSpan;
+}
+
+/**
  * The fully-lowered body of a single function: its locals and control-flow blocks.
  *
  * Convention: local `0` is the return slot; locals `1..argCount` are the
@@ -360,6 +379,14 @@ export interface MirBody {
   readonly argCount: number;
   /** All control-flow blocks, indexed by {@link BlockId}. */
   readonly blocks: readonly BasicBlock[];
+  /**
+   * `defer` side blocks recorded for async bodies (Master Plan §17.14).
+   * Present only for bodies that lower at least one async `defer`.
+   * These blocks are unreachable from the entry by construction; the
+   * C-emitter consumes their instructions as deferred-cleanup
+   * statements instead of emitting them inline.
+   */
+  readonly deferSites?: readonly DeferSite[];
 }
 
 /**

@@ -1,175 +1,416 @@
 module codegen_semantics_smoke
 
 use std.{println}
-use core.{Add, MutBypass}
 
-// Exercises the codegen paths that currently drop values, skip operator
-// desugaring, skip Downcast, skip const-generic / where CTFE, skip
-// monomorphization, or run async bodies eagerly. `main` prints one U64.
-// That value is wrong if any of those paths is still wrong.
+use core.{
+    MutBypass,
+    MemoryOrder,
+    unsafe_detach,
+    aster_atomic_load_bool,
+    aster_atomic_store_bool,
+    aster_atomic_load_usize,
+    aster_atomic_fetch_add_usize,
+    aster_thread_yield
+}
+
+// Expected stdout:
 //
-// Fold (Horner):
-//   acc = 6009
-//   acc = acc * 100 + 42
-//   acc = acc * 100 + 14
-//   acc = acc * 100 + 31
-//   acc = acc * 100 + 35
-//   acc = acc * 100 + 16
-//   acc = acc * 100 + 32
-//   acc = acc * 1000 + 101
-// Expected stdout: 6009421431351632101
+//   10331142550104
+//
+// Checksum components, base 100:
+//
+//   t_one       = 10
+//   t_gate      = 33
+//   t_cancel    = 11
+//   err_good    = 42
+//   err_bad     = 55
+//   t_detach    = 1
+//   branch_val  = 4
 
-pub struct Pair do
-    pub x: I32
-    pub y: I32
+var static DETACHED_DONE: Usize = 0_usize
+
+// ============================================================================
+// Minimal atomic wrappers
+// ============================================================================
+
+pub struct AtomicFlag do
+    inner: MutBypass[Bool]
 end
 
-conform ref Pair to Add[ref Pair] do
-    type Output = Pair
-    fun add(self: ref Pair, rhs: ref Pair) -> Pair do
-        Pair { x: self.x + rhs.x, y: self.y + rhs.y }
-    end
-end
-
-pub enum Slot do
-    none
-    some(I32)
-end
-
-fun slot_payload(s: Slot) -> I32 do
-    match s do
-        case Slot.some(v) => v
-        case Slot.none => 0
-    end
-end
-
-fun flow_i32(v: I32 | Bool) -> I32 do
-    if v is I32 then
-        v + 1
-    else
-        0
-    end
-end
-
-fun add_vals[T](a: T, b: T) -> T where T: Add[T] do
-    a + b
-end
-
-pub const fun mix(a: Usize) -> Usize do
-    a * 3 + 1
-end
-
-fun gated[const N: Usize](x: I32) -> I32 where mix(2) == N do
-    x * (N as I32)
-end
-
-fun only_want(x: I32) -> I32 where mix(2) == 7 do
-    x
-end
-
-pub struct Cell do
-    inner: MutBypass[U64]
-end
-
-extend Cell do
-    pub fun new(v: U64) -> Cell do
-        Cell { inner: MutBypass.new(v) }
+extend AtomicFlag do
+    pub fun new(v: Bool) -> AtomicFlag do
+        AtomicFlag { inner: MutBypass.new(v) }
     end
 
-    pub fun bump(self: ref Cell) do
+    pub fun load(self: ref AtomicFlag) -> Bool do
         unsafe do
-            let p: ptr U64 = addr(self.inner) as ptr U64
-            *p = *p + 1
+            aster_atomic_load_bool(
+                addr(self.inner) as ptr Bool,
+                MemoryOrder.seq_cst.to_i32()
+            )
         end
     end
 
-    pub fun get(self: ref Cell) -> U64 do
+    pub fun store(self: ref AtomicFlag, v: Bool) do
         unsafe do
-            let p: ptr U64 = addr(self.inner) as ptr U64
-            *p
+            aster_atomic_store_bool(
+                addr(self.inner) as ptr Bool,
+                v,
+                MemoryOrder.seq_cst.to_i32()
+            )
         end
     end
 end
+
+pub struct AtomicCounter do
+    inner: MutBypass[Usize]
+end
+
+extend AtomicCounter do
+    pub fun new(v: Usize) -> AtomicCounter do
+        AtomicCounter { inner: MutBypass.new(v) }
+    end
+
+    pub fun load(self: ref AtomicCounter) -> Usize do
+        unsafe do
+            aster_atomic_load_usize(
+                addr(self.inner) as ptr Usize,
+                MemoryOrder.seq_cst.to_i32()
+            )
+        end
+    end
+
+    pub fun inc(self: ref AtomicCounter) -> Usize do
+        unsafe do
+            aster_atomic_fetch_add_usize(
+                addr(self.inner) as ptr Usize,
+                1_usize,
+                MemoryOrder.seq_cst.to_i32()
+            )
+        end
+    end
+
+    pub fun inc_discard(self: ref AtomicCounter) do
+        unsafe do
+            let _old: Usize = aster_atomic_fetch_add_usize(
+                addr(self.inner) as ptr Usize,
+                1_usize,
+                MemoryOrder.seq_cst.to_i32()
+            )
+        end
+    end
+end
+
+// ============================================================================
+// Detached-task side channel
+// ============================================================================
+
+pub fun detached_load() -> Usize do
+    unsafe do
+        aster_atomic_load_usize(
+            addr(DETACHED_DONE) as ptr Usize,
+            MemoryOrder.seq_cst.to_i32()
+        )
+    end
+end
+
+pub fun detached_inc() do
+    unsafe do
+        let _old: Usize = aster_atomic_fetch_add_usize(
+            addr(DETACHED_DONE) as ptr Usize,
+            1_usize,
+            MemoryOrder.seq_cst.to_i32()
+        )
+    end
+end
+
+// ============================================================================
+// Async helpers
+// ============================================================================
 
 async fun nop() -> U32 do
-    0
+    0_u32
 end
 
-async fun pair_across_await(a: I32, b: I32) -> I32 do
-    let left = a * 3
+// A small cooperative yield.
+//
+// This intentionally spawns and awaits a trivial task so that the current
+// async state machine goes through a real await boundary. This is useful for
+// cancellation tests because cancellation is checked at await boundaries.
+async fun yield_tick() -> Void do
+    let t = spawn nop()
+    let _v: U32 = await t
 
-    // 1. Cooperative cancellation of an asynchronous task
-    let cancel_target = spawn nop()
-    await cancel_target.cancel()
+    unsafe do
+        aster_thread_yield()
+    end
+end
 
-    // 2. Concurrent fan-out: multiple background tasks spawned simultaneously
-    let t1 = spawn nop()
-    let t2 = spawn nop()
-    let r1: U32 = await t1
-    let r2: U32 = await t2
-    let fan_sum = (r1 + r2) as I32
+async fun wait_flag(flag: ref AtomicFlag, max_spins: Usize) -> Bool do
+    var spins: Usize = 0_usize
 
-    // 3. Branching await: awaiting inside conditional branches
-    let branched: I32 = if a > 0 then
+    while flag.load() == false and spins < max_spins do
+        await yield_tick()
+        spins = spins + 1_usize
+    end
+
+    flag.load()
+end
+
+async fun wait_counter(counter: ref AtomicCounter, target: Usize, max_spins: Usize) -> Bool do
+    var spins: Usize = 0_usize
+
+    while counter.load() < target and spins < max_spins do
+        await yield_tick()
+        spins = spins + 1_usize
+    end
+
+    counter.load() >= target
+end
+
+async fun wait_detached(max_spins: Usize) -> Bool do
+    var spins: Usize = 0_usize
+
+    while detached_load() == 0_usize and spins < max_spins do
+        await yield_tick()
+        spins = spins + 1_usize
+    end
+
+    detached_load() != 0_usize
+end
+
+// ============================================================================
+// 1. One-task suspension / signaling test
+// ============================================================================
+
+async fun one_shot_worker(
+    started: ref AtomicFlag,
+    go: ref AtomicFlag,
+    observed: ref AtomicCounter
+) -> U32 do
+    started.store(true)
+
+    let ok = await wait_flag(go, 1000000_usize)
+
+    if ok then
+        observed.inc_discard()
+    end
+
+    if ok then
+        (1 as U32)
+    else
+        (0 as U32)
+    end
+end
+
+// ============================================================================
+// 2. Multiple parked tasks released by one gate
+// ============================================================================
+
+async fun gated_worker(
+    gate: ref AtomicFlag,
+    started: ref AtomicCounter,
+    done: ref AtomicCounter
+) -> U32 do
+    started.inc_discard()
+
+    let ok = await wait_flag(gate, 1000000_usize)
+
+    if ok then
+        done.inc_discard()
+    end
+
+    if ok then
+        (1 as U32)
+    else
+        (0 as U32)
+    end
+end
+
+// ============================================================================
+// 3. Cancellation with observable cleanup
+// ============================================================================
+
+fun cleanup_on_exit(finished: ref AtomicFlag, cleaned: ref AtomicCounter) do
+    if finished.load() == false then
+        cleaned.inc_discard()
+    end
+end
+
+async fun cancellation_worker(
+    started: ref AtomicFlag,
+    finished: ref AtomicFlag,
+    cleaned: ref AtomicCounter
+) -> U32 do
+    defer cleanup_on_exit(finished, cleaned)
+
+    started.store(true)
+
+    var i: U32 = 0_u32
+
+    while i < 10000_u32 do
+        await yield_tick()
+        i = i + 1_u32
+    end
+
+    finished.store(true)
+    9_u32
+end
+
+// ============================================================================
+// 4. Error propagation across await
+// ============================================================================
+
+pub enum TestError do
+    bad
+end
+
+async fun failing(x: I32) -> I32 raises TestError do
+    await yield_tick()
+
+    if x < 0_i32 then
+        raise TestError.bad
+    else
+        x * 2_i32
+    end
+end
+
+// ============================================================================
+// 5. Detached task with no borrow dependencies
+// ============================================================================
+
+async fun detached_worker() -> Void do
+    detached_inc()
+end
+
+// ============================================================================
+// 6. Branching and loop-resident await coverage
+// ============================================================================
+
+async fun branch_loop(a: I32) -> I32 do
+    let branched: I32 = if a > 0_i32 then
         let bt = spawn nop()
         let bv: U32 = await bt
-        (bv as I32) + 7
+        (bv as I32) + 7_i32
     else
         let bt2 = spawn nop()
         let bv2: U32 = await bt2
         bv2 as I32
     end
 
-    // 4. Loop-resident await: awaiting across loop iterations
-    var count: I32 = 0
-    var loop_acc: I32 = 0
-    while count < 3 do
+    var count: I32 = 0_i32
+    var loop_acc: I32 = 0_i32
+
+    while count < 3_i32 do
         let lt = spawn nop()
         let lv: U32 = await lt
-        loop_acc = loop_acc + (lv as I32) + 1
-        count = count + 1
+        loop_acc = loop_acc + (lv as I32) + 1_i32
+        count = count + 1_i32
     end
 
-    left + b + fan_sum + branched - loop_acc - 4
+    branched - loop_acc
 end
 
-async fun read_after_suspend(c: ref Cell) -> U64 do
-    let stamp: U64 = 100
-    var current: U64 = c.get()
-    while current < (1 as U64) do
-        let parked = spawn nop()
-        let _n: U32 = await parked
-        current = c.get()
-    end
-    current + stamp
-end
+// ============================================================================
+// Orchestration
+// ============================================================================
 
 async fun orchestrate() -> U64 do
-    let p1 = Pair { x: 2, y: 3 }
-    let p2 = Pair { x: 4, y: 6 }
-    let p3 = ref p1 + ref p2
-    let t_pair: U64 = (p3.x as U64) * (1000 as U64) + (p3.y as U64)
+    // ------------------------------------------------------------------
+    // One-shot suspension / signaling test.
+    // ------------------------------------------------------------------
+    let one_started = AtomicFlag.new(false)
+    let one_go = AtomicFlag.new(false)
+    let one_observed = AtomicCounter.new(0_usize)
 
-    let t_i32: U64 = add_vals[I32](20, 22) as U64
-    let t_u32: U64 = add_vals[U32](6, 8) as U64
-    let t_mix: U64 = mix(10) as U64
-    let t_gated: U64 = gated[7](5) as U64
-    let t_slot_where: U64 = (slot_payload(Slot.some(13)) + only_want(3)) as U64
-    let t_live_flow: U64 = ((await pair_across_await(5, 8)) + flow_i32(8)) as U64
+    let one_task = spawn one_shot_worker(
+        ref one_started,
+        ref one_go,
+        ref one_observed
+    )
 
-    let cell = Cell.new(0)
-    let delayed = spawn read_after_suspend(ref cell)
-    cell.bump()
-    let t_bypass: U64 = await delayed
+    let one_started_ok = await wait_flag(ref one_started, 1000000_usize)
+    one_go.store(true)
 
-    var acc: U64 = t_pair
-    acc = acc * (100 as U64) + t_i32
-    acc = acc * (100 as U64) + t_u32
-    acc = acc * (100 as U64) + t_mix
-    acc = acc * (100 as U64) + t_gated
-    acc = acc * (100 as U64) + t_slot_where
-    acc = acc * (100 as U64) + t_live_flow
-    acc = acc * (1000 as U64) + t_bypass
+    let one_res: U32 = await one_task
+
+    let t_one: U64 = if one_started_ok and one_res == (1 as U32) and one_observed.load() == (1 as Usize) then (10 as U64) else (13 as U64) end
+
+    // ------------------------------------------------------------------
+    // Fan-out gate test.
+    // ------------------------------------------------------------------
+    let gate = AtomicFlag.new(false)
+    let fan_started = AtomicCounter.new(0_usize)
+    let fan_done = AtomicCounter.new(0_usize)
+
+    let g1 = spawn gated_worker(ref gate, ref fan_started, ref fan_done)
+    let g2 = spawn gated_worker(ref gate, ref fan_started, ref fan_done)
+    let g3 = spawn gated_worker(ref gate, ref fan_started, ref fan_done)
+
+    let fan_started_ok = await wait_counter(ref fan_started, 3_usize, 1000000_usize)
+    gate.store(true)
+
+    let gr1: U32 = await g1
+    let gr2: U32 = await g2
+    let gr3: U32 = await g3
+
+    let t_gate: U64 = if fan_started_ok and fan_done.load() == (3 as Usize) and ((gr1 + gr2 + gr3) as Usize) == (3 as Usize) then (33 as U64) else (34 as U64) end
+
+    // ------------------------------------------------------------------
+    // Cancellation cleanup test.
+    // ------------------------------------------------------------------
+    let c_started = AtomicFlag.new(false)
+    let c_finished = AtomicFlag.new(false)
+    let c_cleaned = AtomicCounter.new(0_usize)
+
+    var c_task = spawn cancellation_worker(
+        ref c_started,
+        ref c_finished,
+        ref c_cleaned
+    )
+
+    let c_started_ok = await wait_flag(ref c_started, 1000000_usize)
+    await c_task.cancel()
+
+    let t_cancel: U64 = if c_started_ok and c_cleaned.load() == (1 as Usize) and c_finished.load() == false then (11 as U64) else (12 as U64) end
+
+    // ------------------------------------------------------------------
+    // Error propagation across await.
+    // ------------------------------------------------------------------
+    let err_good: I32 = handle await failing(21_i32) do
+        case TestError.bad => 0_i32
+    end
+
+    let err_bad: I32 = handle await failing(0_i32 - 1_i32) do
+        case TestError.bad => 55_i32
+    end
+
+    // ------------------------------------------------------------------
+    // Detached task boundary.
+    // ------------------------------------------------------------------
+    let d_task = spawn detached_worker()
+    unsafe_detach(d_task)
+
+    let detached_ok = await wait_detached(1000000_usize)
+
+    let t_detach: U64 = if detached_ok then (1 as U64) else (2 as U64) end
+
+    // ------------------------------------------------------------------
+    // Retain branch/loop await coverage.
+    // ------------------------------------------------------------------
+    let branch_val: I32 = await branch_loop(5_i32)
+
+    // ------------------------------------------------------------------
+    // Final checksum.
+    // ------------------------------------------------------------------
+    var acc: U64 = t_one
+    acc = acc * (100 as U64) + t_gate
+    acc = acc * (100 as U64) + t_cancel
+    acc = acc * (100 as U64) + (err_good as U64)
+    acc = acc * (100 as U64) + (err_bad as U64)
+    acc = acc * (100 as U64) + t_detach
+    acc = acc * (100 as U64) + (branch_val as U64)
+
     acc
 end
 
@@ -177,5 +418,5 @@ pub fun main() -> I32 do
     let task = spawn orchestrate()
     let total: U64 = await task
     println("{}", total)
-    0
+    0_i32
 end

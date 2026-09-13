@@ -120,6 +120,7 @@ import type {
   BinaryOp,
   UnaryOp,
   Projection,
+  DeferSite,
 } from "../mir/MirNodes";
 import { makeBlockId, makeLocalId, place } from "../mir/MirNodes";
 import type { LoanDiagnostic } from "./LoanTracker";
@@ -276,6 +277,12 @@ interface CfgScope {
   readonly flowTypes: Map<LocalId, TypeId>;
   /** The locals declared in this scope, in declaration order. */
   readonly declaredLocals: LocalId[];
+  /**
+   * Deferred expressions registered by `defer` in this scope (Spec
+   * §7.4), in source order. Every scope-exit path lowers them inline,
+   * immediately before the scope's `Drop` chain, in LIFO order.
+   */
+  readonly deferredExprs: Expr[];
   /** Loop-context: the continue-target block ID (or `null` if not in a loop). */
   readonly continueTarget: BlockId | null;
   /** Loop-context: the break-target block ID (or `null` if not in a loop). */
@@ -311,6 +318,7 @@ function makeCfgScope(
     bindings: new Map(),
     flowTypes: new Map(),
     declaredLocals: [],
+    deferredExprs: [],
     continueTarget,
     breakTarget,
     label,
@@ -608,6 +616,14 @@ export class CfgBuilder {
   private readonly blockInstrs: MirInstr[][];
   /** The finalized control-flow blocks (set by `finalize`). */
   private finalizedBlocks: BasicBlock[];
+  /**
+   * `defer` side blocks recorded for the body being lowered (Master
+   * Plan §17.14). Populated by {@link lowerDefer} for async bodies
+   * only; stamped onto the finalized `MirBody.deferSites` so the C
+   * emitter can register the deferred statements with the panic-unwind
+   * machinery and execute them on the DONE / CANCEL exits.
+   */
+  private readonly deferSites: DeferSite[] = [];
   /** The current block's id. */
   private currentBlockId: number;
   /** The instructions accumulated in the current block. */
@@ -1491,6 +1507,14 @@ export class CfgBuilder {
       });
     }
     this.finalizedBlocks = blocks;
+    if (this.deferSites.length > 0) {
+      return {
+        locals: this.locals,
+        argCount: this.argCount,
+        blocks: this.finalizedBlocks,
+        deferSites: this.deferSites,
+      };
+    }
     return {
       locals: this.locals,
       argCount: this.argCount,
@@ -2098,55 +2122,76 @@ export class CfgBuilder {
   }
 
   /**
-   * Lower a `defer` expression: register it for execution at scope exit.
+   * Lower a `defer` expression (Spec §7.4): register it for execution
+   * at scope exit, LIFO per scope.
    *
-   * The expression is lowered into a side block (the "defer block"); the
-   * scope's `Drop` chain at scope exit will `Goto` the defer block before
-   * dropping the locals.
+   * Two lowering strategies:
    *
-   * @param expr - The defer expression.
+   * - **Synchronous bodies** — the deferred expression is queued on the
+   *   current scope ({@link CfgScope.deferredExprs}). Every MIR
+   *   scope-exit path ({@link popScope}, return cleanup via
+   *   {@link emitCleanupDropsThroughRoot}, break / continue cleanup via
+   *   {@link emitCleanupDropsThroughScope}) lowers the queued
+   *   expressions inline, immediately before the scope's `Drop` chain.
+   *
+   * - **Async bodies** — the deferred expression is lowered into a side
+   *   block recorded on the `MirBody` as a {@link DeferSite}. Per
+   *   Master Plan §17.14, the C-emitter registers the block's
+   *   statements with the panic-unwind machinery and executes them
+   *   immediately prior to the `DONE` state and on the `CANCEL`
+   *   branch — the cancellation jump is a C-level `goto`, not a MIR
+   *   exit path, so inline scope-exit lowering cannot cover it.
+   *
+   * @param expr - The deferred body expression of the `defer`.
    */
   private lowerDefer(expr: Expr): void {
-    // Allocate a side block for the defer body.
-    const deferBlockId: number = this.allocBlockId();
-    const prevBlockId: number = this.currentBlockId;
-    const prevInstrs: MirInstr[] = this.currentInstrs;
-    this.currentBlockId = deferBlockId;
-    this.currentInstrs = [];
-    // Lower the defer expression in the defer block.
-    this.lowerExpr(expr);
-    // The defer block falls through to nothing — it will be invoked
-    // by the drop chain. Emit an implicit Goto to a fresh
-    // "resume" block that subsequent statements will use.
-    const resumeBlockId: number = this.allocBlockId();
-    this.emitGoto(makeBlockId(resumeBlockId));
-    this.finishBlock();
-    // Connect the previous block to the resume block so control
-    // flows past the defer registration into subsequent statements.
-    // Without this, the previous block has no terminator, making it
-    // unreachable from the entry in the C codegen's reachability
-    // analysis (which starts at block 0 and follows terminators).
-    //
-    // Two cases for the previous block's pending instructions:
-    // 1. No prior finishBlock() was called — instructions are only in
-    //    prevInstrs (the old currentInstrs). Flush them to blockInstrs.
-    // 2. A prior finishBlock() was called — instructions are already
-    //    in blockInstrs[prevBlockId] and prevInstrs is empty. Just add Goto.
-    if (prevInstrs.length > 0) {
-      const arr: MirInstr[] | undefined = this.blockInstrs[prevBlockId];
-      if (arr !== undefined) {
-        for (const instr of prevInstrs) {
-          arr.push(instr);
+    if (this.currentFunctionIsAsync()) {
+      // Allocate a side block for the defer body.
+      const deferBlockId: number = this.allocBlockId();
+      const prevBlockId: number = this.currentBlockId;
+      const prevInstrs: MirInstr[] = this.currentInstrs;
+      this.currentBlockId = deferBlockId;
+      this.currentInstrs = [];
+      // Lower the deferred expression (the body of the `defer`).
+      this.lowerExpr(expr);
+      // The defer block falls through to nothing — it will be invoked
+      // by the drop chain. Emit an implicit Goto to a fresh
+      // "resume" block that subsequent statements will use.
+      const resumeBlockId: number = this.allocBlockId();
+      this.emitGoto(makeBlockId(resumeBlockId));
+      this.finishBlock();
+      // Connect the previous block to the resume block so control
+      // flows past the defer registration into subsequent statements.
+      // Without this, the previous block has no terminator, making it
+      // unreachable from the entry in the C codegen's reachability
+      // analysis (which starts at block 0 and follows terminators).
+      //
+      // Two cases for the previous block's pending instructions:
+      // 1. No prior finishBlock() was called — instructions are only in
+      //    prevInstrs (the old currentInstrs). Flush them to blockInstrs.
+      // 2. A prior finishBlock() was called — instructions are already
+      //    in blockInstrs[prevBlockId] and prevInstrs is empty. Just add Goto.
+      if (prevInstrs.length > 0) {
+        const arr: MirInstr[] | undefined = this.blockInstrs[prevBlockId];
+        if (arr !== undefined) {
+          for (const instr of prevInstrs) {
+            arr.push(instr);
+          }
         }
       }
+      this.blockInstrs[prevBlockId]!.push({
+        kind: "Goto",
+        target: makeBlockId(resumeBlockId),
+      });
+      // Resume lowering in the resume block.
+      this.currentBlockId = resumeBlockId;
+      this.currentInstrs = [];
+      this.deferSites.push({ blockId: makeBlockId(deferBlockId), span: expr.span });
+      return;
     }
-    this.blockInstrs[prevBlockId]!.push({
-      kind: "Goto",
-      target: makeBlockId(resumeBlockId),
-    });
-    // Resume lowering in the resume block.
-    this.currentBlockId = resumeBlockId;
-    this.currentInstrs = [];
+    // Synchronous body: queue on the current scope for inline lowering
+    // at every exit path.
+    this.currentScope.deferredExprs.push(expr);
   }
 
   // ---------------------------------------------------------------------
@@ -4832,6 +4877,15 @@ export class CfgBuilder {
       unwind: this.currentUnwindBlockId !== null ? makeBlockId(this.currentUnwindBlockId) : null,
       span: expr.span,
     });
+    // Spec §12.1 (Task[T] linearity): a `Task[T]` argument passed BY
+    // VALUE transfers ownership into the callee, so the source local in
+    // the caller's frame must not be finalized at scope exit. Its
+    // `consumed` / `coro_ptr` state is owned by the callee (or the
+    // executor, for detached tasks) after the transfer — finalizing the
+    // stale caller-side copy would trip the Finalizer's linearity
+    // panic on an unconsumed task. Reference-typed parameters
+    // (`ref` / `mut` receivers like `Task.cancel`) do not move.
+    this.markTaskArgsMovedOut(argOperands, calleeDefId);
     this.finishBlock();
     this.currentBlockId = nextBlock;
     this.currentInstrs = [];
@@ -7525,18 +7579,20 @@ export class CfgBuilder {
    * @param expr - The expression.
    * @returns The resulting `Operand` (the join-block's result local).
    */
-  private lowerIfExpr(expr: {
-    readonly condition: Condition;
-    readonly thenBody: readonly Stmt[];
-    readonly elseIfs: readonly ElseIf[];
-    readonly elseBody: readonly Stmt[] | null;
-    readonly span: SourceSpan;
-  }): Operand {
-    // Infer the if-expression result type from the then-branch's
-    // trailing expression (else/else-if arms unify to the same type
-    // after Phase 7). Using Void here previously discarded Ordering
-    // (and other) values from compare-style if-expressions.
-    const resultType: TypeId = this.trailingBlockExprType(expr.thenBody);
+  private lowerIfExpr(expr: Extract<Expr, { kind: "If" }>): Operand {
+    // Infer the if-expression result type. Prefer the Phase 7 unified
+    // branch type recorded for this exact If node: it is Never-aware
+    // (Spec §7.1 — a diverging `raise` / `panic` / `return` arm yields
+    // `Never`, so `if c then raise E else value end` is the surviving
+    // arm's type) and matches the typechecker's coercion decision.
+    // Falling back to the then-branch tail alone previously typed the
+    // result local `Void` whenever the then-arm ended in a diverging
+    // control-flow expression, discarding the else-arm's value and
+    // breaking every consumer of the if-expression's result (including
+    // the async state-machine result plumbing for raising `async fun`).
+    // Using Void here also previously discarded Ordering (and other)
+    // values from compare-style if-expressions.
+    const resultType: TypeId = this.ifExprResultType(expr);
     const resultLocal: LocalId = this.allocLocal(resultType);
     const joinBlockId: number = this.allocBlockId();
     // Lower the condition.
@@ -7616,6 +7672,26 @@ export class CfgBuilder {
     this.currentBlockId = joinBlockId;
     this.currentInstrs = [];
     return { kind: "Use", place: place(resultLocal) };
+  }
+
+  /**
+   * Infer the result type of an if-expression's result local.
+   *
+   * Prefers the Phase 7 typing facts recorded for the exact If node
+   * (`TypedBody.exprTyping`), which unify Never-typed diverging arms
+   * with the surviving arm's type (Spec §7.1). When no Phase 7 fact is
+   * available (e.g. lowering of synthesized syntax outside a checked
+   * body), falls back to the then-branch tail inference.
+   *
+   * @param expr - The If expression node.
+   * @returns The result-local `TypeId`.
+   */
+  private ifExprResultType(expr: Extract<Expr, { kind: "If" }>): TypeId {
+    const typed: TypeId | undefined = this.typedBody?.exprTyping.get(expr)?.typeId;
+    if (typed !== undefined && this.interner.resolve(typed).kind !== "Error") {
+      return typed;
+    }
+    return this.trailingBlockExprType(expr.thenBody);
   }
 
   /**
@@ -8855,6 +8931,44 @@ export class CfgBuilder {
   }
 
   /**
+   * Mark by-value `Task[T]` call arguments as moved out of the
+   * enclosing frame (Spec §12.1: `Task[T]` is a linear type whose
+   * ownership is explicitly transferred by `await`, `cancel`, or
+   * detach-style consumption).
+   *
+   * When a call argument is a bare local of `Task[T]` type and the
+   * callee's corresponding parameter is a by-value parameter (not a
+   * `ref` / `mut` / pointer), ownership moves into the callee: the
+   * caller's stale copy is excluded from scope-exit finalization, which
+   * would otherwise observe an unconsumed task and trip the
+   * `Finalizer::finalize` linearity panic at runtime.
+   *
+   * @param args        - The lowered call arguments, in parameter order.
+   * @param calleeDefId - The resolved callee, or `null` when indirect.
+   */
+  private markTaskArgsMovedOut(args: readonly Operand[], calleeDefId: DefId | null): void {
+    if (calleeDefId === null) {
+      return;
+    }
+    const sig: Signature = this.signatureChecker.signatureOf(calleeDefId);
+    const count: number = Math.min(args.length, sig.params.length);
+    for (let i: number = 0; i < count; i += 1) {
+      const paramRepr: TypeRepr = sig.params[i]!.ty;
+      if (paramRepr.kind === "Ref" || paramRepr.kind === "Ptr") {
+        continue;
+      }
+      const arg: Operand = args[i]!;
+      if (arg.kind !== "Use" || arg.place.projections.length !== 0) {
+        continue;
+      }
+      if (!this.unwrapTaskPayload(this.typeOfOperand(arg)).ok) {
+        continue;
+      }
+      this.removeLocalFromCurrentScopeDrops(arg);
+    }
+  }
+
+  /**
    * Lower a `Return` expression.
    *
    * @param expr - The expression.
@@ -9063,6 +9177,30 @@ export class CfgBuilder {
     }
     if (inner.kind === "Handle" || inner.kind === "Try") {
       return this.inferHandleErrorType(inner.expr);
+    }
+    // Spec §12.4 ("async and raises" / "handle across await"): the
+    // `raises` effect of an `async fun ... raises E` is suspended inside
+    // the task state machine and *yielded at the `await` site*, where it
+    // must be intercepted via `handle`, mapped via `try`, or propagated
+    // naturally. A `handle` / `try` wrapped around `await expr` therefore
+    // resolves its error payload from the awaited expression (typically a
+    // direct call to a raising `async fun`).
+    //
+    // The parser produces the dedicated `Await` node for keyword-position
+    // `await` and the `UnaryOp { op: "await" }` form for operator-position
+    // `await` (e.g. directly after `handle`); both lower identically (see
+    // `inferExprType`'s UnaryOp / Await arms), so both must see through to
+    // the awaited operand here. Skipping this leaves the unwind local
+    // typed as the poison `Error` TypeRepr, which trips the F0906
+    // poison-at-codegen ICE on any well-typed
+    // `handle await async_call() ...` body. The `UnaryOp { op: "try" }`
+    // form mirrors the dedicated `Try` node above (Spec §7.6: `try`
+    // propagates its operand's error).
+    if (inner.kind === "Await") {
+      return this.inferHandleErrorType(inner.expr);
+    }
+    if (inner.kind === "UnaryOp" && (inner.op === "await" || inner.op === "try")) {
+      return this.inferHandleErrorType(inner.operand);
     }
     if (inner.kind === "Block") {
       for (const stmt of inner.stmts) {
@@ -11930,10 +12068,30 @@ export class CfgBuilder {
    */
   private popScope(): void {
     if (!this.isTerminated(this.currentInstrs)) {
+      this.emitDeferredExprsForScope(this.currentScope);
       this.emitDropsForDeclaredLocals(this.currentScope.declaredLocals, null);
     }
     if (this.currentScope.parent !== null) {
       this.currentScope = this.currentScope.parent;
+    }
+  }
+
+  /**
+   * Lower a scope's deferred expressions inline (Spec §7.4), in LIFO
+   * order, into the current block. Called immediately before the
+   * scope's `Drop` chain so a deferred expression can still reference
+   * the scope's locals. No-op when the current block is already
+   * terminated (the exit path is dead).
+   *
+   * @param scope - The scope being exited.
+   */
+  private emitDeferredExprsForScope(scope: CfgScope): void {
+    for (let i: number = scope.deferredExprs.length - 1; i >= 0; i--) {
+      if (this.isTerminated(this.currentInstrs)) {
+        return;
+      }
+      const deferred: Expr = scope.deferredExprs[i]!;
+      this.lowerExpr(deferred);
     }
   }
 
@@ -11976,6 +12134,9 @@ export class CfgBuilder {
       curr = curr.parent;
     }
     for (const scope of chain) {
+      if (!this.isTerminated(this.currentInstrs)) {
+        this.emitDeferredExprsForScope(scope);
+      }
       this.emitDropsForDeclaredLocals(scope.declaredLocals, exclude);
     }
   }
@@ -11992,6 +12153,9 @@ export class CfgBuilder {
   private emitCleanupDropsThroughScope(target: CfgScope, exclude: LocalId | null): void {
     let curr: CfgScope | null = this.currentScope;
     while (curr !== null) {
+      if (!this.isTerminated(this.currentInstrs)) {
+        this.emitDeferredExprsForScope(curr);
+      }
       this.emitDropsForDeclaredLocals(curr.declaredLocals, exclude);
       if (curr === target) {
         break;

@@ -146,6 +146,12 @@ import {
 } from "../phase9_mono/Monomorphizer";
 import { ConformanceEnv, computeWitnessId, type WitnessId } from "../phase4_resolve/ConformanceEnv";
 import { CCodegen } from "../phase10_codegen_c/CCodegen";
+import {
+  constArgToMetaValue,
+  constFunFoldKey,
+  metaValueToFoldedConst,
+  type ConstFunFoldCandidate,
+} from "../phase10_codegen_c/CtfeFold";
 import type { CCodegenOutput } from "../phase10_codegen_c/CEmitter";
 import {
   AMU_CURRENT_VERSION,
@@ -221,6 +227,7 @@ import { spawnSync, type SpawnSyncReturns } from "node:child_process";
 import { join, resolve } from "node:path";
 import { platform } from "node:os";
 import type { CompilerConfig } from "../main";
+import { DEFAULT_BIN_C_OPT_LEVEL } from "../main";
 import type {
   MirBody,
   MirInstr,
@@ -230,6 +237,7 @@ import type {
   Projection,
   LocalDecl,
   BasicBlock,
+  BlockId,
 } from "../mir/MirNodes";
 
 /** Low 64 bits of a Package Identity Hash (AMU Section 0 / Section 2). */
@@ -1504,6 +1512,15 @@ export class QueryOrchestrator {
    * (Phase 2 item 9).
    */
   private activeCtfeQueryContext: QueryContext | null = null;
+  /**
+   * Interned keys of "quiet" `ctfe_eval` demands (codegen improvement
+   * review Finding 2): the CTFE fold of runtime `const fun` call sites.
+   * A failed fold must silently keep the runtime call (Spec §6.4.1 keeps
+   * runtime execution available for every `const fun`), so CTFE errors
+   * for these keys are NOT emitted as diagnostics — unlike initializer /
+   * macro demands, where a CTFE failure is a real user-facing error.
+   */
+  private readonly quietCtfeKeys: Set<string> = new Set<string>();
 
   /**
    * Demand `ctfe_eval` with a structured key and optional compile-time args.
@@ -1521,6 +1538,7 @@ export class QueryOrchestrator {
     args: readonly MetaValue[] = [],
     callSite: SourceSpan | null = null,
     expansionPath: string = "",
+    quiet: boolean = false,
   ): Promise<Result<MetaValue | null, readonly Diagnostic[]>> {
     const handleFp = (kind: string, id: number): string => {
       if (this.ctfe === null) {
@@ -1548,6 +1566,9 @@ export class QueryOrchestrator {
     );
     const interned: string = internKey("ctfe_eval", key);
     this.ctfeArgsByKey.set(interned, args);
+    if (quiet) {
+      this.quietCtfeKeys.add(interned);
+    }
     if (callSite !== null) {
       this.ctfeCallSiteByKey.set(interned, callSite);
     }
@@ -1675,20 +1696,26 @@ export class QueryOrchestrator {
         staticDecl?.span ??
         this.ctfeCallSiteByKey.get(interned) ??
         SYNTHETIC_SPAN;
-      for (const e of evalResult.error) {
-        this.engine.emit(
-          makeDiagnostic(
-            "error",
-            e.code,
-            `CTFE: ${e.message} (DefId ${e.defId ?? "?"})`,
-            spanForErr,
-            makeModuleId(
-              this.ephemeralUnquoteModuleId.get(mirDefId) ??
-                this.defIdToModuleId.get(targetDefId) ??
-                0,
+      // Quiet demands (the Finding 2 const-fun fold) fall back to the
+      // runtime call on CTFE failure without user-facing diagnostics:
+      // the runtime call is the correct output, and a fold failure is a
+      // quality-of-implementation event, not a program error.
+      if (!this.quietCtfeKeys.has(interned)) {
+        for (const e of evalResult.error) {
+          this.engine.emit(
+            makeDiagnostic(
+              "error",
+              e.code,
+              `CTFE: ${e.message} (DefId ${e.defId ?? "?"})`,
+              spanForErr,
+              makeModuleId(
+                this.ephemeralUnquoteModuleId.get(mirDefId) ??
+                  this.defIdToModuleId.get(targetDefId) ??
+                  0,
+              ),
             ),
-          ),
-        );
+          );
+        }
       }
       return ok<MetaValue | null, readonly Diagnostic[]>(null);
     } finally {
@@ -6110,6 +6137,11 @@ export class QueryOrchestrator {
       outputDir,
       this.resolvedModules,
       this.constValuesByDefId,
+      // Finding 7: prune function definitions to the runtime closure of
+      // `main` only for self-contained binaries. `--emit c` / `obj` are
+      // deliverables external consumers may link against, so they keep
+      // whole-module emission.
+      this.config.emit === "bin",
     );
     let progress: boolean = true;
     while (progress) {
@@ -6140,6 +6172,54 @@ export class QueryOrchestrator {
     for (const constDefId of codegen.collectEmittedConstStaticDefIds()) {
       await this.demandCtfeEvalKey(ctx, constDefId);
     }
+    // Codegen improvement review Finding 2: CTFE-fold `const fun` calls
+    // with all-compile-time-known arguments at runtime call sites. The
+    // candidates come from the bodies Phase 10 is about to emit; each
+    // unique (callee, args) key is evaluated ONCE through the normal
+    // `ctfe_eval` query (quietly — a fold failure keeps the runtime call
+    // and must not surface diagnostics), and only scalar results that
+    // fit the callee's declared return type are installed. Rewriting
+    // then happens inside codegen on a clone of each body, so cached
+    // `mir_of` / AMU / CTFE MIR is never mutated.
+    const foldCandidates: readonly ConstFunFoldCandidate[] =
+      codegen.collectConstFunFoldCandidates();
+    if (foldCandidates.length > 0) {
+      const foldResults: Map<string, Constant> = new Map<string, Constant>();
+      for (const candidate of foldCandidates) {
+        const metaArgs: MetaValue[] = [];
+        let convertible: boolean = true;
+        for (const arg of candidate.args) {
+          const mvRes: Result<MetaValue, string> = constArgToMetaValue(arg);
+          if (!mvRes.ok) {
+            convertible = false;
+            break;
+          }
+          metaArgs.push(mvRes.value);
+        }
+        if (!convertible) {
+          continue;
+        }
+        const evalRes: Result<MetaValue | null, readonly Diagnostic[]> =
+          await this.demandCtfeEvalKey(ctx, candidate.calleeDefId, metaArgs, null, "", true);
+        if (!evalRes.ok || evalRes.value === null) {
+          continue;
+        }
+        const calleeSig: Signature = this.checker!.signatureOf(candidate.calleeDefId);
+        const retRepr: TypeRepr = calleeSig.returnType ?? { kind: "Void" };
+        const foldedRes: Result<Constant, string> = metaValueToFoldedConst(
+          evalRes.value,
+          this.interner.intern(retRepr),
+          this.interner,
+        );
+        if (!foldedRes.ok) {
+          continue;
+        }
+        foldResults.set(constFunFoldKey(candidate.calleeDefId, candidate.args), foldedRes.value);
+      }
+      if (foldResults.size > 0) {
+        codegen.setConstFunFoldResults(foldResults);
+      }
+    }
     return codegen.run();
   }
 
@@ -6166,6 +6246,21 @@ export class QueryOrchestrator {
   }
 
   /**
+   * Resolve the effective host C compiler optimization level.
+   *
+   * When `--c-opt` is given explicitly it wins; otherwise `--emit bin`
+   * defaults to `-O2` (see {@link DEFAULT_BIN_C_OPT_LEVEL}) and every
+   * every other mode keeps the unoptimized invocation. This changes
+   * only the host toolchain flags — never the emitted C text and never
+   * Aster semantics (codegen improvement review Finding 3).
+   *
+   * @returns The `-O` level string (e.g. `"2"`, `"s"`), never `null`.
+   */
+  private effectiveCOptLevel(): string {
+    return this.config.cOpt ?? (this.config.emit === "bin" ? DEFAULT_BIN_C_OPT_LEVEL : "0");
+  }
+
+  /**
    * Invoke the host C compiler on every emitted `.c` file (`--emit obj` /
    * `--emit bin`, Master Plan §6.2.1).
    *
@@ -6177,6 +6272,7 @@ export class QueryOrchestrator {
    */
   private compileEmittedCToObjects(codegenOutput: CCodegenOutput): void {
     const cc: string = this.config.cc ?? "clang";
+    const optLevel: string = this.effectiveCOptLevel();
     // Phase 10 always runs after `load_workspace`; the DAG is present.
     const outputDir: string = this.defaultOutputDir(this.workspaceDag!);
     for (const cFile of codegenOutput.cFiles) {
@@ -6185,6 +6281,7 @@ export class QueryOrchestrator {
         "-c",
         "-fno-strict-aliasing",
         "-static",
+        `-O${optLevel}`,
         `-I${outputDir}`,
         "-o",
         objPath,
@@ -6229,7 +6326,14 @@ export class QueryOrchestrator {
     const rootName: string = this.workspaceDag !== null ? this.workspaceDag.rootPackage : "a.out";
     const binName: string = platform() === "win32" ? `${rootName}.exe` : rootName;
     const binPath: string = join(outputDir, binName);
-    const args: string[] = ["-fno-strict-aliasing", "-static", "-o", binPath, ...objFiles];
+    const args: string[] = [
+      "-fno-strict-aliasing",
+      "-static",
+      `-O${this.effectiveCOptLevel()}`,
+      "-o",
+      binPath,
+      ...objFiles,
+    ];
     const result: SpawnSyncReturns<string> = spawnSync(cc, args, { encoding: "utf8" });
     if (result.error !== undefined || result.status !== 0) {
       const detail: string =
@@ -9252,6 +9356,13 @@ export class QueryOrchestrator {
         this.remapMirInstrTypes(instr, mapId, mapDef, mapOp),
       ),
     }));
+    // Preserve the async `defer`-site registry (Spec §7.4 / Master Plan
+    // §17.14). Dropping it here would silently strip async `defer`
+    // semantics from every AMU-decoded (or AMU-encoded) body even when
+    // the Section 5 codec round-tripped the sites correctly.
+    if (body.deferSites !== undefined) {
+      return { locals, argCount: body.argCount, blocks, deferSites: body.deferSites };
+    }
     return { locals, argCount: body.argCount, blocks };
   }
 
@@ -9405,8 +9516,20 @@ export class QueryOrchestrator {
         return instr.span === undefined ? base : { ...base, span: instr.span };
       }
       case "Suspend": {
-        const base = { kind: "Suspend" as const, resumeBlock: instr.resumeBlock };
-        return instr.span === undefined ? base : { ...base, span: instr.span };
+        // Preserve the cancellation-shielding flag (Spec §12.3). Dropping
+        // it here would emit cancellation checks inside shielded regions
+        // of every remapped async body.
+        const base: {
+          readonly kind: "Suspend";
+          readonly resumeBlock: BlockId;
+          readonly shielded?: boolean;
+        } = { kind: "Suspend", resumeBlock: instr.resumeBlock };
+        const withShielded: {
+          readonly kind: "Suspend";
+          readonly resumeBlock: BlockId;
+          readonly shielded?: boolean;
+        } = instr.shielded === true ? { ...base, shielded: true } : base;
+        return instr.span === undefined ? withShielded : { ...withShielded, span: instr.span };
       }
     }
   }

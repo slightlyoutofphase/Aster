@@ -44,7 +44,8 @@ import type {
   Signature,
   FieldInfo,
 } from "../phase5_signature_type/SignatureCheck";
-import type { MirFunction } from "../mir/MirNodes";
+import type { MirFunction, LocalId, DeferSite } from "../mir/MirNodes";
+import { place as mirPlace } from "../mir/MirNodes";
 import { CEmitter } from "./CEmitter";
 import { CTypeLayout } from "./CTypeLayout";
 import { CExprLowering } from "./CExprLowering";
@@ -60,7 +61,7 @@ import type { CVtableBuilder } from "./CVtableBuilder";
 import { CClosureLowering, type ClosureSite, type ClosureCapture } from "./CClosureLowering";
 import type { ClosureSiteMetadata, AsyncBlockSiteMetadata } from "../phase8_borrow/CfgBuilder";
 import { sanitizeCIdent } from "./CTypeLayout";
-import { ok, notFound, type NotFound, type LookupResult } from "../common/Result";
+import { ok, err, notFound, type NotFound, type LookupResult, type Result } from "../common/Result";
 import { builtinDefIdByName } from "../common/Builtins";
 import {
   collectAsyncSuspendStates,
@@ -70,12 +71,209 @@ import {
 } from "./CAsyncLowering";
 
 /**
+ * The per-function shared panic landing label (codegen improvement
+ * review Finding 9 item 4). Labels are function-scoped in C, and each
+ * `CStmtLowering` instance lowers exactly one C function body (sync
+ * body, closure body, or async poll — the last of which never uses the
+ * landing), so a single fixed identifier cannot collide.
+ */
+const PANIC_LANDING_LABEL: string = "_aster_panic_landing";
+
+/**
  * Sanitize a capture name into a valid C identifier suffix for the
  * env-struct field name. Mirrors the CfgBuilder's
  * `sanitizeCaptureIdent` helper.
  */
 function sanitizeCaptureIdentForC(name: string): string {
   return sanitizeCIdent(name);
+}
+
+/**
+ * Whether a place is a bare local reference (no projections).
+ *
+ * @param p - The place to inspect.
+ * @returns `true` when the place has no projections.
+ */
+function isBare(p: Place): boolean {
+  return p.projections.length === 0;
+}
+
+/**
+ * Whether an rvalue is one of the shapes whose C lowering is a valid
+ * condition expression (codegen improvement review Finding 5). Used by
+ * {@link CStmtLowering.computeBranchCondInlineSites} to restrict
+ * branch-condition inlining to Bool-valued rvalues: comparison and
+ * logical `BinOp`s, `UnaryOp` `Not`, `Use`, and `Cast`.
+ *
+ * @param rv - The rvalue to classify.
+ * @returns `true` when the rvalue may be inlined into a `Branch`.
+ */
+function isBoolRvalue(rv: Rvalue): boolean {
+  switch (rv.kind) {
+    case "BinOp":
+      return (
+        rv.op === "Eq" ||
+        rv.op === "Ne" ||
+        rv.op === "Lt" ||
+        rv.op === "Le" ||
+        rv.op === "Gt" ||
+        rv.op === "Ge" ||
+        rv.op === "And" ||
+        rv.op === "Or"
+      );
+    case "UnaryOp":
+      return rv.op === "Not";
+    case "Use":
+    case "Cast":
+      return true;
+    case "Null":
+    case "Ref":
+    case "Ptr":
+    case "Len":
+    case "Discriminant":
+    case "Aggregate":
+    case "Repeat":
+      return false;
+    default: {
+      const _exhaustive: never = rv;
+      void _exhaustive;
+      return false;
+    }
+  }
+}
+
+/**
+ * One dispatch case of a match-switch plan (codegen improvement review
+ * Finding 6).
+ */
+interface MatchSwitchCase {
+  /** The enum tag (variant index) this case dispatches on. */
+  readonly tagValue: bigint;
+  /** The arm body block the test chain branched to. */
+  readonly armBlock: BlockId;
+}
+
+/**
+ * An emission-side `switch` plan for a lowered `match` test chain
+ * (codegen improvement review Finding 6).
+ *
+ * The CfgBuilder lowers `match` per Master Plan §17.24 as a linear chain
+ * of test blocks, each `Assign`ing a discriminant, `Assign`ing an `Eq`
+ * against the variant tag, and `Branch`ing to the arm body or the next
+ * test. For guard-free tag-only matches this is isomorphic to a C
+ * `switch` over the discriminant: the tags are pairwise-distinct enum
+ * variant indices, the arms only execute after a test succeeds (so the
+ * scrutinee tag cannot change between tests), and the discriminant
+ * expression is side-effect free. Emitting one `switch` (with
+ * `default:` for the exhaustive fallback arm or the `else` body)
+ * replaces O(N) sequential tag comparisons with a jump table.
+ */
+interface MatchSwitchPlan {
+  /** Number of trailing head-block instructions the switch replaces. */
+  readonly trailingTestInstrs: number;
+  /** The discriminant operand (a bare-local Use of the scrutinee). */
+  readonly discrOperand: Operand;
+  /** The tag → arm-body dispatch cases, in arm order. */
+  readonly cases: readonly MatchSwitchCase[];
+  /** The block the `default:` case jumps to. */
+  readonly defaultBlock: BlockId;
+  /** Disc/cond temp locals whose C stores/read disappear. */
+  readonly excludedLocals: ReadonlySet<number>;
+}
+
+/**
+ * The parsed parameters of one lowered match tag-test group.
+ */
+interface MatchTestShape {
+  /** The scrutinee operand of the `Discriminant` rvalue. */
+  readonly discrOperand: Operand;
+  /** The discriminant temp local. */
+  readonly discLocal: number;
+  /** The comparison temp local. */
+  readonly condLocal: number;
+  /** The variant tag this test compares against. */
+  readonly tagValue: bigint;
+  /** The arm body block (branch-then). */
+  readonly armBlock: BlockId;
+  /** The continuation block (branch-else). */
+  readonly elseBlock: BlockId;
+}
+
+/** The skip reason when a group lacks the tag-test shape. */
+type NotTagTest = "NotTagTest";
+
+/**
+ * Shape test for one lowered match test group
+ * `[Assign(Discriminant), Assign(BinOp Eq), Branch]`.
+ *
+ * @param instrs - The candidate instruction group (exactly 3).
+ * @returns `ok` with the parsed test parameters, or `err` with
+ *          `"NotTagTest"` when the group does not have the shape.
+ */
+function matchTestShape(instrs: readonly MirInstr[]): Result<MatchTestShape, NotTagTest> {
+  const discAssign: MirInstr | undefined = instrs[0];
+  const condAssign: MirInstr | undefined = instrs[1];
+  const branch: MirInstr | undefined = instrs[2];
+  if (
+    discAssign === undefined ||
+    condAssign === undefined ||
+    branch === undefined ||
+    discAssign.kind !== "Assign" ||
+    condAssign.kind !== "Assign" ||
+    branch.kind !== "Branch"
+  ) {
+    return err<NotTagTest, MatchTestShape>("NotTagTest");
+  }
+  if (!isBare(discAssign.place) || discAssign.rvalue.kind !== "Discriminant") {
+    return err<NotTagTest, MatchTestShape>("NotTagTest");
+  }
+  const discrOperand: Operand = discAssign.rvalue.operand;
+  if (discrOperand.kind !== "Use" || !isBare(discrOperand.place)) {
+    return err<NotTagTest, MatchTestShape>("NotTagTest");
+  }
+  if (!isBare(condAssign.place) || condAssign.rvalue.kind !== "BinOp") {
+    return err<NotTagTest, MatchTestShape>("NotTagTest");
+  }
+  const eq: Extract<Rvalue, { kind: "BinOp" }> = condAssign.rvalue;
+  if (eq.op !== "Eq" || eq.lhs.kind !== "Use" || !isBare(eq.lhs.place)) {
+    return err<NotTagTest, MatchTestShape>("NotTagTest");
+  }
+  if (eq.lhs.place.local !== discAssign.place.local) {
+    return err<NotTagTest, MatchTestShape>("NotTagTest");
+  }
+  if (eq.rhs.kind !== "Const" || eq.rhs.value.kind !== "Int") {
+    return err<NotTagTest, MatchTestShape>("NotTagTest");
+  }
+  if (branch.cond.kind !== "Use" || !isBare(branch.cond.place)) {
+    return err<NotTagTest, MatchTestShape>("NotTagTest");
+  }
+  if (branch.cond.place.local !== condAssign.place.local) {
+    return err<NotTagTest, MatchTestShape>("NotTagTest");
+  }
+  return ok<MatchTestShape, NotTagTest>({
+    discrOperand,
+    discLocal: discAssign.place.local,
+    condLocal: condAssign.place.local,
+    tagValue: eq.rhs.value.value,
+    armBlock: branch.then,
+    elseBlock: branch.else,
+  });
+}
+
+/**
+ * Canonical identity of a discriminant operand (local id plus
+ * projection chain) so all chain members are verified to test the same
+ * scrutinee place.
+ *
+ * @param op - The operand (must be a bare Use).
+ * @returns The identity string.
+ */
+function discriminantIdentity(op: Operand): string {
+  if (op.kind !== "Use") {
+    return "?";
+  }
+  const p: Place = op.place;
+  return `${p.local as number}:${p.projections.length}`;
 }
 
 /**
@@ -154,6 +352,56 @@ export class CStmtLowering {
    * prunes the local from the body but the instruction survives).
    */
   private readonly localCTypes: Map<number, string>;
+  /**
+   * Branch-condition inline sites (codegen improvement review Finding 5).
+   *
+   * Maps a Bool temp local id to the rvalue of its unique writer, for
+   * temps whose only consumer is the `Branch` immediately following the
+   * writer in the same block. The writer's `Assign` C emission is
+   * skipped and `lowerBranch` emits the rvalue expression inline —
+   * `if (_l2 < _l3)` instead of materializing `_l4 = _l2 < _l3; if
+   * (_l4)`. Adjacency plus whole-body unique-def/unique-mention guards
+   * make the rewrite behavior-preserving; see
+   * {@link computeBranchCondInlineSites} for the full safety contract.
+   */
+  private branchCondInline: Map<number, Rvalue> = new Map<number, Rvalue>();
+  /**
+   * Match-switch plans keyed by the head block id (codegen improvement
+   * review Finding 6). Computed per body by
+   * {@link computeMatchSwitchChains}; consulted by {@link lowerBlock}
+   * (to replace the head's trailing test group with a C `switch`) and
+   * by the block-iteration loops (to skip consumed chain blocks).
+   */
+  private matchSwitchPlans: Map<number, MatchSwitchPlan> = new Map<number, MatchSwitchPlan>();
+  /**
+   * Block ids consumed by a match-switch plan (intermediate test blocks
+   * and the constant-true fallback block). These blocks are skipped
+   * entirely during emission — their effect is folded into the `switch`.
+   */
+  private matchSwitchConsumedBlocks: Set<number> = new Set<number>();
+  /**
+   * Locals whose unique writer is a materialization of a top-level
+   * `const` item — `Assign(_lN, Use(Const GlobalRef T)))` where `T` is
+   * a `constant` DefId (codegen improvement review Finding 9 item 5).
+   *
+   * A shared borrow / immutable `Ref` of such a local can address the
+   * const item's own C definition (`static const … _aster_pkg__T`)
+   * directly instead of the stack copy, eliminating the copy local and
+   * its load at the use site. Computed per body by
+   * {@link computeConstItemMaterializations}; the const item's
+   * definition emission is keyed off the *original* body's `GlobalRef`
+   * operands, which this rewrite does not touch, so the addressed
+   * object is always present in the TU (or externally linked for `pub`
+   * items — the same visibility the value read relies on).
+   */
+  private constItemMaterials: Map<number, DefId> = new Map<number, DefId>();
+  /**
+   * Whether any `panic` terminator in this body has jumped to the shared
+   * panic landing label (codegen improvement review Finding 9 item 4).
+   * The landing block itself is emitted once at the end of the function
+   * body (just before the cleanup-frame epilogue) iff this flag is set.
+   */
+  private panicLandingUsed: boolean = false;
   /**
    * The signature checker (used to resolve callee return types for
    * Error-typed local refinement in {@link refineFromCall}).
@@ -406,6 +654,9 @@ export class CStmtLowering {
     // already emitted by lowerClosureBodyInternal.
     if (this.closureBodyMode) {
       this.emitBlocks(emitter, body);
+      // Finding 9 item 4: closure bodies share the same panic-landing
+      // scheme; the label lands at the closure function's tail.
+      this.emitPanicLandingBlock(emitter);
       return;
     }
     // Register every local's TypeId so subsequent Assign/Move/Copy
@@ -457,6 +708,24 @@ export class CStmtLowering {
     // `__attribute__((unused))` only where a decl is legitimately unread
     // (e.g. an unused parameter), not on every local by default.
     const readLocals: Set<number> = this.collectReadLocalIds(body);
+    // Finding 5 + Finding 6: precompute branch-condition inline sites and
+    // match-switch plans. Temps whose stores are inlined / folded into a
+    // switch are no longer read (nor written) in C, so they must be
+    // treated as unread for the `__attribute__((unused))` decision below.
+    this.branchCondInline = this.computeBranchCondInlineSites(body);
+    const switchAnalysis: ReturnType<typeof this.computeMatchSwitchChains> =
+      this.computeMatchSwitchChains(body);
+    this.matchSwitchPlans = switchAnalysis.plans;
+    this.matchSwitchConsumedBlocks = switchAnalysis.consumed;
+    // Finding 9 item 5: precompute const-item materialization locals for
+    // the shared-borrow / immutable-Ref address-of rewrites.
+    this.computeConstItemMaterializations(body);
+    for (const inlineId of this.branchCondInline.keys()) {
+      readLocals.delete(inlineId);
+    }
+    for (const excludedId of switchAnalysis.excludedLocals) {
+      readLocals.delete(excludedId);
+    }
     // Locals that are whole-local assigned before any read — per
     // Master Plan §17 Issue 7, these do not need zero-init.
     const assignedLocals: Set<number> = this.collectAssignedLocalIds(body);
@@ -603,6 +872,20 @@ export class CStmtLowering {
     this.panic.emitFinalResultDecl(emitter);
     this.panic.emitPrologue(emitter);
     for (const block of body.blocks) {
+      // Master Plan §17.14: `defer` side blocks are registered with the
+      // panic-unwind machinery instead of being emitted inline (see
+      // emitBlocks). Synchronous bodies carry no defer sites — their
+      // deferred expressions lower inline at each scope-exit path —
+      // but the intercept stays symmetric for AMU-loaded bodies.
+      if ((body.deferSites ?? []).some((s: DeferSite): boolean => s.blockId === block.id)) {
+        this.registerDeferBlockStatements(block);
+        continue;
+      }
+      // Finding 6: test-chain blocks consumed by a match `switch` are
+      // folded into the head block's switch statement.
+      if (this.matchSwitchConsumedBlocks.has(block.id)) {
+        continue;
+      }
       // Skip unreachable blocks (Issue 15). A block is unreachable if it
       // has no predecessors AND is not the entry block (block 0). Emitting
       // dead blocks produces unused C labels (GCC -Wunused-label).
@@ -611,16 +894,291 @@ export class CStmtLowering {
       }
       this.lowerBlock(emitter, block);
     }
+    // Finding 9 item 4: one shared panic landing block per function.
+    // Every `panic` terminator (the handle-expansion error paths and
+    // explicit `panic` statements) jumps here instead of carrying its
+    // own inline `aster_panic` call after its (distinct) drop list.
+    this.emitPanicLandingBlock(emitter);
     this.panic.emitEpilogue(emitter);
   }
 
+  /**
+   * Emit the jump to the shared panic landing block (codegen improvement
+   * review Finding 9 item 4) and mark the landing as used so the
+   * function tail emits it exactly once.
+   *
+   * The drops that precede each panic path stay per-path (they name
+   * path-specific live locals); only the identical trailing
+   * `aster_panic("panic")` call is shared. The landing sits after all
+   * block labels and before the cleanup-frame epilogue; `aster_panic`
+   * does not return (longjmp or abort), so the fall-through into the
+   * epilogue region is unreachable, exactly as with the previous
+   * inline-call shape.
+   *
+   * Async poll bodies are excluded: their `Return(Never)` paths stay
+   * inline (poll state machines carry structural `return
+   * ASTER_POLL_*` plumbing that a forward goto must not bypass), and
+   * the {@link lowerAssign} panic site likewise keeps the inline call
+   * when lowering a poll body.
+   *
+   * @param emitter - The C emitter to write to.
+   */
+  private emitPanicLandingGoto(emitter: CEmitter): void {
+    this.panicLandingUsed = true;
+    emitter.appendLine(`goto ${PANIC_LANDING_LABEL};`);
+  }
+
+  /**
+   * Emit the shared panic landing block when (and only when) some panic
+   * path in this body jumped to it. Called from the two body-tail
+   * points ({@link lowerBody}'s synchronous tail and its closure-mode
+   * tail); async poll bodies never reach either with the flag set.
+   *
+   * @param emitter - The C emitter to write to.
+   */
+  private emitPanicLandingBlock(emitter: CEmitter): void {
+    if (!this.panicLandingUsed) {
+      return;
+    }
+    emitter.appendBlank();
+    emitter.appendRaw(`${PANIC_LANDING_LABEL}:`);
+    emitter.appendLine(" __attribute__((unused));");
+    emitter.appendLine(emitPanicCall('"panic"'));
+  }
+
+  /**
+   * The C type name of an rvalue's result when it can be determined
+   * statically (codegen improvement review Finding 9 item 1).
+   *
+   * `Ref` / `Ptr` / `Len` / `Discriminant` rvalues have no statically
+   * declared result type in MIR and yield `null`; Error-poisoned types
+   * also yield `null` (their C layout is the `void*` poison, not a
+   * reliable equality target).
+   *
+   * @param rv - The rvalue to inspect.
+   * @returns The result C type name, or `null` when unknown.
+   */
+  private rvalueCTypeNameIfKnown(rv: Rvalue): LookupResult<string> {
+    switch (rv.kind) {
+      case "Use":
+        return this.operandCTypeIfKnown(rv.operand);
+      case "BinOp":
+      case "UnaryOp":
+      case "Cast":
+      case "Repeat":
+      case "Aggregate":
+      case "Null": {
+        const tid: TypeId =
+          rv.kind === "Aggregate" ? rv.ty : (rv as { readonly type: TypeId }).type;
+        const repr: TypeRepr = this.interner.resolve(tid);
+        if (repr.kind === "Error") {
+          return notFound<string>();
+        }
+        // Unsubstituted generic templates must never reach C layout
+        // (F0907); their rvalues keep the conservative cast.
+        if (this.layout.isGenericTemplateType(tid)) {
+          return notFound<string>();
+        }
+        return ok<string, NotFound>(this.layout.layoutOf(tid).cTypeName);
+      }
+      case "Ref":
+      case "Ptr":
+      case "Len":
+      case "Discriminant":
+        return notFound<string>();
+      default: {
+        const _exhaustive: never = rv;
+        void _exhaustive;
+        return notFound<string>();
+      }
+    }
+  }
+
+  /**
+   * The C type name of an operand when statically known (Finding 9
+   * item 1 helper); `null` when unknown or Error-poisoned.
+   *
+   * @param op - The operand to inspect.
+   * @returns The C type name, or `null`.
+   */
+  private operandCTypeIfKnown(op: Operand): LookupResult<string> {
+    const res: LookupResult<TypeId> = this.expr.operandTypeIdStrict(op);
+    if (!res.ok) {
+      return notFound<string>();
+    }
+    const repr: TypeRepr = this.interner.resolve(res.value);
+    if (repr.kind === "Error") {
+      return notFound<string>();
+    }
+    // Unsubstituted generic templates must never reach C layout (F0907);
+    // their operands keep the conservative cast.
+    if (this.layout.isGenericTemplateType(res.value)) {
+      return notFound<string>();
+    }
+    return ok<string, NotFound>(this.layout.layoutOf(res.value).cTypeName);
+  }
+
+  /**
+   * Emit a scalar assignment with the destination cast unless the
+   * rvalue's C type already equals the destination's (codegen
+   * improvement review Finding 9 item 1) — a provably no-op cast.
+   *
+   * @param rvalue         - The assigned rvalue (for C-type lookup).
+   * @param dest           - The lowered destination expression.
+   * @param value          - The lowered rvalue expression.
+   * @param destCTypeName  - The destination's C type name.
+   * @returns The full assignment statement text.
+   */
+  private assignScalarUnlessNoop(
+    rvalue: Rvalue,
+    dest: string,
+    value: string,
+    destCTypeName: string,
+  ): string {
+    const valueCTypeRes: LookupResult<string> = this.rvalueCTypeNameIfKnown(rvalue);
+    if (valueCTypeRes.ok && valueCTypeRes.value === destCTypeName) {
+      return `${dest} = ${value};`;
+    }
+    return `${dest} = ((${destCTypeName})(${value}));`;
+  }
+
+  /**
+   * The C type name of a direct callee's return value when statically
+   * known (codegen improvement review Finding 9 item 1); `null` for
+   * indirect callees, raising callees (whose C result is a `Result`
+   * record handled separately), and Error-poisoned signatures.
+   *
+   * @param calleeDefId  - The direct callee DefId, when known.
+   * @param calleeRaises - Whether the callee's signature raises.
+   * @returns The return C type name, or `null` when unknown.
+   */
+  private callResultCTypeNameIfKnown(
+    calleeDefId: DefId | undefined,
+    calleeRaises: boolean,
+  ): LookupResult<string> {
+    if (calleeDefId === undefined || calleeRaises) {
+      return notFound<string>();
+    }
+    const sig: Signature = this.checker.signatureOf(calleeDefId);
+    if (sig.returnType === null) {
+      return notFound<string>();
+    }
+    const tid: TypeId = this.interner.intern(sig.returnType);
+    const repr: TypeRepr = this.interner.resolve(tid);
+    if (repr.kind === "Error") {
+      return notFound<string>();
+    }
+    // Generic (TypeVar-bearing) return types layout as the `void*`
+    // erasure at best and reach `C layout` fatal F0907 at worst — the
+    // destination cast is load-bearing for them, so keep it.
+    if (this.layout.isGenericTemplateType(tid)) {
+      return notFound<string>();
+    }
+    return ok<string, NotFound>(this.layout.layoutOf(tid).cTypeName);
+  }
+
+  /**
+   * Build the return-value expression with the declared-return-type
+   * cast unless the value's C type already equals it (codegen
+   * improvement review Finding 9 item 1) — a provably no-op cast.
+   *
+   * @param value            - The returned MIR operand.
+   * @param valueExpr        - The lowered value expression.
+   * @param isComposite      - Whether the return type is composite
+   *                           (composite returns are never cast).
+   * @param returnCTypeName  - The declared return type's C name.
+   * @returns The return expression text.
+   */
+  private castReturnExprUnlessNoop(
+    value: Operand,
+    valueExpr: string,
+    isComposite: boolean,
+    returnCTypeName: string,
+  ): string {
+    if (isComposite) {
+      return valueExpr;
+    }
+    const valueCTypeRes: LookupResult<string> = this.operandCTypeIfKnown(value);
+    if (valueCTypeRes.ok && valueCTypeRes.value === returnCTypeName) {
+      return valueExpr;
+    }
+    return `((${returnCTypeName})(${valueExpr}))`;
+  }
+
   private emitBlocks(emitter: CEmitter, body: MirBody): void {
+    // Finding 5 + Finding 6: precompute branch-condition inline sites and
+    // match-switch plans for the closure / async-poll emission paths (the
+    // synchronous path computes the same maps inside {@link lowerBody}).
+    this.branchCondInline = this.computeBranchCondInlineSites(body);
+    const switchAnalysis: ReturnType<typeof this.computeMatchSwitchChains> =
+      this.computeMatchSwitchChains(body);
+    this.matchSwitchPlans = switchAnalysis.plans;
+    this.matchSwitchConsumedBlocks = switchAnalysis.consumed;
+    // Finding 9 item 5: const-item materialization locals (same
+    // precomputation contract as the maps above).
+    this.computeConstItemMaterializations(body);
     const reachableBlocks: Set<number> = this.computeReachableBlocks(body);
+    const deferBlockIds: ReadonlySet<number> = new Set<number>(
+      (body.deferSites ?? []).map((s: DeferSite): number => s.blockId),
+    );
     for (const block of body.blocks) {
+      // Master Plan §17.14: `defer` side blocks are registered with the
+      // panic-unwind machinery instead of being emitted inline. Their
+      // statements execute immediately prior to the `DONE` state and on
+      // the `CANCEL` branch of the async state machine.
+      if (deferBlockIds.has(block.id)) {
+        this.registerDeferBlockStatements(block);
+        continue;
+      }
+      // Finding 6: test-chain blocks consumed by a match `switch` are
+      // folded into the head block's switch statement.
+      if (this.matchSwitchConsumedBlocks.has(block.id)) {
+        continue;
+      }
       if (!reachableBlocks.has(block.id)) {
         continue;
       }
       this.lowerBlock(emitter, block);
+    }
+  }
+
+  /**
+   * Register a `defer` side block's statements with the panic-unwind
+   * machinery (Master Plan §17.14).
+   *
+   * The block's instructions are lowered into a throwaway emitter and
+   * the resulting statement text (minus the block label and the
+   * trailing resume `goto`) is registered LIFO via
+   * `CPanicUnwind.registerDefer`. The poll lowering then executes the
+   * registered statements immediately prior to the `DONE` state (each
+   * `Return` site) and on the `CANCEL` branch (`deferLines`).
+   *
+   * @param block - The `defer` side block.
+   */
+  private registerDeferBlockStatements(block: BasicBlock): void {
+    const tempEmitter: CEmitter = new CEmitter();
+    this.lowerBlock(tempEmitter, block);
+    const lines: string[] = tempEmitter
+      .serialize()
+      .split("\n")
+      .map((line: string): string => line.trim())
+      .filter((line: string): boolean => {
+        if (line.length === 0) {
+          return false;
+        }
+        // Strip the block label (emitted by lowerBlock) and the
+        // trailing resume `goto` — the registered text must be plain
+        // statements only.
+        if (line.includes(": __attribute__((unused));")) {
+          return false;
+        }
+        if (line.startsWith("goto ")) {
+          return false;
+        }
+        return true;
+      });
+    if (lines.length > 0) {
+      this.panic.registerDefer(lines.join("\n"), true);
     }
   }
 
@@ -1023,6 +1581,512 @@ export class CStmtLowering {
       }
     }
     return reachable;
+  }
+
+  /**
+   * Compute the const-item materialization map (codegen improvement
+   * review Finding 9 item 5).
+   *
+   * A local `L` qualifies when its **unique writer** in the whole body
+   * is `Assign(bare L, Use(Const GlobalRef T)))` where `T` resolves to
+   * a top-level `constant` DefId, and every additional safety guard
+   * holds:
+   *
+   * 1. **Unique writer** — no other instruction writes `L` in any form
+   *    (a second `Assign` with any rvalue, a projected `Assign` place
+   *    writing through `L`, `Call`/`Borrow`/`Move`/`Copy` destinations).
+   *    The stack copy therefore always holds the pristine const value,
+   *    so aliasing the const item's own storage is value-identical.
+   * 2. **Not special storage** — `L` is not the return slot, not a
+   *    parameter, not a global-alias local (Spec §17.18), and not an
+   *    env-mapped closure capture (Master Plan §17.7).
+   * 3. **Scalar value type** — `L`'s declared type is not composite
+   *    and not a ZST. Scalars have no `Finalizer`, no fields, and no
+   *    side-effectful drops, so redirecting a borrow from the copy to
+   *    the const object cannot observably differ.
+   *
+   * Only **immutable** borrows are rewritten at the use sites
+   * ({@link lowerBorrow} `Shared` mode and non-mutable `Ref` rvalues):
+   * a mutable borrow of a `const` item is rejected by the borrow
+   * checker, and `static` items are mutable globals whose address must
+   * keep pointing at the (copied) local for `static`-assignment
+   * aliasing rules.
+   *
+   * The map is consulted by {@link lowerBorrow} and the `Ref` arm of
+   * {@link lowerAssign}.
+   *
+   * @param body - The cleaned MIR body about to be emitted.
+   */
+  private computeConstItemMaterializations(body: MirBody): void {
+    const result: Map<number, DefId> = new Map<number, DefId>();
+    const localById: Map<number, LocalDecl> = new Map<number, LocalDecl>();
+    for (const local of body.locals) {
+      localById.set(local.id, local);
+    }
+    // `true` marks a disqualified local; a DefId marks the candidate's
+    // const item; absence means no writer was seen yet.
+    const writerState: Map<number, DefId | "other"> = new Map<number, DefId | "other">();
+    const disqualify = (localId: number): void => {
+      writerState.set(localId, "other");
+    };
+    const markConstCandidate = (localId: number, defId: DefId): void => {
+      const existing: DefId | "other" | undefined = writerState.get(localId);
+      if (existing === undefined) {
+        writerState.set(localId, defId);
+        return;
+      }
+      // Two writers (even two const materializations) disqualify.
+      writerState.set(localId, "other");
+    };
+    for (const block of body.blocks) {
+      for (const instr of block.instructions) {
+        switch (instr.kind) {
+          case "Assign": {
+            if (instr.place.projections.length === 0) {
+              const rv: Rvalue = instr.rvalue;
+              if (
+                rv.kind === "Use" &&
+                rv.operand.kind === "Const" &&
+                rv.operand.value.kind === "GlobalRef"
+              ) {
+                const entry: SymbolEntry | undefined = this.defTable.lookup(rv.operand.value.defId);
+                if (entry !== undefined && entry.kind === "constant") {
+                  markConstCandidate(instr.place.local, rv.operand.value.defId);
+                  continue;
+                }
+              }
+              disqualify(instr.place.local);
+            } else {
+              // A projected store writes THROUGH the base local (field /
+              // index / deref) — the base local's object is mutated, so
+              // it must not alias the const definition.
+              disqualify(instr.place.local);
+            }
+            break;
+          }
+          case "Borrow":
+          case "Call":
+            disqualify(instr.dest.local);
+            break;
+          case "Move":
+          case "Copy":
+            disqualify(instr.dest.local);
+            break;
+          case "Goto":
+          case "Branch":
+          case "Return":
+          case "Drop":
+          case "Suspend":
+            break;
+          default: {
+            const _exhaustive: never = instr;
+            void _exhaustive;
+            break;
+          }
+        }
+      }
+    }
+    for (const [localId, state] of writerState) {
+      if (state === "other") {
+        continue;
+      }
+      const decl: LocalDecl | undefined = localById.get(localId);
+      if (decl === undefined) {
+        continue;
+      }
+      // Guard 2: not the return slot / parameter, not special storage.
+      if (localId <= body.argCount) {
+        continue;
+      }
+      if (decl.globalDefId !== undefined || decl.envMapping !== undefined) {
+        continue;
+      }
+      // Guard 3: scalar value type only.
+      const repr: TypeRepr = this.interner.resolve(decl.type);
+      if (repr.kind === "Void" || this.expr.isCompositeType(decl.type)) {
+        continue;
+      }
+      const layout = this.layout.layoutOf(decl.type);
+      if (layout.isZst) {
+        continue;
+      }
+      result.set(localId, state);
+    }
+    this.constItemMaterials = result;
+  }
+
+  /**
+   * Compute the branch-condition inline sites (codegen improvement
+   * review Finding 5).
+   *
+   * A local `L` is an inlinable condition temp when all of the following
+   * hold, making `L = <cond rvalue>; if (L) …` identical to
+   * `if (<cond rvalue>) …`:
+   *
+   * 1. **Adjacency** — the writer (`Assign` to bare place `L`) is
+   *    immediately followed in the same block by the consuming
+   *    `Branch` whose cond is `Use(bare L)`. No instruction of any kind
+   *    can therefore execute between the rvalue's original evaluation
+   *    point and its inlined point, so side effects (including panicking
+   *    bounds checks inside `Index` projections) occur in the identical
+   *    order, and no `Suspend` can split the pair across async polls
+   *    (resumption re-enters at block boundaries, re-executing the
+   *    writer region anyway).
+   * 2. **Unique writer** — `L` is assigned exactly once in the whole
+   *    body (by that writer; `Call`/`Borrow`/`Move`/`Copy` writers
+   *    disqualify).
+   * 3. **Unique consumer** — apart from trivial drops, the Branch cond
+   *    is the only mention of `L` in the body (operand uses, borrow
+   *    places, projected store bases, move/copy sources, and rvalue
+   *    `Ref`/`Ptr` places all count). The skipped store therefore
+   *    cannot leave a stale value observable anywhere.
+   * 4. **Not special storage** — `L` is not the return slot, not a
+   *    parameter, not a global-alias local (Spec §17.18), and not an
+   *    env-mapped closure capture (Master Plan §17.7).
+   * 5. **Bool rvalue shapes** — the writer's rvalue is a comparison or
+   *    logical `BinOp` (`Eq`/`Ne`/`Lt`/`Le`/`Gt`/`Ge`/`And`/`Or`), a
+   *    `UnaryOp` `Not`, a `Use`, or a `Cast` — the shapes whose C text
+   *    is a valid condition expression. `L`'s declared type is the
+   *    `Bool` primitive, so any surviving `Drop` of `L` lowers to a
+   *    no-op comment and the never-stored temp stays unobservable.
+   *
+   * The map is consulted by {@link lowerBlock} (to skip the writer's C
+   * emission) and {@link lowerBranch} (to emit the rvalue inline).
+   *
+   * @param body - The cleaned MIR body about to be emitted.
+   * @returns The inline map (temp local id → writer rvalue).
+   */
+  private computeBranchCondInlineSites(body: MirBody): Map<number, Rvalue> {
+    const result: Map<number, Rvalue> = new Map<number, Rvalue>();
+    const localById: Map<number, LocalDecl> = new Map<number, LocalDecl>();
+    for (const local of body.locals) {
+      localById.set(local.id, local);
+    }
+    // Whole-body def and mention counts per local (drops of trivially
+    // dropped locals excluded — see condition 3).
+    const defCounts: Map<number, number> = new Map<number, number>();
+    const mentionCounts: Map<number, number> = new Map<number, number>();
+    const boolTypeId: TypeId = this.interner.intern(primType("Bool"));
+    const bumpDef: (id: number) => void = (id: number): void => {
+      defCounts.set(id, (defCounts.get(id) ?? 0) + 1);
+    };
+    const bumpMention: (p: Place) => void = (p: Place): void => {
+      mentionCounts.set(p.local, (mentionCounts.get(p.local) ?? 0) + 1);
+      for (const proj of p.projections) {
+        if (proj.kind === "Index") {
+          bumpOperandMention(proj.offset);
+        } else if (proj.kind === "Subslice") {
+          bumpOperandMention(proj.from);
+          bumpOperandMention(proj.to);
+        }
+      }
+    };
+    const bumpOperandMention: (op: Operand) => void = (op: Operand): void => {
+      if (op.kind === "Use") {
+        bumpMention(op.place);
+      }
+    };
+    const bumpRvalueMention: (rv: Rvalue) => void = (rv: Rvalue): void => {
+      switch (rv.kind) {
+        case "Use":
+          bumpOperandMention(rv.operand);
+          break;
+        case "BinOp":
+          bumpOperandMention(rv.lhs);
+          bumpOperandMention(rv.rhs);
+          break;
+        case "UnaryOp":
+        case "Cast":
+        case "Len":
+        case "Discriminant":
+          bumpOperandMention(rv.operand);
+          break;
+        case "Ref":
+        case "Ptr":
+          bumpMention(rv.place);
+          break;
+        case "Aggregate":
+          for (const f of rv.fields) {
+            bumpOperandMention(f);
+          }
+          break;
+        case "Repeat":
+          bumpOperandMention(rv.operand);
+          break;
+        case "Null":
+          break;
+        default: {
+          const _exhaustive: never = rv;
+          void _exhaustive;
+          break;
+        }
+      }
+    };
+    for (const block of body.blocks) {
+      for (const instr of block.instructions) {
+        switch (instr.kind) {
+          case "Assign":
+            if (isBare(instr.place)) {
+              bumpDef(instr.place.local);
+            }
+            bumpRvalueMention(instr.rvalue);
+            if (instr.place.projections.length > 0) {
+              bumpMention(instr.place);
+            }
+            break;
+          case "Borrow":
+            bumpMention(instr.place);
+            if (isBare(instr.dest)) {
+              bumpDef(instr.dest.local);
+            }
+            break;
+          case "Move":
+          case "Copy":
+            bumpMention(instr.src);
+            if (isBare(instr.dest)) {
+              bumpDef(instr.dest.local);
+            } else {
+              bumpMention(instr.dest);
+            }
+            break;
+          case "Call":
+            bumpOperandMention(instr.func);
+            for (const a of instr.args) {
+              bumpOperandMention(a);
+            }
+            if (isBare(instr.dest)) {
+              bumpDef(instr.dest.local);
+            }
+            break;
+          case "Branch":
+            bumpOperandMention(instr.cond);
+            break;
+          case "Return":
+            bumpOperandMention(instr.value);
+            break;
+          case "Drop": {
+            const id: number = instr.place.local;
+            const decl: LocalDecl | undefined = localById.get(id);
+            // Drops of Bool temps are C no-op comments; do not count.
+            if (decl === undefined || decl.type !== boolTypeId) {
+              bumpMention(instr.place);
+            }
+            break;
+          }
+          case "Goto":
+          case "Suspend":
+            break;
+          default: {
+            const _exhaustive: never = instr;
+            void _exhaustive;
+            break;
+          }
+        }
+      }
+    }
+    // Adjacency scan: writer Assign immediately followed by the
+    // consuming Branch in the same block.
+    for (const block of body.blocks) {
+      const instrs: readonly MirInstr[] = block.instructions;
+      for (let i: number = 0; i + 1 < instrs.length; i += 1) {
+        const writer: MirInstr | undefined = instrs[i];
+        const branch: MirInstr | undefined = instrs[i + 1];
+        if (writer === undefined || branch === undefined) {
+          continue;
+        }
+        if (writer.kind !== "Assign" || branch.kind !== "Branch") {
+          continue;
+        }
+        if (!isBare(writer.place) || !isBoolRvalue(writer.rvalue)) {
+          continue;
+        }
+        const cond: Operand = branch.cond;
+        if (cond.kind !== "Use" || !isBare(cond.place) || cond.place.local !== writer.place.local) {
+          continue;
+        }
+        const id: number = writer.place.local;
+        // Return slot / parameter / global alias / env-mapped capture.
+        if (id === 0 || (id >= 1 && id <= body.argCount)) {
+          continue;
+        }
+        const decl: LocalDecl | undefined = localById.get(id);
+        if (
+          decl === undefined ||
+          decl.globalDefId !== undefined ||
+          decl.envMapping !== undefined ||
+          decl.type !== boolTypeId
+        ) {
+          continue;
+        }
+        // Unique writer (the Assign we are standing on) and unique
+        // mention (the Branch cond we are standing on).
+        if ((defCounts.get(id) ?? 0) !== 1) {
+          continue;
+        }
+        if ((mentionCounts.get(id) ?? 0) !== 1) {
+          continue;
+        }
+        result.set(id, writer.rvalue);
+      }
+    }
+    return result;
+  }
+
+  /**
+   * Detect lowered `match` test chains that can emit as a single C
+   * `switch` (codegen improvement review Finding 6).
+   *
+   * A chain head is a block whose trailing instruction group has the
+   * tag-test shape `[Assign(Discriminant), Assign(Eq(tag)), Branch]`
+   * (see {@link matchTestShape}); the chain continues while the
+   * branch's else-target is a dedicated 3-instruction block with the
+   * same shape and the same scrutinee place. The chain terminates at
+   * either
+   *
+   * - a single-`Branch` block with a constant-`true` condition whose
+   *   then/else both target the final exhaustive arm — the `default:`
+   *   target is that arm and the block is consumed; or
+   * - any other block (the `else` body of the match) — the `default:`
+   *   target is that block, which is emitted as usual code.
+   *
+   * Chains are rejected (and the ordinary branch-chain emission kept)
+   * when any member has fewer/more than the required instructions, a
+   * tag repeats (C forbids duplicate `case` labels — the first-match
+   * priority of the chain could not be preserved), or the chain is
+   * trivially short (fewer than 2 real tag tests — no dispatch win).
+   * Defer side blocks never head a switch (their statements are
+   * registered as panic-cleanup text, not emitted inline).
+   *
+   * @param body - The cleaned MIR body about to be emitted.
+   * @returns The plans keyed by head block id, plus the set of consumed
+   *          block ids and the temp locals whose C mentions disappear.
+   */
+  private computeMatchSwitchChains(body: MirBody): {
+    plans: Map<number, MatchSwitchPlan>;
+    consumed: Set<number>;
+    excludedLocals: Set<number>;
+  } {
+    const plans: Map<number, MatchSwitchPlan> = new Map<number, MatchSwitchPlan>();
+    const consumed: Set<number> = new Set<number>();
+    const excludedLocals: Set<number> = new Set<number>();
+    const deferBlockIds: ReadonlySet<number> = new Set<number>(
+      (body.deferSites ?? []).map((s: DeferSite): number => s.blockId),
+    );
+    const blockById: Map<number, BasicBlock> = new Map<number, BasicBlock>();
+    for (const b of body.blocks) {
+      blockById.set(b.id, b);
+    }
+    for (const head of body.blocks) {
+      const headId: number = head.id;
+      if (deferBlockIds.has(headId) || plans.has(headId)) {
+        continue;
+      }
+      const instrs: readonly MirInstr[] = head.instructions;
+      if (instrs.length < 3) {
+        continue;
+      }
+      const firstRes: Result<MatchTestShape, NotTagTest> = matchTestShape(
+        instrs.slice(instrs.length - 3),
+      );
+      if (!firstRes.ok) {
+        continue;
+      }
+      const first: MatchTestShape = firstRes.value;
+      const identity: string = discriminantIdentity(first.discrOperand);
+      const cases: { tagValue: bigint; armBlock: BlockId }[] = [
+        { tagValue: first.tagValue, armBlock: first.armBlock },
+      ];
+      const localExcluded: Set<number> = new Set<number>([first.discLocal, first.condLocal]);
+      const chainConsumed: Set<number> = new Set<number>();
+      let cursor: number = first.elseBlock;
+      let defaultBlock: number | null = null;
+      let defaultConsumed: boolean = false;
+      let valid: boolean = true;
+      let guard: number = 0;
+      while (guard < 256) {
+        guard += 1;
+        if (chainConsumed.has(cursor) || cursor === headId) {
+          valid = false;
+          break;
+        }
+        const cur: BasicBlock | undefined = blockById.get(cursor);
+        if (cur === undefined) {
+          valid = false;
+          break;
+        }
+        // Terminal shape: constant-true branch to the exhaustive
+        // fallback arm (then === else).
+        const term: MirInstr | undefined =
+          cur.instructions.length === 1 ? cur.instructions[0] : undefined;
+        if (
+          term !== undefined &&
+          term.kind === "Branch" &&
+          term.cond.kind === "Const" &&
+          term.cond.value.kind === "Bool" &&
+          term.cond.value.value &&
+          term.then === term.else
+        ) {
+          defaultBlock = term.then;
+          defaultConsumed = true;
+          break;
+        }
+        // Chain continuation: a dedicated 3-instruction test block.
+        if (cur.instructions.length === 3) {
+          const nextRes: Result<MatchTestShape, NotTagTest> = matchTestShape(cur.instructions);
+          if (nextRes.ok && discriminantIdentity(nextRes.value.discrOperand) === identity) {
+            cases.push({ tagValue: nextRes.value.tagValue, armBlock: nextRes.value.armBlock });
+            localExcluded.add(nextRes.value.discLocal);
+            localExcluded.add(nextRes.value.condLocal);
+            chainConsumed.add(cursor);
+            cursor = nextRes.value.elseBlock;
+            continue;
+          }
+        }
+        // Terminal shape: the match's `else` body (emitted as usual code).
+        defaultBlock = cursor;
+        defaultConsumed = false;
+        break;
+      }
+      if (!valid || guard >= 256 || defaultBlock === null) {
+        continue;
+      }
+      if (cases.length < 2) {
+        continue;
+      }
+      const seenTags: Set<string> = new Set<string>();
+      let tagsDistinct: boolean = true;
+      for (const c of cases) {
+        const key: string = c.tagValue.toString();
+        if (seenTags.has(key)) {
+          tagsDistinct = false;
+          break;
+        }
+        seenTags.add(key);
+      }
+      if (!tagsDistinct) {
+        continue;
+      }
+      plans.set(headId, {
+        trailingTestInstrs: 3,
+        discrOperand: first.discrOperand,
+        cases,
+        defaultBlock: defaultBlock as BlockId,
+        excludedLocals: localExcluded,
+      });
+      for (const b of chainConsumed) {
+        consumed.add(b);
+      }
+      if (defaultConsumed) {
+        // Consume the terminal constant-true block itself (`cursor`) —
+        // its single `goto` is folded into the switch's `default:` arm.
+        // `defaultBlock` (the fallback ARM BODY) must stay emitted.
+        consumed.add(cursor);
+      }
+      for (const l of localExcluded) {
+        excludedLocals.add(l);
+      }
+    }
+    return { plans, consumed, excludedLocals };
   }
 
   /**
@@ -1445,10 +2509,76 @@ export class CStmtLowering {
     const blockIdNum: number = block.id;
     emitter.appendRaw(`${mangleBlockLabel(blockIdNum)}: __attribute__((unused));`);
     emitter.pushIndent();
+    // Finding 6: a match-switch head block emits its leading statements,
+    // then a single C `switch` over the scrutinee discriminant in place
+    // of the trailing [Assign(Discriminant), Assign(Eq), Branch] group.
+    const switchPlan: MatchSwitchPlan | undefined = this.matchSwitchPlans.get(blockIdNum);
+    if (switchPlan !== undefined) {
+      const cutoff: number = block.instructions.length - switchPlan.trailingTestInstrs;
+      for (let i: number = 0; i < cutoff; i += 1) {
+        const instr: MirInstr | undefined = block.instructions[i];
+        if (instr === undefined) {
+          continue;
+        }
+        // Finding 5: skip the C store of an inlined branch-condition temp.
+        if (
+          instr.kind === "Assign" &&
+          isBare(instr.place) &&
+          this.branchCondInline.has(instr.place.local)
+        ) {
+          continue;
+        }
+        this.lowerInstr(emitter, instr);
+      }
+      this.emitMatchSwitch(emitter, switchPlan);
+      emitter.popIndent();
+      return;
+    }
     for (const instr of block.instructions) {
+      // Finding 5: skip the C store of an inlined branch-condition temp.
+      // The map keys have a unique def site in the whole body, so any
+      // Assign to a mapped local is that writer; lowerBranch emits the
+      // rvalue expression inline at the consuming Branch instead.
+      if (
+        instr.kind === "Assign" &&
+        isBare(instr.place) &&
+        this.branchCondInline.has(instr.place.local)
+      ) {
+        continue;
+      }
       this.lowerInstr(emitter, instr);
     }
     emitter.popIndent();
+  }
+
+  /**
+   * Emit the C `switch` for a match test chain (codegen improvement
+   * review Finding 6).
+   *
+   * The controlling expression is the scrutinee discriminant (evaluated
+   * once — the chain's tests are straight-line code with no intervening
+   * writes, so one evaluation is equivalent to the per-test loads).
+   * Each case jumps to the original arm body block; `default:` jumps to
+   * the exhaustive fallback arm or the match's `else` body. Case labels
+   * are plain decimal tag constants (variant indices are small,
+   * pairwise-distinct non-negative integers).
+   *
+   * @param emitter - The C emitter.
+   * @param plan    - The switch plan for this head block.
+   */
+  private emitMatchSwitch(emitter: CEmitter, plan: MatchSwitchPlan): void {
+    const discText: string = this.expr.lowerRvalue({
+      kind: "Discriminant",
+      operand: plan.discrOperand,
+    });
+    emitter.appendLine(`switch (${discText}) {`);
+    emitter.pushIndent();
+    for (const c of plan.cases) {
+      emitter.appendLine(`case ${c.tagValue.toString()}: goto ${mangleBlockLabel(c.armBlock)};`);
+    }
+    emitter.appendLine(`default: goto ${mangleBlockLabel(plan.defaultBlock)};`);
+    emitter.popIndent();
+    emitter.appendLine("}");
   }
 
   /**
@@ -1867,6 +2997,17 @@ export class CStmtLowering {
       }
     }
     const dest: string = this.expr.lowerPlace(place);
+    // Finding 9 item 5: an immutable `Ref` rvalue over a const-item
+    // materialization local addresses the const item directly.
+    if (
+      rvalue.kind === "Ref" &&
+      !rvalue.mutable &&
+      rvalue.place.projections.length === 0 &&
+      place.projections.length === 0 &&
+      this.tryEmitConstItemAddress(emitter, place, dest, rvalue.place)
+    ) {
+      return;
+    }
     const value: string = this.expr.lowerRvalue(rvalue);
     const destTypeRes: LookupResult<TypeId> = this.placeTypeId(place);
     if (destTypeRes.ok) {
@@ -2043,7 +3184,13 @@ export class CStmtLowering {
               ? rvalue.operand.value.type
               : undefined;
           if (nullType !== undefined && this.interner.resolve(nullType).kind === "Never") {
-            emitter.appendLine(emitPanicCall('"panic"'));
+            // Finding 9 item 4: share one panic landing block per
+            // function; async poll bodies keep the inline call.
+            if (this.asyncPollMode) {
+              emitter.appendLine(emitPanicCall('"panic"'));
+            } else {
+              this.emitPanicLandingGoto(emitter);
+            }
             return;
           }
           const nullReprKind: string =
@@ -2323,7 +3470,7 @@ export class CStmtLowering {
         );
         return;
       }
-      emitter.appendLine(`${dest} = ((${destRecord.cTypeName})(${value}));`);
+      emitter.appendLine(this.assignScalarUnlessNoop(rvalue, dest, value, destRecord.cTypeName));
     } else {
       // When destType is unavailable (e.g. locals whose type was
       // pruned by MirCleanup), detect scalar-to-composite assignments
@@ -2586,6 +3733,22 @@ export class CStmtLowering {
     const destExpr: string = this.expr.lowerPlace(place);
     const taskLayout = this.layout.layoutOf(site.taskTypeId);
     const resultLayout = this.layout.layoutOf(site.resultTypeId);
+    // Frame `_result` typing (Master Plan §17.9 + §17.14, Spec §12.4):
+    // an `async do` block shares the enclosing function's effect
+    // context, so when the enclosing function declares `raises E` the
+    // block's frame stores a `Result[T, E]` record — matching the poll
+    // `Return` wrapping driven by the same signature below. Without
+    // this, a raising enclosing function would wrap the block's stored
+    // result while the frame field stays the raw payload, producing
+    // incompatible-assignment C errors in the block's poll body.
+    const enclosingSig: Signature = this.checker.signatureOf(this.defId);
+    const frameResultTypeName: string =
+      enclosingSig.raises.length > 0
+        ? this.layout.registerResultType(
+            site.resultTypeId,
+            this.interner.intern(enclosingSig.raises[0]!),
+          ).cTypeName
+        : resultLayout.cTypeName;
     const savedExprState = this.expr.saveExprState();
     const asyncIndex: number =
       this.asyncLowering !== null ? this.asyncLowering.allocAsyncIndex() : site.asyncIndex;
@@ -2649,7 +3812,7 @@ export class CStmtLowering {
       const vtablePtrRes = this.layout.namedFieldCTypeName(site.taskTypeId, "vtable");
       const asyncSite: AsyncSite = {
         asyncIndex,
-        resultTypeName: resultLayout.cTypeName,
+        resultTypeName: frameResultTypeName,
         paramTypeNames,
         paramCopyLines,
         frameFields,
@@ -2685,6 +3848,7 @@ export class CStmtLowering {
     callExpr: string,
     resultTypeId: TypeId | undefined,
     next: import("../mir/MirNodes").BlockId,
+    unwind: import("../mir/MirNodes").BlockId | null,
   ): boolean {
     if (calleeDefId === undefined) {
       return false;
@@ -2730,16 +3894,67 @@ export class CStmtLowering {
       emitter.popIndent();
       emitter.appendLine("}");
       emitter.appendLine("if (_pr == ASTER_POLL_PENDING) { return ASTER_POLL_PENDING; }");
-      if (
-        destCType !== "void" &&
-        destCType !== "aster_Void_ret_t" &&
-        destCType !== "aster_void_t"
-      ) {
-        emitter.appendLine(
-          `${destExpr} = *((${destCType}*)((const aster_task_vtable_t*)(${taskExpr}).vtable)->get_result((${taskExpr}).coro_ptr));`,
-        );
+      // Raising-task await (Master Plan §17.9 + §17.13, Spec §12.4):
+      // when this `await` sits inside a `handle` (the MIR `Call` carries
+      // the handle's unwind block and the unwind-scrutinee registry maps
+      // it to the error local), the awaited task's frame `_result` is a
+      // `Result[T, E]` record. Unwrap it: on `._is_err`, copy the error
+      // payload into the handle's error local and jump to the unwind
+      // block (the error effect is yielded at the `await` site); on the
+      // success path extract `._ok` into the destination.
+      let raisingHandled = false;
+      if (unwind !== null) {
+        const unwindKey = `${this.defId}::${unwind}`;
+        const errLocalId = this.checker.unwindScrutinees.get(unwindKey);
+        if (errLocalId !== undefined) {
+          const errTidRes: TypeId | undefined = this.localTypes.get(errLocalId);
+          const okTid: TypeId = destTypeRes.ok
+            ? destTypeRes.value
+            : resultTypeId !== undefined
+              ? resultTypeId
+              : this.interner.intern({ kind: "Void" });
+          if (errTidRes !== undefined) {
+            const errTid: TypeId = errTidRes;
+            const resultRecord = this.layout.registerResultType(okTid, errTid);
+            // Address the error local through `lowerPlace` so the
+            // enclosing lowering mode picks the correct storage form:
+            // `_f->_lN` frame access inside an async poll body, plain
+            // `_lN` stack local in a synchronous function.
+            const errLocalPlace: import("../mir/MirNodes").Place = mirPlace(errLocalId as LocalId);
+            const errLocalName: string = this.expr.lowerPlace(errLocalPlace);
+            emitter.appendLine(
+              `${resultRecord.cTypeName} _await_res = *((${resultRecord.cTypeName}*)((const aster_task_vtable_t*)(${taskExpr}).vtable)->get_result((${taskExpr}).coro_ptr));`,
+            );
+            emitter.beginBlock("if (_await_res._is_err)");
+            emitter.appendLine(
+              `memcpy(&${errLocalName}, &_await_res._err, sizeof(_await_res._err));`,
+            );
+            emitter.appendLine(`(${taskExpr}).consumed = 1;`);
+            emitter.appendLine(`goto ${mangleBlockLabel(unwind)};`);
+            emitter.endBlock();
+            const okLayout = this.layout.layoutOf(okTid);
+            const isOkVoidOrZst: boolean = okLayout.repr.kind === "Void" || okLayout.isZst;
+            if (!isOkVoidOrZst) {
+              emitter.appendLine(`${destExpr} = _await_res._ok;`);
+            }
+            emitter.appendLine(`(${taskExpr}).consumed = 1;`);
+            emitter.appendLine(`goto ${mangleBlockLabel(next)};`);
+            raisingHandled = true;
+          }
+        }
       }
-      emitter.appendLine(`(${taskExpr}).consumed = 1;`);
+      if (!raisingHandled) {
+        if (
+          destCType !== "void" &&
+          destCType !== "aster_Void_ret_t" &&
+          destCType !== "aster_void_t"
+        ) {
+          emitter.appendLine(
+            `${destExpr} = *((${destCType}*)((const aster_task_vtable_t*)(${taskExpr}).vtable)->get_result((${taskExpr}).coro_ptr));`,
+          );
+        }
+        emitter.appendLine(`(${taskExpr}).consumed = 1;`);
+      }
       emitter.popIndent();
       emitter.appendLine("}");
       emitter.appendLine(`goto ${mangleBlockLabel(next)};`);
@@ -2852,6 +4067,19 @@ export class CStmtLowering {
     // enclosing-function signature-based parameter assignment.
     this.closureBodyMode = true;
     const readLocals: Set<number> = this.collectReadLocalIds(body);
+    // Finding 5 + Finding 6: closure bodies use the same inlining /
+    // switch-folding analyses; their temps must count as unread here.
+    this.branchCondInline = this.computeBranchCondInlineSites(body);
+    const closureSwitchAnalysis: ReturnType<typeof this.computeMatchSwitchChains> =
+      this.computeMatchSwitchChains(body);
+    this.matchSwitchPlans = closureSwitchAnalysis.plans;
+    this.matchSwitchConsumedBlocks = closureSwitchAnalysis.consumed;
+    for (const inlineId of this.branchCondInline.keys()) {
+      readLocals.delete(inlineId);
+    }
+    for (const excludedId of closureSwitchAnalysis.excludedLocals) {
+      readLocals.delete(excludedId);
+    }
     const assignedLocals: Set<number> = this.collectAssignedLocalIds(body);
     for (const local of body.locals) {
       const localIdNum: number = local.id;
@@ -2943,6 +4171,66 @@ export class CStmtLowering {
   }
 
   /**
+   * Attempt the const use-site materialization rewrite (codegen
+   * improvement review Finding 9 item 5).
+   *
+   * When `place` is a bare local whose unique writer is a scalar
+   * top-level `const` item materialization (per
+   * {@link computeConstItemMaterializations}), an **immutable** borrow
+   * of it can address the const item's own C definition directly:
+   *
+   * ```text
+   * _l11 = ((size_t)(_aster_pkg__T)); _l12 = &_l11;   // before
+   * _l12 = ((size_t*)(void*)&(_aster_pkg__T));        // after
+   * ```
+   *
+   * The `(void*)` intermediate suppresses the const-qualifier discard
+   * (`_aster_pkg__T` is `static const`) — the same idiom the string
+   * literal span lowering uses. Reads through the pointer observe the
+   * identical value; writes through it are unrepresentable (the borrow
+   * checker rejects mutable borrows of `const` items). The materialized
+   * local keeps its Assign; when the rewrite leaves it unread the
+   * cleanup's dead-local elimination removes it.
+   *
+   * @param emitter  - The C emitter to write to.
+   * @param dest     - The borrow/Ref destination place.
+   * @param destExpr - The lowered destination expression.
+   * @param place    - The borrowed place (must be a bare local).
+   * @returns `true` when the rewrite was emitted.
+   */
+  private tryEmitConstItemAddress(
+    emitter: CEmitter,
+    dest: Place,
+    destExpr: string,
+    place: Place,
+  ): boolean {
+    if (place.projections.length !== 0) {
+      return false;
+    }
+    const constDefId: DefId | undefined = this.constItemMaterials.get(place.local);
+    if (constDefId === undefined) {
+      return false;
+    }
+    const symbolRes: LookupResult<string> = this.expr.globalItemSymbolName(constDefId);
+    if (!symbolRes.ok) {
+      return false;
+    }
+    const symbol: string = symbolRes.value;
+    const destTypeRes: LookupResult<TypeId> = this.placeTypeId(dest);
+    if (!destTypeRes.ok) {
+      return false;
+    }
+    const destCTypeName: string = this.layout.layoutOf(destTypeRes.value).cTypeName;
+    if (!destCTypeName.endsWith("*")) {
+      return false;
+    }
+    emitter.appendLine(
+      `${destExpr} = ((${destCTypeName})(void*)&(${symbol})); /* Shared (const materialization elided) */`,
+    );
+    return true;
+  }
+
+  /**
    * Lower a `Borrow` instruction.
    */
   private lowerBorrow(
@@ -2952,6 +4240,11 @@ export class CStmtLowering {
     mode: "Shared" | "Unique",
   ): void {
     const destExpr: string = this.expr.lowerPlace(dest);
+    // Finding 9 item 5: a shared borrow of a const-item materialization
+    // local addresses the const item's own C definition directly.
+    if (mode === "Shared" && this.tryEmitConstItemAddress(emitter, dest, destExpr, place)) {
+      return;
+    }
     const placeExpr: string = this.expr.lowerPlace(place);
     // Detect the case where the borrowed place's expression is not
     // an lvalue (e.g. `&0` where `0` is a literal constant emitted
@@ -3460,6 +4753,7 @@ export class CStmtLowering {
         callExpr,
         resultTypeId,
         next,
+        unwind,
       )
     ) {
       return;
@@ -3607,9 +4901,23 @@ export class CStmtLowering {
             wrapped = innerExpr;
           }
         } else {
-          wrapped = isBracedInit
-            ? `((${destRecord.cTypeName})${innerExpr})`
-            : `((${destRecord.cTypeName})(${innerExpr}))`;
+          // Finding 9 item 1: skip the destination cast when the call
+          // result's C type already equals the destination's — the cast
+          // would be a semantic no-op (e.g. `size_t` helpers assigned
+          // into `size_t` locals).
+          const callResultCTypeRes: LookupResult<string> = this.callResultCTypeNameIfKnown(
+            calleeDefId,
+            calleeRaises,
+          );
+          const castIsNoop: boolean =
+            !isBracedInit && !needsIntPtrHop && callResultCTypeRes.ok
+              ? callResultCTypeRes.value === destRecord.cTypeName
+              : false;
+          wrapped = castIsNoop
+            ? innerExpr
+            : isBracedInit
+              ? `((${destRecord.cTypeName})${innerExpr})`
+              : `((${destRecord.cTypeName})(${innerExpr}))`;
         }
         emitter.appendLine(`${destExpr} = ${wrapped};`);
       }
@@ -4356,6 +5664,36 @@ export class CStmtLowering {
       emitter.appendLine(`goto ${mangleBlockLabel(target)};`);
       return;
     }
+    // Finding 5: inline the unique writer's rvalue for a condition temp
+    // (adjacency + unique-def/unique-mention guards computed in
+    // {@link computeBranchCondInlineSites}). The evaluation point is
+    // unchanged — the writer directly preceded this Branch — so
+    // observable behavior, including panic ordering inside bounds
+    // checks, is identical to the two-statement emission.
+    if (cond.kind === "Use" && cond.place.projections.length === 0) {
+      const inlined: Rvalue | undefined = this.branchCondInline.get(cond.place.local);
+      if (inlined !== undefined) {
+        const inlineExpr: string = this.expr.lowerRvalue(inlined);
+        if (inlineExpr === "1" || inlineExpr === "true") {
+          emitter.appendLine(`goto ${mangleBlockLabel(thenNum)};`);
+          return;
+        }
+        if (inlineExpr === "0" || inlineExpr === "false") {
+          emitter.appendLine(`goto ${mangleBlockLabel(elseNum)};`);
+          return;
+        }
+        emitter.appendLine(`if (${inlineExpr}) {`);
+        emitter.pushIndent();
+        emitter.appendLine(`goto ${mangleBlockLabel(thenNum)};`);
+        emitter.popIndent();
+        emitter.appendLine("} else {");
+        emitter.pushIndent();
+        emitter.appendLine(`goto ${mangleBlockLabel(elseNum)};`);
+        emitter.popIndent();
+        emitter.appendLine("}");
+        return;
+      }
+    }
     const condExpr: string = this.expr.lowerOperand(cond);
     if (condExpr === "1" || condExpr === "true") {
       emitter.appendLine(`goto ${mangleBlockLabel(thenNum)};`);
@@ -4414,13 +5752,74 @@ export class CStmtLowering {
         emitter.appendLine("return ASTER_POLL_READY;");
         return;
       }
-      const isVoidOrZst: boolean =
-        this.returnType !== null &&
-        (this.returnType.kind === "Void" ||
-          this.layout.layoutOf(this.interner.intern(this.returnType)).isZst);
-      if (!isVoidOrZst) {
+      // Raising `async fun` poll result (Master Plan §17.9 + §17.13,
+      // Spec §12.4): the frame `_result` is a `Result[T, E]` record, so
+      // both the success value and the raised error survive across the
+      // task boundary and the awaiting poll can re-raise at the `await`
+      // site. The raised-value detection mirrors the synchronous
+      // `Return` lowering below: the returned operand's layout is
+      // matched against the signature's `raises` payload layout, with
+      // the handle-unwind scrutinee registry as a fallback.
+      const pollSig: Signature = this.checker.signatureOf(this.defId);
+      if (pollSig.raises.length > 0) {
+        const okTid = this.interner.intern(
+          this.returnType ?? pollSig.returnType ?? { kind: "Void" },
+        );
+        const errTid = this.interner.intern(pollSig.raises[0]!);
+        const resultRecord = this.layout.registerResultType(okTid, errTid);
+        const errLayout = this.layout.layoutOf(errTid);
+        const valTypeIdRes: LookupResult<TypeId> =
+          value.kind === "Use" ? this.placeTypeId(value.place) : this.operandTypeId(value);
+        const valLayout = valTypeIdRes.ok ? this.layout.layoutOf(valTypeIdRes.value) : null;
+        let isErr = false;
+        if (valLayout !== null) {
+          if (valLayout.cTypeName === errLayout.cTypeName) {
+            isErr = true;
+          } else {
+            for (const raiseTypeRepr of pollSig.raises) {
+              const raiseTid = this.interner.intern(raiseTypeRepr);
+              const raiseLayout = this.layout.layoutOf(raiseTid);
+              if (valLayout.cTypeName === raiseLayout.cTypeName) {
+                isErr = true;
+                break;
+              }
+            }
+          }
+        }
+        if (!isErr && value.kind === "Use") {
+          const localId = value.place.local;
+          for (const [key, errLocalId] of this.checker.unwindScrutinees.entries()) {
+            if (errLocalId === localId && key.startsWith(`${this.defId}::`)) {
+              isErr = true;
+              break;
+            }
+          }
+        }
         const retExpr: string = this.expr.lowerOperand(value);
-        emitter.appendLine(`_f->_result = ${retExpr};`);
+        if (isErr) {
+          emitter.appendLine(
+            `_f->_result = (${resultRecord.cTypeName}){ ._is_err = 1, ._err = ${retExpr} };`,
+          );
+        } else {
+          const okLayout = this.layout.layoutOf(okTid);
+          const isOkVoidOrZst: boolean = okLayout.repr.kind === "Void" || okLayout.isZst;
+          if (isOkVoidOrZst) {
+            emitter.appendLine(`_f->_result = (${resultRecord.cTypeName}){ ._is_err = 0 };`);
+          } else {
+            emitter.appendLine(
+              `_f->_result = (${resultRecord.cTypeName}){ ._is_err = 0, ._ok = ${retExpr} };`,
+            );
+          }
+        }
+      } else {
+        const isVoidOrZst: boolean =
+          this.returnType !== null &&
+          (this.returnType.kind === "Void" ||
+            this.layout.layoutOf(this.interner.intern(this.returnType)).isZst);
+        if (!isVoidOrZst) {
+          const retExpr: string = this.expr.lowerOperand(value);
+          emitter.appendLine(`_f->_result = ${retExpr};`);
+        }
       }
       for (const d of this.panic.getDeferredStatements()) {
         emitter.appendLine(d);
@@ -4436,7 +5835,9 @@ export class CStmtLowering {
     // panics — including helpers used from expanded `meta fun` output —
     // is representable in C.
     if (this.operandIsNever(value)) {
-      emitter.appendLine(emitPanicCall('"panic"'));
+      // Finding 9 item 4: share one panic landing block per function
+      // (sync paths only — async poll bodies keep the inline call).
+      this.emitPanicLandingGoto(emitter);
       return;
     }
     // Phase 7 closure isolation: when lowering a closure body's `Return`,
@@ -4749,9 +6150,12 @@ export class CStmtLowering {
       );
       return;
     }
-    const castedExpr: string = isComposite
-      ? valueExpr
-      : `((${returnTypeRecord.cTypeName})(${valueExpr}))`;
+    const castedExpr: string = this.castReturnExprUnlessNoop(
+      value,
+      valueExpr,
+      isComposite,
+      returnTypeRecord.cTypeName,
+    );
     emitter.appendLine(this.panic.translateReturn(castedExpr));
   }
 
