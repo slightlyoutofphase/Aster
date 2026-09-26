@@ -108,7 +108,7 @@ export interface Attribute {
   readonly span: SourceSpan;
   /**
    * Hygiene id when this attribute name was macro-synthesized (§12.3.1 /
-   * remediation Phase 6 item 7). Absent / `0` means untagged.
+   * hygiene-untagged nodes). Absent / `0` means untagged.
    */
   readonly hygieneId?: number;
   /**

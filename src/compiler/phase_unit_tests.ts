@@ -49,17 +49,14 @@ import { isKeywordKind, isLiteralKind } from "./phase2_lexer/Token";
 import type { Result } from "./common/Result";
 import { ok, err } from "./common/Result";
 import type { FunDecl, Path, RawModule, Expr, Decl } from "./phase3_parser/AstNodes";
-import { TypeInterner } from "./common/Types";
+import { type TypeId, TypeInterner } from "./common/Types";
 import { makeModuleId, type DefId } from "./common/Symbol";
 import { ConformanceEnv, type WitnessId } from "./phase4_resolve/ConformanceEnv";
 import { collectExpandableUnquotesInFunBody } from "./phase4_resolve/NameBinder";
 import { DefTable } from "./phase4_resolve/DefTable";
 import type { SignatureChecker } from "./phase5_signature_type/SignatureCheck";
-import {
-  LinearTypeChecker,
-  E0610_TASK_NOT_CONSUMED,
-  E0710_ASYNC_YIELD_UNIQUE_LOAN,
-} from "./phase7_body_type/LinearTypeChecker";
+import { LinearTypeChecker, E0610_TASK_NOT_CONSUMED } from "./phase7_body_type/LinearTypeChecker";
+import { E0710_ASYNC_YIELD_UNIQUE_LOAN } from "./phase8_borrow/AsyncBorrowCheck";
 import { LoanTracker, E0701_BORROW_CONFLICT } from "./phase8_borrow/LoanTracker";
 import { makeLocalId } from "./mir/MirNodes";
 import { LswrResolver } from "./phase9_mono/LswrResolver";
@@ -1457,6 +1454,12 @@ end
         const checker = new LinearTypeChecker(new TypeInterner(), {
           unsafeDetachDefId: null,
           resolveValuePathDefId: unusedPathResolver,
+          typeOfExpr: (): TypeId | null => {
+            const untyped: TypeId | null = null;
+            return untyped;
+          },
+          isTaskTypeId: (): boolean => false,
+          exprCapturesLocalBorrowRegions: (): boolean => false,
         });
         checker.checkFunction(declRes.value, false);
         passed = checker.diagnosticsRef.some((d) => d.code === E0610_TASK_NOT_CONSUMED);
@@ -1597,12 +1600,26 @@ end
         const checker = new LinearTypeChecker(new TypeInterner(), {
           unsafeDetachDefId: null,
           resolveValuePathDefId: unusedPathResolver,
+          typeOfExpr: (): TypeId | null => {
+            const untyped: TypeId | null = null;
+            return untyped;
+          },
+          isTaskTypeId: (): boolean => false,
+          exprCapturesLocalBorrowRegions: (): boolean => false,
         });
         checker.checkFunction(declRes.value, true);
-        passed = checker.diagnosticsRef.some((d) => d.code === E0710_ASYNC_YIELD_UNIQUE_LOAN);
+        // Spec §12.6 rule 1 (internal origin persistence): a task's own
+        // `mut` loan held across its own suspension is LEGAL — the state
+        // machine stores the loan environment K in the heap and maintains
+        // singular linear execution, so no parallel alias can invalidate
+        // the loan while suspended. Phase 7 therefore must NOT emit
+        // E0710 here; the yield check is owned by Phase 8's
+        // `AsyncBorrowCheck` (Master Plan §14.8), which scopes it to
+        // unique loans over parent-shared captured places.
+        passed = !checker.diagnosticsRef.some((d) => d.code === E0710_ASYNC_YIELD_UNIQUE_LOAN);
         detail = passed
-          ? "Unique mut loan used after await is E0710"
-          : `expected E0710; got [${checker.diagnosticsRef.map((d) => d.code).join(",")}]`;
+          ? "task's own mut loan across its own await stays legal in Phase 7 (E0710 owned by Phase 8 AsyncBorrowCheck)"
+          : `unexpected E0710 from Phase 7; got [${checker.diagnosticsRef.map((d) => d.code).join(",")}]`;
       }
     }
     results.push({

@@ -8,7 +8,11 @@
  * Aster guarantees execution of `defer` blocks and `Finalizer` methods
  * during a `panic` unwind (§7.6.1). Because C lacks exceptions, the
  * codegen uses `<setjmp.h>` structured around Thread-Local Storage to
- * implement the unwind chain.
+ * implement the unwind chain — under the default `"unwind"` panic
+ * strategy. Under `--panic abort` (Spec §7.6.1) unwinding is completely
+ * disabled: the `setjmp` frame and the unwinding tail are not emitted and
+ * a panic halts the process at the panic site, while normal scope exits
+ * still run their pending defers through the cleanup label.
  *
  * The runtime support (the thread-local unwind chain, the
  * `_aster_panic_impl` function, and the `aster_is_unwinding()`
@@ -22,6 +26,7 @@
 
 import type { CEmitter } from "./CEmitter";
 import { mangleCleanupLabel } from "./CMangler";
+import type { PanicStrategy } from "../common/PanicStrategy";
 
 /**
  * A single deferred-expression record.
@@ -44,6 +49,25 @@ export interface DeferredExpression {
    * flags inside the state-machine frame struct instead.
    */
   readonly async: boolean;
+  /**
+   * The C name of this defer's completion-flag local, or `null` for
+   * async defers (Master Plan §17.9).
+   *
+   * A synchronous defer executes inline on every normal scope-exit
+   * path AND from this cleanup block; the flag makes the two mutually
+   * exclusive. When non-null, the cleanup emission is wrapped:
+   *
+   * ```c
+   * if (!<flag>) { <statementText> <flag> = true; }
+   * ```
+   *
+   * The flag is zero-initialized at declaration, (re)armed to `false`
+   * where the `defer` statement executes, and set to `true` after each
+   * inline execution — so a panic that lands in this cleanup block runs
+   * exactly the defers that are still pending, in reverse declaration
+   * (LIFO) order.
+   */
+  readonly flagCName: string | null;
 }
 
 /**
@@ -67,6 +91,8 @@ export class CPanicUnwind {
   private readonly returnTypeName: string;
   /** The per-function cleanup-block index. */
   private cleanupIndex: number;
+  /** The selected panic strategy (Spec §7.6.1). */
+  private readonly panicStrategy: PanicStrategy;
 
   /**
    * Construct a panic-unwind emitter.
@@ -76,11 +102,22 @@ export class CPanicUnwind {
    *                         `"void"` if the function is Void).
    * @param cleanupIndex   - The per-function cleanup-block index
    *                         (used to generate unique labels).
+   * @param panicStrategy  - The selected panic strategy. Passed explicitly
+   *                         by every construction site (the CLI
+   *                         `--panic` flag was parsed but never read
+   *                         anywhere; a defaulted parameter would recreate
+   *                         that failure mode).
    */
-  public constructor(returnsValue: boolean, returnTypeName: string, cleanupIndex: number) {
+  public constructor(
+    returnsValue: boolean,
+    returnTypeName: string,
+    cleanupIndex: number,
+    panicStrategy: PanicStrategy,
+  ) {
     this.returnsValue = returnsValue;
     this.returnTypeName = returnTypeName;
     this.cleanupIndex = cleanupIndex;
+    this.panicStrategy = panicStrategy;
   }
 
   /**
@@ -88,19 +125,48 @@ export class CPanicUnwind {
    *
    * @param statementText - The C statement text for the defer body.
    * @param async          - Whether this defer is inside an async context.
+   * @param flagCName      - The C name of the completion-flag local, or
+   *                         `null` when the defer needs no guard (async
+   *                         defers; see {@link DeferredExpression.flagCName}).
    */
-  public registerDefer(statementText: string, async: boolean = false): void {
-    this.defers.push({ statementText, async });
+  public registerDefer(
+    statementText: string,
+    async: boolean = false,
+    flagCName: string | null = null,
+  ): void {
+    this.defers.push({ statementText, async, flagCName });
   }
 
   /**
    * Whether the function needs the cleanup-frame boilerplate.
    *
-   * Returns `true` iff the function has at least one deferred expression.
-   * Functions with no defers skip the cleanup frame entirely.
+   * Returns `true` iff the function has at least one SYNCHRONOUS
+   * deferred expression (an async-only defer set runs on the §17.14
+   * poll paths, which cannot host a `setjmp` frame). Sync defers mean
+   * pending defers must run when the scope exits — via the `setjmp`
+   * unwind frame in `"unwind"` mode, or via the cleanup label alone in
+   * `"abort"` mode — including for plain `Return` exits, which route
+   * through the cleanup label via {@link translateReturn} to pop the
+   * pending defers exactly once.
    */
   public get needsCleanupFrame(): boolean {
-    return this.defers.length > 0;
+    return this.defers.some((d: DeferredExpression): boolean => !d.async);
+  }
+
+  /**
+   * Whether the function needs the `setjmp` UNWIND frame (Spec §7.6.1).
+   *
+   * Only the `"unwind"` strategy ever longjmps: a panic lands in the
+   * innermost frame's `setjmp` and propagates frame-by-frame. Under
+   * `"abort"` a panic halts the process at the panic site — no frame
+   * can ever be entered from the unwind path — so the `setjmp`
+   * boilerplate, the thread-local chain push/pop, and the unwinding
+   * tail are all left out. The cleanup LABEL may still be needed (see
+   * {@link needsCleanupFrame}): normal returns still run pending
+   * defers through it in both modes.
+   */
+  public get needsUnwindFrame(): boolean {
+    return this.panicStrategy === "unwind" && this.needsCleanupFrame;
   }
 
   /**
@@ -117,10 +183,13 @@ export class CPanicUnwind {
    * }
    * ```
    *
+   * Under `--panic abort` nothing is emitted: no unwind frame can ever
+   * be entered because a panic never longjmps (Spec §7.6.1).
+   *
    * @param emitter - The C emitter to write to.
    */
   public emitPrologue(emitter: CEmitter): void {
-    if (!this.needsCleanupFrame) {
+    if (!this.needsUnwindFrame) {
       return;
     }
     emitter.appendLine("_aster_unwind_frame_t _uf;");
@@ -140,9 +209,9 @@ export class CPanicUnwind {
    *
    * ```c
    * _cleanup_N:
-   *     _aster_unwind_top = _uf._prev;
+   *     _aster_unwind_top = _uf._prev;          // unwind mode only
    *     ... deferred expressions in reverse order ...
-   *     if (_aster_is_unwinding) {
+   *     if (_aster_is_unwinding) {              // unwind mode only
    *         if (_aster_unwind_top != NULL) {
    *             longjmp(_aster_unwind_top->_jb, 1);
    *         } else {
@@ -151,6 +220,11 @@ export class CPanicUnwind {
    *     }
    *     return _final_result; // or bare return for Void
    * ```
+   *
+   * Under `--panic abort` the thread-local restore and the unwinding
+   * tail are not emitted — no unwind chain exists, and a panic can never
+   * reach this label (Spec §7.6.1). The pending-defer emission and the
+   * return remain: normal scope exits still run their defers.
    *
    * @param emitter - The C emitter to write to.
    */
@@ -161,7 +235,9 @@ export class CPanicUnwind {
     const label: string = mangleCleanupLabel(this.cleanupIndex);
     emitter.appendRaw(`${label}:`);
     emitter.pushIndent();
-    emitter.appendLine("_aster_unwind_top = _uf._prev;");
+    if (this.needsUnwindFrame) {
+      emitter.appendLine("_aster_unwind_top = _uf._prev;");
+    }
     // Emit deferred expressions in reverse declaration order (LIFO).
     for (let i: number = this.defers.length - 1; i >= 0; i -= 1) {
       const d: DeferredExpression = this.defers[i]!;
@@ -169,23 +245,42 @@ export class CPanicUnwind {
         // Plan §17.14: async defers run on the poll CANCEL/DONE paths
         // (CAsyncLowering.emitSite). They must not use setjmp here.
         continue;
+      } else if (d.flagCName !== null) {
+        // Plan §17.9 + Spec §7.4: run the defer only if no normal exit
+        // path already executed it inline. The flag is zero-initialized
+        // at declaration, (re)armed where the `defer` statement runs,
+        // and set after each inline execution — so on this (unwind)
+        // path exactly the pending defers fire, in LIFO order.
+        emitter.appendLine(`if (!${d.flagCName}) {`);
+        emitter.pushIndent();
+        emitter.appendLine(d.statementText);
+        emitter.appendLine(`${d.flagCName} = true;`);
+        emitter.popIndent();
+        emitter.appendLine("}");
       } else {
         emitter.appendLine(d.statementText);
       }
     }
-    emitter.appendLine("if (_aster_is_unwinding) {");
-    emitter.pushIndent();
-    emitter.appendLine("if (_aster_unwind_top != NULL) {");
-    emitter.pushIndent();
-    emitter.appendLine("longjmp(_aster_unwind_top->_jb, 1);");
-    emitter.popIndent();
-    emitter.appendLine("} else {");
-    emitter.pushIndent();
-    emitter.appendLine("abort();");
-    emitter.popIndent();
-    emitter.appendLine("}");
-    emitter.popIndent();
-    emitter.appendLine("}");
+    if (this.needsUnwindFrame) {
+      emitter.appendLine("if (_aster_is_unwinding) {");
+      emitter.pushIndent();
+      emitter.appendLine("if (_aster_unwind_top != NULL) {");
+      emitter.pushIndent();
+      emitter.appendLine("longjmp(_aster_unwind_top->_jb, 1);");
+      emitter.popIndent();
+      emitter.appendLine("} else {");
+      emitter.pushIndent();
+      // No frames remain: process termination flushes stdio so buffered
+      // output written before the panic is not silently lost to abort()
+      // (which never flushes). The panic diagnostic path has already run,
+      // so this is exit()-style termination semantics.
+      emitter.appendLine("fflush(NULL);");
+      emitter.appendLine("abort();");
+      emitter.popIndent();
+      emitter.appendLine("}");
+      emitter.popIndent();
+      emitter.appendLine("}");
+    }
     if (this.returnsValue) {
       emitter.appendLine(`return _final_result;`);
     } else {

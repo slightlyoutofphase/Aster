@@ -64,11 +64,15 @@ import type {
   FunBody,
   InterfaceDecl,
   Param,
+  ParamList,
   Path,
   PathSegment,
+  TypeNode,
+  WhereClause,
 } from "../phase3_parser/AstNodes";
 import type { SourceSpan } from "../common/Span";
 import type { DefId } from "../common/Symbol";
+import type { LookupResult } from "../common/Result";
 import type { Signature, SignatureError, SignatureChecker } from "./SignatureCheck";
 
 /**
@@ -95,6 +99,23 @@ export const E0421_DELEGATE_UNKNOWN_METHOD: string = "E0421";
  * field's private methods (Spec §11.4.2 Privacy Preservation).
  */
 export const E0422_DELEGATE_PRIVACY_VIOLATION: string = "E0422";
+
+/**
+ * The resolved forwarding target for a `delegate` declaration: the method
+ * that will receive the forwarded call (found on the canonical type of the
+ * receiver field) plus the field's declared type node.
+ *
+ * The method's AST is the source of the synthesized forwarder's signature
+ * (Master Plan §11.4.1 item 2: the synthesized function "inherits the exact
+ * signature of the interface method" — and for the extend-block form, the
+ * exact signature of the field-type method).
+ */
+export interface ForwardingTarget {
+  /** The method on the field's type that receives the forwarded call. */
+  readonly method: FunDecl;
+  /** The field's declared type node (for `Self` substitution). */
+  readonly fieldTypeNode: TypeNode;
+}
 
 /**
  * A single synthesized forwarding method, ready to be registered in the
@@ -127,25 +148,39 @@ export interface DelegationExpansionHost {
   /**
    * Allocate and register a synthesized function in the current module.
    *
-   * @param name - The forwarding method's source name.
-   * @param decl - The synthesized forwarding function AST.
+   * @param name       - The forwarding method's source name.
+   * @param decl       - The synthesized forwarding function AST.
+   * @param kind       - The delegation form being expanded (`"conform"` or
+   *                     `"extend"`), driving conform-specific registration
+   *                     (witness sets, interface-qualified mangling).
+   * @param interfaceQualifier - For the conform form, the interface's
+   *                     mangling qualifier (name + type args); `null` for
+   *                     the extend form.
    * @returns The newly allocated canonical DefId.
    */
-  readonly registerForwardingMethod: (name: string, decl: FunDecl) => DefId;
+  readonly registerForwardingMethod: (
+    name: string,
+    decl: FunDecl,
+    kind: "conform" | "extend",
+    interfaceQualifier: string | null,
+    fieldName: string,
+  ) => DefId;
   /**
-   * Verify that a named forwarding target is available and visible through a
-   * field before its synthesized declaration is registered.
+   * Resolve a named forwarding target through a field, verifying that the
+   * field exists and that the method is available and visible on the field's
+   * canonical type before the synthesized declaration is registered.
    *
    * @param fieldName  - The receiver field receiving the forwarded call.
    * @param methodName - The method to forward.
    * @param span       - The source span identifying the delegated method.
-   * @returns `true` when forwarding is permitted.
+   * @returns The forwarding target (method + field type), or `NotFound` with
+   *          the mandated E0420/E0421/E0422 diagnostic already recorded.
    */
-  readonly validateForwardingTarget: (
+  readonly resolveForwardingTarget: (
     fieldName: string,
     methodName: string,
     span: SourceSpan,
-  ) => boolean;
+  ) => LookupResult<ForwardingTarget>;
   /**
    * Verify that the delegated receiver field exists before method expansion.
    *
@@ -173,6 +208,12 @@ export class DelegationExpander {
   private readonly diagnosticDefId: DefId | null;
   /** The accumulator for synthesized forwarding methods. */
   private readonly synthesized: SynthesizedForwardingMethod[];
+  /**
+   * The conform block's interface mangling qualifier (interface name +
+   * type args), captured at construction for conform-form registration.
+   * `null` for extend-block expanders.
+   */
+  private readonly conformInterfaceQualifier: string | null;
 
   /**
    * Construct a `DelegationExpander`.
@@ -180,16 +221,20 @@ export class DelegationExpander {
    * @param errors          - The shared error accumulator.
    * @param host            - Source lookup and DefTable registration services.
    * @param diagnosticDefId - The DefId used to attribute diagnostics.
+   * @param interfaceQualifier - The conform block's interface mangling
+   *                             qualifier; `null` for the extend form.
    */
   public constructor(
     errors: SignatureError[],
     host: DelegationExpansionHost,
     diagnosticDefId: DefId | null,
+    interfaceQualifier: string | null = null,
   ) {
     this.errors = errors;
     this.host = host;
     this.diagnosticDefId = diagnosticDefId;
     this.synthesized = [];
+    this.conformInterfaceQualifier = interfaceQualifier;
   }
 
   /**
@@ -280,17 +325,42 @@ export class DelegationExpander {
         // Already explicitly implemented; skip.
         continue;
       }
-      if (!this.host.validateForwardingTarget(fieldName, methodName, member.span)) {
+      // Static interface members (no `self` receiver) cannot be forwarded
+      // through an instance field: the forwarder is an instance method whose
+      // body is `self.<field>.<method>(...)`. Skip them here — the
+      // conformance validator reports interface requirements they leave
+      // unsatisfied (Spec §6.10: conformance members are instance methods).
+      if (funDeclIsStatic(member)) {
         continue;
       }
-      // Synthesize a forwarding method.
+      const target: LookupResult<ForwardingTarget> = this.host.resolveForwardingTarget(
+        fieldName,
+        methodName,
+        member.span,
+      );
+      if (!target.ok) {
+        continue;
+      }
+      // Synthesize a forwarding method. The synthesized signature is the
+      // interface method's signature with every `Self` reference rewritten
+      // to the concrete target type (Spec §6.10: the conform block's
+      // handwritten members spell the concrete receiver type; the
+      // synthesized ones must be indistinguishable from handwritten ones
+      // downstream — Master Plan §11.4.1 item 1).
       const synth: FunDecl = this.synthesizeForwardingMethod(
         methodName,
         member,
         fieldName,
+        conformDecl.targetType,
         conformDecl.span,
       );
-      const defId: DefId = this.host.registerForwardingMethod(methodName, synth);
+      const defId: DefId = this.host.registerForwardingMethod(
+        methodName,
+        synth,
+        "conform",
+        this.conformInterfaceQualifier,
+        fieldName,
+      );
       this.synthesized.push({
         name: methodName,
         decl: synth,
@@ -366,21 +436,38 @@ export class DelegationExpander {
         );
         continue;
       }
-      if (!this.host.validateForwardingTarget(fieldName, methodName, target.span)) {
+      const fwdTarget: LookupResult<ForwardingTarget> = this.host.resolveForwardingTarget(
+        fieldName,
+        methodName,
+        target.span,
+      );
+      if (!fwdTarget.ok) {
         continue;
       }
-      // Synthesize a forwarding method. The extend-block form does not
-      // have a target interface to copy the signature from; the
-      // synthesized method's signature is inferred from the field's
-      // type's method of the same name. For Phase 5, we synthesize a
-      // method with the same name and an empty parameter list; the
-      // precise signature is resolved during body typechecking (Phase 7).
+      // Synthesize a forwarding method. The extend-block form inherits the
+      // EXACT signature of the field-type method (Master Plan §11.4.1
+      // item 2: the expander "validates that method1 and method2 exist as
+      // public methods on the canonical type of field" — the same lookup
+      // yields the signature to inherit), with the receiver rewritten from
+      // the field's type to the extended type. The previous draft that
+      // synthesized `params: []` / `retType: null` deferred signature
+      // resolution to a phase that never received it — a structurally
+      // broken shape that no downstream phase could dispatch.
       const synth: FunDecl = this.synthesizeExtendForwardingMethod(
         methodName,
+        fwdTarget.value.method,
+        fwdTarget.value.fieldTypeNode,
         fieldName,
+        extendDecl.targetType,
         extendDecl.span,
       );
-      const defId: DefId = this.host.registerForwardingMethod(methodName, synth);
+      const defId: DefId = this.host.registerForwardingMethod(
+        methodName,
+        synth,
+        "extend",
+        null,
+        fieldName,
+      );
       this.synthesized.push({
         name: methodName,
         decl: synth,
@@ -412,6 +499,7 @@ export class DelegationExpander {
     methodName: string,
     interfaceFun: FunDecl,
     fieldName: string,
+    targetType: TypeNode,
     span: SourceSpan,
   ): FunDecl {
     const body: FunBody = this.buildForwardingBody(
@@ -424,14 +512,25 @@ export class DelegationExpander {
       kind: "Fun",
       name: { kind: "Name", name: methodName, span },
       generics: interfaceFun.generics,
-      params: interfaceFun.params,
-      retType: interfaceFun.retType,
+      params: substituteSelfInParamList(interfaceFun.params, targetType, span),
+      retType:
+        interfaceFun.retType === null
+          ? null
+          : substituteSelfInTypeNode(interfaceFun.retType, targetType),
       givenParams: interfaceFun.givenParams,
-      raises: interfaceFun.raises,
-      whereClauses: interfaceFun.whereClauses,
+      raises: interfaceFun.raises.map((r: TypeNode): TypeNode =>
+        substituteSelfInTypeNode(r, targetType),
+      ),
+      whereClauses: interfaceFun.whereClauses.map((c) =>
+        substituteSelfInWhereClause(c, targetType),
+      ),
       body,
       attributes: [],
-      modifiers: [],
+      // The synthesized member must satisfy the same conform/interface
+      // agreement rules as a handwritten member (E0425 async agreement),
+      // so it inherits the interface method's declaration modifiers
+      // verbatim.
+      modifiers: interfaceFun.modifiers,
       span,
     };
   }
@@ -452,22 +551,44 @@ export class DelegationExpander {
    */
   private synthesizeExtendForwardingMethod(
     methodName: string,
+    fieldMethod: FunDecl,
+    fieldTypeNode: TypeNode,
     fieldName: string,
+    targetType: TypeNode,
     span: SourceSpan,
   ): FunDecl {
-    const body: FunBody = this.buildForwardingBody(methodName, fieldName, [], span);
+    const body: FunBody = this.buildForwardingBody(
+      methodName,
+      fieldName,
+      fieldMethod.params.params,
+      span,
+    );
     return {
       kind: "Fun",
       name: { kind: "Name", name: methodName, span },
-      generics: null,
-      params: { params: [], span },
-      retType: null,
-      givenParams: null,
-      raises: [],
-      whereClauses: [],
+      generics: fieldMethod.generics,
+      params: retargetReceiverInParamList(
+        substituteSelfInParamList(fieldMethod.params, fieldTypeNode, span),
+        targetType,
+        span,
+      ),
+      retType:
+        fieldMethod.retType === null
+          ? null
+          : substituteSelfInTypeNode(fieldMethod.retType, fieldTypeNode),
+      givenParams: fieldMethod.givenParams,
+      raises: fieldMethod.raises.map((r: TypeNode): TypeNode =>
+        substituteSelfInTypeNode(r, fieldTypeNode),
+      ),
+      whereClauses: fieldMethod.whereClauses.map((c) =>
+        substituteSelfInWhereClause(c, fieldTypeNode),
+      ),
       body,
       attributes: [],
-      modifiers: [],
+      // Mirror the field-type method's declaration modifiers so the
+      // forwarder carries the same async/unsafe/const contract as the
+      // method it forwards to.
+      modifiers: fieldMethod.modifiers,
       span,
     };
   }
@@ -590,6 +711,307 @@ export class DelegationExpander {
 function absentName(): string | null {
   const value: string | null = null;
   return value;
+}
+
+// ---------------------------------------------------------------------------
+// `Self` substitution and receiver retargeting helpers
+// ---------------------------------------------------------------------------
+
+/**
+ * Determine whether a `Path`'s FIRST segment names `Self` (a `Self` type
+ * reference, possibly a projection such as `Self::Ptr[T]`).
+ *
+ * @param path - The path to inspect.
+ * @returns `true` when the path starts with `Self`.
+ */
+function pathStartsWithSelf(path: Path): boolean {
+  const first: PathSegment | undefined = path.segments[0];
+  return first !== undefined && first.name === "Self";
+}
+
+/**
+ * Determine whether a type node mentions `Self` anywhere in its structure.
+ *
+ * @param ty - The type node to inspect.
+ * @returns `true` when `Self` appears in the type.
+ */
+function typeNodeMentionsSelf(ty: TypeNode): boolean {
+  switch (ty.kind) {
+    case "Path":
+      return pathStartsWithSelf(ty.path);
+    case "Ref":
+    case "Ptr":
+    case "Any":
+      return typeNodeMentionsSelf(ty.inner);
+    case "Tuple":
+      return ty.elems.some((e: TypeNode): boolean => typeNodeMentionsSelf(e));
+    case "Array":
+      return typeNodeMentionsSelf(ty.elem);
+    case "Fn":
+      return (
+        ty.params.some((p: TypeNode): boolean => typeNodeMentionsSelf(p)) ||
+        typeNodeMentionsSelf(ty.ret) ||
+        ty.raises.some((r: TypeNode): boolean => typeNodeMentionsSelf(r))
+      );
+    case "Sum":
+    case "Intersection":
+      return ty.arms.some((a: TypeNode): boolean => typeNodeMentionsSelf(a));
+    case "StructRecord":
+      return ty.fields.some((f): boolean => typeNodeMentionsSelf(f.ty));
+    case "Where":
+      return typeNodeMentionsSelf(ty.base);
+    case "Infer":
+    case "Unquote":
+    case "ErrorType":
+      return false;
+  }
+}
+
+/**
+ * Rewrite every `Self` reference inside a type node to `replacement`.
+ *
+ * The rewrite is structural and share-preserving: subtrees that do not
+ * mention `Self` are returned BY REFERENCE (no allocation), and only the
+ * spine leading to a `Self` mention is rebuilt. A `Self` projection path
+ * (`Self::Ptr[T]`) is rewritten by splicing the replacement path's
+ * segments in place of the `Self` segment, preserving the remaining
+ * segments and their generic arguments.
+ *
+ * @param ty          - The type node to rewrite.
+ * @param replacement - The concrete type node replacing `Self`.
+ * @returns The rewritten type node (or `ty` itself when `Self`-free).
+ */
+function substituteSelfInTypeNode(ty: TypeNode, replacement: TypeNode): TypeNode {
+  if (!typeNodeMentionsSelf(ty)) {
+    return ty;
+  }
+  switch (ty.kind) {
+    case "Path": {
+      const rest: readonly PathSegment[] = ty.path.segments.slice(1);
+      if (rest.length === 0) {
+        // Plain `Self` — the whole path is the replacement.
+        return replacement;
+      }
+      // `Self::Assoc[...]` projection — splice the replacement's path
+      // segments in front of the remaining ones. Only a path replacement
+      // can be spliced; a non-path replacement cannot preserve the
+      // projection, so fail loudly by keeping the projection unrewritten
+      // (resolution in the target scope will report the unbound `Self`).
+      if (replacement.kind !== "Path") {
+        return ty;
+      }
+      const segments: PathSegment[] = [...replacement.path.segments, ...rest];
+      const spliced: Path = { segments, span: ty.path.span };
+      return { kind: "Path", path: spliced, span: ty.span };
+    }
+    case "Ref":
+      return {
+        kind: "Ref",
+        inner: substituteSelfInTypeNode(ty.inner, replacement),
+        mutable: ty.mutable,
+        span: ty.span,
+      };
+    case "Ptr":
+      return {
+        kind: "Ptr",
+        inner: substituteSelfInTypeNode(ty.inner, replacement),
+        span: ty.span,
+      };
+    case "Any":
+      return {
+        kind: "Any",
+        inner: substituteSelfInTypeNode(ty.inner, replacement),
+        span: ty.span,
+      };
+    case "Tuple":
+      return {
+        kind: "Tuple",
+        elems: ty.elems.map((e: TypeNode): TypeNode => substituteSelfInTypeNode(e, replacement)),
+        span: ty.span,
+      };
+    case "Array":
+      return {
+        kind: "Array",
+        elem: substituteSelfInTypeNode(ty.elem, replacement),
+        length: ty.length,
+        span: ty.span,
+      };
+    case "Fn":
+      return {
+        kind: "Fn",
+        params: ty.params.map((p: TypeNode): TypeNode => substituteSelfInTypeNode(p, replacement)),
+        ret: substituteSelfInTypeNode(ty.ret, replacement),
+        raises: ty.raises.map((r: TypeNode): TypeNode => substituteSelfInTypeNode(r, replacement)),
+        span: ty.span,
+      };
+    case "Sum":
+      return {
+        kind: "Sum",
+        arms: ty.arms.map((a: TypeNode): TypeNode => substituteSelfInTypeNode(a, replacement)),
+        span: ty.span,
+      };
+    case "Intersection":
+      return {
+        kind: "Intersection",
+        arms: ty.arms.map((a: TypeNode): TypeNode => substituteSelfInTypeNode(a, replacement)),
+        span: ty.span,
+      };
+    case "StructRecord":
+      return {
+        kind: "StructRecord",
+        fields: ty.fields.map((f) =>
+          typeNodeMentionsSelf(f.ty)
+            ? { name: f.name, ty: substituteSelfInTypeNode(f.ty, replacement) }
+            : f,
+        ),
+        open: ty.open,
+        span: ty.span,
+      };
+    case "Where":
+      return {
+        kind: "Where",
+        base: substituteSelfInTypeNode(ty.base, replacement),
+        clauses: ty.clauses,
+        span: ty.span,
+      };
+    case "Infer":
+    case "Unquote":
+    case "ErrorType":
+      return ty;
+  }
+}
+
+/**
+ * Rewrite `Self` references inside a where clause.
+ *
+ * `Bound` and `Equality` clauses carry type positions; `ReturnDepends`
+ * references declaration names only; `Expr` clauses are opaque here (the
+ * WhereSolver evaluates them in a scope where an unbound `Self` fails
+ * loudly rather than silently).
+ *
+ * @param c           - The where clause to rewrite.
+ * @param replacement - The concrete type node replacing `Self`.
+ * @returns The rewritten clause (or `c` itself when `Self`-free).
+ */
+function substituteSelfInWhereClause(c: WhereClause, replacement: TypeNode): WhereClause {
+  if (c.kind === "Bound" || c.kind === "Equality") {
+    if (!typeNodeMentionsSelf(c.lhs) && !typeNodeMentionsSelf(c.rhs)) {
+      return c;
+    }
+    return {
+      kind: c.kind,
+      lhs: substituteSelfInTypeNode(c.lhs, replacement),
+      rhs: substituteSelfInTypeNode(c.rhs, replacement),
+      span: c.span,
+    };
+  }
+  return c;
+}
+
+/**
+ * Rewrite `Self` references in every parameter of a parameter list.
+ *
+ * The receiver parameter keeps its position and modifiers; only its TYPE
+ * is rewritten. `Self`-free parameters are shared by reference.
+ *
+ * @param params      - The source parameter list.
+ * @param replacement - The concrete type node replacing `Self`.
+ * @param span        - The span for the rebuilt list node.
+ * @returns A new `ParamList` (the list node itself is always fresh so the
+ *          synthesized declaration never aliases the source's list).
+ */
+function substituteSelfInParamList(
+  params: ParamList,
+  replacement: TypeNode,
+  span: SourceSpan,
+): ParamList {
+  return {
+    params: params.params.map((p: Param): Param => {
+      if (p.kind !== "Regular") {
+        return p;
+      }
+      if (!typeNodeMentionsSelf(p.ty)) {
+        return p;
+      }
+      return {
+        kind: "Regular",
+        const: p.const,
+        name: p.name,
+        ty: substituteSelfInTypeNode(p.ty, replacement),
+        default: p.default,
+        span: p.span,
+      };
+    }),
+    span,
+  };
+}
+
+/**
+ * Re-type the receiver parameter of an inherited method signature from the
+ * field's type to the extended type, preserving the receiver's `ref`/`mut`
+ * form and any `const` marker.
+ *
+ * The receiver is the FIRST `Regular` parameter named `self`. When the
+ * source method has no such parameter (a static associated function being
+ * forwarded through the extend form), the parameter list is returned with
+ * only the fresh list node — the forwarder then behaves like a static
+ * method, matching the source.
+ *
+ * @param params      - The (already `Self`-substituted) source parameters.
+ * @param targetType  - The extend block's target type node.
+ * @param span        - The span for the rebuilt list node.
+ * @returns A new `ParamList` with the receiver re-typed.
+ */
+function retargetReceiverInParamList(
+  params: ParamList,
+  targetType: TypeNode,
+  span: SourceSpan,
+): ParamList {
+  const idx: number = params.params.findIndex(
+    (p: Param): boolean => p.kind === "Regular" && p.name.kind === "Name" && p.name.name === "self",
+  );
+  if (idx < 0) {
+    return { params: params.params, span };
+  }
+  const receiver: Param = params.params[idx]!;
+  if (receiver.kind !== "Regular") {
+    return { params: params.params, span };
+  }
+  // Preserve the receiver's reference form: `self: mut FieldType` /
+  // `self: ref FieldType` re-types the INNER type to the extended type
+  // while keeping the `ref`/`mut` wrapper (a bare replacement would turn a
+  // borrowed receiver into a by-value one — an ABI-visible signature
+  // change). A by-value receiver stays by-value.
+  const retargetedTy: TypeNode =
+    receiver.ty.kind === "Ref"
+      ? { kind: "Ref", inner: targetType, mutable: receiver.ty.mutable, span: receiver.ty.span }
+      : targetType;
+  const retargeted: Param = {
+    kind: "Regular",
+    const: receiver.const,
+    name: receiver.name,
+    ty: retargetedTy,
+    default: receiver.default,
+    span: receiver.span,
+  };
+  const next: Param[] = [...params.params];
+  next[idx] = retargeted;
+  return { params: next, span };
+}
+
+/**
+ * Determine whether a `FunDecl` is a static associated function (no `self`
+ * receiver parameter).
+ *
+ * @param decl - The function declaration to inspect.
+ * @returns `true` when the declaration has no instance receiver.
+ */
+function funDeclIsStatic(decl: FunDecl): boolean {
+  const first: Param | undefined = decl.params.params[0];
+  if (first === undefined || first.kind !== "Regular") {
+    return true;
+  }
+  return !(first.name.kind === "Name" && first.name.name === "self");
 }
 
 // Re-exports for downstream phases.

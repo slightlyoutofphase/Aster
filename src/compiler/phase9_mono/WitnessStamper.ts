@@ -56,6 +56,7 @@ import { createHash } from "node:crypto";
 import type { DefId } from "../common/Symbol";
 import type { TypeId } from "../common/Types";
 import type { TypeInterner } from "../common/Types";
+import { canonicalDefRef, type DefRefLookup } from "../phase4_resolve/ConformanceEnv";
 import type { WitnessId } from "../phase4_resolve/ConformanceEnv";
 
 /**
@@ -112,6 +113,14 @@ export interface StampedInstance {
 export class WitnessStamper {
   /** The type interner (for resolving TypeIds during fingerprinting). */
   private readonly interner: TypeInterner;
+  /**
+   * The def-table lookup used to derive canonical references for nominal
+   * types. Fingerprints must be stable across DefId renumbering (adding
+   * any upstream declaration renumbers the insertion-order indices), so
+   * nominal identity is expressed as the declaring module's namespace
+   * path plus the symbol's source name — never the raw numeral.
+   */
+  private readonly refLookup: DefRefLookup;
   /** The cache: fingerprint → `StampedInstance`. */
   private readonly cache: Map<string, StampedInstance> = new Map();
   /** Reverse index: stamp → `StampedInstance` (for carried-witness extraction). */
@@ -120,10 +129,12 @@ export class WitnessStamper {
   /**
    * Construct a `WitnessStamper`.
    *
-   * @param interner - The type interner.
+   * @param interner  - The type interner.
+   * @param refLookup - The def-table lookup for canonical references.
    */
-  public constructor(interner: TypeInterner) {
+  public constructor(interner: TypeInterner, refLookup: DefRefLookup) {
     this.interner = interner;
+    this.refLookup = refLookup;
   }
 
   /**
@@ -183,7 +194,7 @@ export class WitnessStamper {
     witness: WitnessId,
   ): string {
     const argFingerprints: string = args.map((a: TypeId) => this.fingerprintTypeId(a)).join(",");
-    return `${baseType as number}|[${argFingerprints}]|${iface as number}|${witness}`;
+    return `${canonicalDefRef(baseType, this.refLookup)}|[${argFingerprints}]|${canonicalDefRef(iface, this.refLookup)}|${witness}`;
   }
 
   /**
@@ -203,9 +214,9 @@ export class WitnessStamper {
   ): WitnessStamp {
     const hasher = createHash("sha256");
     hasher.update("aster.witness_stamp\u0000");
-    hasher.update(`base:${baseType as number}\u0000`);
+    hasher.update(`base:${canonicalDefRef(baseType, this.refLookup)}\u0000`);
     hasher.update(`args:${args.map((a: TypeId) => this.fingerprintTypeId(a)).join(",")}\u0000`);
-    hasher.update(`iface:${iface as number}\u0000`);
+    hasher.update(`iface:${canonicalDefRef(iface, this.refLookup)}\u0000`);
     hasher.update(`witness:${witness}\u0000`);
     const hex: string = hasher.digest("hex").slice(0, 32);
     return makeWitnessStamp(`0x${hex}`);
@@ -255,7 +266,11 @@ export class WitnessStamper {
       repr.kind === "Opaque"
     ) {
       const args: string = repr.args.map((a: TypeId) => this.fingerprintTypeId(a)).join(",");
-      return `${repr.kind[0]}:${repr.defId as number}|[${args}]`;
+      // Nominal identity is the declaring-module-qualified source name —
+      // never the raw DefId numeral, which renumbers when any upstream
+      // declaration is added and would change every downstream stamp
+      // (§11.4.5 cross-compilation determinism).
+      return `${repr.kind[0]}:${canonicalDefRef(repr.defId, this.refLookup)}|[${args}]`;
     }
     if (repr.kind === "Ref") {
       return `R:${repr.mutable ? "M" : "S"}(${this.fingerprintTypeId(repr.inner)})`;
@@ -288,13 +303,13 @@ export class WitnessStamper {
       const ifaces: string = repr.interfaces
         .map(
           (i) =>
-            `${i.defId as number}[${i.args.map((a: TypeId) => this.fingerprintTypeId(a)).join(",")}]`,
+            `${canonicalDefRef(i.defId, this.refLookup)}[${i.args.map((a: TypeId) => this.fingerprintTypeId(a)).join(",")}]`,
         )
         .join(",");
       const bounds: string = repr.assocBounds
         .map(
           (b) =>
-            `${b.assocDefId as number}[${b.args.map((a: TypeId) => this.fingerprintTypeId(a)).join(",")}]=${this.fingerprintTypeId(b.type)}`,
+            `${canonicalDefRef(b.assocDefId, this.refLookup)}[${b.args.map((a: TypeId) => this.fingerprintTypeId(a)).join(",")}]=${this.fingerprintTypeId(b.type)}`,
         )
         .join(",");
       return `Any:${ifaces}|${bounds}`;

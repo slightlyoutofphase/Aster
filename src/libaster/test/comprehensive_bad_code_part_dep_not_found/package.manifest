@@ -1,6 +1,6 @@
 {
     name: "test_comprehensive_bad_part_dep_not_found",
-    hash: "0xdc4759bdc021afd65ff2a0d5e92915bd30874fa7f4c46177c9245e5433f0073e",
+    hash: "0xa80186f211610c4f285fb37c48316213a0e714a936c2c04d4785321f551ad91d",
     version: "1.0.0",
     target: "executable",
     modules: [

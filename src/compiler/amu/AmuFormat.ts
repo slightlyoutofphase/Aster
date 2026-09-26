@@ -40,7 +40,8 @@ export type AmuItemKind =
   | "opaqueType"
   | "constant"
   | "static"
-  | "ffiDecl";
+  | "ffiDecl"
+  | "associatedType";
 
 /**
  * The numeric byte value for each {@link AmuItemKind}, used when serializing
@@ -57,6 +58,7 @@ export const AMU_ITEM_KIND_BYTES: ReadonlyMap<AmuItemKind, number> = new Map([
   ["constant", 0x08],
   ["static", 0x09],
   ["ffiDecl", 0x0a],
+  ["associatedType", 0x0b],
 ]);
 
 /**
@@ -74,13 +76,14 @@ export const AMU_ITEM_KIND_FROM_BYTE: ReadonlyMap<number, AmuItemKind> = (() => 
 /**
  * The export-interface entry for a single canonical item (AMU Section 3).
  *
- * Per §18.2, each entry is 25 bytes:
+ * Per §18.2, each entry is 29 bytes (v7+):
  *   - 0x00 (4 bytes): Canonical ID (`uint32`)
  *   - 0x04 (1 byte):  Item Kind (`uint8`)
  *   - 0x05 (4 bytes): Name StringIndex (`uint32`)
- *   - 0x09 (8 bytes): Signature Hash (`uint64`)
- *   - 0x11 (4 bytes): Signature Offset (`uint32`, into Section 5)
- *   - 0x15 (4 bytes): IR Block Offset (`uint32`, into Section 5; `0xFFFFFFFF`
+ *   - 0x09 (4 bytes): Declaring Module Namespace StringIndex (`uint32`, v7+)
+ *   - 0x0D (8 bytes): Signature Hash (`uint64`)
+ *   - 0x15 (4 bytes): Signature Offset (`uint32`, into Section 5)
+ *   - 0x19 (4 bytes): IR Block Offset (`uint32`, into Section 5; `0xFFFFFFFF`
  *                     sentinel means "no IR block")
  */
 export interface AmuExportEntry {
@@ -90,6 +93,21 @@ export interface AmuExportEntry {
   readonly itemKind: AmuItemKind;
   /** The Name StringIndex. */
   readonly nameStringIndex: number;
+  /**
+   * The declaring module's namespace StringIndex (v7+).
+   *
+   * Identity record for C symbol mangling: the namespace path of the
+   * module that declared this export (e.g. `"core"` for `Task.finalize`
+   * in core.aster, `"core.meta.ast"` for its own exports). The reading
+   * compiler must mangle AMU-backed defs with the DECLARING module's
+   * namespace so warm-consumer call symbols match the symbols the
+   * defining package's own translation unit emits. Without this record
+   * the reader could only guess (package-wide attribution), which made
+   * every primed def's namespace depend on module iteration order
+   * A 0 here is the string pool's first entry — writers
+   * must fail closed (E0902) rather than emit a wrong namespace.
+   */
+  readonly moduleNamespaceStringIndex: number;
   /** The 64-bit signature hash. */
   readonly signatureHash: bigint;
   /** Offset into Section 5 for the serialized bounds/types contract. */
@@ -190,8 +208,49 @@ export const AMU_HEADER_SIZE: number = 44;
  * Phase 8 item 5: bumped for the fixed-node MIR codec and extended
  * signature execution-metadata contract. Older cache files are rejected
  * and rebuilt atomically — no cross-version compatibility shims.
+ *
+ * v6: signature contracts now carry the COMPLETE resolved where-clause
+ * set — including the clauses the parser attaches to the return type
+ * node (`-> T where ...`) — plus their Sec2b foreign harvest. A v5
+ * cache encodes the pre-merge clause set (missing return-type-attached
+ * bounds and depends clauses); reading one would silently diverge from
+ * a source build, so stale files are rejected and rebuilt atomically.
+ *
+ * v7: every Section 3 export row records the DECLARING
+ * module's namespace StringIndex. Namespace identity drives C symbol
+ * mangling and `resolveConcreteShadowTypeDefId`-class lookups; a v6 AMU
+ * carries no per-export module attribution, so a reading compiler could
+ * only attribute exports package-wide (module-iteration-order dependent
+ * — warm builds mangled primed defs with the wrong namespace prefix and
+ * drifted Task encoding onto the builtin repr). v6 files are rejected
+ * and rebuilt atomically.
+ *
+ * v8: the Section 3 visibility byte now carries the
+ * declaration's TRUE §6.1 import visibility (`pub` → importable;
+ * `pub(...)`/private → non_importable) instead of the old "any
+ * top-level def is public" classification. A v7 cache records non-pub
+ * top-level items as importable, so reading one would let warm builds
+ * import declarations the cold path (correctly) refuses — stale v7
+ * files are rejected and rebuilt atomically; the wire format is
+ * unchanged, only the byte's semantics.
+ *
+ * v9: Section 5 `Str` constants no longer use the `#s` prefix
+ * as the pooled-reference signal. A v8 writer treated ANY Str value
+ * beginning with `#s` as the pooled form `#sN` — a raw-text constant
+ * such as `"#sfriday"` encoded `Number("friday") >>> 0 === 0` and
+ * silently round-tripped as pooled string 0. The v9 writer emits the
+ * pooled form ONLY for values that are exactly the token the portable
+ * MIR producer manufactures (canonical `#s<decimal>`); every other
+ * value is encoded as raw UTF-8 payload. v8 files may already contain
+ * the misencoded pooled form, so they are rejected and rebuilt
+ * atomically.
  */
-export const AMU_CURRENT_VERSION: number = 2;
+// v10: the MIR `Drop` instruction carries the drop-elaboration guards
+// (`guard` / `guardInitialized` local ids) in instruction
+// slots `a` / `b`; Section-5 bodies written by older compilers decode
+// with absent guards, but the version bump makes every stale cache
+// rebuild loudly so guard semantics are never silently missing.
+export const AMU_CURRENT_VERSION: number = 10;
 
 /**
  * Size in bytes of one fixed-width MIR node in Section 5 (Phase 8 item 7 /
@@ -230,8 +289,20 @@ export interface AmuHeader {
 
 /**
  * The size of a single AMU Section 3 (Export) entry, in bytes.
+ *
+ * v7+: 4 (canonicalId) + 1 (itemKind) + 4 (name) + 4 (module namespace)
+ * + 8 (signatureHash) + 4 (sigOffset) + 4 (irOffset) = 29. A v6 row was
+ * 25 bytes; version gating rejects v6 files before any row is decoded.
  */
-export const AMU_EXPORT_ENTRY_SIZE: number = 25;
+export const AMU_EXPORT_ENTRY_SIZE: number = 29;
+
+/**
+ * Byte offset of the 8-byte Signature Hash within one Sec3 export row.
+ *
+ * v7 layout: after canonicalId (4) + itemKind (1) + name (4) + module
+ * namespace (4) = 13. (A v6 row placed it at 9 with 25-byte rows.)
+ */
+export const AMU_EXPORT_SIG_HASH_OFFSET: number = 13;
 
 /**
  * The size of a single AMU Section 4 (Conformance) entry, in bytes.
@@ -367,6 +438,25 @@ export interface AmuInterfaceBound {
   readonly args: readonly AmuTypeNode[];
 }
 
+/**
+ * A method-level generic parameter carried by an AMU `Fn` type node.
+ *
+ * The `id` is the writer session's local DefId of the generic parameter;
+ * it is only ever matched against `TypeVar` nodes **inside the same
+ * encoded blob** (the reading compiler seeds its decode-scope remap from
+ * this list before decoding the function's parameter/return/raises
+ * types). This mirrors how the signature contract's top-level
+ * `genericParams` entries are matched, and keeps method-level parameters
+ * (e.g. `fun alloc[T]` on an interface) identity-resolvable instead of
+ * name-matched.
+ */
+export interface AmuFnGenericParamEntry {
+  /** Writer-session DefId of the generic parameter (blob-local match key). */
+  readonly id: number;
+  /** Source-level parameter name (diagnostics + cold-boot allocation). */
+  readonly name: string;
+}
+
 export type AmuTypeNode =
   | { readonly kind: "Primitive"; readonly prim: string }
   | {
@@ -403,6 +493,15 @@ export type AmuTypeNode =
       readonly params: readonly AmuTypeNode[];
       readonly ret: AmuTypeNode;
       readonly raises: readonly AmuTypeNode[];
+      /**
+       * Method-level generic parameters declared on this function type
+       * (e.g. `fun alloc[T](self: mut Self, value: T) -> Ptr[T]` on an
+       * interface). Ids are writer-session-local and are resolved by the
+       * reading compiler through a decode-scoped remap seeded from this
+       * list — identity-based, never name matching (Master Plan §14.3.1).
+       * Empty for non-generic function types.
+       */
+      readonly genericParams: readonly AmuFnGenericParamEntry[];
     }
   | { readonly kind: "Sum"; readonly arms: readonly AmuTypeNode[] }
   | { readonly kind: "Never" }
@@ -437,6 +536,10 @@ export interface AmuSigField {
   readonly offset: number;
   /** Whether the field has a default initializer. */
   readonly hasDefault: boolean;
+  /** Whether the field carries a visibility modifier (`pub` / `pub(scope)`).
+   * Part of the compiler-internal thread-safety rulesets (Master Plan
+   * §13.5.1.1): module-private fields seal the type's interior state. */
+  readonly isPublic: boolean;
 }
 
 /**
@@ -501,10 +604,50 @@ export type AmuFunKind = "ordinary" | "const" | "meta" | "extern";
 /**
  * Import visibility for Section 3 items (Phase 8 item 3 / item 8).
  *
- * Public exports are externally importable. Non-importable helpers receive
- * Section 3 records solely for Local-Space Canonical ID addressing.
+ * Public exports are importable from any package. `package`-scoped
+ * (`pub(...)`) exports are recorded for §6.1 diagnostics but are NOT
+ * importable cross-package. Non-importable helpers receive Section 3
+ * records solely for Local-Space Canonical ID addressing.
+ *
+ * Wire encoding (v8): `0x00` = `non_importable`, `0x01` =
+ * `public`, `0x02` = `package`. The full §6.1 tier is carried so a warm
+ * consumer's refusal diagnostic states the same tier the cold path
+ * would (`pub(package)` vs private).
  */
-export type AmuVisibility = "public" | "non_importable";
+export type AmuVisibility = "public" | "package" | "non_importable";
+
+/**
+ * Encode an {@link AmuVisibility} tier into its Section 3 wire byte.
+ *
+ * @param v - The visibility tier.
+ * @returns The wire byte.
+ */
+export function encodeAmuVisibilityByte(v: AmuVisibility): number {
+  if (v === "public") {
+    return 0x01;
+  }
+  if (v === "package") {
+    return 0x02;
+  }
+  return 0x00;
+}
+
+/**
+ * Decode a Section 3 visibility wire byte into an {@link AmuVisibility}.
+ *
+ * @param b - The wire byte.
+ * @returns The visibility tier (unknown values decode fail-closed to
+ *   `"non_importable"`).
+ */
+export function decodeAmuVisibilityByte(b: number): AmuVisibility {
+  if (b === 0x01) {
+    return "public";
+  }
+  if (b === 0x02) {
+    return "package";
+  }
+  return "non_importable";
+}
 
 /**
  * Defining-package meta capabilities bits (Phase 8 item 3). Exact

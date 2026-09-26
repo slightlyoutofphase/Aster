@@ -13,7 +13,7 @@
  *
  * The complete keyword set is the §3.2 reserved-word list, every punctuation
  * form from the §3.6 / §18 grammar is represented, and the two statement
- * terminators (`Newline`, `Semicolon`) are kept distinct so the parser can
+ * terminators (`Newline`, `";"`) are kept distinct so the parser can
  * distinguish them when generating diagnostics. `EOF` marks the end of file.
  */
 

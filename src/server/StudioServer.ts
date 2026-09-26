@@ -72,6 +72,7 @@ import { join, resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomUUID } from "node:crypto";
 import { existsSync, statSync, readFileSync, readdirSync } from "node:fs";
+import { type Result, ok, err } from "../compiler/common/Result";
 
 /**
  * The supported `--emit` modes for the Studio compile endpoint.
@@ -203,6 +204,40 @@ const KNOWN_PACKAGES: readonly string[] = [
   "guessing_game",
   "task_smoke_test",
 ];
+
+/**
+ * Read a libaster package's declared identity hash from its canonical
+ * `package.manifest` (`hash: "0x…"` field) at request time.
+ *
+ * Studio's synthetic app manifests previously PINNED the core/std
+ * dependency hashes as literals; whenever the pinned value drifted from
+ * the package's real identity (recomputed on every source change), the
+ * loader correctly rejected the build with a fatal E0305 and every
+ * Studio compile loading that package died. Reading the
+ * canonical declaration keeps the synthetic manifest truthful.
+ *
+ * Fallible per plan §1.3: a missing manifest, an unreadable manifest, or
+ * a manifest with no `hash` field returns `Err` — the request fails
+ * loudly instead of silently pinning a stale value. No exceptions.
+ *
+ * @param pkgName - The package directory name under `src/libaster/`.
+ * @returns The declared identity hash string (e.g. `"0x…"`), or `Err`
+ *          with a precise description of what is missing.
+ */
+function readPackageIdentityHash(pkgName: string): Result<string, string> {
+  const manifestPath: string = join(PROJECT_ROOT, "src", "libaster", pkgName, "package.manifest");
+  if (!existsSync(manifestPath)) {
+    return err(`package manifest for "${pkgName}" not found (expected ${manifestPath})`);
+  }
+  const manifestText: string = readFileSync(manifestPath, "utf8");
+  const match: RegExpMatchArray | null = manifestText.match(/hash\s*:\s*"(0x[0-9a-fA-F]+)"/);
+  if (match === null || typeof match[1] !== "string") {
+    return err(
+      `package manifest for "${pkgName}" declares no identity hash (expected hash: "0x…" in ${manifestPath})`,
+    );
+  }
+  return ok(match[1]);
+}
 
 /**
  * Locate the primary `.aster` source file for a package directory.
@@ -578,7 +613,26 @@ async function handleCompile(req: Request, res: Response): Promise<void> {
       const sourceFilePath: string = join(workspaceDir, sourceFileName);
       await writeFile(sourceFilePath, body.source, { encoding: "utf8" });
 
-      // Generate package manifest with core and std dependencies
+      // Generate package manifest with core and std dependencies. The
+      // identity hashes are read from the packages' canonical manifests;
+      // a missing or hash-less manifest fails the request
+      // loudly rather than pinning a stale value.
+      const coreHash: Result<string, string> = readPackageIdentityHash("core");
+      if (!coreHash.ok) {
+        res.status(500).json({
+          ok: false,
+          error: `Studio server error: ${coreHash.error}`,
+        });
+        return;
+      }
+      const stdHash: Result<string, string> = readPackageIdentityHash("std");
+      if (!stdHash.ok) {
+        res.status(500).json({
+          ok: false,
+          error: `Studio server error: ${stdHash.error}`,
+        });
+        return;
+      }
       const manifestContent: string = JSON.stringify(
         {
           name: "studio_app",
@@ -588,11 +642,11 @@ async function handleCompile(req: Request, res: Response): Promise<void> {
           dependencies: {
             core: {
               version: "^1.0.0",
-              hash: "0xfcd8db8fbd4b02ce858c17c699e4727bb8bf983750a18de5bd786fc75e5477cf",
+              hash: coreHash.value,
             },
             std: {
               version: "^1.0.0",
-              hash: "0x7b5e3babd1ef3edc0d4880ba23461e4935fac14ecbf9c51ff3a8964acd3c6bf7",
+              hash: stdHash.value,
             },
           },
           meta_capabilities: {

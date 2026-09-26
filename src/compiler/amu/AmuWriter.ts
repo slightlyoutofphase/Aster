@@ -31,10 +31,12 @@ import {
   type AmuExportEntry,
   type AmuFunKind,
   type AmuPackageCapabilities,
+  type AmuQueryEdge,
   type AmuSignatureContract,
   type AmuTypeNode,
   type AmuVisibility,
   type AmuWhereClause,
+  encodeAmuVisibilityByte,
 } from "./AmuFormat";
 import {
   type DeferSite,
@@ -47,6 +49,10 @@ import {
   type Projection,
   type Rvalue,
 } from "../mir/MirNodes";
+import { canonicalDefRef, type DefRefLookup } from "../phase4_resolve/ConformanceEnv";
+import { type TypeId, type TypeRepr } from "../common/Types";
+import { type DefId } from "../common/Symbol";
+import { notFound, ok, type LookupResult, type NotFound } from "../common/Result";
 import { createHash } from "node:crypto";
 
 /**
@@ -130,7 +136,12 @@ class ByteSink {
   /**
    * Write a little-endian unsigned 64-bit integer as a `bigint`.
    *
-   * @param v - The value (must be in unsigned 64-bit range).
+   * The value is masked to its low 64 bits: in-range values encode exactly,
+   * and out-of-range values wrap instead of throwing. Every writer in this
+   * sink is total — an out-of-domain value can never abort a serialization
+   * pass with an uncaught `RangeError` mid-write.
+   *
+   * @param v - The value.
    */
   public writeU64(v: bigint): void {
     this.ensure(8);
@@ -142,12 +153,20 @@ class ByteSink {
   /**
    * Write a little-endian signed 64-bit integer as a `bigint`.
    *
+   * The value is written as its two's-complement low 64 bits: in-range
+   * values encode exactly, and out-of-range values wrap instead of
+   * throwing, matching the low-64 masking {@link writeU64} applies. This
+   * keeps the writer total — an out-of-domain value can never abort a
+   * serialization pass with an uncaught `RangeError` mid-write, and the
+   * emitted bytes for in-range values are identical to a plain signed
+   * encoding.
+   *
    * @param v - The value.
    */
   public writeI64(v: bigint): void {
     this.ensure(8);
     const view: DataView = new DataView(this.buf.buffer, this.buf.byteOffset, this.buf.byteLength);
-    view.setBigInt64(this.pos, v, true);
+    view.setBigUint64(this.pos, v & 0xffff_ffff_ffff_ffffn, true);
     this.pos += 8;
   }
 
@@ -270,6 +289,37 @@ function mirNode(
 }
 
 /**
+ * The exact text shape of a Section-1 pooled-reference token.
+ *
+ * The portable-MIR producer (`remapMirBodyTypesPortable` in the
+ * orchestrator) rewrites an in-pool Str constant to `` `#s${index}` `` where
+ * `index` is a non-negative decimal integer produced by `String(number)` —
+ * i.e. canonical form, no leading zeros, no sign, no whitespace. The token
+ * grammar below is exactly that shape; anything else is raw text.
+ */
+const POOLED_STR_TOKEN_PATTERN: RegExp = /^#s(0|[1-9][0-9]*)$/;
+
+/**
+ * Parse a Str constant value as a Section-1 pooled-reference token.
+ *
+ * Succeeds ONLY for the canonical `#s<decimal>` form the portable-MIR
+ * producer manufactures. Raw text that merely begins with `#s` —
+ * `"#sfriday"`, `"#s"`, `"#s01"`, `"#s 1"`, `"#s-1"` — fails, so it is
+ * encoded as a raw UTF-8 payload instead of a (garbage) pool reference.
+ *
+ * @param value - The Str constant value.
+ * @returns `LookupResult<number>` — succeeds with the pool index, or fails
+ *   with `NotFound` when the value is not a pooled-reference token.
+ */
+function parsePooledStrTokenIndex(value: string): LookupResult<number> {
+  const match: RegExpMatchArray | null = POOLED_STR_TOKEN_PATTERN.exec(value);
+  if (match === null) {
+    return notFound<number>();
+  }
+  return ok<number, NotFound>(Number(match[1]));
+}
+
+/**
  * Encode an operand as a sequence of MIR nodes (primary + optional overflow).
  *
  * Primary overflow count is the number of *additional* overflow nodes.
@@ -322,12 +372,21 @@ function encodeOperandNodes(op: Operand): MirNodeSlots[] {
     case "Null":
       return [mirNode(NODE_KIND_OVERFLOW, 0x34, 0, c.type, 0, 0)];
     case "Str": {
-      // Phase 7/8: Str is `#sN` StringIndex or raw text hashed into slots.
-      if (c.value.startsWith("#s")) {
-        const idx: number = Number(c.value.slice(2));
-        return [mirNode(NODE_KIND_OVERFLOW, 0x35, 0, idx >>> 0, 1, 0)];
+      // The `#sN` pooled-reference wire form is emitted ONLY for
+      // values that are EXACTLY the token the portable-MIR producer
+      // manufactures (`remapMirBodyTypesPortable` rewrites an in-pool Str
+      // constant to `#s${poolIndex}`, so a genuine token is a canonical
+      // `#s<decimal>` whose suffix is a real Section 1 pool index). The
+      // previous prefix sniff (`startsWith("#s")`) misencoded every raw-text
+      // constant that merely began with `#s`: `Number("friday") >>> 0` is 0,
+      // so `"#sfriday"` silently round-tripped as pooled string 0. Raw text
+      // is now encoded verbatim as UTF-8 payload (b=0); the reader mirrors
+      // the two forms exactly.
+      const tokenRes: LookupResult<number> = parsePooledStrTokenIndex(c.value);
+      if (tokenRes.ok) {
+        return [mirNode(NODE_KIND_OVERFLOW, 0x35, 0, tokenRes.value >>> 0, 1, 0)];
       }
-      // Fallback: store char codes in overflow nodes (deterministic).
+      // Raw text: store char codes in overflow nodes (deterministic).
       const bytes = new TextEncoder().encode(c.value);
       const overflowNodes: MirNodeSlots[] = [];
       for (let i: number = 0; i < bytes.length; i += 12) {
@@ -606,8 +665,16 @@ function encodeInstrNodes(instr: MirInstr): MirNodeSlots[] {
       return [mirNode(NODE_KIND_INSTR, opcode, val.length, 0, 0, 0), ...val];
     }
     case "Drop": {
+      // Slots `a` / `b` carry the drop-elaboration guards:
+      // `a` = moved-from guard local (raw id + 1, 0 = absent), `b` =
+      // initialized guard local (raw id + 1, 0 = absent). The +1 bias
+      // disambiguates "absent" from local 0 (the return slot, which is
+      // never a guard flag). The reader mirrors this shape exactly.
+      const movedGuard = instr.guard !== undefined ? (instr.guard as number) + 1 : 0;
+      const initGuard =
+        instr.guardInitialized !== undefined ? (instr.guardInitialized as number) + 1 : 0;
       const pl = encodePlaceNodes(instr.place);
-      return [mirNode(NODE_KIND_INSTR, opcode, pl.length, 0, 0, 0), ...pl];
+      return [mirNode(NODE_KIND_INSTR, opcode, pl.length, movedGuard, initGuard, 0), ...pl];
     }
     case "Suspend":
       // Slot `b` carries the cancellation-shielding flag (Spec §12.3).
@@ -647,21 +714,32 @@ function encodeBody(sink: ByteSink, body: MirBody): void {
   }
   sink.writeU32(body.argCount);
   sink.writeU32(body.blocks.length);
-  // Async `defer` sites (Spec §7.4 / Master Plan §17.14) are flagged
-  // per-block in the BLOCK_HDR node's otherwise-zero `c` slot. The
-  // flag is additive: a reader without slot-`c` support decodes the
-  // body unchanged (the defer side block is then an ordinary
-  // unreachable block), while conformant readers reconstruct
-  // `MirBody.deferSites` exactly. Without this flag, async `defer`
-  // semantics are silently lost for every function reloaded from an
-  // AMU dependency cache.
-  const deferBlockIds: ReadonlySet<number> = new Set(
-    (body.deferSites ?? []).map((s: DeferSite): number => s.blockId),
+  // `defer` sites (Spec §7.4 / Master Plan §17.9 + §17.14) are encoded in
+  // the BLOCK_HDR node's otherwise-zero `c` slot. Bit 0 marks an async
+  // defer side block (§17.14 poll-path defers). Bit 1 marks a sync defer
+  // side block whose cleanup execution is guarded by a completion-flag
+  // local (§17.9): the flag's LocalId rides in the slot's high 16 bits
+  // (`c = 0x2 | (flagLocal << 16)`). The encoding is additive: a reader
+  // without slot-`c` support decodes the body unchanged (the defer side
+  // block is then an ordinary unreachable block), while conformant
+  // readers reconstruct `MirBody.deferSites` exactly. Without it, defer
+  // semantics are silently lost for every function reloaded from an AMU
+  // dependency cache.
+  const deferSitesByBlock: Map<number, DeferSite> = new Map(
+    (body.deferSites ?? []).map((s: DeferSite): [number, DeferSite] => [s.blockId as number, s]),
   );
   for (const block of body.blocks) {
-    const isDeferSite: boolean = deferBlockIds.has(block.id);
+    const site: DeferSite | undefined = deferSitesByBlock.get(block.id);
+    let hdrC: number = 0;
+    if (site !== undefined) {
+      if (site.flagLocal !== undefined) {
+        hdrC = 0x2 | ((site.flagLocal as number) << 16);
+      } else {
+        hdrC = 0x1;
+      }
+    }
     const nodes: MirNodeSlots[] = [
-      mirNode(NODE_KIND_BLOCK_HDR, 0, 0, block.id, block.instructions.length, isDeferSite ? 1 : 0),
+      mirNode(NODE_KIND_BLOCK_HDR, 0, 0, block.id, block.instructions.length, hdrC),
     ];
     for (const instr of block.instructions) {
       nodes.push(...encodeInstrNodes(instr));
@@ -728,6 +806,9 @@ const BINARY_OP_CODES: ReadonlyMap<string, number> = new Map([
   ["Ge", 0x13],
   ["And", 0x14],
   ["Or", 0x15],
+  ["WrapAdd", 0x16],
+  ["WrapSub", 0x17],
+  ["WrapMul", 0x18],
 ]);
 
 /** Maps each UnaryOp to its 1-byte opcode. */
@@ -857,6 +938,13 @@ function encodeAmuTypeNode(sink: ByteSink, ty: AmuTypeNode): void {
       sink.writeU32(ty.raises.length);
       for (const r of ty.raises) {
         encodeAmuTypeNode(sink, r);
+      }
+      // Method-level generic parameters (AMU format v3): identity list
+      // matched blob-locally by the reader's decode-scope TypeVar remap.
+      sink.writeU32(ty.genericParams.length);
+      for (const gp of ty.genericParams) {
+        sink.writeU32(gp.id);
+        sink.writeCString(gp.name);
       }
       break;
     case "Sum":
@@ -1006,6 +1094,7 @@ export function encodeAmuSignatureContract(contract: AmuSignatureContract): Uint
     encodeAmuTypeNode(sink, f.ty);
     sink.writeU32(f.offset);
     sink.writeU8(f.hasDefault ? 1 : 0);
+    sink.writeU8(f.isPublic ? 1 : 0);
   }
   sink.writeU32(contract.params.length);
   for (const p of contract.params) {
@@ -1048,7 +1137,7 @@ export function encodeAmuSignatureContract(contract: AmuSignatureContract): Uint
   sink.writeU8(contract.isVariadic ? 1 : 0);
   // Phase 8 item 3: execution metadata (no AST).
   sink.writeU8(encodeFunKindByte(contract.funKind));
-  sink.writeU8(contract.visibility === "public" ? 0x01 : 0x00);
+  sink.writeU8(encodeAmuVisibilityByte(contract.visibility));
   if (contract.intrinsicName === null) {
     sink.writeU8(0);
   } else {
@@ -1073,6 +1162,349 @@ export function encodeAmuSignatureContract(contract: AmuSignatureContract): Uint
 export function computeIrHash(mirPayloadBytes: Uint8Array): bigint {
   const digest: Buffer = createHash("sha256").update(mirPayloadBytes).digest();
   return digest.readBigUInt64LE(digest.length - 8);
+}
+
+/**
+ * Resolution context for {@link computeIdentityBodyIrHash}: the identity
+ * machinery needs the same two tables the session has, supplied as
+ * plain callbacks so the AMU layer stays decoupled from the session
+ * objects.
+ */
+export interface AmuBodyIdentityContext {
+  /** DefTable lookup used for `canonicalDefRef` (namespace::name). */
+  readonly defLookup: DefRefLookup;
+  /** Interner resolution of a session `TypeId` to its `TypeRepr`. */
+  readonly typeResolve: (id: TypeId) => TypeRepr;
+}
+
+/** Recursion guard for nested type / operand printing. */
+const IDENTITY_HASH_MAX_DEPTH: number = 128;
+
+/**
+ * Compute the §18.2 Section 4 witness `irHash` over a
+ * session `MirFunction`'s body through an IDENTITY-BASED encoding —
+ * every DefId reference (the function itself, `GlobalRef` callees and
+ * referenced globals, aliased statics) prints as its canonical
+ * `module::name` reference, and every `TypeId` prints structurally
+ * with nominal types named by identity. Local indexes, block ids,
+ * projection positions, opcodes, constant values, and `defer` sites
+ * are structural facts of the body and are encoded as-is.
+ *
+ * Rationale (A/B-verified): the previous body hash encoded
+ * `fn.defId` raw and reused the Section 5 slot encoder, whose type and
+ * canonical-id slots carry session indexes. Adding ANY unrelated
+ * upstream declaration renumbered those indexes, so every witness
+ * `irHash` changed on every warm rebuild and
+ * `CacheManager.diffConformances` spuriously invalidated downstream
+ * consumers — violating §11.4.5's "Stable Overlaps" stability promise
+ * (over-invalidation only, never wrong results). Identity-based
+ * encoding keeps the hash INVARIANT under renumbering while any real
+ * body edit (opcode, operand shape, constant value, type reference,
+ * callee identity, structure) still changes it.
+ *
+ * Spans are deliberately excluded: they are incidental surface data
+ * (line/column shifts must not invalidate conformances).
+ *
+ * @param fn  - The function whose body to hash (body must be non-null).
+ * @param ctx - Session identity context (DefTable lookup + interner).
+ * @returns Low 64 bits of SHA-256 over the canonical identity text.
+ */
+export function computeIdentityBodyIrHash(fn: MirFunction, ctx: AmuBodyIdentityContext): bigint {
+  const out: string[] = [];
+  appendFunctionIdentity(fn, ctx, out);
+  return computeIrHash(Buffer.from(out.join("\n"), "utf8"));
+}
+
+/** Append the canonical identity text of a whole function body. */
+function appendFunctionIdentity(fn: MirFunction, ctx: AmuBodyIdentityContext, out: string[]): void {
+  out.push(`fn=${canonicalDefRef(fn.defId, ctx.defLookup)}`);
+  if (fn.body === null) {
+    out.push("body=null");
+    return;
+  }
+  const body: MirBody = fn.body;
+  out.push(`argCount=${body.argCount}`);
+  // Locals: the LOCAL INDEX is a structural position (stable — local
+  // numbering does not depend on module-level decl order). The aliased
+  // global (if any) rides its canonical reference.
+  out.push(`locals=${body.locals.length}`);
+  for (const local of body.locals) {
+    const aliasPart: string =
+      local.globalDefId !== undefined
+        ? `~A(${canonicalDefRef(local.globalDefId, ctx.defLookup)})`
+        : "";
+    out.push(
+      `L${local.id}:${canonicalTypeText(local.type, ctx, 0)}:m${local.mutable ? 1 : 0}${aliasPart};`,
+    );
+  }
+  // Defer sites: block id + flag local are structural positions.
+  const deferSites: readonly DeferSite[] = body.deferSites ?? [];
+  out.push(`defers=${deferSites.length}`);
+  for (const site of deferSites) {
+    out.push(`D${site.blockId}:${site.flagLocal !== undefined ? `f${site.flagLocal}` : "a"};`);
+  }
+  out.push(`blocks=${body.blocks.length}`);
+  for (const block of body.blocks) {
+    out.push(`B${block.id}:${block.instructions.length}{`);
+    for (const instr of block.instructions) {
+      out.push(canonicalInstrText(instr, ctx, 0));
+    }
+    out.push("}");
+  }
+}
+
+/** Canonical identity text of one MIR instruction. */
+function canonicalInstrText(instr: MirInstr, ctx: AmuBodyIdentityContext, depth: number): string {
+  switch (instr.kind) {
+    case "Assign":
+      return `Assign(${canonicalPlaceText(instr.place, ctx, depth)}=${canonicalRvalueText(instr.rvalue, ctx, depth)})`;
+    case "Borrow":
+      return `Borrow(${canonicalPlaceText(instr.dest, ctx, depth)}=&${instr.mode === "Unique" ? "u" : "s"}${canonicalPlaceText(instr.place, ctx, depth)})`;
+    case "Move":
+      return `Move(${canonicalPlaceText(instr.dest, ctx, depth)}<-${canonicalPlaceText(instr.src, ctx, depth)})`;
+    case "Copy":
+      return `Copy(${canonicalPlaceText(instr.dest, ctx, depth)}<-${canonicalPlaceText(instr.src, ctx, depth)})`;
+    case "Call":
+      return `Call(${canonicalPlaceText(instr.dest, ctx, depth)}=${canonicalOperandText(instr.func, ctx, depth)}[${instr.args
+        .map((a) => canonicalOperandText(a, ctx, depth))
+        .join(",")}]next=${instr.next}:unwind=${instr.unwind === null ? "-" : instr.unwind})`;
+    case "Goto":
+      return `Goto(${instr.target})`;
+    case "Branch":
+      return `Branch(${canonicalOperandText(instr.cond, ctx, depth)}?${instr.then}:${instr.else})`;
+    case "Return":
+      return `Return(${canonicalOperandText(instr.value, ctx, depth)})`;
+    case "Drop":
+      return `Drop(${canonicalPlaceText(instr.place, ctx, depth)})`;
+    case "Suspend":
+      return `Suspend(${instr.resumeBlock}:${instr.shielded === true ? "s" : "-"})`;
+    default: {
+      const _exhaustive: never = instr;
+      void _exhaustive;
+      return "UnknownInstr";
+    }
+  }
+}
+
+/** Canonical identity text of an `Rvalue`. */
+function canonicalRvalueText(r: Rvalue, ctx: AmuBodyIdentityContext, depth: number): string {
+  switch (r.kind) {
+    case "Use":
+      return `U(${canonicalOperandText(r.operand, ctx, depth)})`;
+    case "BinOp":
+      return `Bin(${r.op},${canonicalOperandText(r.lhs, ctx, depth)},${canonicalOperandText(r.rhs, ctx, depth)}@${canonicalTypeText(r.type, ctx, depth)})`;
+    case "UnaryOp":
+      return `Un(${r.op},${canonicalOperandText(r.operand, ctx, depth)}@${canonicalTypeText(r.type, ctx, depth)})`;
+    case "Cast":
+      return `Cast(${canonicalOperandText(r.operand, ctx, depth)}@${canonicalTypeText(r.type, ctx, depth)})`;
+    case "Ref":
+      return `Ref(${canonicalPlaceText(r.place, ctx, depth)}:${r.mutable ? "m" : "s"})`;
+    case "Ptr":
+      return `Ptr(${canonicalPlaceText(r.place, ctx, depth)})`;
+    case "Len":
+      return `Len(${canonicalOperandText(r.operand, ctx, depth)})`;
+    case "Discriminant":
+      return `Disc(${canonicalOperandText(r.operand, ctx, depth)})`;
+    case "Aggregate":
+      return `Agg@${canonicalTypeText(r.ty, ctx, depth)}[${r.fields
+        .map((f) => canonicalOperandText(f, ctx, depth))
+        .join(",")}]`;
+    case "Repeat":
+      return `Rep(${canonicalOperandText(r.operand, ctx, depth)}x${r.count.toString()}@${canonicalTypeText(r.type, ctx, depth)})`;
+    case "Null":
+      return `Null@${canonicalTypeText(r.type, ctx, depth)}`;
+    default: {
+      const _exhaustive: never = r;
+      void _exhaustive;
+      return "UnknownRvalue";
+    }
+  }
+}
+
+/** Canonical identity text of an `Operand`. */
+function canonicalOperandText(op: Operand, ctx: AmuBodyIdentityContext, depth: number): string {
+  if (op.kind === "Use") {
+    return `use(${canonicalPlaceText(op.place, ctx, depth)})`;
+  }
+  return canonicalConstantText(op.value, ctx, depth);
+}
+
+/** Canonical identity text of a `Constant`. */
+function canonicalConstantText(
+  c: import("../mir/MirNodes").Constant,
+  ctx: AmuBodyIdentityContext,
+  depth: number,
+): string {
+  switch (c.kind) {
+    case "Int":
+      return `I(${c.value.toString()})`;
+    case "Float":
+      return `F(${Object.is(c.value, -0) ? "-0" : String(c.value)})`;
+    case "Bool":
+      return `B(${c.value ? 1 : 0})`;
+    case "Char":
+      return `C(${c.value.toString(16).padStart(4, "0")})`;
+    case "Str":
+      return `S(${JSON.stringify(c.value)})`;
+    case "Bytes": {
+      const hex: string[] = [];
+      for (const b of c.value) {
+        hex.push(b.toString(16).padStart(2, "0"));
+      }
+      return `Y(${hex.join("")})`;
+    }
+    case "Null":
+      return `N@${canonicalTypeText(c.type, ctx, depth)}`;
+    case "GlobalRef":
+      // The callee / referenced global is named by its
+      // canonical module::name reference — the renumbering surface
+      // that made the previous hash unstable.
+      return `G(${canonicalDefRef(c.defId, ctx.defLookup)}@${canonicalTypeText(c.type, ctx, depth)})`;
+    default: {
+      const _exhaustive: never = c;
+      void _exhaustive;
+      return "UnknownConstant";
+    }
+  }
+}
+
+/** Canonical identity text of a `Place` (local + projections). */
+function canonicalPlaceText(p: Place, ctx: AmuBodyIdentityContext, depth: number): string {
+  const parts: string[] = [`l${p.local}`];
+  for (const proj of p.projections) {
+    parts.push(canonicalProjectionText(proj, ctx, depth));
+  }
+  return parts.join(".");
+}
+
+/** Canonical identity text of a `Projection`. */
+function canonicalProjectionText(
+  p: Projection,
+  ctx: AmuBodyIdentityContext,
+  depth: number,
+): string {
+  switch (p.kind) {
+    case "Field":
+      return `f${p.index}`;
+    case "Deref":
+      return "deref";
+    case "Index":
+      return `i(${canonicalOperandText(p.offset, ctx, depth)})`;
+    case "Subslice":
+      return `s(${canonicalOperandText(p.from, ctx, depth)},${canonicalOperandText(p.to, ctx, depth)})`;
+    case "Downcast":
+      return `v${p.variantIndex}`;
+    default: {
+      const _exhaustive: never = p;
+      void _exhaustive;
+      return "unknown";
+    }
+  }
+}
+
+/**
+ * Canonical identity text of a session `TypeId`: structural shape with
+ * nominal types named by their canonical `module::name` reference.
+ * Every DefId-carrying position (nominal type ids, `TypeVar` generic
+ * parameter ids, `Any` interface/assoc ids) resolves through
+ * `canonicalDefRef`; everything else prints structurally. Depth-guarded
+ * against pathological nesting.
+ */
+function canonicalTypeText(typeId: TypeId, ctx: AmuBodyIdentityContext, depth: number): string {
+  if (depth > IDENTITY_HASH_MAX_DEPTH) {
+    return "<deep>";
+  }
+  const repr: TypeRepr = ctx.typeResolve(typeId);
+  switch (repr.kind) {
+    case "Primitive":
+      return `P:${repr.prim}`;
+    case "Struct":
+      return `S:${canonicalDefRef(repr.defId, ctx.defLookup)}[${repr.args
+        .map((a) => canonicalTypeText(a, ctx, depth + 1))
+        .join(",")}]`;
+    case "Enum":
+      return `E:${canonicalDefRef(repr.defId, ctx.defLookup)}[${repr.args
+        .map((a) => canonicalTypeText(a, ctx, depth + 1))
+        .join(",")}]`;
+    case "Union":
+      return `U:${canonicalDefRef(repr.defId, ctx.defLookup)}[${repr.args
+        .map((a) => canonicalTypeText(a, ctx, depth + 1))
+        .join(",")}]`;
+    case "Opaque":
+      return `O:${canonicalDefRef(repr.defId, ctx.defLookup)}[${repr.args
+        .map((a) => canonicalTypeText(a, ctx, depth + 1))
+        .join(",")}]`;
+    case "Ref":
+      return `R(${canonicalTypeText(repr.inner, ctx, depth + 1)}:${repr.mutable ? "m" : "s"})`;
+    case "Ptr":
+      return `Ptr(${canonicalTypeText(repr.inner, ctx, depth + 1)})`;
+    case "Tuple":
+      return `Tup(${repr.elems.map((e) => canonicalTypeText(e, ctx, depth + 1)).join(",")})`;
+    case "Array":
+      return `Arr(${canonicalTypeText(repr.elem, ctx, depth + 1)}:${repr.length.toString()})`;
+    case "Span":
+      return `Span(${canonicalTypeText(repr.elem, ctx, depth + 1)})`;
+    case "Fn":
+      return `Fn(${repr.params
+        .map((p) => canonicalTypeText(p, ctx, depth + 1))
+        .join(",")}->${canonicalTypeText(repr.ret, ctx, depth + 1)})`;
+    case "Sum": {
+      const arms: string[] = repr.arms.map((a) => canonicalTypeText(a, ctx, depth + 1)).sort();
+      return `Sum(${arms.join("|")})`;
+    }
+    case "StructRecord": {
+      const pairs: string[] = [];
+      for (const [name, tid] of repr.fields) {
+        pairs.push(`${name}:${canonicalTypeText(tid, ctx, depth + 1)}`);
+      }
+      pairs.sort();
+      return `Rec(${repr.open ? "+" : "-"}{${pairs.join(",")}})`;
+    }
+    case "Any":
+      return `Any(${repr.interfaces
+        .map(
+          (i) =>
+            `${canonicalDefRef(i.defId, ctx.defLookup)}[${i.args
+              .map((a) => canonicalTypeText(a, ctx, depth + 1))
+              .join(",")}]`,
+        )
+        .sort()
+        .join("&")}|${repr.assocBounds
+        .map(
+          (b) =>
+            `${canonicalDefRef(b.assocDefId, ctx.defLookup)}[${b.args
+              .map((a) => canonicalTypeText(a, ctx, depth + 1))
+              .join(",")}]=${canonicalTypeText(b.type, ctx, depth + 1)}`,
+        )
+        .sort()
+        .join(";")})`;
+    case "EnumVariant":
+      return `EV:${canonicalDefRef(repr.enumDefId, ctx.defLookup)}.${repr.variantName}[${repr.args
+        .map((a) => canonicalTypeText(a, ctx, depth + 1))
+        .join(",")}]`;
+    case "Never":
+      return "Never";
+    case "Void":
+      return "Void";
+    case "TypeVar":
+      // The TypeVar id is the generic parameter's session DefId —
+      // name it by identity (parameter's module::name), never the
+      // numeral.
+      return `Tv(${canonicalDefRef(repr.id as DefId, ctx.defLookup)})`;
+    case "Task":
+      return `Task(${canonicalTypeText(repr.result, ctx, depth + 1)})`;
+    case "MutBypass":
+      return `MutBypass(${canonicalTypeText(repr.inner, ctx, depth + 1)})`;
+    case "Maybe":
+      return `Maybe(${canonicalTypeText(repr.inner, ctx, depth + 1)})`;
+    case "Error":
+      return "Error";
+    default: {
+      const _exhaustive: never = repr;
+      void _exhaustive;
+      return "UnknownType";
+    }
+  }
 }
 
 /**
@@ -1166,9 +1598,23 @@ export function writeAmu(module: MirModule): Uint8Array {
     }
     return a.interfaceId - b.interfaceId;
   });
-  const filteredEdges = module.queryEdges.filter(
-    (e) => e.callerCanonicalId > 0 && e.demandedCanonicalId > 0,
-  );
+  // Section 6 edges are FILTERED **and SORTED** — the serialized
+  // order is the deterministic (callerCanonicalId, demandedCanonicalId)
+  // ascending pair order, so the AMU bytes for identical inputs are
+  // byte-identical regardless of the order the scheduler recorded the
+  // demand edges in (`CacheManager.toAmuQueryEdges` yields them in
+  // insertion order). Sections 1/3/4 are sorted for the same
+  // reproducibility contract; Section 6 was the only order-dependent
+  // section left. (`filter` already copies, so this sort never mutates the
+  // caller's array.)
+  const filteredEdges: AmuQueryEdge[] = module.queryEdges
+    .filter((e) => e.callerCanonicalId > 0 && e.demandedCanonicalId > 0)
+    .sort((a, b) => {
+      if (a.callerCanonicalId !== b.callerCanonicalId) {
+        return a.callerCanonicalId - b.callerCanonicalId;
+      }
+      return a.demandedCanonicalId - b.demandedCanonicalId;
+    });
 
   const irBlockBytes: Uint8Array[] = module.irBlocks.map((fn: MirFunction, i: number): Uint8Array =>
     encodeMirFunction(fn, module.irTypeTables[i] ?? []),
@@ -1221,6 +1667,15 @@ export function writeAmu(module: MirModule): Uint8Array {
         ? (stringByteOffsets[ex.nameStringIndex] as number)
         : ex.nameStringIndex;
     sink.writeU32(nameByteOff);
+    // v7: declaring module's namespace StringIndex — identity
+    // record for C symbol mangling on the reading side. The writer of the
+    // MirModule must have failed closed (E0902) when the declaring module
+    // could not be determined, so a wrong-namespace write is impossible.
+    const modNsByteOff: number =
+      ex.moduleNamespaceStringIndex >= 0 && ex.moduleNamespaceStringIndex < stringByteOffsets.length
+        ? (stringByteOffsets[ex.moduleNamespaceStringIndex] as number)
+        : ex.moduleNamespaceStringIndex;
+    sink.writeU32(modNsByteOff);
     sink.writeU64(ex.signatureHash);
     const sigPos: number = sink.position;
     sink.writeU32(0);
@@ -1289,7 +1744,7 @@ export function writeAmu(module: MirModule): Uint8Array {
   );
 
   // Patch Sec3 absolute offsets.
-  // Master Plan §15.1 Issue 3: every export/conformance entry
+  // Master Plan §15.1: every export/conformance entry
   // must carry either a correct absolute byte offset into Section 5 (for
   // items that retain an IR block / signature blob) or the exact sentinel
   // `0xFFFFFFFF` (for ordinary functions / conformances that are

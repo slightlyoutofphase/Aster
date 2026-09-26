@@ -16,7 +16,7 @@
  * Fatal ICE diagnostic codes used when C codegen cannot represent accepted
  * MIR (Master Plan §17).
  */
-export type CodegenIceCode = "F0901" | "F0903" | "F0904" | "F0905" | "F0906" | "F0907";
+export type CodegenIceCode = "F0901" | "F0903" | "F0904" | "F0905" | "F0906" | "F0907" | "F0908";
 
 /**
  * Callback invoked when a Phase 10 lowering hole is hit.
@@ -47,6 +47,9 @@ export const F0906_POISON_AT_CODEGEN: CodegenIceCode = "F0906";
 /** `F0907`: unsubstituted `TypeVar` / associated type reached C layout. */
 export const F0907_UNSUBSTITUTED_TYPEVAR: CodegenIceCode = "F0907";
 
+/** `F0908`: an emit-worthy specialization was neither emitted nor covered by a reused artifact. */
+export const F0908_UNPLACED_SPECIALIZATION: CodegenIceCode = "F0908";
+
 /**
  * Canonical ICE message prefix required by Master Plan §17 (C mapping holes
  * are internal compiler errors, not user language diagnostics).
@@ -69,5 +72,7 @@ export function codegenIceMessage(code: CodegenIceCode, detail: string): string 
       return `internal compiler error: Error-typed or cycle-placeholder Opaque value reached C codegen (${detail})`;
     case "F0907":
       return `internal compiler error: unsubstituted TypeVar reached C layout (${detail})`;
+    case "F0908":
+      return `internal compiler error: specialization has no definition in any emitted or reused translation unit (${detail})`;
   }
 }

@@ -25,9 +25,9 @@
  * that specific witness.
  */
 
-import type { ConformDecl, TypeNode, WhereClause } from "../phase3_parser/AstNodes";
+import type { ConformDecl, ConformMember, TypeNode, WhereClause } from "../phase3_parser/AstNodes";
 import type { SourceSpan } from "../common/Span";
-import type { DefId, ModuleId } from "../common/Symbol";
+import type { DefId, ModuleId, SymbolEntry } from "../common/Symbol";
 import { createHash } from "node:crypto";
 
 /**
@@ -169,9 +169,19 @@ export class ConformanceEnv {
  *
  * The UUID is derived from a SHA-256 hash of:
  *  - The target module's namespace path.
- *  - The target type's source-level name.
- *  - The interface's source-level name.
+ *  - The target type's CANONICAL REFERENCE: the declaring module's namespace
+ *    path plus the symbol's source name (`core.ops::Money`) — never the raw
+ *    DefId numeral, which is an insertion-order index that renumbers when any
+ *    upstream declaration is added and would change every downstream witness
+ *    UUID.
+ *  - The interface's canonical reference (same discipline).
  *  - A canonical stringification of the `where` clauses.
+ *  - Canonical stringifications of the source-level `TypeNode`s when the
+ *    caller supplies them (parameterized targets / interfaces).
+ *  - The CANONICAL MEMBER SIGNATURES of the conform block (Spec §11.4.5:
+ *    the hash input includes the block's canonical lowered-method-signature
+ *    text) when the caller supplies them — editing a member's signature is
+ *    a semantic change to the witness and MUST change its UUID.
  *
  * The result is truncated to 128 bits (32 hex chars) and prefixed with `0x`.
  *
@@ -179,6 +189,13 @@ export class ConformanceEnv {
  * @param targetType       - The target type's DefId (resolved by the binder).
  * @param interfaceType    - The interface's DefId (resolved by the binder).
  * @param whereClauses     - The conformance's `where` clauses.
+ * @param lookup           - The def-table lookup used to derive canonical
+ *                           references (the caller owns the def table).
+ * @param ifaceTypeNode    - The interface's source `TypeNode`, when available.
+ * @param targetTypeNode   - The target's source `TypeNode`, when available.
+ * @param members          - The conform block's members, canonicalized via
+ *                           {@link canonicalizeConformMembers} (§11.4.5
+ *                           input), when available.
  * @returns A stable, branded `WitnessId`.
  */
 export function computeWitnessId(
@@ -186,15 +203,17 @@ export function computeWitnessId(
   targetType: DefId,
   interfaceType: DefId,
   whereClauses: readonly WhereClause[],
+  lookup: DefRefLookup,
   ifaceTypeNode?: TypeNode,
   targetTypeNode?: TypeNode,
+  members?: readonly ConformMember[],
 ): WitnessId {
   const hasher = createHash("sha256");
   hasher.update(moduleNamespace, "utf8");
   hasher.update("\u0000");
-  hasher.update(String(targetType));
+  hasher.update(canonicalDefRef(targetType, lookup), "utf8");
   hasher.update("\u0000");
-  hasher.update(String(interfaceType));
+  hasher.update(canonicalDefRef(interfaceType, lookup), "utf8");
   hasher.update("\u0000");
   if (ifaceTypeNode) {
     hasher.update(canonicalizeType(ifaceTypeNode), "utf8");
@@ -205,8 +224,128 @@ export function computeWitnessId(
     hasher.update("\u0000");
   }
   hasher.update(canonicalizeWhereClauses(whereClauses), "utf8");
+  hasher.update("\u0000");
+  if (members !== undefined) {
+    hasher.update(canonicalizeConformMembers(members), "utf8");
+  }
   const hex: string = hasher.digest("hex").slice(0, 32);
   return makeWitnessId(`0x${hex}`);
+}
+
+/**
+ * Canonicalize a `conform` block's members into a deterministic signature
+ * text for the §11.4.5 witness-identity hash.
+ *
+ * Per-member the text captures every identity-bearing signature component —
+ * member kind, name (with its §11.7 hygiene tag), generic parameters,
+ * parameter types, return type, and the member's own `where` clauses —
+ * canonicalized through the SAME {@link canonicalizeType} /
+ * {@link canonicalizeWhereClauses} machinery the header uses. Member order
+ * is source order, which is deterministic for a given source text.
+ *
+ * This is deliberately a SIGNATURE hash, not a body hash: a conform member's
+ * body flows through the AMU Sec-4 `irHash` channel (§14.3.2 Body/IR
+ * diffing, `CacheManager.diffConformances`), which catches body edits for
+ * invalidation; the UUID identity captures the block's DECLARATION shape.
+ *
+ * @param members - The conform block's members.
+ * @returns The canonical signature text.
+ */
+export function canonicalizeConformMembers(members: readonly ConformMember[]): string {
+  const parts: string[] = [String(members.length)];
+  for (const m of members) {
+    if (m.kind === "Fun") {
+      const generics: string =
+        m.generics === null
+          ? "-"
+          : m.generics.params
+              .map((g) =>
+                g.kind === "Type"
+                  ? `T:${declIdentText(g.name)}:${g.hktArity}`
+                  : `C:${declIdentText(g.name)}:${canonicalizeType(g.ty)}`,
+              )
+              .join(";");
+      const params: string = m.params.params
+        .map((p) => {
+          if (p.kind === "Regular") {
+            return `${p.const ? "const " : ""}${canonicalizeType(p.ty)}`;
+          }
+          return p.kind === "TypeParam" ? `type:${declIdentText(p.name)}` : "...";
+        })
+        .join(";");
+      const ret: string = m.retType === null ? "-" : canonicalizeType(m.retType);
+      const wheres: string = canonicalizeWhereClauses(m.whereClauses);
+      parts.push(`F(${declIdentText(m.name)}|${generics}|${params}|${ret}|${wheres})`);
+    } else if (m.kind === "Const") {
+      parts.push(`C(${declIdentText(m.name)}:${canonicalizeType(m.ty)})`);
+    } else if (m.kind === "TypeAlias") {
+      parts.push(
+        `A(${declIdentText(m.name)}${m.opaque ? ":opaque" : m.aliased === null ? "" : `:${canonicalizeType(m.aliased)}`})`,
+      );
+    } else if (m.kind === "Delegate") {
+      const targets: string = m.targets.map(declIdentText).join(",");
+      parts.push(`D(${targets}>${declIdentText(m.toField)})`);
+    } else {
+      parts.push("Err()");
+    }
+  }
+  return parts.join(",");
+}
+
+/**
+ * The canonical text of a declaration identifier: its name plus its §11.7
+ * hygiene tag (absent / `0` = untagged), so quote-synthesized members and
+ * user-written members of the same name never collapse to one identity.
+ *
+ * @param id - The declaration identifier.
+ * @returns The canonical text.
+ */
+function declIdentText(id: {
+  readonly kind: string;
+  readonly name?: string;
+  readonly hygieneId?: number;
+}): string {
+  const name: string = id.kind === "Name" ? (id.name ?? "") : `<${id.kind}>`;
+  const hygiene: number = id.hygieneId ?? 0;
+  return hygiene === 0 ? name : `${name}#h${hygiene}`;
+}
+
+/**
+ * The def-table lookup `computeWitnessId` / {@link canonicalDefRef} use to
+ * derive canonical references: the caller owns the def table; this callback
+ * resolves a DefId to its symbol entry (name + declaring module).
+ */
+export type DefRefLookup = (defId: DefId) => SymbolEntry | undefined;
+
+/**
+ * The canonical reference of a nominal declaration: its declaring module's
+ * namespace path plus its source name (e.g. `core.ops::Money`).
+ *
+ * Module symbols (and parentless synthetics such as builtins) use their own
+ * name, which for modules IS the namespace path. A DefId whose entry cannot
+ * be resolved falls back to a `#<numeral>` marker — that path is taken only
+ * for synthetic/reserved identities whose numerals are compiler-stable by
+ * construction; every registered declaration resolves to its stable
+ * namespace-qualified name, so witness identity is unaffected by DefId
+ * renumbering.
+ *
+ * @param defId  - The nominal declaration's DefId.
+ * @param lookup - The def-table lookup.
+ * @returns The canonical reference string.
+ */
+export function canonicalDefRef(defId: DefId, lookup: DefRefLookup): string {
+  const entry: SymbolEntry | undefined = lookup(defId);
+  if (entry === undefined) {
+    return `#${defId as number}`;
+  }
+  if (entry.parentModule === null) {
+    return entry.name;
+  }
+  const moduleEntry: SymbolEntry | undefined = lookup(entry.parentModule);
+  if (moduleEntry === undefined) {
+    return `#${defId as number}`;
+  }
+  return `${moduleEntry.name}::${entry.name}`;
 }
 
 /**

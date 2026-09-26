@@ -75,7 +75,24 @@ export function makeLocalId(raw: number): LocalId {
  * `Place.projections` in order.
  */
 export type Projection =
-  | { readonly kind: "Field"; readonly index: number }
+  | {
+      readonly kind: "Field";
+      readonly index: number;
+      /**
+       * Present ONLY when the field access was lowered through an
+       * open-structural-record generic bound (Spec §4.5 anonymous
+       * generic desugaring): `index` is then the BOUND RECORD's
+       * canonical (alphabetical) index — a placeholder that is only
+       * valid for a `StructRecord` layout — and `deferredName` carries
+       * the source field name so monomorphization can recompute the
+       * CONCRETE receiver type's field index (declaration order for
+       * nominal structs) after the TypeVar is substituted. Bodies
+       * carrying deferred projections are generic templates; the AMU
+       * Sec5 codec round-trips the name for the defensible case where
+       * one is nonetheless serialized.
+       */
+      readonly deferredName?: string;
+    }
   | { readonly kind: "Deref" }
   | { readonly kind: "Index"; readonly offset: Operand }
   | { readonly kind: "Subslice"; readonly from: Operand; readonly to: Operand }
@@ -129,7 +146,7 @@ export type Constant =
   | { readonly kind: "Bool"; readonly value: boolean }
   | { readonly kind: "Char"; readonly value: number }
   | { readonly kind: "Null"; readonly type: TypeId }
-  | { readonly kind: "Str"; readonly value: string }
+  | { readonly kind: "Str"; readonly value: string; readonly type?: TypeId }
   | { readonly kind: "Bytes"; readonly value: Uint8Array }
   | { readonly kind: "GlobalRef"; readonly defId: DefId; readonly type: TypeId };
 
@@ -160,6 +177,9 @@ export type BinaryOp =
   | "AddChecked"
   | "SubChecked"
   | "MulChecked"
+  | "WrapAdd"
+  | "WrapSub"
+  | "WrapMul"
   | "BitAnd"
   | "BitOr"
   | "BitXor"
@@ -258,7 +278,34 @@ export type MirInstr =
       readonly span?: SourceSpan;
     }
   | { readonly kind: "Return"; readonly value: Operand; readonly span?: SourceSpan }
-  | { readonly kind: "Drop"; readonly place: Place; readonly span?: SourceSpan }
+  | {
+      readonly kind: "Drop";
+      readonly place: Place;
+      /**
+       * Drop-elaboration guard (Spec §5.2 static drop
+       * analysis): the raw `LocalId` of a Bool flag local that is `true`
+       * when the dropped place has been MOVED FROM on the executing path
+       * (the flag is reset at every re-initialization of the place). When
+       * present, the C lowering skips the finalizer when the flag holds —
+       * an unwinding or scope-exit drop of a conditionally-moved binding
+       * must not finalize moved-from (possibly re-owned) storage.
+       * `undefined` = unconditional drop (the place is never moved-from
+       * in this body).
+       */
+      readonly guard?: LocalId;
+      /**
+       * Companion initialization guard for the drop-of-old-value
+       * elaboration at reassignment coordinates (Plan line 2081): the
+       * raw `LocalId` of a Bool flag local that is `true` when the place
+       * HOLDS a live value on the executing path. Sticky (set at each
+       * re-initialization, never reset). When present, the C lowering
+       * runs the finalizer only when this flag holds — a reassignment's
+       * old-value drop must not finalize never-initialized storage on
+       * first-assignment paths.
+       */
+      readonly guardInitialized?: LocalId;
+      readonly span?: SourceSpan;
+    }
   | {
       readonly kind: "Suspend";
       readonly resumeBlock: BlockId;
@@ -355,14 +402,29 @@ export interface BasicBlock {
  * intercepts the block, registers its statements with the panic-unwind
  * machinery, and executes them immediately prior to the `DONE` state
  * and on the `CANCEL` branch (Master Plan §17.14). Synchronous bodies
- * do not use this record — their deferred expressions are lowered
- * inline at every MIR scope-exit path.
+ * also record sites (with `flagLocal`) so the C-emitter can register the
+ * deferred statements with the §17.9 panic-unwind cleanup block; their
+ * normal-path executions remain inline at each scope-exit path.
  */
 export interface DeferSite {
   /** The side block holding the deferred expression's instructions. */
   readonly blockId: BlockId;
   /** The source span of the `defer` expression. */
   readonly span?: SourceSpan;
+  /**
+   * The completion-flag local for a SYNCHRONOUS defer site (Spec §7.4
+   * "defer runs on ... panic unwinding" / Master Plan §17.9).
+   *
+   * Sync defers execute inline on every normal scope-exit path AND from
+   * the function's panic-unwind cleanup block. The flag local makes the
+   * two paths mutually exclusive (each defer runs exactly once): the
+   * builder emits `flag = false` where the `defer` statement executes
+   * (re-arming it on loop re-entry), `flag = true` after each inline
+   * execution, and the cleanup block guards the registered text with
+   * `if (!flag) { ...; flag = true; }`. Absent for async sites (§17.14
+   * poll-path defers have no inline copies and need no flag).
+   */
+  readonly flagLocal?: LocalId;
 }
 
 /**

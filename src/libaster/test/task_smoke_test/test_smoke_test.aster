@@ -1,4 +1,4 @@
-module task_smoke_test
+module test_smoke_test
 
 use std.{println}
 use core.{Add, Duplicate, Finalizer}
@@ -193,9 +193,17 @@ end
 //    Task system using async fun, spawn, and await. The bespoke Counter
 //    and LabeledCounter types exercise Duplicate and Finalizer
 //    conformances inside the async pipeline.
+//
+//    Spec §12.1: calling the `async fun orchestrate` does not run it —
+//    it yields the dormant `Task[U64]` state machine. `main` is
+//    strictly synchronous (Spec §14.7.1), so the task is consumed by
+//    the blocking join: `await` of a `Task[T]` in a synchronous
+//    function polls the machine to completion on the calling thread
+//    (Spec §14.7.1 "explicitly block the main thread", §12.7.2 join
+//    hooks).
 // ----------------------------------------------------------------------------
 pub fun main() -> I32 do
-    let total: U64 = orchestrate()
+    let total: U64 = await orchestrate()
     println("{}", total)
     0
 end

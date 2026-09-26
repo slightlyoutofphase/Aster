@@ -35,8 +35,9 @@ import type {
   Projection,
   LocalDecl,
 } from "../mir/MirNodes";
-import type { TypeInterner, TypeId, TypeRepr, PrimitiveType } from "../common/Types";
-import { primType } from "../common/Types";
+import type { TypeInterner, TypeId, TypeRepr } from "../common/Types";
+import { primType, fingerprintTypeRepr } from "../common/Types";
+import { lengthExceedsExactRange } from "../common/LengthGuard";
 import type { DefId, SymbolEntry } from "../common/Symbol";
 import type { DefTable } from "../phase4_resolve/DefTable";
 import type {
@@ -48,8 +49,10 @@ import type { MirFunction, LocalId, DeferSite } from "../mir/MirNodes";
 import { place as mirPlace } from "../mir/MirNodes";
 import { CEmitter } from "./CEmitter";
 import { CTypeLayout } from "./CTypeLayout";
-import { CExprLowering } from "./CExprLowering";
+import type { CTypeRecord } from "./CTypeLayout";
+import { CExprLowering, utf8ByteLength } from "./CExprLowering";
 import { CPanicUnwind, emitPanicCall } from "./CPanicUnwind";
+import { escapeCStringLiteral } from "./CExprLowering";
 import {
   mangleLocalName,
   mangleBlockLabel,
@@ -61,6 +64,11 @@ import type { CVtableBuilder } from "./CVtableBuilder";
 import { CClosureLowering, type ClosureSite, type ClosureCapture } from "./CClosureLowering";
 import type { ClosureSiteMetadata, AsyncBlockSiteMetadata } from "../phase8_borrow/CfgBuilder";
 import { sanitizeCIdent } from "./CTypeLayout";
+import {
+  buildSumArmInjection,
+  findSumArmIndexForInjection as findSumArmIndexForInjectionShared,
+  type SumInjectionSequence,
+} from "./SumInjection";
 import { ok, err, notFound, type NotFound, type LookupResult, type Result } from "../common/Result";
 import { builtinDefIdByName } from "../common/Builtins";
 import {
@@ -71,8 +79,7 @@ import {
 } from "./CAsyncLowering";
 
 /**
- * The per-function shared panic landing label (codegen improvement
- * review Finding 9 item 4). Labels are function-scoped in C, and each
+ * The per-function shared panic landing label. Labels are function-scoped in C, and each
  * `CStmtLowering` instance lowers exactly one C function body (sync
  * body, closure body, or async poll — the last of which never uses the
  * landing), so a single fixed identifier cannot collide.
@@ -100,7 +107,7 @@ function isBare(p: Place): boolean {
 
 /**
  * Whether an rvalue is one of the shapes whose C lowering is a valid
- * condition expression (codegen improvement review Finding 5). Used by
+ * condition expression. Used by
  * {@link CStmtLowering.computeBranchCondInlineSites} to restrict
  * branch-condition inlining to Bool-valued rvalues: comparison and
  * logical `BinOp`s, `UnaryOp` `Not`, `Use`, and `Cast`.
@@ -143,8 +150,7 @@ function isBoolRvalue(rv: Rvalue): boolean {
 }
 
 /**
- * One dispatch case of a match-switch plan (codegen improvement review
- * Finding 6).
+ * One dispatch case of a match-switch plan.
  */
 interface MatchSwitchCase {
   /** The enum tag (variant index) this case dispatches on. */
@@ -154,8 +160,7 @@ interface MatchSwitchCase {
 }
 
 /**
- * An emission-side `switch` plan for a lowered `match` test chain
- * (codegen improvement review Finding 6).
+ * An emission-side `switch` plan for a lowered `match` test chain.
  *
  * The CfgBuilder lowers `match` per Master Plan §17.24 as a linear chain
  * of test blocks, each `Assign`ing a discriminant, `Assign`ing an `Eq`
@@ -341,7 +346,7 @@ export class CStmtLowering {
    * top-level `var static` (Spec §17.18); the expression lowering
    * emits the raw mangled global symbol for any `Place` that
    * references it, and the declaration loop skips it (the global is
-   * already declared at file scope by {@link CDeclLowering}).
+   * already declared at file scope by the CCodegen emission passes).
    */
   private readonly globalDefIds: Map<number, DefId>;
   /**
@@ -353,7 +358,7 @@ export class CStmtLowering {
    */
   private readonly localCTypes: Map<number, string>;
   /**
-   * Branch-condition inline sites (codegen improvement review Finding 5).
+   * Branch-condition inline sites.
    *
    * Maps a Bool temp local id to the rvalue of its unique writer, for
    * temps whose only consumer is the `Branch` immediately following the
@@ -366,8 +371,7 @@ export class CStmtLowering {
    */
   private branchCondInline: Map<number, Rvalue> = new Map<number, Rvalue>();
   /**
-   * Match-switch plans keyed by the head block id (codegen improvement
-   * review Finding 6). Computed per body by
+   * Match-switch plans keyed by the head block id. Computed per body by
    * {@link computeMatchSwitchChains}; consulted by {@link lowerBlock}
    * (to replace the head's trailing test group with a C `switch`) and
    * by the block-iteration loops (to skip consumed chain blocks).
@@ -380,9 +384,21 @@ export class CStmtLowering {
    */
   private matchSwitchConsumedBlocks: Set<number> = new Set<number>();
   /**
+   * `defer` side blocks already registered with the panic-unwind
+   * machinery (Master Plan §17.9 / §17.14).
+   *
+   * {@link preRegisterDeferSites} registers every site up front — the
+   * §17.9 cleanup-frame decision must be final before any `Return` is
+   * lowered — and the block-walk intercepts re-attempt registration as
+   * they skip the side blocks. The guard makes registration idempotent
+   * so a site's statements are never registered (and thus never
+   * executed) twice.
+   */
+  private readonly registeredDeferBlocks: Set<number> = new Set<number>();
+  /**
    * Locals whose unique writer is a materialization of a top-level
    * `const` item — `Assign(_lN, Use(Const GlobalRef T)))` where `T` is
-   * a `constant` DefId (codegen improvement review Finding 9 item 5).
+   * a `constant` DefId.
    *
    * A shared borrow / immutable `Ref` of such a local can address the
    * const item's own C definition (`static const … _aster_pkg__T`)
@@ -397,14 +413,14 @@ export class CStmtLowering {
   private constItemMaterials: Map<number, DefId> = new Map<number, DefId>();
   /**
    * Whether any `panic` terminator in this body has jumped to the shared
-   * panic landing label (codegen improvement review Finding 9 item 4).
+   * panic landing label.
    * The landing block itself is emitted once at the end of the function
    * body (just before the cleanup-frame epilogue) iff this flag is set.
    */
   private panicLandingUsed: boolean = false;
   /**
    * The signature checker (used to resolve callee return types for
-   * Error-typed local refinement in {@link refineFromCall}).
+   * Error-typed return-local refinement in {@link refineReturnValueLocals}).
    */
   private readonly checker: SignatureChecker;
   /**
@@ -469,6 +485,28 @@ export class CStmtLowering {
    */
   private readonly vtableBuilder: CVtableBuilder | null;
   /**
+   * Prescan (discovery) mode.
+   *
+   * The string-literal-pool pre-pass and the mono pre-pass run the FULL
+   * body lowering against a throwaway `CEmitter` with the artifact-owning
+   * collaborators deliberately nulled (vtableBuilder, closureLowering,
+   * asyncLowering) so no vtable pair / closure / async artifact is
+   * registered twice. Because `vtableBuilder` is null there, the
+   * concrete→`any Interface` argument coercion cannot run — and previously
+   * the call-argument fallback then fired its fail-closed F0903 gates
+   * DURING the prescan, ICE-ing legal programs before the real emission
+   * pass (which has the builder) ever ran.
+   *
+   * In prescan mode the call-argument coercion machinery is skipped
+   * entirely: operand expressions are still lowered (string-literal
+   * interning, interface-callee discovery, demand mono all keep
+   * working), but the materialized argument text and the emission-context
+   * invariants belong to the real pass alone. Any genuine type mismatch
+   * still fails loudly — in the real emission pass, where those invariants
+   * are enforceable.
+   */
+  public prescanMode: boolean = false;
+  /**
    * Per-function closure-site metadata (Master Plan §17.7).
    *
    * Built into a {@link closureSiteByLocalId} map at constructor time
@@ -514,6 +552,20 @@ export class CStmtLowering {
    * Per-function `async do` sites (Master Plan §17.13).
    */
   private readonly asyncBlockSites: readonly AsyncBlockSiteMetadata[] = [];
+  /**
+   * Frame fields that nested-body lowerings request on the CURRENTLY
+   * emitting async site (Master Plan §17.13 #2).
+   *
+   * A closure created inside an async poll body stores its env-struct
+   * pointer in the closure value, which lives on the coroutine frame —
+   * the env struct must live there too: a poll-function stack local
+   * dies at every `return ASTER_POLL_PENDING`, so a closure called
+   * after a suspend would dereference a dangling env. In poll mode the
+   * closure placeholder appends its env struct here instead of emitting
+   * a stack local, and the site registration merges these into
+   * `frameFields`.
+   */
+  private readonly extraAsyncFrameFields: AsyncFrameField[] = [];
   /** Lookup from Task-local id → async-block site. */
   private readonly asyncBlockSiteByLocalId: Map<number, AsyncBlockSiteMetadata>;
   /** Shared async-lowering sink; `null` during string-literal prescan. */
@@ -534,7 +586,7 @@ export class CStmtLowering {
   private existentialTempCounter: number = 0;
   /**
    * Monotonic counter for compound-literal materialisation temporaries
-   * (Master Plan §17 Issue 3). Per-function to avoid name collisions
+   * (Master Plan §17). Per-function to avoid name collisions
    * across multiple call sites within the same function body.
    */
   private compoundLiteralTempCounter: number = 0;
@@ -653,10 +705,21 @@ export class CStmtLowering {
     // When in closure body mode, skip declarations — they were
     // already emitted by lowerClosureBodyInternal.
     if (this.closureBodyMode) {
+      // Closure bodies get the same §17.9 cleanup frame as top-level
+      // functions when they contain synchronous defers: a panic inside
+      // the closure (or a callee) must unwind through the closure's own
+      // frame and run its pending defers. The frame declarations come
+      // after the closure's local declarations (still before any
+      // statement) and every Return inside routes through
+      // translateReturn to the cleanup label.
+      this.preRegisterDeferSites(body);
+      this.panic.emitFinalResultDecl(emitter);
+      this.panic.emitPrologue(emitter);
       this.emitBlocks(emitter, body);
-      // Finding 9 item 4: closure bodies share the same panic-landing
+      // Closure bodies share the same panic-landing
       // scheme; the label lands at the closure function's tail.
       this.emitPanicLandingBlock(emitter);
+      this.panic.emitEpilogue(emitter);
       return;
     }
     // Register every local's TypeId so subsequent Assign/Move/Copy
@@ -681,7 +744,36 @@ export class CStmtLowering {
     // compiler rejects `(void*) & 0xE0`. Recover the concrete type from
     // the rvalue's own `.type` field when available.
     this.refineErrorTypedLocals(body);
-    // Compute the set of reachable blocks (Issue 15). Unreachable blocks
+    // Populate the local C-type map BEFORE the defer sites are
+    // pre-registered: `registerDeferBlockStatements` lowers each defer
+    // body's chain into a throwaway emitter, and that lowering consults
+    // `localCTypes` (via the operand C-type helpers) to keep its casts
+    // identical to the inline emission. The declaration loop below
+    // re-runs the same computation when it emits each declaration.
+    for (const local of body.locals) {
+      if (local.globalDefId !== undefined) {
+        continue;
+      }
+      if (local.envMapping !== undefined) {
+        continue;
+      }
+      const refinedTypeId: TypeId | undefined = this.localTypes.get(local.id);
+      const effectiveTypeId: TypeId = refinedTypeId ?? local.type;
+      this.localCTypes.set(local.id, this.layout.layoutOf(effectiveTypeId).cTypeName);
+    }
+    // Pre-register every `defer` site BEFORE the declarations are
+    // emitted: the registered statement texts name the locals the
+    // deferred statements read, and those locals must be declared
+    // `volatile` (C11 7.13.2.1p3 — non-volatile objects modified
+    // between setjmp and longjmp are indeterminate when the cleanup
+    // block reads them). See computeUnwindVolatileLocalIds. The shared
+    // expression-lowering maps must be wired BEFORE this point: the
+    // throwaway-emitter defer lowering resolves operand types through
+    // them, and a stale/absent map mis-types the defer's own temps.
+    this.expr.setLocalTypeMap(this.localTypes);
+    this.expr.setGlobalDefIdMap(this.globalDefIds);
+    this.preRegisterDeferSites(body);
+    // Compute the set of reachable blocks. Unreachable blocks
     // (e.g. blocks after an unconditional Return/Goto that have no
     // predecessors) would emit dead C labels, triggering GCC's
     // -Wunused-label warning. We skip emitting them entirely.
@@ -705,19 +797,19 @@ export class CStmtLowering {
     // hard error).
     const paramAssignments: string[] = [];
     // Locals that are read / address-taken in the body — used to apply
-    // `__attribute__((unused))` only where a decl is legitimately unread
+    // `ASTER_UNUSED` only where a decl is legitimately unread
     // (e.g. an unused parameter), not on every local by default.
     const readLocals: Set<number> = this.collectReadLocalIds(body);
-    // Finding 5 + Finding 6: precompute branch-condition inline sites and
+    // Precompute branch-condition inline sites and
     // match-switch plans. Temps whose stores are inlined / folded into a
     // switch are no longer read (nor written) in C, so they must be
-    // treated as unread for the `__attribute__((unused))` decision below.
+    // treated as unread for the `ASTER_UNUSED` decision below.
     this.branchCondInline = this.computeBranchCondInlineSites(body);
     const switchAnalysis: ReturnType<typeof this.computeMatchSwitchChains> =
       this.computeMatchSwitchChains(body);
     this.matchSwitchPlans = switchAnalysis.plans;
     this.matchSwitchConsumedBlocks = switchAnalysis.consumed;
-    // Finding 9 item 5: precompute const-item materialization locals for
+    // Precompute const-item materialization locals for
     // the shared-borrow / immutable-Ref address-of rewrites.
     this.computeConstItemMaterializations(body);
     for (const inlineId of this.branchCondInline.keys()) {
@@ -727,13 +819,21 @@ export class CStmtLowering {
       readLocals.delete(excludedId);
     }
     // Locals that are whole-local assigned before any read — per
-    // Master Plan §17 Issue 7, these do not need zero-init.
+    // Master Plan §17, these do not need zero-init.
     const assignedLocals: Set<number> = this.collectAssignedLocalIds(body);
+    // C11 7.13.2.1p3: locals read by the §17.9 cleanup block after a
+    // longjmp (the deferred statements' operands and the completion
+    // flags) must be volatile-qualified, or their values are
+    // indeterminate. Probe-proven silent-wrong-data without it: the
+    // completion flag kept its pre-longjmp value only by
+    // optimization-dependent accident, double-running an already-fired
+    // defer.
+    const unwindVolatileLocals: Set<number> = this.computeUnwindVolatileLocalIds(body);
     for (const local of body.locals) {
       const localIdNum: number = local.id;
       // Global-alias locals (synthetic aliases for top-level `var static`
       // globals, Spec §17.18) are NOT declared as C locals — the global
-      // is already declared at file scope by {@link CDeclLowering}.
+      // is already declared at file scope by the CCodegen emission passes.
       // Emitting `_l{N} = {0};` would shadow the global and break the
       // assignment. Skip the declaration entirely; the expression
       // lowering emits the raw mangled global symbol for any `Place`
@@ -819,6 +919,13 @@ export class CStmtLowering {
                 `${localName} = ((${record.cTypeName})((uintptr_t)(_arg${localIdNum - 1})));`,
               );
             } else {
+              // Fail closed. The previous fallback assigned NULL
+              // to a non-scalar parameter local — invalid C for a struct
+              // and silently wrong data for any layout where it compiled.
+              this.expr.reportIce(
+                "F0903",
+                `parameter ${localName} (C type ${record.cTypeName}) has no representable copy from its argument; the previous fallback assigned NULL`,
+              );
               paramAssignments.push(`${localName} = NULL;`);
             }
           } else if (isParamScalarOrPointer && paramCTypeName !== null && isParamPointer) {
@@ -848,7 +955,7 @@ export class CStmtLowering {
         continue;
       }
       const zstMarker: string = isZstDecl ? " /* ZST */" : "";
-      // Per Master Plan §17 Issue 7: Emit a plain uninitialised
+      // Per Master Plan §17: Emit a plain uninitialised
       // declaration for any local that is guaranteed by the MIR to be
       // written before any read. Reserve `{0}` exclusively for true
       // zero-initialisation points required by the language semantics.
@@ -857,9 +964,26 @@ export class CStmtLowering {
       // lifetime bugs where a temporary's value is used after its
       // lifetime has ended.
       const isAssignedBeforeRead: boolean = assignedLocals.has(localIdNum);
-      const initSuffix: string = isZstDecl ? " = {}" : isAssignedBeforeRead ? "" : " = {0}";
-      const unusedAttr: string = readLocals.has(localIdNum) ? "" : " __attribute__((unused))";
-      emitter.appendLine(`${cTypeName} ${localName}${unusedAttr}${initSuffix};${zstMarker}`);
+      // §17.9 defer completion-flag locals are a true semantic
+      // zero-initialization point: the cleanup block reads the flag on
+      // the unwind path, where no inline assignment may have run yet.
+      // The MIR's arm/store instructions do NOT satisfy the
+      // initialization requirement.
+      const isDeferFlagLocal: boolean = this.deferFlagLocalIds(body).has(localIdNum);
+      const initSuffix: string = isZstDecl
+        ? " = {}"
+        : isDeferFlagLocal || !isAssignedBeforeRead
+          ? " = {0}"
+          : "";
+      const unusedAttr: string = readLocals.has(localIdNum) ? "" : " ASTER_UNUSED";
+      // `volatile` is emitted as a SUFFIX qualifier on the C type so it
+      // qualifies the DECLARED object for every C type shape: for a
+      // pointer-typed local `uint8_t* volatile _lN` (volatile pointer
+      // object — `volatile uint8_t*` would instead qualify the pointee).
+      const volatileSuffix: string = unwindVolatileLocals.has(localIdNum) ? " volatile" : "";
+      emitter.appendLine(
+        `${cTypeName}${volatileSuffix} ${localName}${unusedAttr}${initSuffix};${zstMarker}`,
+      );
     }
     // Emit the parameter-copy assignments after all local declarations
     // (C requires all declarations to appear before statements in a block,
@@ -869,24 +993,23 @@ export class CStmtLowering {
     for (const assign of paramAssignments) {
       emitter.appendLine(assign);
     }
+    this.preRegisterDeferSites(body);
     this.panic.emitFinalResultDecl(emitter);
     this.panic.emitPrologue(emitter);
     for (const block of body.blocks) {
-      // Master Plan §17.14: `defer` side blocks are registered with the
-      // panic-unwind machinery instead of being emitted inline (see
-      // emitBlocks). Synchronous bodies carry no defer sites — their
-      // deferred expressions lower inline at each scope-exit path —
-      // but the intercept stays symmetric for AMU-loaded bodies.
+      // Master Plan §17.14 + §17.9: `defer` side blocks are registered
+      // with the panic-unwind machinery (see preRegisterDeferSites —
+      // registration is idempotent) instead of being emitted inline.
       if ((body.deferSites ?? []).some((s: DeferSite): boolean => s.blockId === block.id)) {
-        this.registerDeferBlockStatements(block);
+        this.registerDeferBlockStatements(block, this.deferSiteForBlock(body, block.id));
         continue;
       }
-      // Finding 6: test-chain blocks consumed by a match `switch` are
+      // Test-chain blocks consumed by a match `switch` are
       // folded into the head block's switch statement.
       if (this.matchSwitchConsumedBlocks.has(block.id)) {
         continue;
       }
-      // Skip unreachable blocks (Issue 15). A block is unreachable if it
+      // Skip unreachable blocks. A block is unreachable if it
       // has no predecessors AND is not the entry block (block 0). Emitting
       // dead blocks produces unused C labels (GCC -Wunused-label).
       if (!reachableBlocks.has(block.id)) {
@@ -894,7 +1017,7 @@ export class CStmtLowering {
       }
       this.lowerBlock(emitter, block);
     }
-    // Finding 9 item 4: one shared panic landing block per function.
+    // One shared panic landing block per function.
     // Every `panic` terminator (the handle-expansion error paths and
     // explicit `panic` statements) jumps here instead of carrying its
     // own inline `aster_panic` call after its (distinct) drop list.
@@ -903,8 +1026,7 @@ export class CStmtLowering {
   }
 
   /**
-   * Emit the jump to the shared panic landing block (codegen improvement
-   * review Finding 9 item 4) and mark the landing as used so the
+   * Emit the jump to the shared panic landing block and mark the landing as used so the
    * function tail emits it exactly once.
    *
    * The drops that precede each panic path stay per-path (they name
@@ -942,13 +1064,13 @@ export class CStmtLowering {
     }
     emitter.appendBlank();
     emitter.appendRaw(`${PANIC_LANDING_LABEL}:`);
-    emitter.appendLine(" __attribute__((unused));");
+    emitter.appendLine(" ASTER_UNUSED;");
     emitter.appendLine(emitPanicCall('"panic"'));
   }
 
   /**
    * The C type name of an rvalue's result when it can be determined
-   * statically (codegen improvement review Finding 9 item 1).
+   * statically.
    *
    * `Ref` / `Ptr` / `Len` / `Discriminant` rvalues have no statically
    * declared result type in MIR and yield `null`; Error-poisoned types
@@ -995,8 +1117,8 @@ export class CStmtLowering {
   }
 
   /**
-   * The C type name of an operand when statically known (Finding 9
-   * item 1 helper); `null` when unknown or Error-poisoned.
+   * The C type name of an operand when statically known; `null` when
+   * unknown or Error-poisoned.
    *
    * @param op - The operand to inspect.
    * @returns The C type name, or `null`.
@@ -1020,8 +1142,8 @@ export class CStmtLowering {
 
   /**
    * Emit a scalar assignment with the destination cast unless the
-   * rvalue's C type already equals the destination's (codegen
-   * improvement review Finding 9 item 1) — a provably no-op cast.
+   * rvalue's C type already equals the destination's — a provably
+   * no-op cast.
    *
    * @param rvalue         - The assigned rvalue (for C-type lookup).
    * @param dest           - The lowered destination expression.
@@ -1044,7 +1166,7 @@ export class CStmtLowering {
 
   /**
    * The C type name of a direct callee's return value when statically
-   * known (codegen improvement review Finding 9 item 1); `null` for
+   * known; `null` for
    * indirect callees, raising callees (whose C result is a `Result`
    * record handled separately), and Error-poisoned signatures.
    *
@@ -1079,8 +1201,8 @@ export class CStmtLowering {
 
   /**
    * Build the return-value expression with the declared-return-type
-   * cast unless the value's C type already equals it (codegen
-   * improvement review Finding 9 item 1) — a provably no-op cast.
+   * cast unless the value's C type already equals it — a provably
+   * no-op cast.
    *
    * @param value            - The returned MIR operand.
    * @param valueExpr        - The lowered value expression.
@@ -1106,7 +1228,7 @@ export class CStmtLowering {
   }
 
   private emitBlocks(emitter: CEmitter, body: MirBody): void {
-    // Finding 5 + Finding 6: precompute branch-condition inline sites and
+    // Precompute branch-condition inline sites and
     // match-switch plans for the closure / async-poll emission paths (the
     // synchronous path computes the same maps inside {@link lowerBody}).
     this.branchCondInline = this.computeBranchCondInlineSites(body);
@@ -1114,7 +1236,7 @@ export class CStmtLowering {
       this.computeMatchSwitchChains(body);
     this.matchSwitchPlans = switchAnalysis.plans;
     this.matchSwitchConsumedBlocks = switchAnalysis.consumed;
-    // Finding 9 item 5: const-item materialization locals (same
+    // Const-item materialization locals (same
     // precomputation contract as the maps above).
     this.computeConstItemMaterializations(body);
     const reachableBlocks: Set<number> = this.computeReachableBlocks(body);
@@ -1122,15 +1244,18 @@ export class CStmtLowering {
       (body.deferSites ?? []).map((s: DeferSite): number => s.blockId),
     );
     for (const block of body.blocks) {
-      // Master Plan §17.14: `defer` side blocks are registered with the
-      // panic-unwind machinery instead of being emitted inline. Their
-      // statements execute immediately prior to the `DONE` state and on
-      // the `CANCEL` branch of the async state machine.
+      // Master Plan §17.14 + §17.9: `defer` side blocks are registered
+      // with the panic-unwind machinery (see preRegisterDeferSites —
+      // registration is idempotent) instead of being emitted inline.
+      // For async bodies their statements execute immediately prior to
+      // the `DONE` state and on the `CANCEL` branch of the async state
+      // machine; for sync closure bodies they back the §17.9 cleanup
+      // block registered in the closureBodyMode branch above.
       if (deferBlockIds.has(block.id)) {
-        this.registerDeferBlockStatements(block);
+        this.registerDeferBlockStatements(block, this.deferSiteForBlock(body, block.id));
         continue;
       }
-      // Finding 6: test-chain blocks consumed by a match `switch` are
+      // Test-chain blocks consumed by a match `switch` are
       // folded into the head block's switch statement.
       if (this.matchSwitchConsumedBlocks.has(block.id)) {
         continue;
@@ -1146,39 +1271,294 @@ export class CStmtLowering {
    * Register a `defer` side block's statements with the panic-unwind
    * machinery (Master Plan §17.14).
    *
-   * The block's instructions are lowered into a throwaway emitter and
-   * the resulting statement text (minus the block label and the
-   * trailing resume `goto`) is registered LIFO via
-   * `CPanicUnwind.registerDefer`. The poll lowering then executes the
-   * registered statements immediately prior to the `DONE` state (each
-   * `Return` site) and on the `CANCEL` branch (`deferLines`).
+   * The defer body's straight-line block chain is lowered structurally
+   * into a throwaway emitter via {@link lowerDeferChainInto}: no block
+   * label is ever emitted, each `Call`'s continuation `goto` is removed
+   * after verifying it targets exactly that call's `next` block, and
+   * the chain's terminal resume `Goto` ends the walk. The registered
+   * text must be plain statements only: the poll lowering re-emits it
+   * at every `Return` site and on the `CANCEL` branch, where a C label
+   * would be defined more than once and a `goto` could not reach a
+   * target that is never emitted at those sites.
    *
-   * @param block - The `defer` side block.
+   * Because the MIR builder terminates the current block after every
+   * call, a defer body with several statements spans several blocks
+   * chained by `Call` `next` edges; following the chain registers the
+   * WHOLE body. Any non-straight-line transfer inside the chain
+   * (`Branch`, `Suspend`, a mid-block `Goto`, a call with an unwind
+   * target) is rejected with a codegen diagnostic before any text is
+   * registered — those transfers target blocks that are unreachable
+   * from the function entry and would otherwise be silently dropped,
+   * corrupting the defer's cleanup semantics.
+   *
+   * @param block - The `defer` side block (the body's first block).
+   * @param site  - The {@link DeferSite} the block belongs to, when
+   *                known. Supplies the completion-flag local for a
+   *                synchronous site (Master Plan §17.9). May be `null`
+   *                for redundant re-registration attempts, in which
+   *                case previously-registered state wins.
    */
-  private registerDeferBlockStatements(block: BasicBlock): void {
+  private registerDeferBlockStatements(block: BasicBlock, site: DeferSite | null = null): void {
+    // Idempotent per site: preRegisterDeferSites registers every site
+    // up front (the §17.9 frame decision must be final before any
+    // Return is lowered), and the block-walk intercepts call this again
+    // as they skip the side blocks. Without the guard each site would
+    // register twice and the cleanup block would run it twice.
+    if (this.registeredDeferBlocks.has(block.id)) {
+      return;
+    }
+    this.registeredDeferBlocks.add(block.id);
+    const blockById: Map<number, BasicBlock> = new Map();
+    if (this.mirBody !== null) {
+      for (const b of this.mirBody.blocks) {
+        blockById.set(b.id, b);
+      }
+    }
     const tempEmitter: CEmitter = new CEmitter();
-    this.lowerBlock(tempEmitter, block);
+    tempEmitter.pushIndent();
+    this.lowerDeferChainInto(tempEmitter, block, blockById);
+    tempEmitter.popIndent();
     const lines: string[] = tempEmitter
       .serialize()
       .split("\n")
       .map((line: string): string => line.trim())
-      .filter((line: string): boolean => {
-        if (line.length === 0) {
-          return false;
-        }
-        // Strip the block label (emitted by lowerBlock) and the
-        // trailing resume `goto` — the registered text must be plain
-        // statements only.
-        if (line.includes(": __attribute__((unused));")) {
-          return false;
-        }
-        if (line.startsWith("goto ")) {
-          return false;
-        }
-        return true;
-      });
+      .filter((line: string): boolean => line.length > 0);
     if (lines.length > 0) {
-      this.panic.registerDefer(lines.join("\n"), true);
+      // Async sites (§17.14) register without a flag: the poll paths
+      // re-run all defers by construction and there is no inline copy.
+      // Sync sites (§17.9) carry the completion-flag local that makes
+      // their inline executions and the cleanup-block execution
+      // mutually exclusive.
+      const isAsync: boolean = this.asyncPollMode;
+      const flagCName: string | null =
+        !isAsync && site !== null && site.flagLocal !== undefined
+          ? mangleLocalName(site.flagLocal, this.localNames.get(site.flagLocal) ?? null)
+          : null;
+      this.panic.registerDefer(lines.join("\n"), isAsync, flagCName);
+    }
+  }
+
+  /**
+   * Pre-register every `defer` site of `body` with the panic-unwind
+   * machinery BEFORE the cleanup-frame decision is consumed.
+   *
+   * {@link CPanicUnwind.needsCleanupFrame} must be final before
+   * {@link CPanicUnwind.emitPrologue} runs and before any block is
+   * lowered: a synchronous body with defers needs the §17.9 `setjmp`
+   * frame, and every `Return` inside the block walk routes through
+   * {@link CPanicUnwind.translateReturn} — emitting a `goto` to the
+   * cleanup label that must exist. Registering during the block walk
+   * (when the walk reaches the side block) would make the decision
+   * order-dependent and leave earlier returns un-rewritten.
+   *
+   * @param body - The MIR body being lowered.
+   */
+  private preRegisterDeferSites(body: MirBody): void {
+    for (const site of body.deferSites ?? []) {
+      const siteBlock: BasicBlock | undefined = body.blocks.find(
+        (b: BasicBlock): boolean => b.id === site.blockId,
+      );
+      if (siteBlock !== undefined) {
+        this.registerDeferBlockStatements(siteBlock, site);
+      }
+    }
+  }
+
+  /**
+   * Look up the {@link DeferSite} a side block belongs to.
+   *
+   * @param body    - The MIR body being lowered.
+   * @param blockId - The side block's id.
+   * @returns The owning site, or `null` when the block is not a site.
+   */
+  private deferSiteForBlock(body: MirBody, blockId: number): DeferSite | null {
+    return (body.deferSites ?? []).find((s: DeferSite): boolean => s.blockId === blockId) ?? null;
+  }
+
+  /**
+   * The set of synchronous-defer completion-flag local ids in `body`
+   * (Master Plan §17.9). The C declarations of these locals are true
+   * semantic zero-initialization points: the §17.9 cleanup block reads
+   * the flag on the unwind path, where no inline assignment may have
+   * run yet — so the declaration must be zero-initialized even though
+   * the MIR marks the local as written-before-read.
+   *
+   * @param body - The MIR body being lowered.
+   * @returns The flag locals' ids.
+   */
+  private deferFlagLocalIds(body: MirBody): Set<number> {
+    const ids: Set<number> = new Set<number>();
+    for (const site of body.deferSites ?? []) {
+      if (site.flagLocal !== undefined) {
+        ids.add(site.flagLocal);
+      }
+    }
+    return ids;
+  }
+
+  /**
+   * The set of local ids that must be declared `volatile` because the
+   * §17.9 cleanup block reads them after a `longjmp` (C11
+   * 7.13.2.1p3): a non-volatile object modified between `setjmp` and
+   * `longjmp` has an INDETERMINATE value when control returns via the
+   * longjmp. Two groups:
+   *
+   *  1. The defer completion flags — the cleanup emission's
+   *     `if (!<flag>)` guard decides between running and skipping each
+   *     defer, and every flag store happens after the setjmp point.
+   *     Probe-proven silent-wrong-data without the qualifier: gcc kept
+   *     the flag's pre-longjmp value only by optimization-dependent
+   *     accident, so an already-inline-fired defer ran a SECOND time
+   *     from the cleanup block during a panic unwind.
+   *  2. Every local whose C name appears in a registered deferred
+   *     statement — the statement text is re-executed from the cleanup
+   *     block on the unwind path, so each operand it reads must be
+   *     volatile-qualified to have a defined value.
+   *
+   * Empty unless the function actually carries a setjmp unwind frame
+   * ({@link CPanicUnwind.needsUnwindFrame}): without a longjmp there is
+   * no indeterminate read, and adding the qualifier would only pessimize
+   * ordinary code.
+   *
+   * @param body - The MIR body being lowered.
+   * @returns The local ids to declare `volatile`.
+   */
+  private computeUnwindVolatileLocalIds(body: MirBody): Set<number> {
+    const volatileIds: Set<number> = new Set<number>();
+    if (!this.panic.needsUnwindFrame) {
+      return volatileIds;
+    }
+    for (const flagId of this.deferFlagLocalIds(body)) {
+      volatileIds.add(flagId);
+    }
+    const texts: readonly string[] = this.panic.getDeferredStatements();
+    if (texts.length === 0) {
+      return volatileIds;
+    }
+    for (const local of body.locals) {
+      const localName: string = mangleLocalName(local.id, this.localNames.get(local.id) ?? null);
+      // Mangled local names are pure [A-Za-z0-9_] identifiers, so the
+      // name needs no regex escaping — but the match must be
+      // word-bounded: `_l1` must not match inside `_l12`.
+      const nameRe: RegExp = new RegExp(`(?<![A-Za-z0-9_])${localName}(?![A-Za-z0-9_])`);
+      for (const text of texts) {
+        if (nameRe.test(text)) {
+          volatileIds.add(local.id);
+          break;
+        }
+      }
+    }
+    return volatileIds;
+  }
+
+  /**
+   * Lower one block of a `defer` body's straight-line chain into
+   * `emitter`, following `Call` `next` edges to the chain's terminal
+   * resume edge (Master Plan §17.14).
+   *
+   * Per-block contract (invariants guaranteed by the MIR builder):
+   *
+   * - A `Call` is always the block's final instruction, and its C
+   *   emission ends with exactly one `goto bb<next>;` continuation
+   *   line. That line is removed after verifying it names the call's
+   *   own `next` block, and the walk continues into `next`.
+   * - The chain's final block ends with the resume `Goto` appended by
+   *   the defer lowering; the walk stops there instead of jumping to a
+   *   label that no registered-text execution site defines.
+   * - Any other control transfer — a `Branch` (`if`/loop/`match` in
+   *   the defer body), a `Suspend` (`await`; also rejected by the
+   *   effect checker per Spec §7.4), a mid-block `Goto` (`break`/
+   *   `continue` edge), or a `Call` with an unwind target (its unwind
+   *   block is unreachable from the function entry) — fails closed
+   *   with a codegen diagnostic: the transfer's target block would
+   *   never be emitted, so registering the surrounding statements
+   *   alone would silently drop part of the defer's semantics.
+   *
+   * @param emitter   - The throwaway emitter receiving the statements.
+   * @param block     - The chain block to lower.
+   * @param blockById - The body's block-id → block map (for `Call`
+   *                    continuation lookups).
+   */
+  private lowerDeferChainInto(
+    emitter: CEmitter,
+    block: BasicBlock,
+    blockById: Map<number, BasicBlock>,
+  ): void {
+    const instrs: readonly MirInstr[] = block.instructions;
+    const lastInstrIndex: number = instrs.length - 1;
+    for (let i: number = 0; i <= lastInstrIndex; i += 1) {
+      const instr: MirInstr | undefined = instrs[i];
+      if (instr === undefined) {
+        continue;
+      }
+      // The terminal resume `Goto` — the defer lowering appends it as
+      // the final instruction of the body's last chain block. Do not
+      // follow it: the resume block is the enclosing body's
+      // continuation, not part of the registered text.
+      if (i === lastInstrIndex && instr.kind === "Goto") {
+        return;
+      }
+      if (instr.kind === "Call") {
+        if (i !== lastInstrIndex) {
+          this.expr.reportIce(
+            "F0903",
+            "defer body call is not its block's final instruction (MIR builder invariant violated)",
+          );
+          return;
+        }
+        if (instr.unwind !== null) {
+          this.expr.reportIce(
+            "F0903",
+            "defer body containing a call with an unwind target cannot be registered for the async defer machinery (Master Plan §17.14): the unwind block is unreachable from the function entry and would be silently dropped",
+          );
+          return;
+        }
+        const nextNum: number = instr.next;
+        this.lowerInstr(emitter, instr);
+        // The Call's C emission must end with exactly one continuation
+        // `goto` naming THIS call's `next` block. Verify before removing
+        // — a structural position+target match, never a textual guess.
+        if (!emitter.removeLastLineIfEqual(`goto ${mangleBlockLabel(nextNum)};`)) {
+          this.expr.reportIce(
+            "F0903",
+            "defer body call emission does not end with its continuation goto; the async defer machinery cannot register this shape (Master Plan §17.14)",
+          );
+          return;
+        }
+        // Continue the straight-line chain through the call's
+        // continuation block (empty for a single-statement body).
+        const continuationBlock: BasicBlock | undefined = blockById.get(nextNum);
+        if (continuationBlock !== undefined) {
+          this.lowerDeferChainInto(emitter, continuationBlock, blockById);
+        }
+        return;
+      }
+      if (instr.kind === "Branch" || instr.kind === "Suspend") {
+        this.expr.reportIce(
+          "F0903",
+          "defer body with internal control flow (if / loop / match / await) cannot be registered for the async defer machinery (Master Plan §17.14): the body's branch blocks are unreachable from the function entry and would be silently dropped",
+        );
+        return;
+      }
+      if (instr.kind === "Goto") {
+        this.expr.reportIce(
+          "F0903",
+          "defer body with a control transfer before its resume edge cannot be registered for the async defer machinery (Master Plan §17.14): the registered defer text must be straight-line statements",
+        );
+        return;
+      }
+      // Match lowerBlock: skip the C store of an inlined
+      // branch-condition temp. Straight-line defer bodies have no
+      // branches, so the map cannot name a local here; the skip stays
+      // symmetric with the regular block lowering anyway.
+      if (
+        instr.kind === "Assign" &&
+        isBare(instr.place) &&
+        this.branchCondInline.has(instr.place.local)
+      ) {
+        continue;
+      }
+      this.lowerInstr(emitter, instr);
     }
   }
 
@@ -1201,7 +1581,7 @@ export class CStmtLowering {
    *
    * Used by {@link collectReadLocalIds} to avoid counting unread
    * Return values as reads (which would suppress the
-   * `__attribute__((unused))` annotation and trigger
+   * `ASTER_UNUSED` annotation and trigger
    * `-Wunused-but-set-variable` under `-Wall -Wextra`).
    *
    * @returns `true` if the Return value is NOT read in C.
@@ -1228,15 +1608,15 @@ export class CStmtLowering {
   /**
    * Compute the set of local ids that are read or address-taken in the
    * body (operands, borrow places, projected bases, branch/return values).
-   * Used to stamp `__attribute__((unused))` only on genuinely unread decls.
+   * Used to stamp `ASTER_UNUSED` only on genuinely unread decls.
    *
    * `Drop` instructions are only counted as a read when the dropped local's
    * type has a registered `Finalizer::finalize` method — a trivial Drop
    * (no finalizer) emits only a `// drop <place>` comment in C and does
    * not actually read the local. Counting trivial drops as reads would
-   * suppress the `__attribute__((unused))` annotation for locals that
+   * suppress the `ASTER_UNUSED` annotation for locals that
    * are written but never read in C, triggering `-Wunused-but-set-variable`
-   * under `-Wall -Wextra` (P5.2).
+   * under `-Wall -Wextra`.
    *
    * @param body - The MIR body.
    * @returns Set of raw local ids that are read in C.
@@ -1469,7 +1849,7 @@ export class CStmtLowering {
    * (i.e. the destination place has zero projections — the entire local
    * is overwritten, not just a field).
    *
-   * Per Master Plan §17 Issue 7, locals that are guaranteed by the
+   * Per Master Plan §17, locals that are guaranteed by the
    * MIR to be written before any read do not need zero-initialisation
    * (`{0}`). Emitting a plain declaration avoids the overhead of
    * zeroing a large struct that is immediately overwritten by a full
@@ -1524,7 +1904,7 @@ export class CStmtLowering {
 
   /**
    * Compute the set of reachable block IDs via forward traversal from
-   * the entry block (Issue 15).
+   * the entry block.
    *
    * A block is reachable if it is the entry block (block 0) or if it is
    * the target of a Goto, Branch (then/else), Call (next), or Suspend
@@ -1584,8 +1964,7 @@ export class CStmtLowering {
   }
 
   /**
-   * Compute the const-item materialization map (codegen improvement
-   * review Finding 9 item 5).
+   * Compute the const-item materialization map.
    *
    * A local `L` qualifies when its **unique writer** in the whole body
    * is `Assign(bare L, Use(Const GlobalRef T)))` where `T` resolves to
@@ -1716,8 +2095,7 @@ export class CStmtLowering {
   }
 
   /**
-   * Compute the branch-condition inline sites (codegen improvement
-   * review Finding 5).
+   * Compute the branch-condition inline sites.
    *
    * A local `L` is an inlinable condition temp when all of the following
    * hold, making `L = <cond rvalue>; if (L) …` identical to
@@ -1934,7 +2312,7 @@ export class CStmtLowering {
 
   /**
    * Detect lowered `match` test chains that can emit as a single C
-   * `switch` (codegen improvement review Finding 6).
+   * `switch`.
    *
    * A chain head is a block whose trailing instruction group has the
    * tag-test shape `[Assign(Discriminant), Assign(Eq(tag)), Branch]`
@@ -2104,161 +2482,14 @@ export class CStmtLowering {
    * @param body - The MIR body to scan.
    */
   private refineErrorTypedLocals(body: MirBody): void {
-    let changed: boolean = true;
-    let pass: number = 0;
-    while (changed && pass < 8) {
-      changed = false;
-      pass += 1;
-      changed = this.refineErrorTypedLocalsOnce(body) || changed;
-    }
+    // The Error-type "healing" machinery is DISABLED — guessing
+    // concrete types for Error-typed values at codegen with zero
+    // diagnostics is the silent-wrong-data class the CodegenIce contract
+    // (F0906: "Error or cycle-placeholder reached codegen") forbids. An
+    // Error-typed local that survives to codegen now reports F0906 at
+    // its use site (lowerZeroValue / the void* gates), naming the real
+    // hole instead of laundering it into a guessed type.
     this.refineReturnValueLocals(body);
-  }
-
-  /**
-   * Single scan of {@link refineErrorTypedLocals}. Returns `true` when
-   * any local's TypeId was updated.
-   *
-   * @param body - The MIR body to scan.
-   * @returns Whether any refinement occurred.
-   */
-  private refineErrorTypedLocalsOnce(body: MirBody): boolean {
-    let changed: boolean = false;
-    for (const block of body.blocks) {
-      for (const instr of block.instructions) {
-        if (instr.kind === "Call") {
-          this.refineFromCall(instr.dest, instr.func, instr.unwind);
-          continue;
-        }
-        if (instr.kind !== "Assign") {
-          continue;
-        }
-        const place: Place = instr.place;
-        if (place.projections.length !== 0) {
-          continue;
-        }
-        const currentType: TypeId | undefined = this.localTypes.get(place.local);
-        if (currentType === undefined) {
-          continue;
-        }
-        const currentRepr: TypeRepr = this.interner.resolve(currentType);
-        if (currentRepr.kind !== "Error" && currentRepr.kind !== "Void") {
-          continue;
-        }
-        // Extract the rvalue's result TypeId when it carries one.
-        // `BinOp`, `UnaryOp`, `Cast`, `Aggregate`, `Repeat`, and `Null`
-        // rvalues carry an explicit `.type`/`.ty` field.
-        let rvalueType: TypeId | undefined;
-        const rv: Rvalue = instr.rvalue;
-        switch (rv.kind) {
-          case "BinOp":
-          case "UnaryOp":
-          case "Cast":
-          case "Repeat":
-          case "Null":
-            rvalueType = rv.type;
-            break;
-          case "Aggregate":
-            rvalueType = rv.ty;
-            break;
-          case "Use": {
-            // `Use(operand)` rvalues do not carry a `.type` field, but
-            // if the operand is itself a `Use(place)`, the source
-            // place's local may already have a concrete (refined) type.
-            // Use it to recover the destination's type.
-            if (rv.operand.kind !== "Use") {
-              // Const / other operands: recover from the constant's
-              // own type when present (Int/Float/Null carry `.type`).
-              if (rv.operand.kind === "Const") {
-                const c = rv.operand.value;
-                if (
-                  c.kind === "Int" ||
-                  c.kind === "Float" ||
-                  c.kind === "Null" ||
-                  c.kind === "GlobalRef"
-                ) {
-                  const constRepr: TypeRepr = this.interner.resolve(c.type);
-                  if (constRepr.kind !== "Error" && constRepr.kind !== "Void") {
-                    this.localTypes.set(place.local, c.type);
-                    changed = true;
-                  }
-                }
-              }
-              continue;
-            }
-            const srcType: TypeId | undefined = this.localTypes.get(rv.operand.place.local);
-            if (srcType === undefined) {
-              continue;
-            }
-            const srcRepr: TypeRepr = this.interner.resolve(srcType);
-            if (srcRepr.kind === "Error") {
-              continue;
-            }
-            // Walk the source place's projections to compute the
-            // projected type. This is critical for field accesses
-            // like `_l6.fields` where the base local's type is the
-            // struct type but the projected type is the field's type.
-            // Without this, the destination local would inherit the
-            // struct type instead of the field type, causing
-            // downstream field accesses on the destination to fail
-            // (e.g. `_l7.len` on a `Span[U8]`-typed value would be
-            // lowered to `0` because the codegen thinks `_l7` is a
-            // `TypeInfo_t` which has no `len` field).
-            const projectedType: TypeId = this.projectTypeThroughProjections(
-              srcType,
-              rv.operand.place.projections,
-            );
-            const projectedRepr: TypeRepr = this.interner.resolve(projectedType);
-            if (projectedRepr.kind === "Error" || projectedRepr.kind === "Void") {
-              continue;
-            }
-            if (projectedType !== currentType) {
-              this.localTypes.set(place.local, projectedType);
-              changed = true;
-            }
-            continue;
-          }
-          case "Ref":
-          case "Ptr":
-          case "Len":
-          case "Discriminant":
-            continue;
-          default:
-            continue;
-        }
-        if (rvalueType === undefined) {
-          continue;
-        }
-        const rvalueRepr: TypeRepr = this.interner.resolve(rvalueType);
-        if (rvalueRepr.kind === "Error") {
-          // The body typechecker propagated Error into the rvalue's
-          // result type. Try to recover a concrete type from the
-          // rvalue's operands (e.g. for `b0 & 0xE0`, the constant
-          // operand `0xE0` carries its own type).
-          const recovered: LookupResult<TypeId> = this.recoverTypeFromRvalue(rv);
-          if (!recovered.ok) {
-            continue;
-          }
-          const recoveredValue: TypeId = recovered.value;
-          const recoveredRepr: TypeRepr = this.interner.resolve(recoveredValue);
-          if (recoveredRepr.kind === "Error" || recoveredRepr.kind === "Void") {
-            continue;
-          }
-          if (recoveredValue !== currentType) {
-            this.localTypes.set(place.local, recoveredValue);
-            changed = true;
-          }
-          continue;
-        }
-        if (rvalueRepr.kind === "Void") {
-          continue;
-        }
-        if (rvalueType !== currentType) {
-          this.localTypes.set(place.local, rvalueType);
-          changed = true;
-        }
-      }
-    }
-    return changed;
   }
 
   /**
@@ -2298,57 +2529,6 @@ export class CStmtLowering {
   }
 
   /**
-   * Refine a `Call` instruction's destination local using the callee's
-   * declared return type.
-   *
-   * When the body typechecker stamped the destination local as `Error`
-   * (e.g. because the callee's signature wasn't fully resolved), the
-   * local lowers to `void*`, which causes invalid C casts when the
-   * callee actually returns a struct or integer. Recover the concrete
-   * return type from the callee's signature.
-   *
-   * @param dest - The Call's destination place.
-   * @param func - The Call's callee operand.
-   */
-  private refineFromCall(dest: Place, func: Operand, unwind: number | null): void {
-    const calleeDefIdRes: LookupResult<DefId> = this.extractCalleeDefId(func);
-    if (!calleeDefIdRes.ok) {
-      return;
-    }
-    const calleeDefId: DefId = calleeDefIdRes.value;
-    const sig: Signature = this.checker.signatureOf(calleeDefId);
-
-    if (dest.projections.length === 0) {
-      const currentType: TypeId | undefined = this.localTypes.get(dest.local);
-      if (currentType !== undefined) {
-        const currentRepr: TypeRepr = this.interner.resolve(currentType);
-        if (
-          (currentRepr.kind === "Error" || currentRepr.kind === "Void") &&
-          sig.returnType !== null
-        ) {
-          const returnType: TypeId = this.interner.intern(sig.returnType);
-          const returnRepr: TypeRepr = this.interner.resolve(returnType);
-          if (returnRepr.kind !== "Error") {
-            this.localTypes.set(dest.local, returnType);
-          }
-        }
-      }
-    }
-
-    if (unwind !== null && sig.raises.length > 0) {
-      const unwindKey = `${this.defId}::${unwind}`;
-      const errLocalId = this.checker.unwindScrutinees.get(unwindKey);
-      if (errLocalId !== undefined) {
-        const errType: TypeId = this.interner.intern(sig.raises[0]!);
-        const errRepr: TypeRepr = this.interner.resolve(errType);
-        if (errRepr.kind !== "Error") {
-          this.localTypes.set(errLocalId, errType);
-        }
-      }
-    }
-  }
-
-  /**
    * Walk a chain of MIR projections and compute the projected type
    * at each step. Used by the `Use(place)` rvalue type-refinement
    * path to recover the destination local's type when the source
@@ -2378,69 +2558,6 @@ export class CStmtLowering {
   }
 
   /**
-   * Recover a concrete `TypeId` from an rvalue whose own `.type` is
-   * `Error`. Inspect the rvalue's operands (constants and place uses)
-   * and return the first non-Error type encountered.
-   *
-   * This is a codegen-side recovery for body-typechecker limitations
-   * where binary operations on Error-typed locals propagate Error
-   * into the BinOp's `.type` field, even when one operand is a
-   * correctly-typed literal constant (e.g. `unknown_local & 0xE0`
-   * where `0xE0` is a `Usize` constant).
-   *
-   * @param rv - The rvalue to inspect.
-   * @returns The recovered `TypeId`, or `undefined` if no concrete
-   *          type could be recovered from the operands.
-   */
-  private recoverTypeFromRvalue(rv: Rvalue): LookupResult<TypeId> {
-    switch (rv.kind) {
-      case "BinOp":
-        return this.firstConcreteOperandType([rv.lhs, rv.rhs]);
-      case "UnaryOp":
-        return this.firstConcreteOperandType([rv.operand]);
-      case "Cast":
-      case "Aggregate":
-      case "Repeat":
-      case "Null":
-      case "Use":
-      case "Ref":
-      case "Ptr":
-      case "Len":
-      case "Discriminant": {
-        // Casts carry an explicit target `.type` — but if it is Error,
-        // there is nothing else to recover. The other variants listed
-        // here do not carry a usable result-type field.
-        return notFound<TypeId>();
-      }
-    }
-  }
-
-  /**
-   * Scan a list of operands and return the first operand's type that
-   * resolves to a non-Error TypeRepr. For `Const` operands, the type
-   * comes from the constant's own `.type` field; for `Use` operands,
-   * the type comes from the referenced local's declared (or already
-   * refined) type.
-   *
-   * @param operands - The operands to scan.
-   * @returns The first concrete `TypeId`, or `NotFound` if none.
-   */
-  private firstConcreteOperandType(operands: readonly Operand[]): LookupResult<TypeId> {
-    for (const op of operands) {
-      const opType: LookupResult<TypeId> = this.operandTypeId(op);
-      if (!opType.ok) {
-        continue;
-      }
-      const opRepr: TypeRepr = this.interner.resolve(opType.value);
-      if (opRepr.kind === "Error") {
-        continue;
-      }
-      return ok<TypeId, NotFound>(opType.value);
-    }
-    return notFound<TypeId>();
-  }
-
-  /**
    * Extract the `TypeId` of an operand. For `Const` operands, this is
    * the constant's own `.type` field; for `Use` operands, this is the
    * referenced local's declared (or already refined) type.
@@ -2464,6 +2581,37 @@ export class CStmtLowering {
     return this.interner.resolve(tid.value).kind === "Never";
   }
 
+  /**
+   * The panic message carried by a message-bearing panic operand:
+   * CfgBuilder.lowerPanicExpr encodes a string-literal
+   * `panic "…"` message as a `Str` constant explicitly typed `Never` on
+   * the panic Return. `NotFound` for every other operand shape —
+   * including generic `Null`-of-Never panics, which keep the shared
+   * landing's default text.
+   */
+  private panicMessageOf(value: Operand): LookupResult<string> {
+    if (
+      value.kind === "Const" &&
+      value.value.kind === "Str" &&
+      value.value.type !== undefined &&
+      this.interner.resolve(value.value.type).kind === "Never"
+    ) {
+      return ok<string, NotFound>(value.value.value);
+    }
+    return notFound<string>();
+  }
+
+  /**
+   * {@link panicMessageOf} for an rvalue: a message-bearing panic assign
+   * lowers to `dest = Use(Const Str-of-Never)`.
+   */
+  private panicMessageFromRvalue(rvalue: Rvalue): LookupResult<string> {
+    if (rvalue.kind === "Use") {
+      return this.panicMessageOf(rvalue.operand);
+    }
+    return notFound<string>();
+  }
+
   private operandTypeId(op: Operand): LookupResult<TypeId> {
     switch (op.kind) {
       case "Const": {
@@ -2478,6 +2626,13 @@ export class CStmtLowering {
           return ok<TypeId, NotFound>(this.interner.intern(primType("Char")));
         }
         if (val.kind === "Str" || val.kind === "Bytes") {
+          // A message-bearing panic constant is a `Str` const
+          // explicitly typed `Never` (CfgBuilder.lowerPanicExpr) — its
+          // declared type wins over the Span[U8] literal-type default so
+          // `operandIsNever` classifies the Return as a panic.
+          if (val.kind === "Str" && val.type !== undefined) {
+            return ok<TypeId, NotFound>(val.type);
+          }
           return ok<TypeId, NotFound>(
             this.interner.intern({ kind: "Span", elem: this.interner.intern(primType("U8")) }),
           );
@@ -2507,9 +2662,9 @@ export class CStmtLowering {
    */
   private lowerBlock(emitter: CEmitter, block: BasicBlock): void {
     const blockIdNum: number = block.id;
-    emitter.appendRaw(`${mangleBlockLabel(blockIdNum)}: __attribute__((unused));`);
+    emitter.appendRaw(`${mangleBlockLabel(blockIdNum)}: ASTER_UNUSED;`);
     emitter.pushIndent();
-    // Finding 6: a match-switch head block emits its leading statements,
+    // A match-switch head block emits its leading statements,
     // then a single C `switch` over the scrutinee discriminant in place
     // of the trailing [Assign(Discriminant), Assign(Eq), Branch] group.
     const switchPlan: MatchSwitchPlan | undefined = this.matchSwitchPlans.get(blockIdNum);
@@ -2520,7 +2675,7 @@ export class CStmtLowering {
         if (instr === undefined) {
           continue;
         }
-        // Finding 5: skip the C store of an inlined branch-condition temp.
+        // Skip the C store of an inlined branch-condition temp.
         if (
           instr.kind === "Assign" &&
           isBare(instr.place) &&
@@ -2535,7 +2690,7 @@ export class CStmtLowering {
       return;
     }
     for (const instr of block.instructions) {
-      // Finding 5: skip the C store of an inlined branch-condition temp.
+      // Skip the C store of an inlined branch-condition temp.
       // The map keys have a unique def site in the whole body, so any
       // Assign to a mapped local is that writer; lowerBranch emits the
       // rvalue expression inline at the consuming Branch instead.
@@ -2552,8 +2707,7 @@ export class CStmtLowering {
   }
 
   /**
-   * Emit the C `switch` for a match test chain (codegen improvement
-   * review Finding 6).
+   * Emit the C `switch` for a match test chain.
    *
    * The controlling expression is the scrutinee discriminant (evaluated
    * once — the chain's tests are straight-line code with no intervening
@@ -2613,7 +2767,7 @@ export class CStmtLowering {
         this.lowerReturn(emitter, instr.value);
         break;
       case "Drop":
-        this.lowerDrop(emitter, instr.place);
+        this.lowerDrop(emitter, instr);
         break;
       case "Suspend": {
         const resumeNum: number = instr.resumeBlock;
@@ -2717,16 +2871,54 @@ export class CStmtLowering {
    * @param emitter - The C emitter.
    * @param place   - The place being dropped.
    */
-  private lowerDrop(emitter: CEmitter, place: Place): void {
+  private lowerDrop(emitter: CEmitter, instr: Extract<MirInstr, { readonly kind: "Drop" }>): void {
+    const place: Place = instr.place;
+    // Drop-elaboration guards: a moved-from guard skips the
+    // finalizer when the place was moved out on the executing path; a
+    // sticky initialized guard skips first-assignment paths for the
+    // drop-of-old-value at reassignment coordinates. Both flags are
+    // plain Bool locals maintained by the drop elaborator's inserted
+    // assignments.
+    const conditions: string[] = [];
+    if (instr.guardInitialized !== undefined) {
+      const initExpr: string = this.expr.lowerPlace({
+        local: instr.guardInitialized,
+        projections: [],
+      });
+      conditions.push(initExpr);
+    }
+    if (instr.guard !== undefined) {
+      const movedExpr: string = this.expr.lowerPlace({
+        local: instr.guard,
+        projections: [],
+      });
+      conditions.push(`!${movedExpr}`);
+    }
     const typeIdRes: LookupResult<TypeId> = this.placeTypeId(place);
     if (!typeIdRes.ok) {
       emitter.appendComment(`drop ${this.expr.lowerPlace(place)}`);
       return;
     }
+    if (conditions.length === 0) {
+      const emitted: boolean = this.emitDropForType(emitter, place, typeIdRes.value, 0);
+      if (!emitted) {
+        emitter.appendComment(`drop ${this.expr.lowerPlace(place)}`);
+      }
+      return;
+    }
+    // Wrap the guarded body in the conditional. The body is emitted
+    // first and the `if (...) {` header is spliced in front of it (with
+    // the closing brace after it): a trivial drop under a guard emits
+    // nothing at all, so the wrap only happens for real finalizer code
+    // (the flags are still maintained by the elaborator's assignments —
+    // they only ever skip a real finalizer call).
+    const mark: number = emitter.lineCount;
     const emitted: boolean = this.emitDropForType(emitter, place, typeIdRes.value, 0);
     if (!emitted) {
       emitter.appendComment(`drop ${this.expr.lowerPlace(place)}`);
+      return;
     }
+    emitter.spliceWrappedBlock(mark, `if (${conditions.join(" && ")}) {`);
   }
 
   /**
@@ -2764,7 +2956,7 @@ export class CStmtLowering {
           const placeExpr: string = this.expr.lowerPlace(place);
           // `self: mut Self` → pointer parameter; pass the place's address.
           emitter.appendLine(`${mangledSym}(&(${placeExpr}));`);
-          // Per Master Plan §17 Issue 5: The Finalizer::finalize
+          // Per Master Plan §17: The Finalizer::finalize
           // call handles the type's own resources, but we must ALSO
           // recurse into composite fields to drop any nested
           // Finalizer-bearing values (e.g. a struct with a String field
@@ -2789,15 +2981,25 @@ export class CStmtLowering {
       }
     }
     // No Finalizer on the type itself — recurse into composite payload.
-    // Per Master Plan §17 Issue 5: guarantee that every nested
+    // Per Master Plan §17: guarantee that every nested
     // Finalizer-bearing field of a composite is dropped even when the
     // composite itself has no Finalizer.
-    if (repr.kind === "Struct" || repr.kind === "Union") {
+    if (repr.kind === "Union") {
+      // Spec §6.7: "finalizing a union containing non-copy types is
+      // entirely a manual responsibility, as the compiler does not know
+      // which field to destruct." A union has no runtime tag, so the
+      // compiler MUST NOT emit field finalizers — the previous lowering
+      // dropped EVERY field, finalizing garbage for the inactive
+      // members (the exact hazard the Spec reserves for manual code).
+      emitter.appendComment("union drop: field finalizers are a manual responsibility (Spec §6.7)");
+      return false;
+    }
+    if (repr.kind === "Struct") {
       const sig: Signature = this.checker.signatureOf(repr.defId);
       let any: boolean = false;
       for (let i: number = sig.fields.length - 1; i >= 0; i -= 1) {
         const field = sig.fields[i]!;
-        const fieldTypeId: TypeId = this.substituteFieldType(field.ty, repr);
+        const fieldTypeId: TypeId = this.substituteFieldType(field.ty, repr.defId, repr.args, i);
         const fieldPlace: Place = {
           local: place.local,
           projections: [...place.projections, { kind: "Field", index: i }],
@@ -2809,46 +3011,115 @@ export class CStmtLowering {
       return any;
     }
     if (repr.kind === "Enum") {
-      // Enum types: recurse into each variant's payload fields.
-      // At runtime, only the active variant's fields are valid, but
-      // we conservatively recurse into ALL variants' payload types
-      // because the MIR Drop instruction does not carry the active
-      // discriminant. The Finalizer::finalize call on the enum (if
-      // present) was already emitted above; this recursion handles
-      // the case where the enum has no Finalizer but its variant
-      // payloads contain Finalizer-bearing fields (e.g. an enum with
-      // a `String` payload).
+      // Spec §5.5: enum payloads are finalized "dynamically based on the
+      // active tag". The MIR Drop carries no discriminant, so the drop
+      // is a runtime switch over the enum's `_tag`: exactly the active
+      // variant's payload fields are dropped. The previous lowering
+      // recursed into EVERY variant's payload, finalizing garbage union
+      // memory (inactive variants are uninitialized) — use-after-free /
+      // double-finalize. This branch runs only when the enum itself has
+      // no Finalizer (the direct call was emitted above).
       const sig: Signature = this.checker.signatureOf(repr.defId);
+      const enumCName: string = this.layout.layoutOf(typeId).cTypeName;
+      const placeExpr: string = this.expr.lowerPlace(place);
+      // Per-variant case eligibility mirrors CTypeLayout.layoutEnum's
+      // union membership EXACTLY — queried through CTypeLayout's recorded
+      // per-variant payload flags (the same substituted payload the
+      // emitted variant structs hold), not re-derived here: a variant
+      // with no payload members has no `_data` slot, so its `_data` must
+      // never be touched; a variant whose concrete payload carries no
+      // Finalizer closure has nothing to emit.
+      const caseVariants: {
+        readonly tagConst: string;
+        readonly payloadTypeId: TypeId;
+        readonly index: number;
+      }[] = [];
+      for (let i: number = 0; i < sig.fields.length; i += 1) {
+        const variant = sig.fields[i]!;
+        if (!this.layout.enumVariantHasPayload(typeId, i)) {
+          continue;
+        }
+        const payloadTypeId: TypeId = this.substituteFieldType(
+          variant.ty,
+          repr.defId,
+          repr.args,
+          i,
+        );
+        if (this.interner.resolve(payloadTypeId).kind === "Void") {
+          continue;
+        }
+        if (!this.typeHasDropClosure(payloadTypeId, 0, new Set<string>())) {
+          continue;
+        }
+        caseVariants.push({
+          tagConst: `${enumCName}_tag_${sanitizeCIdent(variant.name)}`,
+          payloadTypeId,
+          index: i,
+        });
+      }
+      if (caseVariants.length === 0) {
+        return false;
+      }
+      emitter.appendLine(`switch ((${placeExpr})._tag) {`);
+      emitter.pushIndent();
       let any: boolean = false;
-      for (let i: number = sig.fields.length - 1; i >= 0; i -= 1) {
-        const field = sig.fields[i]!;
-        const fieldTypeId: TypeId = this.substituteFieldType(field.ty, repr);
-        const fieldPlace: Place = {
+      for (const plan of caseVariants) {
+        emitter.appendLine(`case ${plan.tagConst}: {`);
+        emitter.pushIndent();
+        const payloadPlace: Place = {
           local: place.local,
-          projections: [...place.projections, { kind: "Field", index: i }],
+          projections: [...place.projections, { kind: "Downcast", variantIndex: plan.index }],
         };
-        if (this.emitDropForType(emitter, fieldPlace, fieldTypeId, depth + 1)) {
+        if (this.emitDropForType(emitter, payloadPlace, plan.payloadTypeId, depth + 1)) {
           any = true;
         }
+        emitter.appendLine("break;");
+        emitter.popIndent();
+        emitter.appendLine("}");
       }
+      emitter.appendLine("default:");
+      emitter.pushIndent();
+      emitter.appendLine("break;");
+      emitter.popIndent();
+      emitter.appendLine("}");
       return any;
     }
     if (repr.kind === "EnumVariant") {
-      // EnumVariant: same as Enum — recurse into payload fields.
+      // An EnumVariant-typed place IS the named variant (the active tag
+      // is statically known) — drop exactly that variant's payload,
+      // accessed through the same `_data.<variant>` shape the Downcast
+      // lowering produces. The previous lowering recursed into the
+      // ENUM's entire field list (all variants' payloads) — the same
+      // garbage-finalize hazard as the untagged enum drop.
       const sig: Signature = this.checker.signatureOf(repr.enumDefId);
-      let any: boolean = false;
-      for (let i: number = sig.fields.length - 1; i >= 0; i -= 1) {
-        const field = sig.fields[i]!;
-        const fieldTypeId: TypeId = this.substituteFieldType(field.ty, repr);
-        const fieldPlace: Place = {
-          local: place.local,
-          projections: [...place.projections, { kind: "Field", index: i }],
-        };
-        if (this.emitDropForType(emitter, fieldPlace, fieldTypeId, depth + 1)) {
-          any = true;
-        }
+      const variantIndex: number = sig.fields.findIndex(
+        (f: FieldInfo): boolean => f.name === repr.variantName,
+      );
+      if (variantIndex < 0) {
+        this.expr.reportIce(
+          "F0903",
+          `EnumVariant drop: variant "${repr.variantName}" not found on the enum's signature`,
+        );
+        return false;
       }
-      return any;
+      const variant = sig.fields[variantIndex]!;
+      if (this.layout.layoutOf(this.interner.intern(variant.ty)).isZst) {
+        return false;
+      }
+      const payloadTypeId: TypeId = this.substituteFieldType(
+        variant.ty,
+        repr.enumDefId,
+        repr.args,
+        variantIndex,
+      );
+      if (this.interner.resolve(payloadTypeId).kind === "Void") {
+        return false;
+      }
+      const payloadPlace: Place = {
+        local: place.local,
+        projections: [...place.projections, { kind: "Downcast", variantIndex }],
+      };
+      return this.emitDropForType(emitter, payloadPlace, payloadTypeId, depth + 1);
     }
     if (repr.kind === "Tuple") {
       let any: boolean = false;
@@ -2881,16 +3152,28 @@ export class CStmtLowering {
       return any;
     }
     if (repr.kind === "Array") {
-      // Per Master Plan §17 Issue 5: arrays may contain
+      // Per Master Plan §17: arrays may contain
       // Finalizer-bearing elements (e.g. `[String; 3]`). Each
       // element must be dropped in reverse order when the array
       // goes out of scope. Use the layout-resolved length so
       // const-generic arrays (e.g. `[T; Rows * Cols]`) drop the
-      // correct number of elements rather than `0` (Issue 1).
+      // correct number of elements rather than `0`.
       let any: boolean = false;
       const layoutRepr: TypeRepr = this.layout.layoutOf(typeId).repr;
-      const len: number =
-        layoutRepr.kind === "Array" ? Number(layoutRepr.length) : Number(repr.length);
+      const reprLength: bigint = layoutRepr.kind === "Array" ? layoutRepr.length : repr.length;
+      if (lengthExceedsExactRange(reprLength)) {
+        // Fail closed: the per-element drop loop runs in the JS `number`
+        // domain, so a length outside the exactly representable range
+        // would silently drop a different element count (and a negative
+        // or `Infinity`-converting length would loop forever). The ICE
+        // aborts the compilation and discards every translation unit.
+        this.expr.reportIce(
+          "F0903",
+          `array drop for TypeId ${typeId as number} would need ${reprLength} element drops (outside the representable range 0..(2^53 - 1))`,
+        );
+        return false;
+      }
+      const len: number = Number(reprLength);
       const elemTypeId: TypeId = repr.elem;
       for (let i: number = len - 1; i >= 0; i -= 1) {
         const elemPlace: Place = {
@@ -2917,50 +3200,263 @@ export class CStmtLowering {
       return any;
     }
     if (repr.kind === "Maybe") {
-      // Maybe[T]: if the inner type T has a Finalizer, the `.some`
-      // value must be dropped. We conservatively recurse into the
-      // inner type (accessed via the `_data` / field 1 projection).
-      // The niche optimisation (where Maybe[ptr T] uses NULL for none)
-      // stores the value directly in `._ptr` (field 0).
+      // Maybe[T]: the `.some` payload must be dropped only when the tag
+      // is `some` (Spec §5.5 dynamic finalization applies equally to
+      // Maybe's tagged layout). The niche optimisation (Maybe[ptr T])
+      // stores the pointer directly in `._ptr` — the compiler owns no
+      // finalizer through a pointer, so a niche Maybe emits nothing.
       const innerTypeId: TypeId = repr.inner;
       const innerRepr: TypeRepr = this.interner.resolve(innerTypeId);
       const niche: boolean = innerRepr.kind === "Ref" || innerRepr.kind === "Ptr";
-      const fieldIdx: number = niche ? 0 : 1;
+      if (niche) {
+        return false;
+      }
+      if (!this.typeHasDropClosure(innerTypeId, 0, new Set<string>())) {
+        return false;
+      }
+      // Non-niche layout `{ _tag, _data }` (CTypeLayout.layoutMaybe):
+      // the payload is valid only when the tag is `some`. The previous
+      // lowering dropped `_data` unconditionally, finalizing garbage
+      // whenever a `none` value went out of scope.
+      const maybeCName: string = this.layout.layoutOf(typeId).cTypeName;
+      const placeExpr: string = this.expr.lowerPlace(place);
+      emitter.appendLine(`if ((${placeExpr})._tag == ${maybeCName}_tag_some) {`);
+      emitter.pushIndent();
       const fieldPlace: Place = {
         local: place.local,
-        projections: [...place.projections, { kind: "Field", index: fieldIdx }],
+        projections: [...place.projections, { kind: "Field", index: 1 }],
       };
-      return this.emitDropForType(emitter, fieldPlace, innerTypeId, depth + 1);
+      this.emitDropForType(emitter, fieldPlace, innerTypeId, depth + 1);
+      emitter.popIndent();
+      emitter.appendLine("}");
+      return true;
     }
     if (repr.kind === "Sum") {
-      // Sum types: conservatively recurse into each arm's payload.
-      let any: boolean = false;
-      for (let i: number = repr.arms.length - 1; i >= 0; i -= 1) {
+      // Anonymous sums carry a compiler-generated inline tag (Spec:
+      // "anonymous sum types intrinsically carry a compiler-generated
+      // inline tag"); payloads live at `_data._arm_<i>` only for non-ZST
+      // arms (CTypeLayout.layoutSum). Drop dynamically based on the
+      // active tag — the previous lowering recursed into EVERY arm
+      // (the same garbage-finalize hazard as the untagged enum drop).
+      const sumCName: string = this.layout.layoutOf(typeId).cTypeName;
+      const placeExpr: string = this.expr.lowerPlace(place);
+      const caseArms: {
+        readonly tagConst: string;
+        readonly armTypeId: TypeId;
+        readonly index: number;
+      }[] = [];
+      for (let i: number = 0; i < repr.arms.length; i += 1) {
         const armTypeId: TypeId = repr.arms[i]!;
+        const armLayout: CTypeRecord = this.layout.layoutOf(armTypeId);
+        // Union-arm membership parity with layoutSum (exact same ZST test).
+        if (armLayout.isZst) {
+          continue;
+        }
+        if (!this.typeHasDropClosure(armTypeId, 0, new Set<string>())) {
+          continue;
+        }
+        caseArms.push({
+          tagConst: `${sumCName}_tag_${sanitizeCIdent(armLayout.cTypeName)}`,
+          armTypeId,
+          index: i,
+        });
+      }
+      if (caseArms.length === 0) {
+        return false;
+      }
+      emitter.appendLine(`switch ((${placeExpr})._tag) {`);
+      emitter.pushIndent();
+      let anyArm: boolean = false;
+      for (const plan of caseArms) {
+        emitter.appendLine(`case ${plan.tagConst}: {`);
+        emitter.pushIndent();
         const armPlace: Place = {
           local: place.local,
-          projections: [...place.projections, { kind: "Downcast", variantIndex: i }],
+          projections: [...place.projections, { kind: "Downcast", variantIndex: plan.index }],
         };
-        if (this.emitDropForType(emitter, armPlace, armTypeId, depth + 1)) {
-          any = true;
+        if (this.emitDropForType(emitter, armPlace, plan.armTypeId, depth + 1)) {
+          anyArm = true;
         }
+        emitter.appendLine("break;");
+        emitter.popIndent();
+        emitter.appendLine("}");
       }
-      return any;
+      emitter.appendLine("default:");
+      emitter.pushIndent();
+      emitter.appendLine("break;");
+      emitter.popIndent();
+      emitter.appendLine("}");
+      return anyArm;
     }
     return false;
   }
 
   /**
-   * Resolve a struct field's declared type, substituting the parent
-   * struct's concrete type arguments for generic parameters when the
-   * field type is a bare type parameter (common for `Heap[T].raw_ptr`).
+   * Whether dropping a value of `typeId` emits at least one finalize
+   * call (Spec §5.5 / §7.6.1; Master Plan §17.9). Mirrors
+   * {@link emitDropForType}'s recursion WITHOUT emitting: used to decide
+   * whether a conditional drop (an enum variant case, a sum arm case, a
+   * Maybe `some` guard) is worth writing at all. Union fields are
+   * excluded — union finalization is a manual responsibility (Spec
+   * §6.7), so a union never contributes a compiler-emitted drop.
    *
-   * @param fieldTy    - The field's declared `TypeRepr`.
-   * @param parentRepr - The parent struct's `TypeRepr`.
+   * @param typeId   - The candidate type.
+   * @param depth    - Recursion depth guard.
+   * @param visiting - Fingerprints of the types on the current descent
+   *                   path. Inductive types reach their leaves through
+   *                   Ref/Ptr (which contribute nothing), so a revisit
+   *                   is conservatively treated as `false`.
+   */
+  private typeHasDropClosure(typeId: TypeId, depth: number, visiting: Set<string>): boolean {
+    if (depth > 64) {
+      return false;
+    }
+    const repr: TypeRepr = this.interner.resolve(typeId);
+    if (repr.kind === "Error" || repr.kind === "Never" || repr.kind === "Void") {
+      return false;
+    }
+    const key: string = fingerprintTypeRepr(repr);
+    if (visiting.has(key)) {
+      return false;
+    }
+    visiting.add(key);
+    try {
+      const nominalDefIdRes: LookupResult<DefId> = this.nominalDefIdOf(repr);
+      if (nominalDefIdRes.ok && this.finalizerMethods.get(nominalDefIdRes.value) !== undefined) {
+        return true;
+      }
+      switch (repr.kind) {
+        case "Struct": {
+          const sig: Signature = this.checker.signatureOf(repr.defId);
+          for (let i: number = 0; i < sig.fields.length; i += 1) {
+            const fieldTypeId: TypeId = this.substituteFieldType(
+              sig.fields[i]!.ty,
+              repr.defId,
+              repr.args,
+              i,
+            );
+            if (this.typeHasDropClosure(fieldTypeId, depth + 1, visiting)) {
+              return true;
+            }
+          }
+          return false;
+        }
+        case "Union":
+          // Spec §6.7: manual responsibility — never compiler-emitted.
+          return false;
+        case "Enum": {
+          const sig: Signature = this.checker.signatureOf(repr.defId);
+          for (let i: number = 0; i < sig.fields.length; i += 1) {
+            const variant = sig.fields[i]!;
+            if (this.layout.layoutOf(this.interner.intern(variant.ty)).isZst) {
+              continue;
+            }
+            const payloadTypeId: TypeId = this.substituteFieldType(
+              variant.ty,
+              repr.defId,
+              repr.args,
+              i,
+            );
+            if (this.typeHasDropClosure(payloadTypeId, depth + 1, visiting)) {
+              return true;
+            }
+          }
+          return false;
+        }
+        case "EnumVariant": {
+          const sig: Signature = this.checker.signatureOf(repr.enumDefId);
+          const idx: number = sig.fields.findIndex(
+            (f: FieldInfo): boolean => f.name === repr.variantName,
+          );
+          if (idx < 0) {
+            return false;
+          }
+          const variant = sig.fields[idx]!;
+          if (this.layout.layoutOf(this.interner.intern(variant.ty)).isZst) {
+            return false;
+          }
+          const payloadTypeId: TypeId = this.substituteFieldType(
+            variant.ty,
+            repr.enumDefId,
+            repr.args,
+            idx,
+          );
+          return this.typeHasDropClosure(payloadTypeId, depth + 1, visiting);
+        }
+        case "Tuple":
+          return repr.elems.some((e: TypeId): boolean =>
+            this.typeHasDropClosure(e, depth + 1, visiting),
+          );
+        case "StructRecord":
+          return Array.from(repr.fields.values()).some((t: TypeId): boolean =>
+            this.typeHasDropClosure(t, depth + 1, visiting),
+          );
+        case "Array":
+          return this.typeHasDropClosure(repr.elem, depth + 1, visiting);
+        case "Maybe": {
+          const innerRepr: TypeRepr = this.interner.resolve(repr.inner);
+          if (innerRepr.kind === "Ref" || innerRepr.kind === "Ptr") {
+            return false;
+          }
+          return this.typeHasDropClosure(repr.inner, depth + 1, visiting);
+        }
+        case "Sum":
+          return repr.arms.some((a: TypeId): boolean =>
+            this.typeHasDropClosure(a, depth + 1, visiting),
+          );
+        case "Ref":
+        case "Ptr":
+        case "Primitive":
+        case "Span":
+        case "Fn":
+        case "Any":
+        case "TypeVar":
+        case "Task":
+        case "MutBypass":
+        case "Opaque":
+          // Non-composite, non-owning, or opaque representations carry no
+          // compiler-emitted finalizer drops (opaque finalizers are
+          // resolved only through the direct-Finalizer check above).
+          return false;
+        default:
+          return false;
+      }
+    } finally {
+      visiting.delete(key);
+    }
+  }
+
+  /**
+   * Resolve a composite field's declared type, substituting the parent's
+   * concrete type arguments for the field's generic parameters — a
+   * generic struct/enum field previously interned as a bare `TypeVar`,
+   * so `typeHasDropClosure(TypeVar) == false` silently elided its
+   * nested Finalizer drop).
+   *
+   * @param fieldTy     - The field's declared `TypeRepr`.
+   * @param parentDefId - The parent nominal type's DefId.
+   * @param parentArgs  - The parent's concrete type arguments.
+   * @param fieldIndex  - The field's index in the parent's signature
+   *                      (for enums: the variant index).
    * @returns The (possibly substituted) field `TypeId`.
    */
-  private substituteFieldType(fieldTy: TypeRepr, _parentRepr: TypeRepr): TypeId {
-    void _parentRepr;
+  private substituteFieldType(
+    fieldTy: TypeRepr,
+    parentDefId: DefId,
+    parentArgs: readonly TypeId[],
+    fieldIndex: number,
+  ): TypeId {
+    if (parentArgs.length > 0) {
+      const substituted: TypeRepr = this.layout.instantiatedFieldType(
+        parentDefId,
+        parentArgs,
+        fieldTy,
+        fieldIndex,
+      );
+      if (substituted.kind !== "Error") {
+        return this.interner.intern(substituted);
+      }
+    }
     return this.interner.intern(fieldTy);
   }
 
@@ -2997,7 +3493,7 @@ export class CStmtLowering {
       }
     }
     const dest: string = this.expr.lowerPlace(place);
-    // Finding 9 item 5: an immutable `Ref` rvalue over a const-item
+    // An immutable `Ref` rvalue over a const-item
     // materialization local addresses the const item directly.
     if (
       rvalue.kind === "Ref" &&
@@ -3009,6 +3505,13 @@ export class CStmtLowering {
       return;
     }
     const value: string = this.expr.lowerRvalue(rvalue);
+    // Variant-injection form: any §6.4 injection sequences
+    // queued while lowering the rvalue (aggregate-literal Sum fields in
+    // the mandated memset+tag+copy form) must execute before the value
+    // is consumed. Drain and emit them ahead of the assignment.
+    for (const line of this.expr.drainPendingInjectionLines()) {
+      emitter.appendLine(line);
+    }
     const destTypeRes: LookupResult<TypeId> = this.placeTypeId(place);
     if (destTypeRes.ok) {
       const destType: TypeId = destTypeRes.value;
@@ -3105,6 +3608,34 @@ export class CStmtLowering {
           }
           return;
         }
+        // Master Plan §17.8: existential slice assignment —
+        // vtable pointers matched by interface DefId. Must precede the
+        // smaller-size memcpy below, whose prefix copy silently
+        // installs wrong vtables for non-prefix interface subsets.
+        const existSlice: LookupResult<boolean> = this.tryAssignExistentialSlice(
+          emitter,
+          dest,
+          destType,
+          srcType,
+          value,
+        );
+        if (existSlice.ok) {
+          return;
+        }
+        // Master Plan §17.8: concrete → existential coercion
+        // for Assign/Move/Copy of a concrete value into an
+        // existential-typed destination (`let d: any Drawable =
+        // point_value` where the binding is re-assigned downstream).
+        const existCoerce: LookupResult<boolean> = this.tryAssignExistentialCoercion(
+          emitter,
+          dest,
+          destType,
+          srcType,
+          value,
+        );
+        if (existCoerce.ok) {
+          return;
+        }
         // Async Task[T] value-propagation fix: when the source and
         // destination Aster types differ but one is `Task[T]` and the
         // other is `T` (e.g. the spawn/await chain where async
@@ -3166,6 +3697,15 @@ export class CStmtLowering {
         rvalue.kind === "Use" &&
         rvalue.operand.kind === "Const" &&
         rvalue.operand.value.kind === "Null";
+      // A message-bearing panic assign lowers to
+      // `dest = Str-const-of-Never`. Emit the exact
+      // `aster_panic("<message>")` inline — the shared landing carries
+      // only the generic "panic" text.
+      const assignPanicMessage: LookupResult<string> = this.panicMessageFromRvalue(rvalue);
+      if (assignPanicMessage.ok) {
+        emitter.appendLine(emitPanicCall(escapeCStringLiteral(assignPanicMessage.value)));
+        return;
+      }
       if (
         isNullRvalue &&
         (this.expr.isCompositeType(destType) || this.isCompilerCompositeType(destRecord.cTypeName))
@@ -3184,7 +3724,7 @@ export class CStmtLowering {
               ? rvalue.operand.value.type
               : undefined;
           if (nullType !== undefined && this.interner.resolve(nullType).kind === "Never") {
-            // Finding 9 item 4: share one panic landing block per
+            // Share one panic landing block per
             // function; async poll bodies keep the inline call.
             if (this.asyncPollMode) {
               emitter.appendLine(emitPanicCall('"panic"'));
@@ -3358,15 +3898,55 @@ export class CStmtLowering {
       // `Span[U8]`).
       const destRepr: TypeRepr = this.interner.resolve(destType);
       if (destRepr.kind === "Span") {
+        // A rvalue that is ALREADY a span-shaped value — a Text / Bytes /
+        // Span[T] const materialized by `emitModuleConstStaticDefinitions`
+        // as a full fat-pointer global, or a span-typed local — is the
+        // struct itself. Copy it as the struct it is: wrapping the bare
+        // symbol in another `{ .data_ptr, .len }` literal would
+        // pointer-cast an aggregate (invalid C, "cannot convert to a
+        // pointer type") and fabricate `.len = 0` (silent wrong data).
+        const rvalueSpanTypeIdRes: LookupResult<TypeId> = (() => {
+          if (rvalue.kind === "Use") {
+            if (rvalue.operand.kind === "Const" && rvalue.operand.value.kind === "GlobalRef") {
+              return ok<TypeId, NotFound>(rvalue.operand.value.type);
+            }
+            if (rvalue.operand.kind === "Use") {
+              const baseType: TypeId | undefined = this.localTypes.get(rvalue.operand.place.local);
+              if (baseType !== undefined) {
+                return ok<TypeId, NotFound>(
+                  this.projectTypeThroughProjections(baseType, rvalue.operand.place.projections),
+                );
+              }
+            }
+          }
+          return notFound<TypeId>();
+        })();
+        if (rvalueSpanTypeIdRes.ok) {
+          const rvalueRepr: TypeRepr = this.interner.resolve(rvalueSpanTypeIdRes.value);
+          const rvalueLayout = this.layout.layoutOf(rvalueSpanTypeIdRes.value);
+          const rvalueIsSpanStruct: boolean =
+            rvalueRepr.kind === "Span" ||
+            rvalueLayout.cTypeName === "aster_text_t" ||
+            rvalueLayout.cTypeName === "aster_bytes_t" ||
+            rvalueLayout.cTypeName.startsWith("aster_span_");
+          if (rvalueIsSpanStruct) {
+            emitter.appendLine(`${dest} = ${value};`);
+            return;
+          }
+        }
         const elemLayout = this.layout.layoutOf(destRepr.elem);
-        // Compute the span length from the rvalue when available.
+        // Compute the span length from the rvalue when available. The
+        // length is the literal's UTF-8 BYTE count (the count the pooled
+        // `.rodata` array holds), not the UTF-16 code-unit count — the
+        // two diverge for non-ASCII literals and a wrong `.len` corrupts
+        // every subsequent bounds check and iteration on the span.
         let lenExpr: string = "0";
         if (
           rvalue.kind === "Use" &&
           rvalue.operand.kind === "Const" &&
           rvalue.operand.value.kind === "Str"
         ) {
-          lenExpr = `${[...rvalue.operand.value.value].length}`;
+          lenExpr = `${utf8ByteLength(rvalue.operand.value.value)}`;
         } else if (
           rvalue.kind === "Use" &&
           rvalue.operand.kind === "Const" &&
@@ -3396,7 +3976,14 @@ export class CStmtLowering {
         // into a composite local — fall back to zero-init instead of
         // emitting an illegal pointer-to-struct assignment.
         if (rvalue.kind === "Aggregate" || rvalue.kind === "Repeat") {
-          if (value.includes("{")) {
+          // A @repr(transparent) destination's C type is a bare typedef
+          // of its inner (possibly scalar) type — the stripped literal
+          // lowers to a plain value expression, which is valid C.
+          if (
+            value.includes("{") ||
+            this.expr.isInjectionTemp(value) ||
+            this.layout.isTransparentStruct(destType)
+          ) {
             emitter.appendLine(`${dest} = ${value};`);
           } else {
             this.expr.reportIce(
@@ -3414,7 +4001,19 @@ export class CStmtLowering {
           srcBaseType !== undefined && rvalue.kind === "Use" && rvalue.operand.kind === "Use"
             ? this.projectTypeThroughProjections(srcBaseType, rvalue.operand.place.projections)
             : undefined;
-        const srcIsComposite: boolean = srcType !== undefined && this.expr.isCompositeType(srcType);
+        // A `Const` operand carries its own type where declared (Int,
+        // Float, Null, GlobalRef): a `Const(GlobalRef)` of a composite
+        // const (e.g. `var a: [I64; 2] = ARR`) lowers to the const's
+        // mangled global object — a real composite lvalue, so the struct
+        // copy is legal. Without this the source was treated as
+        // non-composite and the leaf iced F0903 on a valid program.
+        const constType: TypeId | undefined =
+          rvalue.kind === "Use" && rvalue.operand.kind === "Const" && "type" in rvalue.operand.value
+            ? rvalue.operand.value.type
+            : undefined;
+        const srcIsComposite: boolean =
+          (srcType !== undefined && this.expr.isCompositeType(srcType)) ||
+          (constType !== undefined && this.expr.isCompositeType(constType));
         if (
           !srcIsComposite ||
           value.includes("unresolved callee") ||
@@ -3463,7 +4062,12 @@ export class CStmtLowering {
         (destRecord.requiresTypedef ||
           destRecord.cTypeName.startsWith("_aster_") ||
           destRecord.cTypeName.startsWith("aster_"));
-      if (!value.includes("{") && isCompilerTypedef && !destRecord.cTypeName.includes("*")) {
+      if (
+        !value.includes("{") &&
+        !this.expr.isInjectionTemp(value) &&
+        isCompilerTypedef &&
+        !destRecord.cTypeName.includes("*")
+      ) {
         this.expr.reportIce(
           "F0903",
           `scalar assigned to compiler composite typedef ${destRecord.cTypeName}`,
@@ -3481,6 +4085,7 @@ export class CStmtLowering {
       if (
         localCType !== undefined &&
         !value.includes("{") &&
+        !this.expr.isInjectionTemp(value) &&
         !localCType.includes("*") &&
         (localCType.startsWith("_aster_") || localCType.startsWith("aster_"))
       ) {
@@ -3649,11 +4254,27 @@ export class CStmtLowering {
       };
       this.closureLowering.registerClosure(closureSite);
     }
-    // 4. Emit the env-struct local declaration.  ZST envs
-    //    (zero captures) use `{}` to avoid gcc 'excess elements'
-    //    warnings on the `char _zst[0]` member.
-    const envInit: string = site.captures.length === 0 ? "{}" : "{0}";
-    emitter.appendLine(`${mangleClosureEnvName(moduleIndex)} ${envVarName} = ${envInit};`);
+    // 4. Emit the env-struct storage. In a poll body the env must be a
+    //    COROUTINE-FRAME field: the closure value (which holds `&_env`)
+    //    lives on the frame and its call site can sit after a `Suspend`
+    //    — a poll-function stack local would dangle at the first
+    //    `return ASTER_POLL_PENDING`. The field is appended to
+    //    `extraAsyncFrameFields` and merged into the site's
+    //    `frameFields` by the async-site registration. In a synchronous
+    //    function the env stays a stack local (the closure is created
+    //    and called within the same C function, pre-existing §17.7
+    //    behavior). ZST envs (zero captures) use `{}` to avoid gcc
+    //    'excess elements' warnings on the `char _zst[0]` member.
+    const envCTypeName: string = mangleClosureEnvName(moduleIndex);
+    let envRef: string;
+    if (this.asyncPollMode) {
+      this.extraAsyncFrameFields.push({ cTypeName: envCTypeName, fieldName: envVarName });
+      envRef = `_f->${envVarName}`;
+    } else {
+      const envInit: string = site.captures.length === 0 ? "{}" : "{0}";
+      emitter.appendLine(`${envCTypeName} ${envVarName} = ${envInit};`);
+      envRef = envVarName;
+    }
     // 5. Emit env-population statements.
     for (const cap of site.captures) {
       const capLayout = this.layout.layoutOf(cap.typeId);
@@ -3667,15 +4288,30 @@ export class CStmtLowering {
       // store it directly into the env field (which is `T*`).
       // For move captures, the capture temp holds the value; copy it.
       const capType: string = cap.byReference ? `${capLayout.cTypeName}*` : capLayout.cTypeName;
-      emitter.appendLine(`${envVarName}.${fieldName} = (${capType})(${capExpr});`);
+      emitter.appendLine(`${envRef}.${fieldName} = (${capType})(${capExpr});`);
     }
     // 6. Emit the closure-struct literal assignment.
     const fnTypeId: TypeId = this.localTypes.get(place.local) ?? site.returnTypeId;
     const fnLayout = this.layout.layoutOf(fnTypeId);
     const fnTypeName: string = fnLayout.cTypeName;
     emitter.appendLine(
-      `${destExpr} = (${fnTypeName}){ ._fn = ${mangleClosureCallName(moduleIndex)}, ._env = (void*)&${envVarName} };`,
+      `${destExpr} = (${fnTypeName}){ ._fn = ${mangleClosureCallName(moduleIndex)}, ._env = (void*)&(${envRef}) };`,
     );
+  }
+
+  /**
+   * Take the extra async-frame fields requested by nested-body
+   * lowerings (closure env structs allocated on the coroutine frame,
+   * see {@link emitClosureSitePlaceholder}). The async-site
+   * registration merges these into `frameFields`; taking clears the
+   * collector.
+   */
+  public takeExtraAsyncFrameFields(): readonly AsyncFrameField[] {
+    // Return a COPY: the collector is cleared in place, and returning
+    // the live array would hand the caller an emptied view.
+    const out: readonly AsyncFrameField[] = [...this.extraAsyncFrameFields];
+    this.extraAsyncFrameFields.length = 0;
+    return out;
   }
 
   /**
@@ -3754,6 +4390,18 @@ export class CStmtLowering {
       this.asyncLowering !== null ? this.asyncLowering.allocAsyncIndex() : site.asyncIndex;
     const collected = collectAsyncSuspendStates(site.bodyMir, asyncIndex);
     const bodyEmitter: CEmitter = new CEmitter();
+    // The nested body's own closure / async-block placeholders MUST be
+    // visible to its lowering: a nested `async do` (or closure) inside
+    // this block emits a placeholder `Assign(taskLocal, Null)` keyed by
+    // a local of `site.bodyMir`, and `lowerAssign` replaces it via the
+    // site maps built from these arrays. Threading `[]` left the
+    // placeholder unreplaced and iced F0903 on the first nested
+    // spawn-inside-async shape. The sites are exactly the
+    // ones the nested CfgBuilder recorded for this block's body
+    // (`nestedClosureSites` / `nestedAsyncBlockSites`), so local ids
+    // line up with `site.bodyMir.locals`. The vtable builder is
+    // threaded too so existential coercions inside the block register
+    // their pairs like the `async fun` poll path does.
     const bodyStmt: CStmtLowering = new CStmtLowering(
       this.interner,
       this.layout,
@@ -3766,12 +4414,12 @@ export class CStmtLowering {
       this.interner.resolve(site.resultTypeId),
       this.interner,
       this.finalizerMethods,
-      null,
+      this.vtableBuilder,
       this.finalizerNameResolver,
-      [],
+      site.nestedClosureSites,
       this.closureLowering,
       [],
-      [],
+      site.nestedAsyncBlockSites,
       this.asyncLowering,
       true,
       collected.resumeEnumByBlock,
@@ -3785,6 +4433,12 @@ export class CStmtLowering {
       .split("\n")
       .filter((line: string): boolean => line.length > 0);
     const frameFields: AsyncFrameField[] = [];
+    // Closure env structs created inside this poll body were allocated
+    // on the FRAME (they must survive suspends); merge the requested
+    // fields the nested lowering collected before the MIR-local fields.
+    for (const extraField of bodyStmt.takeExtraAsyncFrameFields()) {
+      frameFields.push(extraField);
+    }
     const paramTypeNames: string[] = [];
     const paramCopyLines: string[] = [];
     for (let i: number = 0; i < site.captures.length; i += 1) {
@@ -3960,6 +4614,84 @@ export class CStmtLowering {
       emitter.appendLine(`goto ${mangleBlockLabel(next)};`);
       return true;
     }
+    // Synchronous-context `handle await` (Master Plan §17.9 + §17.13,
+    // Spec §12.4): in a non-poll function the awaited raising task's
+    // frame `_result` is still a `Result[T, E]` record, and the blocking
+    // expression form (`*(T*)_aster_await_task(...)`) would reinterpret
+    // the record's bytes as `T` — the discriminant reads the `_is_err`
+    // byte, the payload reads the record's union start, and a raised
+    // error silently becomes a success value of whichever arm matches
+    // byte 0 (wrong data / lost error). When the call's unwind block is
+    // registered in the unwind-scrutinee registry, emit the blocking
+    // poll loop plus the same record unwrap the poll-mode branch uses:
+    // on `._is_err` copy the error into the handle's error local and
+    // jump to the unwind block; on success extract `._ok` into the
+    // destination. Non-raising synchronous awaits keep the expression
+    // form (the frame stores the raw payload — no record to unwrap).
+    if (
+      !this.asyncPollMode &&
+      awaitDefId !== null &&
+      calleeDefId === awaitDefId &&
+      coercedArgs.length === 1 &&
+      unwind !== null
+    ) {
+      const unwindKey = `${this.defId}::${unwind}`;
+      const errLocalId = this.checker.unwindScrutinees.get(unwindKey);
+      const errTid: TypeId | undefined =
+        errLocalId !== undefined ? this.localTypes.get(errLocalId) : undefined;
+      if (errTid !== undefined) {
+        const taskExpr: string = coercedArgs[0]!;
+        const destTypeRes: LookupResult<TypeId> = this.placeTypeId(dest);
+        const okTid: TypeId = destTypeRes.ok
+          ? destTypeRes.value
+          : resultTypeId !== undefined
+            ? resultTypeId
+            : this.interner.intern({ kind: "Void" });
+        const resultRecord = this.layout.registerResultType(okTid, errTid);
+        emitter.appendLine("{");
+        emitter.pushIndent();
+        emitter.appendLine("aster_waker_t _waker;");
+        emitter.appendLine("memset(&_waker, 0, sizeof(_waker));");
+        emitter.appendLine("int32_t _pr;");
+        emitter.beginBlock("for (;;)");
+        emitter.appendLine(`if ((${taskExpr}).is_spawned) {`);
+        emitter.pushIndent();
+        emitter.appendLine(`_pr = aster_poll_spawned((${taskExpr}).coro_ptr, _waker);`);
+        emitter.popIndent();
+        emitter.appendLine("} else {");
+        emitter.pushIndent();
+        emitter.appendLine(
+          `_pr = ((const aster_task_vtable_t*)(${taskExpr}).vtable)->poll((${taskExpr}).coro_ptr, _waker);`,
+        );
+        emitter.popIndent();
+        emitter.appendLine("}");
+        emitter.appendLine("if (_pr != ASTER_POLL_PENDING) { break; }");
+        emitter.appendLine("aster_thread_yield();");
+        emitter.endBlock();
+        emitter.appendLine(
+          `${resultRecord.cTypeName} _await_res = *((${resultRecord.cTypeName}*)((const aster_task_vtable_t*)(${taskExpr}).vtable)->get_result((${taskExpr}).coro_ptr));`,
+        );
+        const syncErrLocalPlace: import("../mir/MirNodes").Place = mirPlace(errLocalId as LocalId);
+        const syncErrLocalName: string = this.expr.lowerPlace(syncErrLocalPlace);
+        emitter.beginBlock("if (_await_res._is_err)");
+        emitter.appendLine(
+          `memcpy(&${syncErrLocalName}, &_await_res._err, sizeof(_await_res._err));`,
+        );
+        emitter.appendLine(`(${taskExpr}).consumed = 1;`);
+        emitter.appendLine(`goto ${mangleBlockLabel(unwind)};`);
+        emitter.endBlock();
+        const okLayout = this.layout.layoutOf(okTid);
+        const isOkVoidOrZst: boolean = okLayout.repr.kind === "Void" || okLayout.isZst;
+        if (!isOkVoidOrZst) {
+          emitter.appendLine(`${destExpr} = _await_res._ok;`);
+        }
+        emitter.appendLine(`(${taskExpr}).consumed = 1;`);
+        emitter.popIndent();
+        emitter.appendLine("}");
+        emitter.appendLine(`goto ${mangleBlockLabel(next)};`);
+        return true;
+      }
+    }
     if (!this.checker.isAsyncFunction(calleeDefId)) {
       return false;
     }
@@ -4020,6 +4752,14 @@ export class CStmtLowering {
         // Register the env-mapping so CExprLowering.lowerPlace can
         // emit `_c->_cap_<name>` for Place references to this local.
         this.expr.setEnvMapping(local.id, local.envMapping);
+      } else {
+        // Drop any stale mapping for the same numeric local id left by
+        // an enclosing nested-body lowering (e.g. an async poll body
+        // maps every local to `_f->_lN`; a closure body lowered inside
+        // it reuses the same ids for plain stack locals). Without this
+        // the closure's exec function references an undeclared `_f`
+        // (observed: `_closure_0_call` used `_f->_l3`).
+        this.expr.clearEnvMapping(local.id);
       }
     }
     // Reuse the standard lowerBody path. We pass a fresh emitter
@@ -4067,7 +4807,7 @@ export class CStmtLowering {
     // enclosing-function signature-based parameter assignment.
     this.closureBodyMode = true;
     const readLocals: Set<number> = this.collectReadLocalIds(body);
-    // Finding 5 + Finding 6: closure bodies use the same inlining /
+    // Closure bodies use the same inlining /
     // switch-folding analyses; their temps must count as unread here.
     this.branchCondInline = this.computeBranchCondInlineSites(body);
     const closureSwitchAnalysis: ReturnType<typeof this.computeMatchSwitchChains> =
@@ -4081,6 +4821,26 @@ export class CStmtLowering {
       readLocals.delete(excludedId);
     }
     const assignedLocals: Set<number> = this.collectAssignedLocalIds(body);
+    // Same C11 7.13.2.1p3 volatile discipline as the top-level body
+    // (closure bodies carry the §17.9 frame too — see lowerBody's
+    // closure branch). The defer sites must be registered before the
+    // declarations are emitted so the volatile set can name the
+    // deferred statements' operand locals, and the local C-type map
+    // must be populated before that registration (the throwaway-emitter
+    // defer lowering consults it for its casts).
+    for (const cl of body.locals) {
+      if (cl.globalDefId !== undefined) {
+        continue;
+      }
+      if (cl.envMapping !== undefined) {
+        continue;
+      }
+      const preTypeId: TypeId | undefined = this.localTypes.get(cl.id);
+      const preEffective: TypeId = preTypeId ?? cl.type;
+      this.localCTypes.set(cl.id, this.layout.layoutOf(preEffective).cTypeName);
+    }
+    this.preRegisterDeferSites(body);
+    const unwindVolatileLocals: Set<number> = this.computeUnwindVolatileLocalIds(body);
     for (const local of body.locals) {
       const localIdNum: number = local.id;
       if (local.globalDefId !== undefined) continue;
@@ -4093,7 +4853,7 @@ export class CStmtLowering {
       const effectiveType: TypeId = refinedType ?? local.type;
       const record = this.layout.layoutOf(effectiveType);
       this.localCTypes.set(localIdNum, record.cTypeName);
-      // Skip declaring unread ZST / Void locals (P5.2: avoids
+      // Skip declaring unread ZST / Void locals (avoids
       // `-Wunused-but-set-variable` under `-Wall -Wextra`). Locals
       // that are still read (e.g. returned ZST structs) must keep
       // a decl so the C return statement is well-formed.
@@ -4108,9 +4868,23 @@ export class CStmtLowering {
       }
       const zstMarker: string = isZstDecl ? " /* ZST */" : "";
       const isAssignedBeforeRead: boolean = assignedLocals.has(localIdNum);
-      const initSuffix: string = isZstDecl ? " = {}" : isAssignedBeforeRead ? "" : " = {0}";
-      const unusedAttr: string = readLocals.has(localIdNum) ? "" : " __attribute__((unused))";
-      emitter.appendLine(`${cTypeName} ${localName}${unusedAttr}${initSuffix};${zstMarker}`);
+      // §17.9 defer completion-flag locals: true semantic
+      // zero-initialization point (see the main body's decl loop).
+      const isDeferFlagLocal: boolean = this.deferFlagLocalIds(body).has(localIdNum);
+      const initSuffix: string = isZstDecl
+        ? " = {}"
+        : isDeferFlagLocal || !isAssignedBeforeRead
+          ? " = {0}"
+          : "";
+      const unusedAttr: string = readLocals.has(localIdNum) ? "" : " ASTER_UNUSED";
+      // `volatile` is emitted as a SUFFIX qualifier on the C type so it
+      // qualifies the DECLARED object for every C type shape: for a
+      // pointer-typed local `uint8_t* volatile _lN` (volatile pointer
+      // object — `volatile uint8_t*` would instead qualify the pointee).
+      const volatileSuffix: string = unwindVolatileLocals.has(localIdNum) ? " volatile" : "";
+      emitter.appendLine(
+        `${cTypeName}${volatileSuffix} ${localName}${unusedAttr}${initSuffix};${zstMarker}`,
+      );
     }
     // Emit parameter assignments from _argN to parameter locals.
     for (let i = 1; i <= body.argCount; i += 1) {
@@ -4171,8 +4945,7 @@ export class CStmtLowering {
   }
 
   /**
-   * Attempt the const use-site materialization rewrite (codegen
-   * improvement review Finding 9 item 5).
+   * Attempt the const use-site materialization rewrite.
    *
    * When `place` is a bare local whose unique writer is a scalar
    * top-level `const` item materialization (per
@@ -4240,7 +5013,7 @@ export class CStmtLowering {
     mode: "Shared" | "Unique",
   ): void {
     const destExpr: string = this.expr.lowerPlace(dest);
-    // Finding 9 item 5: a shared borrow of a const-item materialization
+    // A shared borrow of a const-item materialization
     // local addresses the const item's own C definition directly.
     if (mode === "Shared" && this.tryEmitConstItemAddress(emitter, dest, destExpr, place)) {
       return;
@@ -4299,7 +5072,11 @@ export class CStmtLowering {
     if (srcRepr.kind === "Sum") {
       return false;
     }
-    const armIndex: number = this.findSumArmIndexForInjection(destRepr.arms, srcType);
+    const armIndex: number = findSumArmIndexForInjectionShared(
+      this.interner,
+      destRepr.arms,
+      srcType,
+    );
     if (armIndex < 0) {
       return false;
     }
@@ -4344,6 +5121,34 @@ export class CStmtLowering {
         )
       ) {
         return;
+      }
+      // Master Plan §17.8: existential slice assignment
+      // before the full-size memcpy below — a straight sizeof(dest)
+      // copy from a larger superset existential prefix-copies vtable
+      // slots, silently installing wrong vtables for non-prefix
+      // interface subsets.
+      const moveSrcTypeRes: LookupResult<TypeId> = this.placeTypeId(src);
+      if (moveSrcTypeRes.ok) {
+        const moveExistSlice: LookupResult<boolean> = this.tryAssignExistentialSlice(
+          emitter,
+          destExpr,
+          destType,
+          moveSrcTypeRes.value,
+          srcExpr,
+        );
+        if (moveExistSlice.ok) {
+          return;
+        }
+        const moveExistCoerce: LookupResult<boolean> = this.tryAssignExistentialCoercion(
+          emitter,
+          destExpr,
+          destType,
+          moveSrcTypeRes.value,
+          srcExpr,
+        );
+        if (moveExistCoerce.ok) {
+          return;
+        }
       }
       const isMoveComposite: boolean =
         destRecord.requiresTypedef ||
@@ -4398,6 +5203,32 @@ export class CStmtLowering {
       ) {
         return;
       }
+      // Master Plan §17.8: existential slice assignment
+      // before the full-size memcpy below — same wrong-vtable hazard
+      // as the Move path.
+      const copySrcTypeRes: LookupResult<TypeId> = this.placeTypeId(src);
+      if (copySrcTypeRes.ok) {
+        const copyExistSlice: LookupResult<boolean> = this.tryAssignExistentialSlice(
+          emitter,
+          destExpr,
+          destType,
+          copySrcTypeRes.value,
+          srcExpr,
+        );
+        if (copyExistSlice.ok) {
+          return;
+        }
+        const copyExistCoerce: LookupResult<boolean> = this.tryAssignExistentialCoercion(
+          emitter,
+          destExpr,
+          destType,
+          copySrcTypeRes.value,
+          srcExpr,
+        );
+        if (copyExistCoerce.ok) {
+          return;
+        }
+      }
       const isCopyComposite: boolean =
         destRecord.requiresTypedef ||
         destRecord.cTypeName.startsWith("_aster_") ||
@@ -4438,7 +5269,7 @@ export class CStmtLowering {
     const destExpr: string = this.expr.lowerPlace(dest);
     const calleeDefIdRes: LookupResult<DefId> = this.extractCalleeDefId(func);
     const calleeDefId: DefId | undefined = calleeDefIdRes.ok ? calleeDefIdRes.value : undefined;
-    // Per Master Plan §17 Issue 3: collect temporary declarations
+    // Per Master Plan §17: collect temporary declarations
     // for compound literal arguments that are passed by pointer. A C
     // compound literal has automatic storage duration only until the
     // end of the full-expression. Passing its address into a callee
@@ -4452,6 +5283,13 @@ export class CStmtLowering {
     // expression.
     const argExprs: string[] = args.map((a: Operand, idx: number) => {
       const argExpr: string = this.expr.lowerOperand(a);
+      // Prescan (discovery) mode skips the emission-only
+      // argument-coercion machinery — see the prescanMode field doc. The
+      // operand lowering above is what the prescan needs (literal
+      // interning / callee discovery / demand mono).
+      if (this.prescanMode) {
+        return argExpr;
+      }
       // Indirect / unresolved callees have no signature to coerce
       // against — pass the raw argument expression through.
       if (calleeDefId === undefined) {
@@ -4488,28 +5326,43 @@ export class CStmtLowering {
           return existentialCoerced.value;
         }
       }
-      // String-literal → Span[U8] coercion. Per Spec §3 (Literals):
-      // string literals are UTF-8 encoded and have type `Text` (which
-      // is layout-compatible with `Span[U8]`). When the parameter
-      // expects a `Span[U8]` (or `Text`, which lowers to the same C
+      // String/byte-string literal → Span[U8] coercion. Per Spec §3
+      // (Literals): string literals are UTF-8 encoded and byte strings are
+      // raw byte sequences; both have type `Text` / `Bytes` (Spec §4.1),
+      // which is layout-compatible with `Span[U8]`. When the parameter
+      // expects a `Span[U8]` (or `Text`/`Bytes`, which lower to the same C
       // type `aster_span_uint8_t_t`), construct a proper span literal
       // `{ .data_ptr = (uint8_t*)_str_literal_X, .len = N }` rather
       // than passing the raw pointer (which would fail to compile
       // because the parameter expects a struct, not a pointer) or
-      // zero-initializing (which would silently drop the string).
+      // zero-initializing (which would silently drop the literal).
       //
-      // Issue 16: string literal pools are now `static const char[]`.
+      // Literal pools are `static const char[]` holding the literal's
+      // exact bytes (byte-string pools are escaped via
+      // `escapeCStringBytes`, so bytes ≥ 0x80 round-trip byte-exactly).
       // The span's `data_ptr` is `uint8_t*` (non-const). Casting
       // `const char*` → `uint8_t*` would discard the const qualifier
       // (GCC -Wdiscarded-qualifiers). Cast through `(void*)` first to
       // avoid the warning: `(uint8_t*)(void*)_str_literal_X`. The
       // void* intermediate suppresses the const-discard warning while
       // preserving the pointer value.
-      if (a.kind === "Const" && a.value.kind === "Str" && paramRepr.kind === "Span") {
+      if (
+        a.kind === "Const" &&
+        paramRepr.kind === "Span" &&
+        (a.value.kind === "Str" || a.value.kind === "Bytes")
+      ) {
         const spanLayout = this.layout.layoutOf(this.interner.intern(paramRepr));
-        const strPtr: string = this.expr.emitStringLiteral(a.value.value);
-        const strLen: number = a.value.value.length;
-        return `((${spanLayout.cTypeName}){ .data_ptr = (uint8_t*)(void*)${strPtr}, .len = (size_t)${strLen} })`;
+        const litPtr: string =
+          a.value.kind === "Str"
+            ? this.expr.emitStringLiteral(a.value.value)
+            : this.expr.emitBytesLiteral(a.value.value);
+        // The span length is the literal's BYTE count — the count stored in
+        // the pooled `.rodata` array. For `Str` that is the UTF-8 byte
+        // length (not the UTF-16 code-unit count, which diverges for
+        // non-ASCII); for `Bytes` it is the raw byte-sequence length.
+        const litLen: number =
+          a.value.kind === "Str" ? utf8ByteLength(a.value.value) : a.value.value.length;
+        return `((${spanLayout.cTypeName}){ .data_ptr = (uint8_t*)(void*)${litPtr}, .len = (size_t)${litLen} })`;
       }
       // Generic type parameters (TypeVar) — including `mut T` / `ref T`
       // which layout as `void**` — reflect the UNINSTANTIATED signature.
@@ -4643,6 +5496,29 @@ export class CStmtLowering {
         return "";
       }
       if (paramIsPointer && !argIsPointer && !argIsComposite) {
+        // A `ref T` parameter receiving a VALUE argument is a shared
+        // borrow of the caller's value (Spec §6.6 / §7.9): the Equatable
+        // desugar `a.eq(b)` lowers to `eq(&a, &b)`. Materialise the
+        // argument into a named temporary of the ARGUMENT's type and
+        // pass its address — `&(rvalue)` is invalid C, and the pointee
+        // must outlive the call. The previous behaviour was a
+        // fail-closed ICE here, which blocked every user-facing
+        // conformance-operator comparison at a value-argument call
+        // site. Mutable-ref and raw-pointer parameters keep the ICE:
+        // a temporary cannot back a `mut ref` (write-back would be
+        // lost), and a scalar passed to a true pointer parameter is a
+        // genuine type error, not a borrow.
+        if (
+          paramRepr.kind === "Ref" &&
+          !paramRepr.mutable &&
+          argTypeIdStrictRes.ok &&
+          argExpr !== "NULL"
+        ) {
+          const valueTempName: string = `_compound_tmp_${this.compoundLiteralTempCounter}`;
+          this.compoundLiteralTempCounter += 1;
+          compoundLiteralTemps.push(`${argLayout.cTypeName} ${valueTempName} = ${argExpr};`);
+          return `&(${valueTempName})`;
+        }
         this.expr.reportIce(
           "F0903",
           `non-pointer argument passed where pointer parameter ${paramLayout.cTypeName} is required`,
@@ -4657,7 +5533,7 @@ export class CStmtLowering {
       // `&(arg)` so the callee receives a valid pointer to a
       // stack-allocated copy.
       //
-      // Per Master Plan §17 Issue 3: when the argument
+      // Per Master Plan §17: when the argument
       // expression is a compound literal (contains `{`), taking
       // `&(compound_literal)` creates a pointer to a temporary whose
       // lifetime ends at the semicolon. Materialise the compound
@@ -4668,7 +5544,7 @@ export class CStmtLowering {
       if (paramIsPointer && argIsComposite) {
         if (argExpr.includes("{")) {
           // Materialise the compound literal into a named temporary.
-          // Per Master Plan §17 Issue 3: the temp must be declared
+          // Per Master Plan §17: the temp must be declared
           // with the ARGUMENT's (composite) type, not the parameter's
           // (pointer) type. The parameter expects a pointer to the
           // composite; taking `&(temp)` of a composite-typed local
@@ -4689,7 +5565,7 @@ export class CStmtLowering {
       //   - uint32_t → size_t:   `((size_t)(1U))`
       //   - void* → intptr_t:    `((intptr_t)(some_ptr))`
       //   - intptr_t → void*:    `((void*)(some_int))`
-      // Issue 13: When the argument is a void*-typed local AND the
+      // When the argument is a void*-typed local AND the
       // parameter expects a non-pointer type, the cast would trigger
       // GCC -Wpointer-to-int-cast. However, we must NOT drop the value
       // if the void* local actually contains a meaningful value (e.g.
@@ -4714,7 +5590,7 @@ export class CStmtLowering {
       }
       return `((${paramLayout.cTypeName})(${argExpr}))`;
     });
-    // Per Master Plan §17 Issue 3: emit any compound-literal
+    // Per Master Plan §17: emit any compound-literal
     // temporary declarations that were materialised during argument
     // coercion. These must appear before the call statement so the
     // named locals are in scope and have proper block lifetime.
@@ -4901,7 +5777,7 @@ export class CStmtLowering {
             wrapped = innerExpr;
           }
         } else {
-          // Finding 9 item 1: skip the destination cast when the call
+          // Skip the destination cast when the call
           // result's C type already equals the destination's — the cast
           // would be a semantic no-op (e.g. `size_t` helpers assigned
           // into `size_t` locals).
@@ -5028,7 +5904,11 @@ export class CStmtLowering {
       return false;
     }
     // 8-byte integer types accept `void*` without truncation on
-    // LP64 platforms. Skip the hop cast for them.
+    // every supported ABI. Only fixed-width `<stdint.h>` names are
+    // listed: the bare `long` family is deliberately absent because
+    // Windows/MinGW is LLP64 (`long` is 4 bytes there), so treating
+    // `long` as pointer-wide would silently truncate pointers on
+    // that platform. The codegen never emits bare `long`.
     const eightByteCTypes: ReadonlySet<string> = new Set([
       "size_t",
       "ssize_t",
@@ -5036,8 +5916,6 @@ export class CStmtLowering {
       "uintptr_t",
       "int64_t",
       "uint64_t",
-      "long",
-      "unsigned long",
     ]);
     if (eightByteCTypes.has(destCTypeName)) {
       return false;
@@ -5106,7 +5984,9 @@ export class CStmtLowering {
 
   /**
    * Spec §6.4: inject a concrete arm value into an anonymous Sum
-   * destination by emitting `{ ._tag = N, ._data._arm_N = value }`.
+   * destination, in the Master Plan §17.4 mandated memset+tag+copy form
+   * (clean-zero the whole footprint, stamp the tag, copy the payload —
+   * no stack leakage through indeterminate padding).
    *
    * @param emitter - C emitter.
    * @param dest - Destination C lvalue.
@@ -5120,7 +6000,7 @@ export class CStmtLowering {
     emitter: CEmitter,
     dest: string,
     destType: TypeId,
-    destCTypeName: string,
+    _destCTypeName: string,
     value: string,
     rvalue: Rvalue,
   ): boolean {
@@ -5136,54 +6016,66 @@ export class CStmtLowering {
     if ((srcType as number) === (destType as number)) {
       return false;
     }
-    const srcRepr: TypeRepr = this.interner.resolve(srcType);
-    if (srcRepr.kind === "Sum") {
-      return false;
-    }
-    const armIndex: number = this.findSumArmIndexForInjection(destRepr.arms, srcType);
-    if (armIndex < 0) {
-      return false;
-    }
-    const armLayout = this.layout.layoutOf(destRepr.arms[armIndex]!);
-    if (armLayout.isZst) {
-      emitter.appendLine(`${dest} = ((${destCTypeName}){ ._tag = ${armIndex} });`);
-      return true;
-    }
-    let payload: string = value;
-    const armRepr: TypeRepr = this.interner.resolve(destRepr.arms[armIndex]!);
-    // String / byte literals lower to pointers even when their MIR type
-    // is stamped as Span[U8]/Text. Wrap those into `{ data_ptr, len }`.
-    // Already-materialized Span locals (Use of a place) assign as-is.
-    const srcIsSpanLocal: boolean =
-      srcRepr.kind === "Span" && rvalue.kind === "Use" && rvalue.operand.kind === "Use";
-    if (armRepr.kind === "Span" && !srcIsSpanLocal && !value.includes("{")) {
-      const elemLayout = this.layout.layoutOf(armRepr.elem);
-      let lenExpr: string = "0";
-      if (
-        rvalue.kind === "Use" &&
-        rvalue.operand.kind === "Const" &&
-        rvalue.operand.value.kind === "Str"
-      ) {
-        lenExpr = `${[...rvalue.operand.value.value].length}`;
-      } else if (
-        rvalue.kind === "Use" &&
-        rvalue.operand.kind === "Const" &&
-        rvalue.operand.value.kind === "Bytes"
-      ) {
-        lenExpr = `${rvalue.operand.value.value.length}`;
-      }
-      // Strip `(const char*)` cast from string literals and cast
-      // directly to the element pointer type to avoid
-      // `-Wdiscarded-qualifiers`.
-      const rawPtr: string = value.replace(/^\(const char\*\)\s*/, "");
-      payload =
-        `((${armLayout.cTypeName}){ .data_ptr = (${elemLayout.cTypeName}*)${rawPtr}, ` +
-        `.len = ${lenExpr} })`;
-    }
-    emitter.appendLine(
-      `${dest} = ((${destCTypeName}){ ._tag = ${armIndex}, ._data._arm_${armIndex} = ${payload} });`,
+    const injectionRes: LookupResult<SumInjectionSequence> = buildSumArmInjection(
+      this.interner,
+      this.layout,
+      destType,
+      srcType,
+      value,
+      rvalue.kind === "Use" ? rvalue.operand : null,
+      this.expr.freshInjectionTemp(),
     );
+    if (!injectionRes.ok) {
+      return false;
+    }
+    for (const line of injectionRes.value.preLines) {
+      emitter.appendLine(line);
+    }
+    emitter.appendLine(`${dest} = ${injectionRes.value.expr};`);
     return true;
+  }
+
+  /**
+   * Spec §6.4 injection SEQUENCE for value-returning positions: an
+   * arm-typed value returned from a Sum-declared function (sync `return`,
+   * async poll `_result`, Result-record `_ok` payload) must be stored as
+   * a fully-tagged Sum value in the Master Plan §17.4 mandated
+   * memset+tag+copy form, never as the raw arm value — a raw store is
+   * either invalid C or (inside a brace initializer) silently
+   * brace-elided into the Sum's discriminant member.
+   *
+   * @param destSumTid - The Sum-typed destination's TypeId.
+   * @param value - The returned MIR operand.
+   * @param valueExpr - The already-lowered source C expression.
+   * @param srcTypeRes - The source value's TypeId (`notFound` when
+   *   unknown).
+   * @returns `ok` with the mandated sequence (preLines + consuming
+   *   expression), or `notFound` when the value is already Sum-typed /
+   *   cannot be matched to an arm (caller falls back to the pre-existing
+   *   paths, which remain correct for Sum-typed sources).
+   */
+  private sumReturnInjectionSeq(
+    destSumTid: TypeId,
+    value: Operand,
+    valueExpr: string,
+    srcTypeRes: LookupResult<TypeId>,
+  ): LookupResult<SumInjectionSequence> {
+    if (!srcTypeRes.ok || (srcTypeRes.value as number) === (destSumTid as number)) {
+      return notFound<SumInjectionSequence>();
+    }
+    const destRepr: TypeRepr = this.interner.resolve(destSumTid);
+    if (destRepr.kind !== "Sum") {
+      return notFound<SumInjectionSequence>();
+    }
+    return buildSumArmInjection(
+      this.interner,
+      this.layout,
+      destSumTid,
+      srcTypeRes.value,
+      valueExpr,
+      value,
+      this.expr.freshInjectionTemp(),
+    );
   }
 
   /**
@@ -5258,143 +6150,6 @@ export class CStmtLowering {
       }
     }
     return notFound<TypeId>();
-  }
-
-  /**
-   * Find the index of `target` in a Sum arm list (TypeId identity, then
-   * structural equality for Span/Primitive/Ref peels).
-   *
-   * @param arms - Sum arm TypeIds.
-   * @param target - Candidate arm type.
-   * @returns Arm index, or `-1` when absent.
-   */
-  private findSumArmIndex(arms: readonly TypeId[], target: TypeId): number {
-    const identity: number = arms.findIndex(
-      (candidate: TypeId): boolean => (candidate as number) === (target as number),
-    );
-    if (identity >= 0) {
-      return identity;
-    }
-    for (let i: number = 0; i < arms.length; i += 1) {
-      if (this.sumArmTypesEqual(arms[i]!, target)) {
-        return i;
-      }
-    }
-    return -1;
-  }
-
-  /**
-   * Arm selection for Spec §6.4 sum injection. Prefer an exact /
-   * structural match; when the source is an integer primitive and the
-   * destination Sum has exactly one integer arm (e.g. `1` into
-   * `Text | U32`), inject into that arm.
-   *
-   * @param arms - Sum arm TypeIds.
-   * @param target - Source value TypeId.
-   * @returns Arm index, or `-1` when injection is not applicable.
-   */
-  private findSumArmIndexForInjection(arms: readonly TypeId[], target: TypeId): number {
-    const exact: number = this.findSumArmIndex(arms, target);
-    if (exact >= 0) {
-      return exact;
-    }
-    const targetRepr: TypeRepr = this.interner.resolve(target);
-    if (targetRepr.kind !== "Primitive" || !this.isIntegerPrimitive(targetRepr.prim)) {
-      return -1;
-    }
-    const intArmIndices: number[] = [];
-    for (let i: number = 0; i < arms.length; i += 1) {
-      const armRepr: TypeRepr = this.interner.resolve(arms[i]!);
-      if (armRepr.kind === "Primitive" && this.isIntegerPrimitive(armRepr.prim)) {
-        intArmIndices.push(i);
-      }
-    }
-    if (intArmIndices.length === 1) {
-      return intArmIndices[0]!;
-    }
-    return -1;
-  }
-
-  /**
-   * Whether a primitive is an integer (signed or unsigned), used for
-   * sum-injection fallback when a literal's stamped width differs from
-   * the destination arm (e.g. `I64` literal into a `U32` arm).
-   *
-   * @param prim - Primitive kind.
-   * @returns `true` for integer primitives.
-   */
-  private isIntegerPrimitive(prim: PrimitiveType): boolean {
-    switch (prim) {
-      case "I8":
-      case "I16":
-      case "I32":
-      case "I64":
-      case "I128":
-      case "Isize":
-      case "U8":
-      case "U16":
-      case "U32":
-      case "U64":
-      case "U128":
-      case "Usize":
-      case "Char":
-        return true;
-      case "Bool":
-      case "F32":
-      case "F64":
-        return false;
-    }
-  }
-
-  /**
-   * Structural equality for Sum arm matching.
-   *
-   * @param a - First TypeId.
-   * @param b - Second TypeId.
-   * @returns `true` when the arms should be treated as the same.
-   */
-  private sumArmTypesEqual(a: TypeId, b: TypeId): boolean {
-    if ((a as number) === (b as number)) {
-      return true;
-    }
-    let aRepr: TypeRepr = this.interner.resolve(a);
-    let bRepr: TypeRepr = this.interner.resolve(b);
-    while (aRepr.kind === "Ref" || aRepr.kind === "Ptr") {
-      aRepr = this.interner.resolve(aRepr.inner);
-    }
-    while (bRepr.kind === "Ref" || bRepr.kind === "Ptr") {
-      bRepr = this.interner.resolve(bRepr.inner);
-    }
-    if (aRepr.kind === "Primitive" && bRepr.kind === "Primitive") {
-      return aRepr.prim === bRepr.prim;
-    }
-    if (aRepr.kind === "Span" && bRepr.kind === "Span") {
-      return this.sumArmTypesEqual(aRepr.elem, bRepr.elem);
-    }
-    if (aRepr.kind === "Maybe" && bRepr.kind === "Maybe") {
-      return this.sumArmTypesEqual(aRepr.inner, bRepr.inner);
-    }
-    if (
-      (aRepr.kind === "Struct" ||
-        aRepr.kind === "Enum" ||
-        aRepr.kind === "Union" ||
-        aRepr.kind === "Opaque") &&
-      (bRepr.kind === "Struct" ||
-        bRepr.kind === "Enum" ||
-        bRepr.kind === "Union" ||
-        bRepr.kind === "Opaque")
-    ) {
-      if (aRepr.defId !== bRepr.defId || aRepr.args.length !== bRepr.args.length) {
-        return false;
-      }
-      for (let i: number = 0; i < aRepr.args.length; i += 1) {
-        if (!this.sumArmTypesEqual(aRepr.args[i]!, bRepr.args[i]!)) {
-          return false;
-        }
-      }
-      return true;
-    }
-    return false;
   }
 
   /**
@@ -5483,9 +6238,13 @@ export class CStmtLowering {
       argIsPointer = true;
       argRepr = this.interner.resolve(argRepr.inner);
     }
-    // Already an existential — leave to the ordinary cast path.
+    // Already an existential — Master Plan §17.8 "Existential Slicing
+    // of Intersection Types": a fat pointer may be passed where a fat
+    // pointer demanding a SUBSET of its interfaces is expected. Emit
+    // the inline slice (common `_data` + the specific target vtable
+    // fields) via sliceExistential.
     if (argRepr.kind === "Any") {
-      return notFound<string>();
+      return this.sliceExistential(emitter, argExpr, argIsPointer, argRepr, anyRepr, wantsPointer);
     }
     const concreteDefIdRes: LookupResult<DefId> = this.nominalDefIdOf(argRepr);
     if (!concreteDefIdRes.ok) {
@@ -5523,6 +6282,394 @@ export class CStmtLowering {
       return ok<string, NotFound>(`&${tempName}`);
     }
     return ok<string, NotFound>(tempName);
+  }
+
+  /**
+   * Master Plan §17.8 "Existential Slicing of Intersection Types":
+   * map an already-existential argument into a parameter existential
+   * whose interface set is a strict subset of the argument's
+   * (`any (A & B)` → `any A`), by generating the inline slice
+   * assignment mapping the common `_data` pointer and the specific
+   * target vtable pointer(s) into a new fat pointer of the
+   * parameter's existential shape.
+   *
+   * Emits a stack temporary holding the sliced fat pointer — the same
+   * materialization the concrete coercion path uses — and returns the
+   * temporary (by-value parameter) or `&temporary`
+   * (`ref`/`mut`/`ptr` parameter).
+   *
+   * Declines (returns `notFound`, leaving the value to the ordinary
+   * coercion path) when:
+   *  - the interface sets are equal (identity — the argument already
+   *    has the parameter's exact C type, the same-C-type path passes
+   *    it through unchanged), or
+   *  - the parameter demands an interface the argument does not
+   *    carry (un-coercible: the concrete type behind the argument is
+   *    erased, its vtables cannot be invented — the checker rejects
+   *    such programs as E0619, so this is an unreachable-for-clean-
+   *    programs fail-closed guard).
+   *
+   * @param emitter      - The C emitter (temps are declared inline).
+   * @param argExpr      - Already-lowered C expression for the argument.
+   * @param argIsPointer - Whether the argument is `ref`/`ptr`-wrapped
+   *                       (source fields are read through `->`).
+   * @param argAny       - The argument's (unwrapped) existential repr.
+   * @param wantAny      - The parameter's (unwrapped) existential repr.
+   * @param wantsPointer - Whether the parameter wraps the existential
+   *                       in `ref`/`ptr`.
+   * @returns The coerced C expression, or `notFound` per the decline
+   *          rules above.
+   */
+  private sliceExistential(
+    emitter: CEmitter,
+    argExpr: string,
+    argIsPointer: boolean,
+    argAny: TypeRepr,
+    wantAny: TypeRepr,
+    wantsPointer: boolean,
+  ): LookupResult<string> {
+    // Defensive repr-shape checks (the caller established both are
+    // `Any`; narrow locally for typed interface-list access).
+    if (argAny.kind !== "Any" || wantAny.kind !== "Any") {
+      return notFound<string>();
+    }
+    if (wantAny.interfaces.length === 0) {
+      return notFound<string>();
+    }
+    // Identity (equal canonical sets, same length) and un-coercible
+    // (parameter demands more/narrower-matched interfaces) both leave
+    // via notFound — except one identity form: a ref/ptr-wrapped
+    // existential argument passed to a BY-VALUE existential parameter
+    // is exactly a dereference (the callee receives the fat-pointer
+    // value). The ordinary path would ICE here ("scalar argument
+    // passed where composite parameter required" — the pointer-typed
+    // argument is classified scalar against the composite parameter).
+    if (wantAny.interfaces.length >= argAny.interfaces.length) {
+      if (wantAny.interfaces.length === argAny.interfaces.length && argIsPointer && !wantsPointer) {
+        // Both lists are canonically sorted (§17.8), so position-wise
+        // DefId equality proves set identity.
+        let identical: boolean = true;
+        for (let i: number = 0; i < argAny.interfaces.length; i++) {
+          if (argAny.interfaces[i]!.defId !== wantAny.interfaces[i]!.defId) {
+            identical = false;
+            break;
+          }
+        }
+        if (identical) {
+          return ok<string, NotFound>(`(*(${argExpr}))`);
+        }
+      }
+      return notFound<string>();
+    }
+    // Proper subset: map each demanded interface to its position in
+    // the argument's witness list. Both lists are canonically sorted
+    // (Type Checker guarantee, §17.8), but match by DefId rather than
+    // position so any order drift corrupts nothing.
+    const argIndexByDefId: Map<DefId, number> = new Map<DefId, number>();
+    for (let j: number = 0; j < argAny.interfaces.length; j++) {
+      argIndexByDefId.set(argAny.interfaces[j]!.defId, j);
+    }
+    const srcPrefix: string = argIsPointer ? `(${argExpr})->` : `(${argExpr}).`;
+    const vtInits: string[] = [];
+    for (let k: number = 0; k < wantAny.interfaces.length; k++) {
+      const wantDefId: DefId = wantAny.interfaces[k]!.defId;
+      const srcPos: number | undefined = argIndexByDefId.get(wantDefId);
+      if (srcPos === undefined) {
+        return notFound<string>();
+      }
+      // Field naming mirrors the existential layouts: single-interface
+      // existentials store the vtable in `_vtable`; intersections use
+      // positional `_vt_N` in each type's own canonical order.
+      const srcField: string = argAny.interfaces.length === 1 ? "_vtable" : `_vt_${srcPos}`;
+      const dstField: string = wantAny.interfaces.length === 1 ? "_vtable" : `_vt_${k}`;
+      vtInits.push(`.${dstField} = ${srcPrefix}${srcField}`);
+    }
+    const existLayout = this.layout.layoutOf(this.interner.intern(wantAny));
+    const tempName: string = `_exist_${this.existentialTempCounter}`;
+    this.existentialTempCounter += 1;
+    // `_data` is `void*` in every existential layout, so the slice
+    // copies it without a cast; the vtable fields have identical
+    // pointee types on both sides (same interface DefId → same
+    // vtable typedef), so no casts there either.
+    emitter.appendLine(
+      `${existLayout.cTypeName} ${tempName} = { ._data = ${srcPrefix}_data, ${vtInits.join(", ")} };`,
+    );
+    if (wantsPointer) {
+      return ok<string, NotFound>(`&${tempName}`);
+    }
+    return ok<string, NotFound>(tempName);
+  }
+
+  /**
+   * Master Plan §17.8 existential slicing at direct assignment sites
+   * (Assign of a Use operand, Move, Copy): an existential source whose
+   * canonical interface set is a SUPERSET of the destination's is
+   * assigned field-by-field with vtable pointers matched by interface
+   * DefId — never by position.
+   *
+   * This must run before any "copy the smaller type's bytes" fallback:
+   * a prefix memcpy silently installs WRONG vtables whenever the
+   * demanded interfaces are not a canonical-order prefix of the
+   * source's list (probe-proven wrong dispatch: assigning
+   * `any (Greeter & Farewell & Counted)` into `any (Farewell &
+   * Counted)` made `farewell` dispatch through Greeter's vtable).
+   *
+   * @param emitter    - The C emitter.
+   * @param destExpr   - Destination C lvalue (or pointer when the
+   *                     destination's own type is ref/ptr-wrapped).
+   * @param destTypeId - Destination place type.
+   * @param srcTypeId  - Source operand type (or `undefined` when not
+   *                     statically resolvable — declines).
+   * @param srcExpr    - Source C expression (lvalue, or pointer when
+   *                     the source's own type is ref/ptr-wrapped).
+   * @returns `ok(true)` when the slice assignment was emitted (or a
+   *          fatal was reported for an invariant violation),
+   *          `notFound` when this is not an existential slice site.
+   */
+  private tryAssignExistentialSlice(
+    emitter: CEmitter,
+    destExpr: string,
+    destTypeId: TypeId,
+    srcTypeId: TypeId | undefined,
+    srcExpr: string,
+  ): LookupResult<boolean> {
+    if (srcTypeId === undefined) {
+      return notFound<boolean>();
+    }
+    let destIsPointer: boolean = false;
+    let destAny: TypeRepr = this.interner.resolve(destTypeId);
+    if (destAny.kind === "Ref" || destAny.kind === "Ptr") {
+      destIsPointer = true;
+      destAny = this.interner.resolve(destAny.inner);
+    }
+    if (destAny.kind !== "Any" || destAny.interfaces.length === 0) {
+      return notFound<boolean>();
+    }
+    let srcIsPointer: boolean = false;
+    let srcAny: TypeRepr = this.interner.resolve(srcTypeId);
+    if (srcAny.kind === "Ref" || srcAny.kind === "Ptr") {
+      srcIsPointer = true;
+      srcAny = this.interner.resolve(srcAny.inner);
+    }
+    if (srcAny.kind !== "Any") {
+      return notFound<boolean>();
+    }
+    const srcIndexByDefId: Map<DefId, number> = new Map<DefId, number>();
+    for (let j: number = 0; j < srcAny.interfaces.length; j++) {
+      srcIndexByDefId.set(srcAny.interfaces[j]!.defId, j);
+    }
+    // Every destination interface must be carried by the source
+    // existential (checker-guaranteed by the §17.8 subsumption rule).
+    // A miss here is a compiler invariant violation — fail closed with
+    // a fatal rather than falling through to a prefix copy that would
+    // silently install wrong vtables.
+    for (let k: number = 0; k < destAny.interfaces.length; k++) {
+      if (!srcIndexByDefId.has(destAny.interfaces[k]!.defId)) {
+        this.expr.reportIce(
+          "F0903",
+          "existential assignment demands an interface the source existential does not carry",
+        );
+        return ok<boolean, NotFound>(true);
+      }
+    }
+    if (srcAny.interfaces.length === destAny.interfaces.length) {
+      // Identical canonical interface sets — the ordinary same-shape
+      // copy (memcpy) is exact; nothing to slice.
+      return notFound<boolean>();
+    }
+    const destPrefix: string = destIsPointer ? `${destExpr}->` : `${destExpr}.`;
+    const srcPrefix: string = srcIsPointer ? `${srcExpr}->` : `${srcExpr}.`;
+    const lines: string[] = [`${destPrefix}_data = ${srcPrefix}_data;`];
+    for (let k: number = 0; k < destAny.interfaces.length; k++) {
+      const srcPos: number = srcIndexByDefId.get(destAny.interfaces[k]!.defId)!;
+      // Field naming mirrors the existential layouts: single-interface
+      // existentials store the vtable in `_vtable`; intersections use
+      // positional `_vt_N` in each type's own canonical order.
+      const dstField: string = destAny.interfaces.length === 1 ? "_vtable" : `_vt_${k}`;
+      const srcField: string = srcAny.interfaces.length === 1 ? "_vtable" : `_vt_${srcPos}`;
+      lines.push(`${destPrefix}${dstField} = ${srcPrefix}${srcField};`);
+    }
+    for (const line of lines) {
+      emitter.appendLine(line);
+    }
+    return ok<boolean, NotFound>(true);
+  }
+
+  /**
+   * Master Plan §17.8 concrete → existential coercion at direct
+   * assignment sites (Assign of a Use operand, Move, Copy): a concrete
+   * (or ref-to-concrete) source assigned into a destination whose type
+   * is `any I` / `any (A & B)` stores the fat pointer
+   * `{ ._data = <ptr>, ._vtable(s) = <witness vtables> }` directly
+   * into the destination — the same shape the call-argument coercion
+   * materializes.
+   *
+   * Without this, the ordinary composite-destination paths would
+   * memcpy the raw pointer's bytes into the fat pointer (garbage
+   * vtable) or ICE on the invalid struct cast.
+   *
+   * @param emitter    - The C emitter.
+   * @param destExpr   - Destination C lvalue.
+   * @param destTypeId - Destination place type.
+   * @param srcTypeId  - Source operand type (or `undefined` when not
+   *                     statically resolvable — declines).
+   * @param srcExpr    - Source C expression (lvalue, or pointer when
+   *                     the source's own type is ref/ptr-wrapped).
+   * @returns `ok(true)` when the coercion was emitted, `notFound`
+   *          when this is not a concrete→existential site (or no
+   *          conformance vtable exists for the pair).
+   */
+  private tryAssignExistentialCoercion(
+    emitter: CEmitter,
+    destExpr: string,
+    destTypeId: TypeId,
+    srcTypeId: TypeId | undefined,
+    srcExpr: string,
+  ): LookupResult<boolean> {
+    if (srcTypeId === undefined || this.vtableBuilder === null) {
+      return notFound<boolean>();
+    }
+    const destRepr: TypeRepr = this.interner.resolve(destTypeId);
+    if (destRepr.kind !== "Any" || destRepr.interfaces.length === 0) {
+      return notFound<boolean>();
+    }
+    // Strip ref/ptr wrappers on the source to find the concrete
+    // nominal DefId; a wrapped source IS the data pointer, a bare
+    // concrete value needs its address taken.
+    let srcRepr: TypeRepr = this.interner.resolve(srcTypeId);
+    let dataExpr: string = srcExpr;
+    if (srcRepr.kind === "Ref" || srcRepr.kind === "Ptr") {
+      srcRepr = this.interner.resolve(srcRepr.inner);
+    } else {
+      dataExpr = `&(${srcExpr})`;
+    }
+    const concreteDefIdRes: LookupResult<DefId> = this.nominalDefIdOf(srcRepr);
+    if (!concreteDefIdRes.ok) {
+      return notFound<boolean>();
+    }
+    const vtInits: string[] = [];
+    for (let i: number = 0; i < destRepr.interfaces.length; i++) {
+      const ifaceDefId: DefId = destRepr.interfaces[i]!.defId;
+      const vtableNameRes: LookupResult<string> = this.vtableBuilder.vtableInstanceName(
+        concreteDefIdRes.value,
+        ifaceDefId,
+      );
+      if (!vtableNameRes.ok) {
+        return notFound<boolean>();
+      }
+      const fieldName: string = destRepr.interfaces.length === 1 ? "_vtable" : `_vt_${i}`;
+      vtInits.push(`.${fieldName} = &${vtableNameRes.value}`);
+    }
+    emitter.appendLine(
+      `${destExpr} = ((${this.layout.layoutOf(destTypeId).cTypeName}){ ._data = (void*)(${dataExpr}), ${vtInits.join(", ")} });`,
+    );
+    return ok<boolean, NotFound>(true);
+  }
+
+  /**
+   * Master Plan §17.8: existential coercion at value-consumption return
+   * positions (sync `return`, async poll `_result`, Result `_ok`
+   * payload) when the declared return/existence type is `any I` /
+   * `any (A & B)` and the returned operand is a concrete conforming
+   * value or an existential whose interface set is a superset.
+   *
+   * Returning the raw value is invalid C (gcc: "conversion to
+   * non-scalar type requested" for the struct-to-struct cast the
+   * ordinary path emits) — fail-closed but a legal-program rejection.
+   *
+   * Three sound forms are emitted:
+   * 1. Concrete (or ref-to-concrete) → by-value existential: materialize
+   *    the fat-pointer temporary (via {@link coerceToExistential}) and
+   *    return it.
+   * 2. Existential → smaller existential (§17.8 slicing): inline slice
+   *    temporary (via {@link sliceExistential}).
+   * 3. `ref`/`ptr`-wrapped existential → `ref`/`ptr`-wrapped
+   *    existential: a pointer reinterpretation cast — both layouts
+   *    share the common initial sequence (`void* _data` at offset 0,
+   *    the sliced interface's vtable pointer at offset 8), so reading
+   *    the pointee through the target existential type is exactly the
+   *    slice, aliased in place (no temporary: the reference must keep
+   *    pointing at caller-visible storage).
+   *
+   * Declines (returns `notFound`, leaving the value to the ordinary
+   * path) when the declared type is not an existential, when a
+   * `ref`/`ptr`-wrapped existential return would have to point at a
+   * fresh temporary (dangling — and checker-rejected as E0619 for
+   * every reachable shape), or when the operand's type is not
+   * statically resolvable.
+   *
+   * @param emitter      - The C emitter (temps are declared inline,
+   *                       before the caller's own next emission).
+   * @param declaredRepr - The declared return type repr (unpeeled).
+   * @param value        - The returned MIR operand.
+   * @param valueExpr    - The already-lowered C expression for `value`.
+   * @returns The C expression to return/store, or `notFound`.
+   */
+  private existentialReturnExpr(
+    emitter: CEmitter,
+    declaredRepr: TypeRepr,
+    value: Operand,
+    valueExpr: string,
+  ): LookupResult<string> {
+    // Peel the declared type's ref/ptr wrapper to reach the
+    // existential (if any).
+    let wantsPointer: boolean = false;
+    let anyRepr: TypeRepr = declaredRepr;
+    if (declaredRepr.kind === "Ref" || declaredRepr.kind === "Ptr") {
+      wantsPointer = true;
+      anyRepr = this.interner.resolve(declaredRepr.inner);
+    }
+    if (anyRepr.kind !== "Any" || anyRepr.interfaces.length === 0) {
+      return notFound<string>();
+    }
+    const valTidRes: LookupResult<TypeId> =
+      value.kind === "Use" ? this.placeTypeId(value.place) : this.operandTypeId(value);
+    if (!valTidRes.ok) {
+      return notFound<string>();
+    }
+    // Peel the value's ref/ptr wrapper.
+    let valRepr: TypeRepr = this.interner.resolve(valTidRes.value);
+    let argIsPointer: boolean = false;
+    if (valRepr.kind === "Ref" || valRepr.kind === "Ptr") {
+      argIsPointer = true;
+      valRepr = this.interner.resolve(valRepr.inner);
+    }
+    // Existential → existential.
+    if (valRepr.kind === "Any") {
+      if (wantsPointer) {
+        if (!argIsPointer) {
+          // A by-value existential cannot back a reference return (no
+          // stable storage). Unreachable for checker-clean programs
+          // (E0619) — decline to the ordinary path's loud failure.
+          return notFound<string>();
+        }
+        // Common-initial-sequence reinterpretation: the source and
+        // target existential layouts agree on `void* _data` (offset 0)
+        // and the sliced interface's vtable pointer (offset 8), so the
+        // cast pointer's reads are exactly the in-place slice. The
+        // value expression is the source POINTER, so the cast target
+        // is the target existential's pointer type.
+        const targetCType: string = this.layout.layoutOf(this.interner.intern(anyRepr)).cTypeName;
+        const sourceCType: string = this.layout.layoutOf(this.interner.intern(valRepr)).cTypeName;
+        if (`${targetCType}*` === sourceCType) {
+          return ok<string, NotFound>(valueExpr);
+        }
+        return ok<string, NotFound>(`((${targetCType}*)(${valueExpr}))`);
+      }
+      // By-value: the slice materializes its own temporary; identity
+      // interface sets decline inside and fall back to the ordinary
+      // same-C-type pass-through.
+      return this.sliceExistential(emitter, valueExpr, argIsPointer, valRepr, anyRepr, false);
+    }
+    // Concrete → existential: delegate to the call-argument coercion
+    // machinery (it peels the value's ref/ptr wrappers itself). Only
+    // the by-value existential return is handled here — a ref/ptr
+    // return pointing at a fresh temporary would dangle, and the
+    // checker rejects every such shape anyway.
+    if (wantsPointer) {
+      return notFound<string>();
+    }
+    return this.coerceToExistential(emitter, valueExpr, valTidRes.value, declaredRepr);
   }
 
   /**
@@ -5664,7 +6811,7 @@ export class CStmtLowering {
       emitter.appendLine(`goto ${mangleBlockLabel(target)};`);
       return;
     }
-    // Finding 5: inline the unique writer's rvalue for a condition temp
+    // Inline the unique writer's rvalue for a condition temp
     // (adjacency + unique-def/unique-mention guards computed in
     // {@link computeBranchCondInlineSites}). The evaluation point is
     // unchanged — the writer directly preceded this Branch — so
@@ -5674,6 +6821,12 @@ export class CStmtLowering {
       const inlined: Rvalue | undefined = this.branchCondInline.get(cond.place.local);
       if (inlined !== undefined) {
         const inlineExpr: string = this.expr.lowerRvalue(inlined);
+        // Variant-injection form: drain any §6.4 injection
+        // sequences queued while lowering the inlined rvalue before the
+        // consuming branch line.
+        for (const line of this.expr.drainPendingInjectionLines()) {
+          emitter.appendLine(line);
+        }
         if (inlineExpr === "1" || inlineExpr === "true") {
           emitter.appendLine(`goto ${mangleBlockLabel(thenNum)};`);
           return;
@@ -5715,6 +6868,38 @@ export class CStmtLowering {
   }
 
   /**
+   * The `return` value expression for a poll body (Master Plan §17.13):
+   * {@link CExprLowering.lowerOperand}'s result, except that a
+   * string/byte-string literal returned where the task payload is
+   * Span-shaped (`Text` / `Bytes` are layout-compatible with
+   * `Span[U8]`, Spec §4.1) is wrapped into the full
+   * `{ .data_ptr, .len }` span literal — the raw pooled pointer the
+   * operand lowers to is not a `aster_span_uint8_t_t` value and gcc
+   * rejects the frame-slot assignment (the sync `Return` path has the
+   * identical coercion for the same reason).
+   *
+   * @param value     - The returned MIR operand.
+   * @param resultTid - The declared result/payload type.
+   * @returns The C expression to store into `_result`.
+   */
+  private pollReturnExpr(value: Operand, resultTid: TypeId): string {
+    if (
+      value.kind === "Const" &&
+      (value.value.kind === "Str" || value.value.kind === "Bytes") &&
+      this.layout.layoutOf(resultTid).repr.kind === "Span"
+    ) {
+      const litPtr: string =
+        value.value.kind === "Str"
+          ? this.expr.emitStringLiteral(value.value.value)
+          : this.expr.emitBytesLiteral(value.value.value);
+      const litLen: number =
+        value.value.kind === "Str" ? utf8ByteLength(value.value.value) : value.value.value.length;
+      return `((${this.layout.layoutOf(resultTid).cTypeName}){ .data_ptr = (uint8_t*)(void*)${litPtr}, .len = (size_t)${litLen} })`;
+    }
+    return this.expr.lowerOperand(value);
+  }
+
+  /**
    * Lower a `Return` instruction.
    *
    * Per §17.9, inner `return expr;` statements are translated through
@@ -5740,7 +6925,12 @@ export class CStmtLowering {
   private lowerReturn(emitter: CEmitter, value: Operand): void {
     if (this.asyncPollMode) {
       if (this.operandIsNever(value)) {
-        emitter.appendLine(emitPanicCall('"panic"'));
+        // Message-bearing panics carry a `Str`-const-of-Never
+        // operand — emit the exact message inline.
+        const message: LookupResult<string> = this.panicMessageOf(value);
+        emitter.appendLine(
+          emitPanicCall(message.ok ? escapeCStringLiteral(message.value) : '"panic"'),
+        );
         return;
       }
       const frameName: string = mangleAsyncFrameName(this.asyncIndex);
@@ -5795,8 +6985,8 @@ export class CStmtLowering {
             }
           }
         }
-        const retExpr: string = this.expr.lowerOperand(value);
         if (isErr) {
+          const retExpr: string = this.pollReturnExpr(value, errTid);
           emitter.appendLine(
             `_f->_result = (${resultRecord.cTypeName}){ ._is_err = 1, ._err = ${retExpr} };`,
           );
@@ -5806,9 +6996,48 @@ export class CStmtLowering {
           if (isOkVoidOrZst) {
             emitter.appendLine(`_f->_result = (${resultRecord.cTypeName}){ ._is_err = 0 };`);
           } else {
-            emitter.appendLine(
-              `_f->_result = (${resultRecord.cTypeName}){ ._is_err = 0, ._ok = ${retExpr} };`,
+            const retExpr: string = this.pollReturnExpr(value, okTid);
+            // Spec §6.4: an arm-typed value returned into the Sum-typed
+            // `_ok` payload must be tag-stamped. Inside this brace
+            // initializer a raw scalar would be silently brace-elided
+            // into the Sum's discriminant member (silent wrong data).
+            // Master Plan §17.4 mandated form: memset+tag+copy sequence
+            // into a temp, consumed by the `._ok` initializer.
+            const valTidRes: LookupResult<TypeId> =
+              value.kind === "Use" ? this.placeTypeId(value.place) : this.operandTypeId(value);
+            const injectionRes: LookupResult<SumInjectionSequence> = this.sumReturnInjectionSeq(
+              okTid,
+              value,
+              retExpr,
+              valTidRes,
             );
+            if (injectionRes.ok) {
+              for (const line of injectionRes.value.preLines) {
+                emitter.appendLine(line);
+              }
+              emitter.appendLine(
+                `_f->_result = (${resultRecord.cTypeName}){ ._is_err = 0, ._ok = ${injectionRes.value.expr} };`,
+              );
+            } else {
+              // Master Plan §17.8: existential coercion for
+              // the `_ok` payload when the success type is an
+              // existential.
+              const existRes: LookupResult<string> = this.existentialReturnExpr(
+                emitter,
+                this.returnType ?? pollSig.returnType ?? { kind: "Void" },
+                value,
+                retExpr,
+              );
+              if (existRes.ok) {
+                emitter.appendLine(
+                  `_f->_result = (${resultRecord.cTypeName}){ ._is_err = 0, ._ok = ${existRes.value} };`,
+                );
+              } else {
+                emitter.appendLine(
+                  `_f->_result = (${resultRecord.cTypeName}){ ._is_err = 0, ._ok = ${retExpr} };`,
+                );
+              }
+            }
           }
         }
       } else {
@@ -5817,8 +7046,43 @@ export class CStmtLowering {
           (this.returnType.kind === "Void" ||
             this.layout.layoutOf(this.interner.intern(this.returnType)).isZst);
         if (!isVoidOrZst) {
-          const retExpr: string = this.expr.lowerOperand(value);
-          emitter.appendLine(`_f->_result = ${retExpr};`);
+          const resultTid: TypeId =
+            this.returnType !== null
+              ? this.interner.intern(this.returnType)
+              : this.interner.intern({ kind: "Void" });
+          const retExpr: string = this.pollReturnExpr(value, resultTid);
+          // Spec §6.4: an arm-typed value returned into a Sum-declared
+          // result slot must be tag-stamped; a raw store is invalid C
+          // (gcc "incompatible types when assigning"). Master Plan
+          // §17.4 mandated form: memset+tag+copy into a temp.
+          const valTidRes: LookupResult<TypeId> =
+            value.kind === "Use" ? this.placeTypeId(value.place) : this.operandTypeId(value);
+          const injectionRes: LookupResult<SumInjectionSequence> = this.sumReturnInjectionSeq(
+            resultTid,
+            value,
+            retExpr,
+            valTidRes,
+          );
+          if (injectionRes.ok) {
+            for (const line of injectionRes.value.preLines) {
+              emitter.appendLine(line);
+            }
+            emitter.appendLine(`_f->_result = ${injectionRes.value.expr};`);
+          } else {
+            // Master Plan §17.8: concrete → existential /
+            // existential-slicing coercion at the poll result store.
+            const existRes: LookupResult<string> = this.existentialReturnExpr(
+              emitter,
+              this.returnType ?? { kind: "Void" },
+              value,
+              retExpr,
+            );
+            if (existRes.ok) {
+              emitter.appendLine(`_f->_result = ${existRes.value};`);
+            } else {
+              emitter.appendLine(`_f->_result = ${retExpr};`);
+            }
+          }
         }
       }
       for (const d of this.panic.getDeferredStatements()) {
@@ -5835,7 +7099,15 @@ export class CStmtLowering {
     // panics — including helpers used from expanded `meta fun` output —
     // is representable in C.
     if (this.operandIsNever(value)) {
-      // Finding 9 item 4: share one panic landing block per function
+      // Message-bearing panics carry a `Str`-const-of-Never
+      // operand — emit the exact message inline instead of jumping to the
+      // shared landing (whose text is the generic "panic").
+      const message: LookupResult<string> = this.panicMessageOf(value);
+      if (message.ok) {
+        emitter.appendLine(emitPanicCall(escapeCStringLiteral(message.value)));
+        return;
+      }
+      // Share one panic landing block per function
       // (sync paths only — async poll bodies keep the inline call).
       this.emitPanicLandingGoto(emitter);
       return;
@@ -5929,7 +7201,7 @@ export class CStmtLowering {
             this.expr.reportIce("F0903", "NULL/void* returned as a non-pointer Result ok payload");
             return;
           }
-          // Issue 4: When returning a string/bytes literal into a Result
+          // When returning a string/bytes literal into a Result
           // whose ok field is a Span/Text type, wrap the raw pointer
           // into the proper `{ .data_ptr, .len }` aggregate.
           if (
@@ -5950,6 +7222,47 @@ export class CStmtLowering {
             valExpr =
               `((${okLayout.cTypeName}){ .data_ptr = (${elemLayout.cTypeName}*)${rawPtr}, ` +
               `.len = ${lenExpr} })`;
+          }
+          // Spec §6.4: an arm-typed value returned into the Sum-typed
+          // `_ok` payload must be tag-stamped. Inside this brace
+          // initializer a raw scalar would be silently brace-elided
+          // into the Sum's discriminant member (silent wrong data).
+          const valTidRes: LookupResult<TypeId> =
+            value.kind === "Use" ? this.placeTypeId(value.place) : this.operandTypeId(value);
+          const okInjectionRes: LookupResult<SumInjectionSequence> = this.sumReturnInjectionSeq(
+            okTid,
+            value,
+            valExpr,
+            valTidRes,
+          );
+          if (okInjectionRes.ok) {
+            for (const line of okInjectionRes.value.preLines) {
+              emitter.appendLine(line);
+            }
+            emitter.appendLine(
+              this.panic.translateReturn(
+                `((${resultRecord.cTypeName}){ ._is_err = 0, ._ok = ${okInjectionRes.value.expr} })`,
+              ),
+            );
+            return;
+          }
+          // Master Plan §17.8: existential coercion for the
+          // `_ok` payload when the success type is an existential. The
+          // named-temporary form keeps the nested brace initializer
+          // free of brace-elision hazards.
+          const okExistRes: LookupResult<string> = this.existentialReturnExpr(
+            emitter,
+            returnTypeForRaises ?? { kind: "Void" },
+            value,
+            valExpr,
+          );
+          if (okExistRes.ok) {
+            emitter.appendLine(
+              this.panic.translateReturn(
+                `((${resultRecord.cTypeName}){ ._is_err = 0, ._ok = ${okExistRes.value} })`,
+              ),
+            );
+            return;
           }
           emitter.appendLine(
             this.panic.translateReturn(
@@ -6032,6 +7345,75 @@ export class CStmtLowering {
       emitter.appendLine(this.panic.translateReturn(null));
       return;
     }
+    // String/byte-string literal → Span[U8] return coercion. `Text` /
+    // `Bytes` are layout-compatible with `Span[U8]` (Spec §4.1), so
+    // `return "money"` in a Text-returning function must construct the
+    // full span literal `{ .data_ptr, .len }` — the raw pooled pointer
+    // the operand lowers to is not a `aster_span_uint8_t_t` value and
+    // gcc rejects the return (loud C failure on a legal program). This
+    // mirrors the call-argument coercion (see the Str/Bytes parameter
+    // path) and {@link CExprLowering.lowerAggregate}'s struct-field
+    // span-literal path. The literal's byte count is the UTF-8 byte
+    // length (Str) / raw sequence length (Bytes) of the pooled bytes.
+    if (
+      value.kind === "Const" &&
+      (value.value.kind === "Str" || value.value.kind === "Bytes") &&
+      returnRepr.kind === "Span"
+    ) {
+      const litPtr: string =
+        value.value.kind === "Str"
+          ? this.expr.emitStringLiteral(value.value.value)
+          : this.expr.emitBytesLiteral(value.value.value);
+      const litLen: number =
+        value.value.kind === "Str" ? utf8ByteLength(value.value.value) : value.value.value.length;
+      emitter.appendLine(
+        this.panic.translateReturn(
+          `((${returnTypeRecord.cTypeName}){ .data_ptr = (uint8_t*)(void*)${litPtr}, .len = (size_t)${litLen} })`,
+        ),
+      );
+      return;
+    }
+    // Spec §6.4 anonymous-sum injection at the return position: an
+    // arm-typed value (e.g. an un-coerced literal local) returned from a
+    // Sum-declared function must be stored as a fully-tagged Sum value.
+    // Returning the raw arm value is invalid C (gcc rejects the struct
+    // return) — the pre-fix failure mode was an F0903 ICE on a legal
+    // program. Master Plan §17.4 mandated form: memset+tag+copy into a
+    // temp, then return the temp.
+    if (returnRepr.kind === "Sum") {
+      const srcTidRes: LookupResult<TypeId> =
+        value.kind === "Use" ? this.placeTypeId(value.place) : this.operandTypeId(value);
+      const injectionRes: LookupResult<SumInjectionSequence> = this.sumReturnInjectionSeq(
+        this.interner.intern(this.returnType),
+        value,
+        valueExpr,
+        srcTidRes,
+      );
+      if (injectionRes.ok) {
+        for (const line of injectionRes.value.preLines) {
+          emitter.appendLine(line);
+        }
+        emitter.appendLine(this.panic.translateReturn(injectionRes.value.expr));
+        return;
+      }
+    }
+    // Master Plan §17.8: concrete → existential and
+    // existential-slicing coercion at the sync return position. The
+    // ordinary path below would emit an invalid struct-to-struct cast
+    // (gcc "conversion to non-scalar type requested") for these legal
+    // programs.
+    {
+      const existRes: LookupResult<string> = this.existentialReturnExpr(
+        emitter,
+        returnRepr,
+        value,
+        valueExpr,
+      );
+      if (existRes.ok) {
+        emitter.appendLine(this.panic.translateReturn(existRes.value));
+        return;
+      }
+    }
     // If the return type is a struct/enum/union/opaque (composite)
     // type, a C cast like `((StructType)value)` is invalid — you
     // cannot cast a scalar (e.g. NULL) to a struct type. Use a
@@ -6058,26 +7440,39 @@ export class CStmtLowering {
       returnRepr.kind === "Maybe" ||
       returnRepr.kind === "Task" ||
       returnRepr.kind === "Sum";
-    // Const Null as a non-pointer primitive return is F0903 (Issue 4).
+    // Const Null as a non-pointer primitive return is F0903.
     // `ref`/`ptr` returns of Const Null are well-defined C (`NULL`).
     const isPointerReturn: boolean = returnRepr.kind === "Ref" || returnRepr.kind === "Ptr";
     const isNullValue: boolean =
       value.kind === "Const" && value.value.kind === "Null" && !isPointerReturn;
     // Detect the composite-source-to-primitive-destination case: when
     // the return type is a non-pointer primitive AND the value is a
-    // `Use(place)` of a local whose C type is an aggregate (struct/
-    // union/enum, including ZST composites like `aster_void_t` which
+    // `Use(place)` whose VALUE type is an aggregate (struct/union/
+    // enum, including ZST composites like `aster_void_t` which
     // represents Void), the cast `((size_t)(struct_value))` is
     // invalid C — gcc rejects it as `aggregate value used where an
     // integer was expected`. Emit the return type's zero value
     // instead. The check uses `isCompositeType || kind === "Void"`
     // because `Void`'s C representation (`aster_void_t`) is a struct
     // even though its layout marks `requiresTypedef: false`.
+    //
+    // The classification reads the PLACE's type (local + projections),
+    // not the bare local's type: `Use(_l1.field0)` on a by-value
+    // composite parameter (`fun getv(f: Flag) -> Usize do return f.v
+    // end`, Spec §8.1 owned/by-value parameter mode) is a primitive
+    // field read, not an aggregate return — classifying it from
+    // `_l1`'s Struct type iced F0903 on a perfectly lowerable operand
+    // (the same operand the assignment path handles correctly). When
+    // the projection chain cannot be typed, fall back to the bare
+    // local type (the pre-existing conservative behavior).
     const isCompositeToPrimitive: boolean =
       !isComposite &&
       value.kind === "Use" &&
       ((): boolean => {
-        const valueType: TypeId | undefined = this.localTypes.get(value.place.local);
+        const placeTypeRes: LookupResult<TypeId> = this.placeTypeId(value.place);
+        const valueType: TypeId | undefined = placeTypeRes.ok
+          ? placeTypeRes.value
+          : this.localTypes.get(value.place.local);
         if (valueType === undefined) {
           return false;
         }
@@ -6089,14 +7484,19 @@ export class CStmtLowering {
       })();
     // Detect the void*-source-to-primitive-destination case: when the
     // return type is a non-pointer primitive AND the value is a
-    // `Use(place)` of a void*-typed local, the cast
+    // `Use(place)` of void*-typed VALUE, the cast
     // `((double)(void*_l6))` is invalid C. Emit the return type's
-    // zero value instead.
+    // zero value instead. Place-typed for the same reason as
+    // {@link isCompositeToPrimitive} (projected operand = the
+    // projection's type, not the base local's).
     const isVoidPtrToPrimitive: boolean =
       !isComposite &&
       value.kind === "Use" &&
       ((): boolean => {
-        const valueType: TypeId | undefined = this.localTypes.get(value.place.local);
+        const placeTypeRes: LookupResult<TypeId> = this.placeTypeId(value.place);
+        const valueType: TypeId | undefined = placeTypeRes.ok
+          ? placeTypeRes.value
+          : this.localTypes.get(value.place.local);
         if (valueType === undefined) {
           return false;
         }

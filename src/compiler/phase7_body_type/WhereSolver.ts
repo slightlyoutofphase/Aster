@@ -35,6 +35,7 @@ import { type WhereClause, type TypeNode, type Expr } from "../phase3_parser/Ast
 import type { SourceSpan } from "../common/Span";
 import type { DefId } from "../common/Symbol";
 import type { TypeId, TypeRepr, TypeInterner } from "../common/Types";
+import { builtinDefIdForPrim } from "../common/Builtins";
 import { notFound, type NotFound, type LookupResult, ok } from "../common/Result";
 import type { BodyTypeError } from "./ExprChecker";
 import type { SignatureChecker, Signature } from "../phase5_signature_type/SignatureCheck";
@@ -217,6 +218,255 @@ export class WhereSolver {
   }
 
   /**
+   * Solve a list of RESOLVED where clauses against a substitution
+   * context (call-site checking).
+   *
+   * The clause type positions were resolved at the DECLARING site (in
+   * the callee's scope — {@link SignatureCheck.resolveWhereClausesInCurrentScope}),
+   * so evaluation needs no scope at all: generic parameters appear as
+   * `TypeVar { id: genericDefId }` inside the interned reprs and are
+   * substituted structurally. Resolving the RAW AST nodes at the call
+   * site instead would require the CALLEE's scope (the clause's nominal
+   * heads — `Add` in `T: Add[T]` — are bound in the callee's module,
+   * not the caller's) and would mis-resolve or silently drop applied
+   * arguments. `ReturnDepends` clauses are skipped here: they are the
+   * §9.7.4 borrow-boundary contract consumed by Phase 8, not a
+   * type-bound obligation.
+   *
+   * @param resolved    - The declaring-scope-resolved clauses.
+   * @param substs      - The substitution map (generic DefId → concrete TypeId).
+   * @param span        - The span of the enclosing call (for diagnostics).
+   * @param constSubsts - Const-generic integer values (call-site instantiation).
+   */
+  public solveResolved(
+    resolved: readonly import("../phase5_signature_type/SignatureCheck").ResolvedWhereClause[],
+    substs: ReadonlyMap<DefId, TypeId>,
+    span: SourceSpan,
+    constSubsts: ReadonlyMap<DefId, bigint> = new Map(),
+  ): void {
+    this.constSubsts = constSubsts;
+    for (const clause of resolved) {
+      if (clause.kind === "ReturnDepends") {
+        continue;
+      }
+      // Substitute the generic TypeVars with the call-site arguments.
+      const lhsId: TypeId = this.substituteTypeId(clause.lhs, substs);
+      const rhsId: TypeId = this.substituteTypeId(clause.rhs, substs);
+      const lhsRepr: TypeRepr = this.interner.resolve(lhsId);
+      // An unbound generic at the LHS is an obligation on
+      // instantiations, not a proof over the TypeVar itself (Spec
+      // §11.2) — accept and let concrete call sites re-check.
+      if (lhsRepr.kind === "TypeVar") {
+        continue;
+      }
+      if (clause.kind === "Equality") {
+        if (lhsId !== rhsId) {
+          this.diagnostics.push({
+            code: E0613_INVALID_WHERE_PREDICATE,
+            message: `where clause violated: ${this.formatType(lhsRepr)} != ${this.formatType(this.interner.resolve(rhsId))}`,
+            span,
+          });
+        }
+        continue;
+      }
+      // Bound: `T: Interface` — the RHS may be an applied interface
+      // repr or the resolved form of an intersection bound (an `Any`
+      // carrying one interface instance per arm, Spec §6.9.1).
+      const rhsRepr: TypeRepr = this.interner.resolve(rhsId);
+      if (rhsRepr.kind === "Any") {
+        for (const arm of rhsRepr.interfaces) {
+          const armId: TypeId = this.interner.intern({
+            kind: "Struct",
+            defId: arm.defId,
+            args: [...arm.args],
+          });
+          if (!this.checkConformance(lhsId, armId)) {
+            this.diagnostics.push({
+              code: E0613_INVALID_WHERE_PREDICATE,
+              message: `where clause violated: ${this.formatType(lhsRepr)} does not conform to ${this.formatType(this.interner.resolve(armId))}`,
+              span,
+            });
+            break;
+          }
+        }
+        continue;
+      }
+      // Bound against a structural record (Spec §4.5 open-record
+      // desugaring): satisfaction is FIELD-WISE — the LHS type must
+      // declare AT LEAST the record's fields with exactly matching
+      // types (Aster is invariant, Spec §4.7; extra fields are the
+      // "at least" of the open bound). Nominal structs and closed
+      // structural records both satisfy; everything else violates.
+      if (rhsRepr.kind === "StructRecord") {
+        if (!this.satisfiesStructuralRecord(lhsId, rhsRepr)) {
+          this.diagnostics.push({
+            code: E0613_INVALID_WHERE_PREDICATE,
+            message: `where clause violated: ${this.formatType(lhsRepr)} does not satisfy the structural record bound ${this.formatType(rhsRepr)}`,
+            span,
+          });
+        }
+        continue;
+      }
+      if (!this.checkConformance(lhsId, rhsId)) {
+        this.diagnostics.push({
+          code: E0613_INVALID_WHERE_PREDICATE,
+          message: `where clause violated: ${this.formatType(lhsRepr)} does not conform to ${this.formatType(rhsRepr)}`,
+          span,
+        });
+      }
+    }
+  }
+
+  /**
+   * Check that a type satisfies a structural-record bound field-wise
+   * (Spec §4.5): every record field must be declared by the type with an
+   * exactly-matching (interned) type. Nominal structs substitute their
+   * generic arguments into field types before comparison; closed
+   * structural records compare their field maps directly.
+   *
+   * @param lhsId     - The (call-site substituted) bound subject's TypeId.
+   * @param recordRhs - The bound's structural-record repr.
+   * @returns `true` when every record field is present with an equal type.
+   */
+  private satisfiesStructuralRecord(
+    lhsId: TypeId,
+    recordRhs: TypeRepr & { kind: "StructRecord" },
+  ): boolean {
+    let lhsRepr: TypeRepr = this.interner.resolve(lhsId);
+    while (lhsRepr.kind === "Ref" || lhsRepr.kind === "MutBypass") {
+      lhsRepr = this.interner.resolve(lhsRepr.inner);
+    }
+    if (lhsRepr.kind === "StructRecord") {
+      for (const [name, recTy] of recordRhs.fields) {
+        const lhsFieldTy: TypeId | undefined = lhsRepr.fields.get(name);
+        if (lhsFieldTy === undefined || lhsFieldTy !== recTy) {
+          return false;
+        }
+      }
+      return true;
+    }
+    if (
+      lhsRepr.kind !== "Struct" &&
+      lhsRepr.kind !== "Enum" &&
+      lhsRepr.kind !== "Union" &&
+      lhsRepr.kind !== "Opaque"
+    ) {
+      return false;
+    }
+    const sig: Signature = this.signatureChecker.signatureOf(lhsRepr.defId);
+    for (const [name, recTy] of recordRhs.fields) {
+      const fieldInfo = sig.fields.find((fi) => fi.name === name);
+      if (fieldInfo === undefined) {
+        return false;
+      }
+      let fieldTy: TypeRepr = fieldInfo.ty;
+      if (lhsRepr.args.length > 0 && sig.genericParams.length > 0) {
+        fieldTy = this.signatureChecker.substituteTypeVars(
+          fieldInfo.ty,
+          sig.genericParams,
+          lhsRepr.args,
+        );
+      }
+      if (this.interner.intern(fieldTy) !== recTy) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /**
+   * Substitute generic TypeVars throughout a resolved type repr.
+   *
+   * Call-site substitution maps generic DefIds to concrete TypeIds; in
+   * the resolved-clause reprs the generics appear as
+   * `TypeVar { id: genericDefId }` at every type position (head
+   * arguments, pointee, elements, fields, return types, interface
+   * instances). The walk is total — every TypeRepr kind is handled —
+   * so no generic position can silently survive a call-site check.
+   *
+   * @param tid    - The interned type to substitute into.
+   * @param substs - The substitution map (generic DefId → concrete TypeId).
+   * @returns The substituted interned type.
+   */
+  private substituteTypeId(tid: TypeId, substs: ReadonlyMap<DefId, TypeId>): TypeId {
+    const repr: TypeRepr = this.interner.resolve(tid);
+    const sub = (t: TypeId): TypeId => this.substituteTypeId(t, substs);
+    switch (repr.kind) {
+      case "TypeVar": {
+        // TypeVar.id carries the generic parameter's DefId value (the
+        // substitution map is keyed by DefId) — see
+        // ExprChecker.validateCalleeWhereClauses, which interns
+        // `TypeVar { id: gp }`.
+        const bound: TypeId | undefined = substs.get(repr.id as unknown as DefId);
+        return bound !== undefined ? bound : tid;
+      }
+      case "Struct":
+      case "Enum":
+      case "Union":
+      case "Opaque":
+        return this.interner.intern({
+          kind: repr.kind,
+          defId: repr.defId,
+          args: repr.args.map(sub),
+        });
+      case "Ref":
+        return this.interner.intern({ kind: "Ref", inner: sub(repr.inner), mutable: repr.mutable });
+      case "Ptr":
+        return this.interner.intern({ kind: "Ptr", inner: sub(repr.inner) });
+      case "Span":
+        return this.interner.intern({ kind: "Span", elem: sub(repr.elem) });
+      case "Task":
+        return this.interner.intern({ kind: "Task", result: sub(repr.result) });
+      case "Maybe":
+        return this.interner.intern({ kind: "Maybe", inner: sub(repr.inner) });
+      case "MutBypass":
+        return this.interner.intern({ kind: "MutBypass", inner: sub(repr.inner) });
+      case "Tuple":
+        return this.interner.intern({ kind: "Tuple", elems: repr.elems.map(sub) });
+      case "Array":
+        return this.interner.intern({ kind: "Array", elem: sub(repr.elem), length: repr.length });
+      case "Sum":
+        return this.interner.intern({ kind: "Sum", arms: repr.arms.map(sub) });
+      case "Fn":
+        return this.interner.intern({
+          kind: "Fn",
+          params: repr.params.map(sub),
+          ret: sub(repr.ret),
+          raises: repr.raises.map(sub),
+        });
+      case "EnumVariant":
+        return this.interner.intern({
+          kind: "EnumVariant",
+          enumDefId: repr.enumDefId,
+          variantName: repr.variantName,
+          args: repr.args.map(sub),
+        });
+      case "StructRecord": {
+        const fields: Map<string, TypeId> = new Map();
+        for (const [name, ftid] of repr.fields) {
+          fields.set(name, sub(ftid));
+        }
+        return this.interner.intern({
+          kind: "StructRecord",
+          fields,
+          open: repr.open,
+        });
+      }
+      case "Any":
+        return this.interner.intern({
+          kind: "Any",
+          interfaces: repr.interfaces.map((i) => ({ defId: i.defId, args: i.args.map(sub) })),
+          assocBounds: [...repr.assocBounds],
+        });
+      case "Primitive":
+      case "Never":
+      case "Void":
+      case "Error":
+        return tid;
+    }
+  }
+
+  /**
    * Evaluate a single `where` clause.
    *
    * @param clause - The clause.
@@ -338,6 +588,34 @@ export class WhereSolver {
         if (subst !== undefined) {
           return ok<TypeId, NotFound>(subst);
         }
+        // A nominal type path carrying generic arguments — `Add[T]`,
+        // `Iterator[T]` — resolves to the APPLIED repr: the head's
+        // nominal DefId with every argument resolved through the
+        // substitution map. Returning the head's argument-free selfType
+        // here silently dropped the arguments, so call-site conformance
+        // queries for arg-carrying bounds were evaluated against a
+        // malformed repr. (The arguments must substitute: `T: Add[T]`
+        // at a `T := U64` call site is the obligation `U64: Add[U64]`.)
+        if (seg.generics.length > 0) {
+          const args: TypeId[] = [];
+          for (const g of seg.generics) {
+            if (g.kind !== "Type") {
+              // A const-generic argument (`[N]` with an expression) —
+              // evaluated by the const path, not a type-bound
+              // obligation; the arg carries no interface conformance
+              // role in the bound.
+              return notFound<TypeId>();
+            }
+            const argId: LookupResult<TypeId> = this.resolveTypeNode(g.ty, substs);
+            if (!argId.ok) {
+              return notFound<TypeId>();
+            }
+            args.push(argId.value);
+          }
+          return ok<TypeId, NotFound>(
+            this.interner.intern({ kind: "Struct", defId: binding.defId, args }),
+          );
+        }
         // Fall back to the signature checker's selfType.
         const sig: Signature = this.signatureChecker.signatureOf(binding.defId);
         if (sig.selfType.kind !== "Error") {
@@ -407,7 +685,8 @@ export class WhereSolver {
     const ifaceRepr: TypeRepr = this.interner.resolve(ifaceId);
     // The target type must be a concrete aggregate (Struct/Enum/Union/
     // Opaque) — these are the kinds that have DefIds usable for
-    // conformance lookup.
+    // conformance lookup. Primitive targets (`conform U64 to Add[U64]`)
+    // have reserved builtin DefIds and are looked up through those.
     let targetDefId: DefId | null = null;
     if (
       targetRepr.kind === "Struct" ||
@@ -416,6 +695,10 @@ export class WhereSolver {
       targetRepr.kind === "Opaque"
     ) {
       targetDefId = targetRepr.defId;
+    } else if (targetRepr.kind === "Primitive") {
+      // An unregistered primitive stays `null` (fail closed)
+      // instead of silently resolving against Bool's DefId.
+      targetDefId = builtinDefIdForPrim(targetRepr.prim);
     }
     // The interface type must also be a concrete aggregate (Interface
     // signatures are stored as Struct/Enum/etc. in the DefTable).

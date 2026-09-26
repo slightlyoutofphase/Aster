@@ -20,9 +20,11 @@
  *   local binding; the `pub` modifier is preserved on the declaration for
  *   the module-level scope).
  *
- * Collision handling (Spec §4.6): two imports binding the same name into the
- * same namespace of the same file-local scope produce
- * `E0303: Ambiguous import — use 'as' to rename`.
+ * Collision handling (Spec §4.6 / Plan §10.1): two imports binding the same
+ * name into the SAME namespace of the same file-local scope produce
+ * `E0303: Ambiguous import — use 'as' to rename`. Because an import's
+ * namespace is only knowable after cross-module resolution, the collision
+ * check runs in `NameBinder` at bind time, per resolved namespace.
  *
  * AMU interaction (§14.2, §14.3.1): when an import targets an upstream
  * precompiled package, the query engine automatically loads its `.amu` file
@@ -189,40 +191,18 @@ function processImport(decl: ImportDecl, out: ImportBinding[], errors: ImportRes
 }
 
 /**
- * Detect collisions within a single file-local import list. Two imports
- * binding the same `localName` in the same namespace (the file-local value
- * and type scope share a single namespace for imports — an imported item
- * may be either a type or a value, so the collision is checked once per
- * local name) produce `E0303`.
- *
- * @param bindings - The import bindings.
- * @returns An array of collision errors.
- */
-function detectCollisions(bindings: readonly ImportBinding[]): ImportResolveError[] {
-  const errors: ImportResolveError[] = [];
-  const seen: Map<string, ImportBinding> = new Map();
-  for (const b of bindings) {
-    const prev: ImportBinding | undefined = seen.get(b.localName);
-    if (prev !== undefined) {
-      errors.push({
-        code: E0303_AMBIGUOUS_IMPORT,
-        message: `Ambiguous import — name "${b.localName}" is brought into scope by multiple use declarations; use 'as' to rename`,
-        span: b.span,
-      });
-    } else {
-      seen.set(b.localName, b);
-    }
-  }
-  return errors;
-}
-
-/**
  * Resolve all `use` declarations in a `RawModule` into a `FileLocalScope`.
  *
  * The resolution is purely lexical at this stage: it walks the import
- * declarations, extracts their bindings, and detects collisions. The actual
- * `DefId` resolution of each binding's target happens in `NameBinder` (which
- * has access to the global `DefTable`).
+ * declarations and extracts their bindings. The actual `DefId` resolution of
+ * each binding's target happens in `NameBinder` (which has access to the
+ * global `DefTable`), and it is ALSO where import-vs-import collisions are
+ * detected: the namespace of an import is only knowable
+ * after cross-module resolution, so the check runs per resolved namespace at
+ * bind time (Plan §10.1 / Spec §4.6: two imports collide only when they bind
+ * the same local name into the SAME namespace). The earlier lexical pre-pass
+ * keyed on the local name alone over-rejected legal cross-namespace pairs
+ * (a type `Foo` and a value `Foo` imported from two packages).
  *
  * Per Spec §6.2 ("Redundant Core Prelude Imports"), importing intrinsic types
  * like `I32`, `Text`, `Bool` from `core` is syntactically permitted but
@@ -244,10 +224,6 @@ export function resolveFileImports(
     if (decl.kind === "Import") {
       processImport(decl, bindings, errors);
     }
-  }
-  const collisions: ImportResolveError[] = detectCollisions(bindings);
-  for (const c of collisions) {
-    errors.push(c);
   }
   return {
     scope: { moduleId, imports: bindings },

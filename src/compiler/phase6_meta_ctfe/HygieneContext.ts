@@ -187,6 +187,37 @@ export const E0501_UNSAFE_UNVERIFIABLE_IN_CTFE: string = "E0501";
 export const E0502_CONST_VALUE_LEAKS_CTFE_PTR: string = "E0502";
 
 /**
+ * The diagnostic code emitted when a constant expression performs integer
+ * arithmetic that traps at runtime under the spec's deterministic-trap rule
+ * — integer overflow (including the most-negative-value division/remainder
+ * shapes), division or remainder by zero, or a shift amount outside the
+ * operand width (Spec §7.7; the compile-time mirror of the runtime's
+ * `__builtin_*_overflow` panics).
+ */
+export const E0503_CTFE_ARITHMETIC_TRAP: string = "E0503";
+
+/**
+ * The diagnostic code emitted when a constant expression performs an
+ * operation that is invalid in the compile-time value domain — an operator,
+ * `len()`, or discriminant applied to an unsupported operand kind, an
+ * out-of-range repeat count, a cast whose runtime behavior would be
+ * undefined (non-finite or out-of-range float→integer conversions,
+ * non-scalar `Char` values), a compile-time `panic`, an async intrinsic
+ * invoked at compile time, or an intrinsic invoked with a malformed
+ * argument (Spec §6.4.1, §12.1).
+ */
+export const E0504_CTFE_INVALID_CONSTANT_OPERATION: string = "E0504";
+
+/**
+ * The diagnostic code emitted when the CTFE evaluator itself encounters an
+ * internal fault — a malformed MIR block, an operand whose callee DefId
+ * cannot be extracted, an intrinsic whose required compiler service (arena
+ * owner, reflection provider) is not wired — rather than a fault in the
+ * program being compiled (§12.1, §12.4).
+ */
+export const E0505_CTFE_EVALUATOR_FAULT: string = "E0505";
+
+/**
  * The diagnostic code emitted when a macro from module A attempts to access
  * a private member of module B (§11.7, §12.3.1).
  */
@@ -194,7 +225,7 @@ export const E0404_DECL_SITE_VISIBILITY_VIOLATION: string = "E0404";
 
 /**
  * Provenance of a piece of syntax relative to a macro invocation
- * (remediation Phase 6).
+ *.
  *
  * - `Synthesized` — constructed by quote MIR / `Ident.new` inside the macro.
  * - `ExplicitArgument` — supplied by the caller via an unquote/meta argument

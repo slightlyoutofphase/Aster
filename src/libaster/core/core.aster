@@ -305,7 +305,7 @@ pub fun is_valid_utf8(bytes: ref Span[Byte]) -> Bool do
     
     while i < len do
         // Cast to Usize to easily utilize the bitwise ops defined in core.ops
-        let b0 = *bytes[i] as Usize
+        let b0 = (*bytes[i]) as Usize
         
         if b0 < 0x80 then
             // 1-byte ASCII
@@ -313,7 +313,7 @@ pub fun is_valid_utf8(bytes: ref Span[Byte]) -> Bool do
         else if (b0 & 0xE0) == 0xC0 then
             // 2-byte sequence
             if i + 1 >= len then return false end
-            let b1 = *bytes[i+1] as Usize
+            let b1 = (*bytes[i+1]) as Usize
             if (b1 & 0xC0) != 0x80 then return false end
             
             let cp = ((b0 & 0x1F) << 6) | (b1 & 0x3F)
@@ -322,8 +322,8 @@ pub fun is_valid_utf8(bytes: ref Span[Byte]) -> Bool do
         else if (b0 & 0xF0) == 0xE0 then
             // 3-byte sequence
             if i + 2 >= len then return false end
-            let b1 = *bytes[i+1] as Usize
-            let b2 = *bytes[i+2] as Usize
+            let b1 = (*bytes[i+1]) as Usize
+            let b2 = (*bytes[i+2]) as Usize
             if (b1 & 0xC0) != 0x80 or (b2 & 0xC0) != 0x80 then return false end
             
             let cp = ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F)
@@ -333,9 +333,9 @@ pub fun is_valid_utf8(bytes: ref Span[Byte]) -> Bool do
         else if (b0 & 0xF8) == 0xF0 then
             // 4-byte sequence
             if i + 3 >= len then return false end
-            let b1 = *bytes[i+1] as Usize
-            let b2 = *bytes[i+2] as Usize
-            let b3 = *bytes[i+3] as Usize
+            let b1 = (*bytes[i+1]) as Usize
+            let b2 = (*bytes[i+2]) as Usize
+            let b3 = (*bytes[i+3]) as Usize
             if (b1 & 0xC0) != 0x80 or (b2 & 0xC0) != 0x80 or (b3 & 0xC0) != 0x80 then return false end
             
             let cp = ((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F)

@@ -17,9 +17,16 @@
 
 import { writeAmu, encodeAmuSignatureContract } from "../amu/AmuWriter";
 import { AmuReader } from "../amu/AmuReader";
-import { AMU_CURRENT_VERSION, AMU_IR_BLOCK_SENTINEL, type AmuTypeNode } from "../amu/AmuFormat";
+import {
+  AMU_CURRENT_VERSION,
+  AMU_IR_BLOCK_SENTINEL,
+  type AmuConformanceEntry,
+  type AmuSignatureContract,
+  type AmuTypeNode,
+} from "../amu/AmuFormat";
 import { makeBlockId, makeLocalId, type MirFunction, type MirModule } from "../mir/MirNodes";
 import { makeDefId, makeModuleId } from "../common/Symbol";
+import { type LookupResult } from "../common/Result";
 import { makeTypeId } from "../common/Types";
 
 /**
@@ -291,6 +298,7 @@ function buildSyntheticModule(): MirModule {
         canonicalId: 42,
         itemKind: "function",
         nameStringIndex: 1,
+        moduleNamespaceStringIndex: 0,
         signatureHash: 0xfeed_face_c0de_cafen,
         signatureOffset: 0,
         irBlockOffset: 0,
@@ -299,6 +307,7 @@ function buildSyntheticModule(): MirModule {
         canonicalId: 100,
         itemKind: "struct",
         nameStringIndex: 2,
+        moduleNamespaceStringIndex: 0,
         signatureHash: 0x1234_5678_9abc_def0n,
         signatureOffset: 1,
         irBlockOffset: AMU_IR_BLOCK_SENTINEL,
@@ -327,6 +336,7 @@ function buildSyntheticModule(): MirModule {
             params: [{ kind: "Primitive", prim: "I32" }],
             ret: { kind: "Primitive", prim: "I32" },
             raises: [],
+            genericParams: [],
           },
           fields: [],
           params: [{ name: "x", ty: { kind: "Primitive", prim: "I32" }, hasDefault: false }],
@@ -354,7 +364,13 @@ function buildSyntheticModule(): MirModule {
           name: "Vec",
           selfType: { kind: "Struct", defId: 100, name: "Vec", args: [] },
           fields: [
-            { name: "len", ty: { kind: "Primitive", prim: "USize" }, offset: 0, hasDefault: false },
+            {
+              name: "len",
+              ty: { kind: "Primitive", prim: "USize" },
+              offset: 0,
+              hasDefault: false,
+              isPublic: false,
+            },
           ],
           params: [],
           returnType: null,
@@ -395,6 +411,7 @@ function buildSyntheticModule(): MirModule {
           params: [{ kind: "Primitive", prim: "I64" }],
           ret: { kind: "Primitive", prim: "I32" },
           raises: [],
+          genericParams: [],
         },
         { kind: "Primitive", prim: "F64" },
       ] satisfies readonly AmuTypeNode[],
@@ -450,14 +467,70 @@ export function runAmuSelfTest(): SelfTestResult {
       if (orig.irBlockOffset === AMU_IR_BLOCK_SENTINEL) {
         return e.irBlockOffset === AMU_IR_BLOCK_SENTINEL;
       }
-      return reader.readIrBlockAt(e.irBlockOffset) !== null;
+      // Real Section-5 on-demand decode proof: the decode must
+      // succeed AND agree with `readAll`'s bulk decode of the same block
+      // (defId, block count, total instruction count). The previous
+      // `!== null` comparison was vacuous once these reader methods
+      // returned `LookupResult` — a result object is never null, so the
+      // self-test passed without proving any decode.
+      const onDemand: LookupResult<{ mir: MirFunction; types: AmuTypeNode[] }> =
+        reader.readIrBlockAt(e.irBlockOffset);
+      if (!onDemand.ok) {
+        return false;
+      }
+      // The synthetic module keys each export's canonicalId to its MIR
+      // function defId by construction (export 42 ↔ makeDefId(42)).
+      const bulk: MirFunction | undefined = roundTripped.irBlocks.find(
+        (b) => b.defId === makeDefId(orig.canonicalId),
+      );
+      if (bulk === undefined || bulk.body === null || onDemand.value.mir.body === null) {
+        return false;
+      }
+      if (onDemand.value.mir.defId !== bulk.defId || onDemand.value.types.length === 0) {
+        return false;
+      }
+      if (onDemand.value.mir.body.blocks.length !== bulk.body.blocks.length) {
+        return false;
+      }
+      const onDemandInstrs: number = onDemand.value.mir.body.blocks.reduce(
+        (n, b) => n + b.instructions.length,
+        0,
+      );
+      const bulkInstrs: number = bulk.body.blocks.reduce((n, b) => n + b.instructions.length, 0);
+      return onDemandInstrs === bulkInstrs;
     });
+  // Real signature-payload decode proof: the chunk must decode
+  // to the synthetic function contract's actual content (name, kind,
+  // parameter, return type, funKind) — not merely "an object came back".
+  const sigPayloadRes: LookupResult<AmuSignatureContract> = reader.readSignaturePayloadAt(
+    roundTripped.exports[0]?.signatureOffset ?? 0,
+  );
   const sigPayloadOk: boolean =
     roundTripped.signatureBlobs.length === original.signatureBlobs.length &&
-    reader.readSignaturePayloadAt(roundTripped.exports[0]?.signatureOffset ?? 0) !== null;
+    sigPayloadRes.ok &&
+    sigPayloadRes.value.name === "add" &&
+    sigPayloadRes.value.signatureKind === "function" &&
+    sigPayloadRes.value.funKind === "const" &&
+    sigPayloadRes.value.params.length === 1 &&
+    sigPayloadRes.value.params[0]?.name === "x" &&
+    sigPayloadRes.value.returnType !== null &&
+    sigPayloadRes.value.returnType.kind === "Primitive" &&
+    sigPayloadRes.value.returnType.prim === "I32";
   const findExportRes = reader.findExportByCanonicalId(42);
   const findExportOk: boolean = findExportRes.ok && findExportRes.value.canonicalId === 42;
-  const findConfOk: boolean = reader.findConformance(5, 9) !== null;
+  // Real conformance lookup proof: the entry must decode with
+  // the synthetic conformance's exact identity fields (target, interface,
+  // irHash, full 16-byte witness UUID).
+  const findConfRes: LookupResult<AmuConformanceEntry> = reader.findConformance(5, 9);
+  const origConf = original.conformances[0];
+  const findConfOk: boolean =
+    findConfRes.ok &&
+    origConf !== undefined &&
+    findConfRes.value.targetTypeId === origConf.targetTypeId &&
+    findConfRes.value.interfaceId === origConf.interfaceId &&
+    findConfRes.value.irHash === origConf.irHash &&
+    findConfRes.value.witnessUuid.length === origConf.witnessUuid.length &&
+    findConfRes.value.witnessUuid.every((b, i) => b === origConf.witnessUuid[i]);
   const conformancesOk: boolean = roundTripped.conformances.length === original.conformances.length;
   const irOk: boolean = roundTripped.irBlocks.length === original.irBlocks.length;
   const edgesOk: boolean =

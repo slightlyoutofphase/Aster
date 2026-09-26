@@ -1,14 +1,14 @@
 {
     name: "const_fun_quick_test",
-    hash: "0x20b64c13ecd5db632f03e3eb0be455afc90af231468d3fa1ba10a6df9580e6c6",
+    hash: "0x0dc5142a739cb5f7a863ac2084a258268b21d84b1b657c0618ec9f77f54946be",
     version: "1.0.1",
     target: "executable",
     modules: [
         "const_fun_quick_test"
     ],
     dependencies: {
-        "core": { version: "^1.0.0", hash: "0xfcd8db8fbd4b02ce858c17c699e4727bb8bf983750a18de5bd786fc75e5477cf" },
-        "std": { version: "^1.0.0", hash: "0xcf41f58e3ce64b052e163790fadaab406701b0ff1ae0cc53b50ebeb5ff474727" }
+        "core": { version: "^1.0.0", hash: "0x5a1f92a4f883e4261ed319e40c03e4e483133540929ed9d899fb7999226a16f4" },
+        "std": { version: "^1.0.0", hash: "0x5fe2f71245c40a8f7108fb380369736bac90df9a6a123ac3d52d6b8f4377fd3d" }
     },
     meta_capabilities: {
         read_env: false,

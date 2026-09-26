@@ -7,7 +7,7 @@
  * Per Master Plan §12.1 and Spec §11.5, the MetaVm is the sandboxed
  * Turing-complete interpreter that executes `meta fun` declarations when
  * demanded by the query engine. It is a **MIR bytecode interpreter**, NOT an
- * AST interpreter (per AGENTS.md and the master plan): the `ctfe_eval`
+ * AST interpreter (per the Master Plan): the `ctfe_eval`
  * query internally demands `mir_of(DefId)`, and the resulting `MirFunction`
  * is fed into the MetaVm for execution.
  *
@@ -61,11 +61,13 @@ import {
   type Projection,
   type BinaryOp,
   type UnaryOp,
+  type LocalDecl,
   makeBlockId,
 } from "../mir/MirNodes";
 import { type DefId, makeModuleId } from "../common/Symbol";
 import { type TypeId, type TypeRepr, type PrimitiveType } from "../common/Types";
 import { type Result, type LookupResult, ok, err, notFound, type NotFound } from "../common/Result";
+import { readFileSync as hostReadFileSync, writeFileSync as hostWriteFileSync } from "node:fs";
 import { SYNTHETIC_SPAN } from "../common/Span";
 import { AST_ARENA_CONSTRUCT_DEFID } from "../common/Builtins";
 import { type MetaCapabilities } from "../driver/Workspace";
@@ -82,6 +84,9 @@ import {
   E0405_MACRO_RECURSION_LIMIT,
   E0501_UNSAFE_UNVERIFIABLE_IN_CTFE,
   E0502_CONST_VALUE_LEAKS_CTFE_PTR,
+  E0503_CTFE_ARITHMETIC_TRAP,
+  E0504_CTFE_INVALID_CONSTANT_OPERATION,
+  E0505_CTFE_EVALUATOR_FAULT,
   makeHygieneId,
   makeUntaggedIdent,
   makeSynthesizedProvenance,
@@ -97,7 +102,7 @@ import type { SourceSpan } from "../common/Span";
  * Handles are opaque to the rest of the compiler; only the MetaVm can
  * dereference them. The arena is per-compilation: handles are not stable
  * across `asterc build` invocations and must never be serialized into AMU
- * (remediation Phase 5 item 6).
+ *.
  */
 export type AstHandleId = number & { readonly __brand: "AstHandleId" };
 
@@ -112,8 +117,71 @@ export function makeAstHandleId(raw: number): AstHandleId {
 }
 
 /**
+ * Upper bound on the shift amount accepted by the MetaVm's `Shl`/`Shr`
+ * evaluation of unbounded meta integers.
+ *
+ * The language specification (§7.7 "Shifts & Zero-Division") traps on
+ * out-of-range shift counts, and the runtime shift helpers (Master Plan
+ * §17.11) trap for `shift < 0 || shift >= bit_width` on every concrete
+ * integer width (max 128 bits). Meta-level integers are unbounded, so
+ * the bound here exists to keep a single shift instruction's result —
+ * a BigInt of `shift` bits — from consuming unbounded memory: at this
+ * cap the result is at most 128 KiB. Negative amounts always trap,
+ * matching the runtime; amounts above the cap are rejected with a CTFE
+ * error rather than allocated.
+ */
+const MAX_CTFE_SHIFT_AMOUNT: bigint = 1n << 20n;
+
+/**
+ * Upper bound on the element count accepted by the MetaVm's `Repeat`
+ * rvalue evaluation (array repeat aggregates such as `[0u8; N]`).
+ *
+ * The repeat path materializes every element as a `MetaValue` entry in
+ * the CTFE arena in a single allocation whose size is driven by the
+ * literal count — an allocation the per-root step budget cannot
+ * interrupt (the fill loop performs no VM steps). Without a bound, a
+ * huge count (e.g. `[0u8; 10_000_000_000]`) attempts a multi-gigabyte
+ * array and OOMs the compiler process, which no `try`/`catch` can
+ * convert into a diagnostic. Negative counts are rejected as well:
+ * `new Array(n)` throws a JS `RangeError` that would otherwise surface
+ * as a misleading internal-fault diagnostic. The cap (1,048,576
+ * elements) comfortably exceeds every realistic compile-time array
+ * while bounding one repeat to a modest allocation.
+ */
+const MAX_CTFE_REPEAT_COUNT: bigint = 1n << 20n;
+
+/**
+ * The inclusive representable-value range of a width-tracked primitive
+ * integer type (§4.1).
+ *
+ * The CTFE arithmetic evaluator uses this range for two purposes that
+ * mirror the runtime's checked/wrapping helpers (Master Plan §17.11):
+ *
+ *  - **Overflow detection**: a default `+`/`-`/`*` whose unbounded
+ *    result falls outside the range is a compile-time error (Spec §7.7:
+ *    "any compile-time constant arithmetic causing an overflow is
+ *    evaluated as a strict compiler error"), matching the runtime's
+ *    `__builtin_*_overflow` panic.
+ *  - **Two's-complement wrapping**: the wrapping operators `+%`/`-%`/`*%`
+ *    reduce their unbounded result back into the range, matching the
+ *    runtime's unsigned-cast wrapping helpers.
+ *
+ * `Isize`/`Usize` are width-tracked at 64 bits, matching
+ * {@link MetaVm.PRIM_BITS} and the fold-side range guard in
+ * `intFitsPrimitiveRange`.
+ */
+interface IntRange {
+  /** Smallest representable value (negative for signed types). */
+  readonly min: bigint;
+  /** Largest representable value. */
+  readonly max: bigint;
+  /** The primitive the range was computed from (for diagnostics). */
+  readonly prim: PrimitiveType;
+}
+
+/**
  * Profiling counters for one `const`/`meta` call when `--profile-meta` is
- * enabled (Master Plan §12.1 / remediation Phase 10 items 1–2).
+ * enabled (Master Plan §12.1).
  *
  * Totals are exact measured per-function aggregates across nested source and
  * AMU-loaded meta/const execution. Sorted by canonical function identity
@@ -187,6 +255,12 @@ export interface MetaTypeInfo {
  * produce byte buffers (e.g. compile-time string manipulation in
  * `generate_getter`).
  *
+ * The {@link Float} variant is required by the language's constant
+ * surface: Spec §6.3 makes compile-time evaluable `const` items with
+ * floating-point values (e.g. `pub const Pi: F64 = 3.141592653589793`)
+ * part of the language, so the CTFE value domain must represent IEEE 754
+ * floats exactly as the emitted C computes with them (`float`/`double`).
+ *
  * The {@link Unit} variant represents the void value produced by `Void`
  * expressions and side-effect-only statements.
  */
@@ -206,6 +280,7 @@ export type MetaValue =
   | { readonly kind: "TypeHandle"; readonly id: AstHandleId }
   | { readonly kind: "PatHandle"; readonly id: AstHandleId }
   | { readonly kind: "Int"; n: bigint }
+  | { readonly kind: "Float"; value: number }
   | { readonly kind: "Bool"; b: boolean }
   | { readonly kind: "Text"; s: string }
   | { readonly kind: "Bytes"; readonly data: Uint8Array }
@@ -223,6 +298,21 @@ export type MetaValue =
  */
 export function metaInt(n: bigint): MetaValue {
   return { kind: "Int", n };
+}
+
+/**
+ * Construct a {@link MetaValue} of kind `Float`.
+ *
+ * The payload is the IEEE 754 value the CTFE computes with. Producers
+ * are responsible for width fidelity: an F32 result must already be
+ * rounded to single precision (`Math.fround`) so the folded value
+ * matches the C `float` the runtime computes with.
+ *
+ * @param value - The IEEE 754 value.
+ * @returns A `MetaValue::Float`.
+ */
+export function metaFloat(value: number): MetaValue {
+  return { kind: "Float", value };
 }
 
 /**
@@ -260,6 +350,14 @@ export function metaUnit(): MetaValue {
  * Falls back to returning `src` when kinds differ so the caller can
  * replace the slot.
  *
+ * Ownership precondition (§12.4 "In-Place Register Mutation"): the
+ * in-place path is only sound when `dest` is exclusively owned by the
+ * slot being stored into. Slot ownership is established by
+ * {@link MetaVm.cloneSlotValue} at every binding boundary (parameter
+ * binding, slot takeover, aggregate item binding); a wrapper that is
+ * reachable from another slot, the caller's frame, or the const cache
+ * must never reach the in-place path as `dest`.
+ *
  * @param dest - Existing local slot value (may be mutated).
  * @param src  - Computed source value.
  * @returns The value that should occupy the local slot.
@@ -287,13 +385,17 @@ export function assignMetaValueInPlace(dest: MetaValue | undefined, src: MetaVal
  * Whether a CTFE {@link MetaValue} carries a heap allocation that must not
  * cross the CTFE→runtime boundary (Spec §6.4.1 / Phase 9 item 8 / E0502).
  *
+ * Only values that reference the CTFE AST arena by handle leak — today that
+ * is an `AstList` whose items carry arena handles. A `Bytes` value is a
+ * self-contained byte blob (`Uint8Array`, no arena handle inside), so it is
+ * a legitimate compile-time constant and MUST NOT be flagged: flagging it
+ * rejected the legal `const X: Span[Byte] = b"…"` (probe-proven
+ * false positive, live once byte-string lexing landed).
+ *
  * @param value - MetaValue to inspect.
  * @returns `true` if the value leaks CTFE heap state.
  */
 export function metaValueLeaksCtfePointer(value: MetaValue): boolean {
-  if (value.kind === "Bytes") {
-    return true;
-  }
   if (value.kind === "Array" || value.kind === "AstList") {
     return value.items.some(metaValueLeaksCtfePointer);
   }
@@ -303,7 +405,7 @@ export function metaValueLeaksCtfePointer(value: MetaValue): boolean {
 /**
  * The error type returned by the MetaVm.
  *
- * Per AGENTS.md and the master plan, all error handling uses `Result<T, E>`
+ * Per the Master Plan, all error handling uses `Result<T, E>`
  * instead of exceptions. The MetaVm accumulates errors and returns them
  * via `Result.err`.
  */
@@ -406,6 +508,90 @@ export type ReflectTypeInfoProvider = (
 export type TypeReprResolver = (typeId: TypeId) => TypeRepr | null;
 
 /**
+ * Synchronous resolver from an enum `DefId` plus a variant name to the
+ * variant's declaration-order index — the same index the pattern-match
+ * lowering compares against `Discriminant` (Master Plan §17.24) and the C
+ * codegen stores in the enum's `._tag` field. Used by the MIR `Aggregate`
+ * rvalue evaluator to tag enum-variant values with their variant index
+ * during compile-time evaluation.
+ *
+ * When no resolver is wired (e.g. in unit tests), enum-variant aggregates
+ * materialize untagged and `Discriminant` on them is a diagnostic instead
+ * of a folded tag.
+ */
+export type EnumVariantIndexResolver = (enumDefId: DefId, variantName: string) => number | null;
+
+/**
+ * Nominal field-type oracle for the CTFE place-projection type walk
+ * (§6.4.1 operation-level E0501 sanitizer).
+ *
+ * Given a nominal type's `DefId` (struct / union / enum) and its concrete
+ * generic arguments, returns the INSTANTIATED `TypeId` of every member
+ * field in declaration order — for structs and unions the member fields,
+ * for enums one entry per variant carrying the variant's payload type
+ * (the same `Signature.fields` layout `specializedStructFieldsOf`
+ * specializes for generic structs).
+ *
+ * The place-projection evaluator folds a place's static type alongside
+ * its projection chain so the `Deref` projection can distinguish a
+ * legitimate `ref T` dereference (transparent — the pointee IS the
+ * value in CTFE) from a raw-pointer dereference (unverifiable — the
+ * interpreter has no address space — E0501). The decision needs the
+ * place's TYPE, not the value's shape: a `ref int` and a `ptr int`
+ * dereference flow the exact same scalar `MetaValue`.
+ *
+ * When no provider is wired (e.g. in unit tests), field steps of the
+ * type walk resolve to "unknown" and the `Deref` decision falls back to
+ * the fail-closed scalar rule.
+ */
+export type NominalFieldTypesProvider = (
+  defId: DefId,
+  args: readonly TypeId[],
+) => LookupResult<readonly TypeId[]>;
+
+/**
+ * The §6.4.1 classification of one `Deref` projection encountered during
+ * compile-time evaluation, as classified by the place-projection type
+ * walk:
+ *
+ * - `"raw-pointer"` — the place's static type is a raw `Ptr`: the pointee
+ *   is unverifiable because the interpreter has no address space — E0501.
+ * - `"unverified"` — the place's static type is unavailable and the value
+ *   is scalar-shaped, the exact shape that cannot be classified without
+ *   the type (a legal `ref int` and an unverifiable `ptr int` flow the
+ *   same scalar MetaValue) — fail closed with E0501.
+ *
+ * The classifier signals "transparent dereference (no trap)" with a
+ * `notFound` result rather than a third variant.
+ */
+export type DerefVerdict = "raw-pointer" | "unverified";
+
+/**
+ * Static argument-type information for one MIR `Call` argument, recovered
+ * from the enclosing body's local declarations. Lets the intrinsic dispatch
+ * compute type-level results (e.g. `size_of(v)` → the size of `v`'s type)
+ * that value-level MetaValues cannot express.
+ */
+export interface CtfeArgTypeInfo {
+  /** The argument operand's base TypeId (`undefined` when not static). */
+  readonly baseType: TypeId | undefined;
+  /** Projections applied to `baseType`, in left-to-right order. */
+  readonly projections: readonly Projection[];
+}
+
+/**
+ * Static layout oracle for CTFE layout intrinsics (`size_of` / `align_of`).
+ *
+ * The provider folds `baseType` through `projections` (Deref / Index) on
+ * the orchestrator side — where the type interner lives — and returns the
+ * layout record, or `null` when the type is not statically resolvable.
+ */
+export type TypeLayoutProvider = (
+  baseType: TypeId,
+  projections: readonly Projection[],
+) => { readonly size: number; readonly align: number } | null;
+
+/**
  * Denied capability set used when no defining package can be resolved.
  */
 export const DENIED_META_CAPABILITIES: MetaCapabilities = {
@@ -460,17 +646,75 @@ export class MetaVm {
    */
   private typeInfoProvider: ((typeNodePayload: unknown) => MetaTypeInfo | null) | null = null;
   /**
-   * Optional provider classifying a DefId as `unsafe` for E0501 (Phase 9 item 8).
+   * Optional provider classifying a DefId as `unsafe`, used to enrich
+   * the operation-level E0501 diagnostics (§6.4.1: the trap fires at
+   * the unverifiable operation; the classifier only annotates whether
+   * the enclosing evaluation is an `unsafe fun`).
    */
   private unsafeFunctionProvider: ((defId: DefId) => boolean) | null = null;
   /**
    * Optional synchronous TypeId → TypeRepr resolver used by the MIR `Cast`
    * rvalue evaluator to apply correct integer truncation / sign-extension
-   * during CTFE (§12.4). When null, casts fall back to identity (the
-   * typechecker guarantees validity, but truncating casts produce wrong
-   * values).
+   * during CTFE (§12.4) and by the place-projection type walk to fold
+   * `Deref` / `Index` / `Downcast` steps (§6.4.1). When null, casts fall
+   * back to identity (the typechecker guarantees validity, but truncating
+   * casts produce wrong values) and the type walk reports unknown types.
    */
   private typeReprResolver: TypeReprResolver | null = null;
+  /**
+   * Optional nominal field-type oracle for the place-projection type walk
+   * (§6.4.1 — see {@link NominalFieldTypesProvider}). When null, `Field`
+   * steps of the walk resolve to unknown types.
+   */
+  private nominalFieldTypesProvider: NominalFieldTypesProvider | null = null;
+  /**
+   * Stack of the MIR bodies currently being executed, mirroring
+   * {@link evalDefIdStack} frame-for-frame (pushed/popped by
+   * {@link execBody}). The place-projection type walk reads the top body's
+   * local declarations to recover a place's base static type — the same
+   * stack-disciplined execution model the rest of the frame state relies
+   * on (§12.4).
+   */
+  private readonly evalBodyStack: MirBody[] = [];
+  /**
+   * Optional synchronous enum variant-index resolver (Master Plan §17.24).
+   * Used by the MIR `Aggregate` rvalue evaluator to tag enum-variant /
+   * Maybe aggregate values with their variant declaration index so that
+   * `Discriminant` rvalues fold to the same tag the C codegen reads from
+   * the enum's `._tag` field.
+   */
+  private enumVariantIndexResolver: EnumVariantIndexResolver | null = null;
+  /**
+   * Variant-tag side table for enum/Maybe aggregate values. The key is the
+   * exact MetaValue object handed out by the `Aggregate` rvalue evaluator;
+   * MetaValues flow through the interpreter by reference (locals, call
+   * arguments, returns, and the const-value cache all share the object),
+   * so identity survives every value copy the CTFE performs. Entry
+   * presence distinguishes a tagged variant value from an ordinary
+   * aggregate (struct / fixed-array) Array, keeping `Discriminant` and
+   * `Downcast` unambiguous without shape heuristics.
+   */
+  private readonly enumVariantTags: WeakMap<object, number> = new WeakMap();
+  /**
+   * Pointer-provenance side table for the §6.4.1 operation-level E0501
+   * sanitizer. `addr(x)` (and the MIR `Borrow` instruction) yield the
+   * pointee's own value in the transparent CTFE model; tagging that value
+   * object records "this pointer has a known pointee — the value itself",
+   * so a subsequent dereference (including through `as ptr T` retyping
+   * casts, which are identity at the value level) is VERIFIABLE and stays
+   * transparent. Untagged pointer values (null, integer-forged addresses,
+   * foreign provenance) have no pointee the interpreter can name — their
+   * dereference is the unverifiable operation E0501 traps. Mirrors
+   * {@link enumVariantTags}: identity survives every value copy the CTFE
+   * performs, and {@link cloneSlotValue} re-registers the tag on clones.
+   */
+  private readonly knownPointeeTags: WeakMap<object, true> = new WeakMap();
+  /**
+   * Static layout oracle wired by the orchestrator (Phase 10 CTypeLayout).
+   * Used by the `size_of` / `align_of` intrinsic dispatch when the argument
+   * is a plain value operand whose MetaValue cannot carry layout info.
+   */
+  private typeLayoutProvider: TypeLayoutProvider | null = null;
   /** The hygiene context (shared with the {@link QuoteExpander}). */
   public readonly hygiene: HygieneContext;
   /** The step limit (per `--ctfe-step-limit`, default 10,000,000). */
@@ -480,7 +724,7 @@ export class MetaVm {
   /**
    * A flag set by {@link tick} every 10,000 steps, indicating the
    * interpreter should yield to the event loop at the next block
-   * boundary (Issue 14, §12.4). The flag is set by `tick` and would
+   * boundary (§12.4). The flag is set by `tick` and would
    * be checked by an async wrapper; the current sync interpreter
    * relies on the step limit as the primary guard. The field is
    * retained for future async-wrapper integration.
@@ -489,7 +733,7 @@ export class MetaVm {
 
   /**
    * Whether a yield to the event loop has been requested by the step
-   * counter. Exposed for the async evalCall wrapper (Issue 14, §12.4).
+   * counter. Exposed for the async evalCall wrapper (§12.4).
    *
    * @returns `true` if 10,000 steps have elapsed since the last yield.
    */
@@ -531,8 +775,8 @@ export class MetaVm {
   private arenaConstructOwner: QuoteExpander | null = null;
 
   /**
-   * Optional async const/static value demander (Phase 6 / remediation
-   * for const/static dependency propagation — PROJECT_STATUS_REPORT §4.3).
+   * Optional async const/static value demander (Phase 6) for
+   * const/static dependency propagation.
    *
    * When the MetaVm encounters a `GlobalRef` `Constant` operand referring
    * to a top-level `const` or `static` declaration, it must resolve that
@@ -574,7 +818,7 @@ export class MetaVm {
   /**
    * The lookup callback for resolving a `DefId` to its `MirFunction`.
    *
-   * Per §12.1 / remediation Phase 2, this awaits `mir_of` through the
+   * Per §12.1, this awaits `mir_of` through the
    * active query context — never a private AST→MIR builder.
    */
   private readonly mirProvider: (defId: DefId) => Promise<LookupResult<MirFunction>>;
@@ -646,7 +890,8 @@ export class MetaVm {
   }
 
   /**
-   * Install the unsafe-function classifier for E0501 (Phase 9 item 8).
+   * Install the unsafe-function classifier for the operation-level
+   * E0501 diagnostics (§6.4.1).
    *
    * @param provider - Returns `true` when the DefId is an `unsafe fun`.
    */
@@ -655,14 +900,27 @@ export class MetaVm {
   }
 
   /**
+   * Install the nominal field-type oracle for the place-projection type
+   * walk (§6.4.1).
+   *
+   * @param provider - Returns the instantiated member field / variant
+   *                   payload `TypeId`s of a nominal type, or failure.
+   */
+  public setNominalFieldTypesProvider(provider: NominalFieldTypesProvider | null): void {
+    this.nominalFieldTypesProvider = provider;
+  }
+
+  /**
    * Wire the synchronous TypeId → TypeRepr resolver (§12.4 CTFE Cast).
    *
    * The resolver is used by the MIR `Cast` rvalue evaluator to determine
    * the target type's primitive kind, enabling correct integer truncation
-   * and sign-extension during compile-time evaluation. Without this, casts
-   * fall back to identity (the typechecker guarantees validity, but
-   * truncating casts like `9999 as U8` would produce 9999 instead of
-   * the correct 15 = 9999 & 0xFF).
+   * and sign-extension during compile-time evaluation, and by the
+   * place-projection type walk to fold `Deref` / `Index` / `Downcast`
+   * steps (§6.4.1). Without this, casts fall back to identity (the
+   * typechecker guarantees validity, but truncating casts like
+   * `9999 as U8` would produce 9999 instead of the correct
+   * 15 = 9999 & 0xFF).
    *
    * @param resolver - The resolver, or `null` to disable.
    */
@@ -671,8 +929,34 @@ export class MetaVm {
   }
 
   /**
-   * Wire the async const/static value demander (Phase 6 / remediation
-   * for const/static dependency propagation — PROJECT_STATUS_REPORT §4.3).
+   * Wire the synchronous enum variant-index resolver (Master Plan §17.24).
+   *
+   * @param resolver - Maps an enum `DefId` plus variant name to the
+   *   variant's declaration-order index, or `null` to disable.
+   */
+  public setEnumVariantIndexResolver(resolver: EnumVariantIndexResolver | null): void {
+    this.enumVariantIndexResolver = resolver;
+  }
+
+  /**
+   * Wire the static type-layout oracle (Phase 10 `CTypeLayout`) used by
+   * the `size_of` / `align_of` intrinsic dispatch when the argument is a
+   * plain value operand (Spec §2.1 line 52: `size_of` introspection on
+   * values evaluates the value's type). Without this provider, such
+   * calls fall back to `0`, disagreeing with the runtime `sizeof` /
+   * `_Alignof` codegen and corrupting CTFE-folded call sites.
+   *
+   * @param provider - Callback folding an argument's base TypeId through
+   *                   its projections to a layout record, or `null` when
+   *                   the type is not statically resolvable.
+   */
+  public setTypeLayoutProvider(provider: TypeLayoutProvider | null): void {
+    this.typeLayoutProvider = provider;
+  }
+
+  /**
+   * Wire the async const/static value demander (Phase 6) for
+   * const/static dependency propagation.
    *
    * The demander resolves a `GlobalRef` to a top-level const/static DefId
    * by demanding `ctfe_eval` for it through the active query context.
@@ -1021,7 +1305,7 @@ export class MetaVm {
       );
       return false;
     }
-    // Issue 14: Yield to the event loop every 10,000 steps to prevent
+    // Yield to the event loop every 10,000 steps to prevent
     // V8 starvation (§12.4). The `yieldToEventLoop` method is async; we
     // cannot `await` inside `tick` (which is sync for the interpreter
     // loop's hot path). Instead, we set a flag that the async evalCall
@@ -1086,15 +1370,13 @@ export class MetaVm {
       );
       return err(this.errors.slice());
     }
-    // Phase 9 item 8: unverifiable unsafe CTFE operations are E0501.
-    if (this.unsafeFunctionProvider !== null && this.unsafeFunctionProvider(defId)) {
-      this.emitError(
-        E0501_UNSAFE_UNVERIFIABLE_IN_CTFE,
-        `unsafe operation is unverifiable in CTFE (DefId ${defId})`,
-        defId,
-      );
-      return err(this.errors.slice());
-    }
+    // §6.4.1: unsafe-flagged functions are NOT rejected wholesale here.
+    // The Spec's UB-sanitizer traps the individual UNVERIFIABLE unsafe
+    // operations as the interpreter executes them; the sole such
+    // operation in the value model is the raw-pointer Deref, which the
+    // place-projection evaluator classifies (Ptr static type → E0501,
+    // Ref/MutBypass → transparent). Unsafe-but-pure const code therefore
+    // evaluates to its value.
     const errorCountAtEntry: number = this.errors.length;
     if (this.evalDefIdStack.length >= MAX_CTFE_CALL_DEPTH) {
       this.emitError(
@@ -1103,6 +1385,15 @@ export class MetaVm {
         defId,
       );
       return err(this.errors.slice());
+    }
+    // §12.4: each root (non-nested) evaluation starts with a fresh step
+    // budget. Without this reset, a single runaway evaluation exhausts
+    // the shared counter for the whole compilation session and every
+    // subsequent CTFE query fails with E0402 without executing any
+    // steps. Nested calls keep charging the shared counter, so the
+    // limit still bounds one root evaluation's total work.
+    if (this.evalDefIdStack.length === 0) {
+      this.steps = 0;
     }
     if (!this.tick()) {
       return err(this.errors.slice());
@@ -1172,6 +1463,23 @@ export class MetaVm {
     // Phase 10 item 1: nested source and AMU-loaded frames share this stack
     // so step-limit failures attribute to the active callee identity.
     this.evalDefIdStack.push(defId);
+    // §12.2.3: const-evaluation bodies occupy the same hygiene stack as
+    // macro expansion so recursive const items hit the maximum nesting
+    // depth and are diagnosed with E0405. Meta evaluations receive their
+    // frame from pushExpansion instead.
+    const constFramePushed: boolean = targetKind !== "meta";
+    if (constFramePushed) {
+      this.hygiene.pushFrame();
+      if (this.hygiene.isDepthExceeded()) {
+        this.hygiene.popFrame();
+        this.emitError(
+          E0405_MACRO_RECURSION_LIMIT,
+          `const recursion exceeds the maximum nesting depth (100)`,
+          defId,
+        );
+        return err(this.errors.slice());
+      }
+    }
     const profileStartMs: number = this.profileMetaEnabled ? Date.now() : 0;
     const profileStartSteps: number = this.profileMetaEnabled ? this.steps : 0;
     try {
@@ -1192,10 +1500,13 @@ export class MetaVm {
       return ok(result);
     } catch (e: unknown) {
       const msg: string = e instanceof Error ? e.message : String(e);
-      this.emitError(E0403_META_CALLS_NON_CONST, `MetaVm execution threw: ${msg}`, defId);
+      this.emitError(E0505_CTFE_EVALUATOR_FAULT, `MetaVm execution threw: ${msg}`, defId);
       return err(this.errors.slice());
     } finally {
       this.evalDefIdStack.pop();
+      if (constFramePushed) {
+        this.hygiene.popFrame();
+      }
       if (this.profileMetaEnabled) {
         this.recordMetaProfile(defId, Date.now() - profileStartMs, this.steps - profileStartSteps);
       }
@@ -1336,6 +1647,34 @@ export class MetaVm {
     args: readonly MetaValue[],
     defId: DefId,
   ): Promise<MetaValue> {
+    // §6.4.1: register the executing body so the place-projection type
+    // walk can recover a place's base static type from its local
+    // declaration (the Deref sanitizer needs the place's TYPE — Ref vs
+    // Ptr — not the value's shape). Mirrors the evalDefIdStack frame
+    // discipline: nested calls strictly nest via await, so push/pop here
+    // keeps the top entry equal to the currently executing frame's body.
+    this.evalBodyStack.push(body);
+    try {
+      return await this.execBodyFrame(body, args, defId);
+    } finally {
+      this.evalBodyStack.pop();
+    }
+  }
+
+  /**
+   * Execute one MIR body frame (the {@link execBody} worker, running with
+   * the body already registered on {@link evalBodyStack}).
+   *
+   * @param body  - The MIR body to execute.
+   * @param args  - The argument values (locals `1..argCount`).
+   * @param defId - The DefId of the executing function.
+   * @returns The frame's return value.
+   */
+  private async execBodyFrame(
+    body: MirBody,
+    args: readonly MetaValue[],
+    defId: DefId,
+  ): Promise<MetaValue> {
     // The locals array: locals[0] is the return slot, locals[1..argCount]
     // are the parameters, remaining locals are uninitialized temporaries.
     const locals: MetaValue[] = new Array<MetaValue>(body.locals.length);
@@ -1343,7 +1682,12 @@ export class MetaVm {
     for (let i: number = 0; i < args.length && i < body.argCount; i++) {
       const paramIdx: number = i + 1;
       if (paramIdx < locals.length) {
-        locals[paramIdx] = args[i] ?? metaUnit();
+        // §12.4 slot ownership: the caller's argument wrapper (a caller
+        // local, a const-cache entry, or a query-memoized CTFE result) is
+        // aliased by reference elsewhere — binding it raw into this frame
+        // would let in-place primitive mutation below corrupt it. Bind an
+        // exclusive copy so the callee's slots are unshared.
+        locals[paramIdx] = this.cloneSlotValue(args[i] ?? metaUnit());
       }
     }
     for (let i: number = body.argCount + 1; i < body.locals.length; i++) {
@@ -1351,7 +1695,7 @@ export class MetaVm {
     }
     // Pre-resolve all GlobalRef constants in this body to their
     // const/static MetaValues before synchronous execution begins
-    // (PROJECT_STATUS_REPORT §4.3). This lets const/static initializers
+    //. This lets const/static initializers
     // that reference other consts (e.g. `const T = S + 2`) resolve `S`
     // to its actual value instead of Unit. The resolution is async
     // because it demands `ctfe_eval` through the query context; the
@@ -1359,18 +1703,10 @@ export class MetaVm {
     await this.preResolveGlobalRefs(body);
     let currentBlock: BlockId = makeBlockId(0);
     while (true) {
-      if (!this.tick()) {
-        return metaUnit();
-      }
-      // §12.4: cooperative yield every 10k steps (flag set by tick()).
-      if (this.shouldYield) {
-        await MetaVm.yieldToEventLoop();
-        this.clearYieldRequest();
-      }
       const block: BasicBlock | undefined = body.blocks[currentBlock];
       if (block === undefined) {
         this.emitError(
-          E0403_META_CALLS_NON_CONST,
+          E0505_CTFE_EVALUATOR_FAULT,
           `MetaVm jumped to invalid block ${currentBlock}`,
           defId,
         );
@@ -1379,7 +1715,19 @@ export class MetaVm {
       let nextBlock: BlockId | null = null;
       let returnValue: MetaValue | null = null;
       for (const instr of block.instructions) {
-        const outcome: InstrOutcome = await this.execInstr(instr, locals, defId);
+        // Master Plan §12.1: the step counter is an instruction counter.
+        // Tick per executed instruction so a straight-line block of N
+        // instructions charges N steps and `--ctfe-step-limit` bounds
+        // actual evaluator work.
+        if (!this.tick()) {
+          return metaUnit();
+        }
+        // §12.4: cooperative yield every 10k steps (flag set by tick()).
+        if (this.shouldYield) {
+          await MetaVm.yieldToEventLoop();
+          this.clearYieldRequest();
+        }
+        const outcome: InstrOutcome = await this.execInstr(instr, locals, defId, body);
         if (outcome.kind === "jump") {
           nextBlock = outcome.target;
           break;
@@ -1401,7 +1749,7 @@ export class MetaVm {
       }
       // No terminator executed; this is a malformed body. Emit an error.
       this.emitError(
-        E0403_META_CALLS_NON_CONST,
+        E0505_CTFE_EVALUATOR_FAULT,
         `MetaVm reached end of block ${currentBlock} without a terminator`,
         defId,
       );
@@ -1415,28 +1763,44 @@ export class MetaVm {
    * @param instr  - The instruction.
    * @param locals - The locals array (mutated in place).
    * @param defId  - The DefId of the executing function.
+   * @param body   - The enclosing MIR body (provides local declarations
+   *                 so static argument types can be recovered for type-
+   *                 level intrinsic dispatch such as `size_of`).
    * @returns The outcome: jump, return, or continue.
    */
   private async execInstr(
     instr: MirInstr,
     locals: MetaValue[],
     defId: DefId,
+    body: MirBody,
   ): Promise<InstrOutcome> {
     if (instr.kind === "Call") {
       const argValues: MetaValue[] = instr.args.map((op: Operand): MetaValue =>
         this.evalOperand(op, locals),
       );
+      // Recover each argument's static type information from the enclosing
+      // body's local declarations so type-level intrinsics (`size_of(v)`,
+      // `align_of(v)`) can evaluate the operand's TYPE, which value-level
+      // MetaValues cannot express.
+      const argTypeInfos: readonly CtfeArgTypeInfo[] = instr.args.map(
+        (op: Operand): CtfeArgTypeInfo => this.argTypeInfoOf(op, body),
+      );
       const fnDefId: LookupResult<DefId> = this.extractDefIdFromOperand(instr.func);
       if (!fnDefId.ok) {
         this.emitError(
-          E0403_META_CALLS_NON_CONST,
+          E0505_CTFE_EVALUATOR_FAULT,
           `MetaVm Call: cannot extract DefId from operand`,
           defId,
         );
         return { kind: "error" };
       }
       const errorsBeforeCall: number = this.errors.length;
-      const result: MetaValue = await this.nestedEvalCall(fnDefId.value, argValues, defId);
+      const result: MetaValue = await this.nestedEvalCall(
+        fnDefId.value,
+        argValues,
+        defId,
+        argTypeInfos,
+      );
       if (this.errors.length > errorsBeforeCall) {
         return { kind: "error" };
       }
@@ -1460,7 +1824,13 @@ export class MetaVm {
         this.execAssign(instr.place, instr.rvalue, locals, defId);
         return { kind: "continue" };
       case "Borrow":
-        this.copyPlace(instr.dest, instr.place, locals);
+        // §6.4.1: a Borrow's result has a known pointee (the borrowed
+        // place's value — the transparent model), so a dereference of it
+        // is a verifiable operation. Evaluate, tag the provenance, store.
+        {
+          const borrowed: MetaValue = this.evalPlace(instr.place, locals);
+          this.storePlace(instr.dest, this.tagKnownPointee(borrowed), locals);
+        }
         return { kind: "continue" };
       case "Move":
       case "Copy":
@@ -1470,7 +1840,7 @@ export class MetaVm {
         return { kind: "continue" };
       case "Call":
         this.emitError(
-          E0403_META_CALLS_NON_CONST,
+          E0505_CTFE_EVALUATOR_FAULT,
           `MetaVm Call must be handled by async Call dispatch`,
           defId,
         );
@@ -1514,6 +1884,49 @@ export class MetaVm {
   }
 
   /**
+   * Resolve the variant tag an `Aggregate` rvalue must carry.
+   *
+   * A `Maybe` aggregate (`Maybe.none` / `Maybe.some(v)`, Spec §6.5) is
+   * tagged by its field count: `none` constructs zero fields and is
+   * variant 0, `some` constructs the payload and is variant 1 — the same
+   * indices the pattern-match lowering compares against. A user-enum
+   * variant aggregate carries an `EnumVariant` self-type whose variant
+   * name resolves to its declaration-order index through the wired
+   * resolver — the same index the C codegen stores in the enum's `._tag`
+   * field (Master Plan §17.24). Every other aggregate (structs,
+   * fixed-array zero-init placeholders) is not a variant value and stays
+   * untagged.
+   *
+   * @param ty    - The `Aggregate` rvalue's self `TypeId`.
+   * @param items - The already-evaluated field values.
+   * @returns `ok(index)` for variant aggregates; `err(NotFound)` when the
+   *          type is not a variant aggregate or cannot be resolved.
+   */
+  private enumAggregateVariantTag(ty: TypeId, items: readonly MetaValue[]): LookupResult<number> {
+    if (this.typeReprResolver === null) {
+      return notFound<number>();
+    }
+    const repr: TypeRepr | null = this.typeReprResolver(ty);
+    if (repr === null) {
+      return notFound<number>();
+    }
+    if (repr.kind === "Maybe") {
+      return ok<number, NotFound>(items.length === 0 ? 0 : 1);
+    }
+    if (repr.kind === "EnumVariant") {
+      if (this.enumVariantIndexResolver === null) {
+        return notFound<number>();
+      }
+      const idx: number | null = this.enumVariantIndexResolver(repr.enumDefId, repr.variantName);
+      if (idx === null) {
+        return notFound<number>();
+      }
+      return ok<number, NotFound>(idx);
+    }
+    return notFound<number>();
+  }
+
+  /**
    * Evaluate an `Rvalue` to a `MetaValue`.
    *
    * @param rvalue - The rvalue.
@@ -1526,9 +1939,9 @@ export class MetaVm {
       case "Use":
         return this.evalOperand(rvalue.operand, locals);
       case "BinOp":
-        return this.evalBinOp(rvalue.op, rvalue.lhs, rvalue.rhs, locals);
+        return this.evalBinOp(rvalue.op, rvalue.lhs, rvalue.rhs, locals, rvalue.type);
       case "UnaryOp":
-        return this.evalUnaryOp(rvalue.op, rvalue.operand, locals);
+        return this.evalUnaryOp(rvalue.op, rvalue.operand, locals, rvalue.type);
       case "Cast":
         return this.evalCast(rvalue.operand, rvalue.type, locals);
       case "Ref":
@@ -1543,35 +1956,94 @@ export class MetaVm {
           return metaInt(BigInt(v.items.length));
         }
         if (v.kind === "Text") {
-          return metaInt(BigInt(v.s.length));
+          return metaInt(utf8TextByteLength(v.s));
         }
         if (v.kind === "Bytes") {
           return metaInt(BigInt(v.data.length));
         }
+        // Only aggregate views (arrays / lists), Text, and Bytes have a
+        // defined length. Any other kind reaching here is an internal
+        // lowering bug or an operand the typechecker should have rejected,
+        // so diagnose instead of folding a plausible-looking 0 (Spec
+        // §6.4.1: the CTFE fails closed rather than approving a wrong
+        // constant).
+        this.emitError(
+          E0504_CTFE_INVALID_CONSTANT_OPERATION,
+          `CTFE: len() is not defined for operand kind "${v.kind}"`,
+          callerDefId,
+        );
         return metaInt(0n);
       }
       case "Discriminant": {
         const v: MetaValue = this.evalOperand(rvalue.operand, locals);
-        // For enum variants, the discriminant is the variant index. We
-        // store it as an Int. For non-enum values, the discriminant is 0.
+        // A direct Int operand is already a tag (the typecheck-narrowing
+        // lowering feeds tag locals straight through).
         if (v.kind === "Int") {
           return v;
         }
+        // Enum/Maybe aggregates carry their variant index in the tag side
+        // table (Master Plan §17.24) — the same index the C codegen reads
+        // from the enum's `._tag` field, so a folded match dispatches to
+        // the same arm the runtime would take.
+        if (v.kind === "Array") {
+          const tag: number | undefined = this.enumVariantTags.get(v);
+          if (tag !== undefined) {
+            return metaInt(BigInt(tag));
+          }
+        }
+        // Any other operand kind is not a materializable enum value:
+        // diagnose instead of silently folding tag 0, which would steer
+        // the enclosing match to its first arm with a wrong constant
+        // (Spec §6.4.1 fail-closed CTFE).
+        this.emitError(
+          E0504_CTFE_INVALID_CONSTANT_OPERATION,
+          `CTFE: discriminant is not defined for operand kind "${v.kind}"`,
+          callerDefId,
+        );
         return metaInt(0n);
       }
       case "Aggregate": {
         // Construct an Array from the field operands. For struct/enum
         // aggregates, the items are the field values in declaration order.
+        // §12.4 slot ownership: field operands may be references to other
+        // slots (e.g. `Point { x: p, y: q }`); the fresh aggregate must own
+        // its items or any subsequent in-place mutation of the source slot
+        // would corrupt the constructed value.
         const items: MetaValue[] = rvalue.fields.map((op: Operand): MetaValue =>
-          this.evalOperand(op, locals),
+          this.cloneSlotValue(this.evalOperand(op, locals)),
         );
-        return { kind: "Array", items };
+        // Enum-variant / Maybe aggregates are tagged with their variant
+        // index (Master Plan §17.24) so `Discriminant` and `Downcast` fold
+        // to the same tag/payload the C memory model stores. The tag rides
+        // on the side table keyed by value identity; the value shape stays
+        // the plain field Array so every existing projection (including
+        // in-place item mutation) keeps its semantics.
+        const tag: LookupResult<number> = this.enumAggregateVariantTag(rvalue.ty, items);
+        const value: MetaValue = { kind: "Array", items };
+        if (tag.ok) {
+          this.enumVariantTags.set(value, tag.value);
+        }
+        return value;
       }
       case "Repeat": {
         const elem: MetaValue = this.evalOperand(rvalue.operand, locals);
+        // Reject repeat counts the CTFE arena cannot materialize before
+        // the uninterruptible fill allocation (see MAX_CTFE_REPEAT_COUNT).
+        if (rvalue.count < 0n || rvalue.count > MAX_CTFE_REPEAT_COUNT) {
+          this.emitError(
+            E0504_CTFE_INVALID_CONSTANT_OPERATION,
+            `CTFE: repeat count out of range (${rvalue.count})`,
+            null,
+          );
+          return { kind: "Array", items: [] };
+        }
+        // §12.4 slot ownership: `[expr; N]` copies the element value N
+        // times — binding the same wrapper into every slot would make one
+        // in-place update (or nested aggregate mutation) visible through
+        // all N positions.
         const items: MetaValue[] = new Array<MetaValue>(Number(rvalue.count));
         for (let i: number = 0; i < items.length; i++) {
-          items[i] = elem;
+          items[i] = this.cloneSlotValue(elem);
         }
         return { kind: "Array", items };
       }
@@ -1593,13 +2065,25 @@ export class MetaVm {
    * @param lhsOp  - The left operand.
    * @param rhsOp  - The right operand.
    * @param locals - The locals array.
+   * @param resultTypeId - The interned result type of the `BinOp` rvalue
+   *                       (MIR stamps the operator's result type on every
+   *                       `BinOp`); used to width-check shifts.
    * @returns The resulting `MetaValue`.
    */
-  private evalBinOp(op: BinaryOp, lhsOp: Operand, rhsOp: Operand, locals: MetaValue[]): MetaValue {
+  private evalBinOp(
+    op: BinaryOp,
+    lhsOp: Operand,
+    rhsOp: Operand,
+    locals: MetaValue[],
+    resultTypeId: TypeId,
+  ): MetaValue {
     const lhs: MetaValue = this.evalOperand(lhsOp, locals);
     const rhs: MetaValue = this.evalOperand(rhsOp, locals);
     if (lhs.kind === "Int" && rhs.kind === "Int") {
-      return this.evalIntBinOp(op, lhs.n, rhs.n);
+      return this.evalIntBinOp(op, lhs.n, rhs.n, resultTypeId);
+    }
+    if (lhs.kind === "Float" && rhs.kind === "Float") {
+      return this.evalFloatBinOp(op, lhs.value, rhs.value, resultTypeId);
     }
     if (lhs.kind === "Bool" && rhs.kind === "Bool") {
       return this.evalBoolBinOp(op, lhs.b, rhs.b);
@@ -1607,9 +2091,19 @@ export class MetaVm {
     if (lhs.kind === "Text" && rhs.kind === "Text") {
       return this.evalTextBinOp(op, lhs.s, rhs.s);
     }
-    // Fallback for mismatched types: Eq returns false (values are
-    // not equal), Ne returns true (values are definitely not equal).
-    // Other comparison ops return false (undefined ordering).
+    // Every operator surface is defined per primitive-kind pair above.
+    // Any other kind pair (mismatched kinds, aggregates, handles) must
+    // have been rejected by the typechecker (core.ops conformances define
+    // exactly which primitive pairs each operator accepts), so reaching
+    // here means an internal lowering bug. Diagnose instead of folding a
+    // plausible-looking constant (Spec §6.4.1 fail-closed CTFE); the
+    // values returned after the diagnostic are inert placeholders — the
+    // recorded error fails the enclosing constant evaluation.
+    this.emitError(
+      E0504_CTFE_INVALID_CONSTANT_OPERATION,
+      `CTFE: operator ${op} is not defined for operand kinds "${lhs.kind}" and "${rhs.kind}"`,
+      null,
+    );
     if (op === "Eq") {
       return metaBool(false);
     }
@@ -1623,42 +2117,209 @@ export class MetaVm {
   }
 
   /**
+   * Evaluate a `BinaryOp` over two IEEE 754 operands.
+   *
+   * The host `number` arithmetic is exact IEEE 754 double arithmetic,
+   * matching C `double` operators. When the result type is F32, every
+   * arithmetic result is rounded to single precision with
+   * `Math.fround` — for `+`/`-`/`*`/`/` the wider-format computation
+   * followed by one rounding to the narrower format is provably
+   * identical to direct narrow-format computation (the double format
+   * has more than `2p+2` significand bits for `p = 24`), so this
+   * reproduces C `float` semantics exactly. Comparisons follow IEEE 754
+   * (`NaN === NaN` is false, matching Spec §7.7).
+   *
+   * Float division by zero produces the IEEE result (±inf/NaN) — the
+   * emitted C uses the plain `/` operator for floats, so the CTFE
+   * mirrors that instead of the integer div-by-zero trap.
+   *
+   * @param op  - The binary operator.
+   * @param lhs - The left operand value.
+   * @param rhs - The right operand value.
+   * @param resultTypeId - The interned result type of the `BinOp`
+   *                       rvalue, used to round F32 results.
+   * @returns The resulting `MetaValue`.
+   */
+  private evalFloatBinOp(op: BinaryOp, lhs: number, rhs: number, resultTypeId: TypeId): MetaValue {
+    const isF32: boolean = this.floatTypeIdIsF32(resultTypeId);
+    const round: (x: number) => number = isF32 ? Math.fround : (x: number): number => x;
+    switch (op) {
+      case "Add":
+        return metaFloat(round(lhs + rhs));
+      case "Sub":
+        return metaFloat(round(lhs - rhs));
+      case "Mul":
+        return metaFloat(round(lhs * rhs));
+      case "Div":
+        return metaFloat(round(lhs / rhs));
+      case "Eq":
+        return metaBool(lhs === rhs);
+      case "Ne":
+        return metaBool(lhs !== rhs);
+      case "Lt":
+        return metaBool(lhs < rhs);
+      case "Le":
+        return metaBool(lhs <= rhs);
+      case "Gt":
+        return metaBool(lhs > rhs);
+      case "Ge":
+        return metaBool(lhs >= rhs);
+      case "Rem":
+      case "BitAnd":
+      case "BitOr":
+      case "BitXor":
+      case "Shl":
+      case "Shr":
+      case "AddChecked":
+      case "SubChecked":
+      case "MulChecked":
+      case "WrapAdd":
+      case "WrapSub":
+      case "WrapMul":
+      case "And":
+      case "Or":
+        // Remainder, shift, bitwise, and checked-integer operators are
+        // integer-only operators: the core operator surface defines
+        // them for integer primitives only, and the typechecker rejects
+        // them on floating operands (Spec §7.7). Reaching here means an
+        // unvalidated body; fail closed with a diagnostic.
+        this.emitError(
+          E0504_CTFE_INVALID_CONSTANT_OPERATION,
+          `CTFE: operator not defined for floating-point operands`,
+          null,
+        );
+        return metaUnit();
+      default: {
+        const _exhaustive: never = op;
+        void _exhaustive;
+        this.emitError(
+          E0504_CTFE_INVALID_CONSTANT_OPERATION,
+          `CTFE: operator not defined for floating-point operands`,
+          null,
+        );
+        return metaUnit();
+      }
+    }
+  }
+
+  /**
    * Evaluate a `BinaryOp` over two bigint operands (with overflow checking
    * on the `*Checked` variants).
    *
    * @param op  - The binary operator.
    * @param lhs - The left operand.
    * @param rhs - The right operand.
+   * @param resultTypeId - The interned result type of the `BinOp` rvalue,
+   *                       used to width-check shifts against their operand
+   *                       width (Master Plan §17.11 runtime parity).
    * @returns The resulting `MetaValue`.
    */
-  private evalIntBinOp(op: BinaryOp, lhs: bigint, rhs: bigint): MetaValue {
+  private evalIntBinOp(op: BinaryOp, lhs: bigint, rhs: bigint, resultTypeId: TypeId): MetaValue {
     switch (op) {
       case "Add":
-        return metaInt(lhs + rhs);
+      case "AddChecked":
       case "Sub":
-        return metaInt(lhs - rhs);
+      case "SubChecked":
       case "Mul":
-        return metaInt(lhs * rhs);
-      case "Div":
+      case "MulChecked": {
+        // Spec §7.7: default `+`/`-`/`*` trap on overflow at runtime
+        // (Master Plan §17.11 checked helpers panic via
+        // `__builtin_*_overflow`), and any compile-time constant
+        // arithmetic causing an overflow is a strict compiler error.
+        // The CTFE therefore rejects each overflowing operation *as it
+        // happens* — not merely a final out-of-range result — so a
+        // constant can never fold through an intermediate overflow the
+        // runtime would have panicked on. The `*Checked` MIR spellings
+        // lower to the same trapping helpers.
+        const isAddOp: boolean = op === "Add" || op === "AddChecked";
+        const isSubOp: boolean = op === "Sub" || op === "SubChecked";
+        const raw: bigint = isAddOp ? lhs + rhs : isSubOp ? lhs - rhs : lhs * rhs;
+        const opSymbol: string = isAddOp ? "+" : isSubOp ? "-" : "*";
+        const rangeRes: LookupResult<IntRange> = this.intOperandRange(resultTypeId);
+        if (rangeRes.ok && (raw < rangeRes.value.min || raw > rangeRes.value.max)) {
+          this.emitError(
+            E0503_CTFE_ARITHMETIC_TRAP,
+            `CTFE: integer overflow in '${opSymbol}': ${lhs} ${opSymbol} ${rhs} = ${raw} does not fit ` +
+              `${rangeRes.value.prim} range [${rangeRes.value.min}, ${rangeRes.value.max}]`,
+            null,
+          );
+          return metaInt(0n);
+        }
+        return metaInt(raw);
+      }
+      case "Div": {
         if (rhs === 0n) {
-          this.emitError(E0403_META_CALLS_NON_CONST, `CTFE: integer division by zero`, null);
+          this.emitError(E0503_CTFE_ARITHMETIC_TRAP, `CTFE: integer division by zero`, null);
+          return metaInt(0n);
+        }
+        // Signed `MIN / -1` overflows the result type (the quotient does
+        // not fit); in C it is undefined behavior and faults the hardware
+        // divide instruction. The runtime div helpers trap that shape as
+        // a defined "Integer overflow" panic, so the CTFE rejects it too
+        // (Spec §7.7 overflow-trap parity).
+        const divRangeRes: LookupResult<IntRange> = this.intOperandRange(resultTypeId);
+        if (
+          divRangeRes.ok &&
+          divRangeRes.value.min < 0n &&
+          lhs === divRangeRes.value.min &&
+          rhs === -1n
+        ) {
+          this.emitError(
+            E0503_CTFE_ARITHMETIC_TRAP,
+            `CTFE: integer overflow in '/': ${lhs} / ${rhs} does not fit ` +
+              `${divRangeRes.value.prim} range ` +
+              `[${divRangeRes.value.min}, ${divRangeRes.value.max}]`,
+            null,
+          );
           return metaInt(0n);
         }
         return metaInt(lhs / rhs);
-      case "Rem":
+      }
+      case "Rem": {
         if (rhs === 0n) {
-          this.emitError(E0403_META_CALLS_NON_CONST, `CTFE: integer remainder by zero`, null);
+          this.emitError(E0503_CTFE_ARITHMETIC_TRAP, `CTFE: integer remainder by zero`, null);
+          return metaInt(0n);
+        }
+        // Signed `MIN % -1` traps at runtime exactly like `MIN / -1`:
+        // the hardware remainder is computed by the same divide
+        // instruction, whose quotient overflows. The runtime rem helpers
+        // turn that fault into the defined "Integer overflow" panic, so
+        // the CTFE must reject the shape as well (even though the
+        // mathematical remainder 0 would fit) to preserve parity.
+        const remRangeRes: LookupResult<IntRange> = this.intOperandRange(resultTypeId);
+        if (
+          remRangeRes.ok &&
+          remRangeRes.value.min < 0n &&
+          lhs === remRangeRes.value.min &&
+          rhs === -1n
+        ) {
+          this.emitError(
+            E0503_CTFE_ARITHMETIC_TRAP,
+            `CTFE: integer overflow in '%': ${lhs} % ${rhs} traps at runtime ` +
+              `(quotient overflow of ${remRangeRes.value.prim})`,
+            null,
+          );
           return metaInt(0n);
         }
         return metaInt(lhs % rhs);
-      case "AddChecked":
-      case "SubChecked":
-      case "MulChecked":
-        // For CTFE, we use BigInt which is unbounded, so checked arithmetic
-        // never overflows. We still return the result.
-        if (op === "AddChecked") return metaInt(lhs + rhs);
-        if (op === "SubChecked") return metaInt(lhs - rhs);
-        return metaInt(lhs * rhs);
+      }
+      case "WrapAdd":
+      case "WrapSub":
+      case "WrapMul": {
+        // Spec §7.7: the wrapping operators `+%`/`-%`/`*%` are the only
+        // forms allowed to overflow. The runtime wrapping helpers (Master
+        // Plan §17.11) compute the two's-complement result of the operand
+        // width; the CTFE mirrors that exactly by reducing the unbounded
+        // bigint result into the result type's representable range.
+        const raw: bigint = op === "WrapAdd" ? lhs + rhs : op === "WrapSub" ? lhs - rhs : lhs * rhs;
+        const rangeRes: LookupResult<IntRange> = this.intOperandRange(resultTypeId);
+        if (rangeRes.ok) {
+          return metaInt(MetaVm.wrapIntoRange(raw, rangeRes.value));
+        }
+        // Unbounded meta-level integers carry no concrete width, so the
+        // unbounded result is the only representable value.
+        return metaInt(raw);
+      }
       case "BitAnd":
         return metaInt(lhs & rhs);
       case "BitOr":
@@ -1666,9 +2327,41 @@ export class MetaVm {
       case "BitXor":
         return metaInt(lhs ^ rhs);
       case "Shl":
-        return metaInt(lhs << rhs);
-      case "Shr":
-        return metaInt(lhs >> rhs);
+      case "Shr": {
+        // Runtime shift helpers trap for `shift < 0 || shift >=
+        // bit_width` on every concrete integer width (Master Plan
+        // §17.11). The CTFE must reject the same shapes so a folded
+        // constant never diverges from the trapped runtime behavior.
+        // An in-range left shift can still overflow the result type;
+        // the runtime helpers wrap such results through the unsigned C
+        // type, and the wrap below mirrors that bit-for-bit.
+        const widthRes: LookupResult<number> = this.intOperandBitWidth(resultTypeId);
+        if (widthRes.ok && (rhs < 0n || rhs >= BigInt(widthRes.value))) {
+          this.emitError(
+            E0503_CTFE_ARITHMETIC_TRAP,
+            `CTFE: shift amount out of range (${rhs} not in [0, ${widthRes.value}))`,
+            null,
+          );
+          return metaInt(0n);
+        }
+        // Unbounded meta-level integers carry no concrete width; the
+        // allocation cap below is then the only guard against a
+        // single shift materializing an unbounded BigInt.
+        if (rhs < 0n || rhs > MAX_CTFE_SHIFT_AMOUNT) {
+          this.emitError(
+            E0503_CTFE_ARITHMETIC_TRAP,
+            `CTFE: shift amount out of range (${rhs})`,
+            null,
+          );
+          return metaInt(0n);
+        }
+        const shifted: bigint = op === "Shl" ? lhs << rhs : lhs >> rhs;
+        const shiftRangeRes: LookupResult<IntRange> = this.intOperandRange(resultTypeId);
+        if (shiftRangeRes.ok) {
+          return metaInt(MetaVm.wrapIntoRange(shifted, shiftRangeRes.value));
+        }
+        return metaInt(shifted);
+      }
       case "Eq":
         return metaBool(lhs === rhs);
       case "Ne":
@@ -1725,6 +2418,9 @@ export class MetaVm {
       case "AddChecked":
       case "SubChecked":
       case "MulChecked":
+      case "WrapAdd":
+      case "WrapSub":
+      case "WrapMul":
       case "Shl":
       case "Shr":
       case "Lt":
@@ -1745,6 +2441,12 @@ export class MetaVm {
   /**
    * Evaluate a `BinaryOp` over two string operands.
    *
+   * Text is a UTF-8 byte view (a fat pointer holding a start address and
+   * a byte length), so ordering compares the UTF-8 byte sequences (the
+   * runtime's byte-wise `memcmp`) and equality compares content. Both
+   * are computed through {@link compareTextUtf8Bytes}-grade byte
+   * semantics rather than the host string's UTF-16 code-unit ordering.
+   *
    * @param op  - The binary operator.
    * @param lhs - The left operand.
    * @param rhs - The right operand.
@@ -1753,20 +2455,25 @@ export class MetaVm {
   private evalTextBinOp(op: BinaryOp, lhs: string, rhs: string): MetaValue {
     switch (op) {
       case "Add":
-        // String concatenation.
+        // String concatenation. UTF-8 encodes code points independently,
+        // so the encoding of a concatenation is the concatenation of the
+        // encodings and the host string concat is byte-exact.
         return metaText(lhs + rhs);
       case "Eq":
+        // Host string equality compares UTF-16 code units; both UTF-16
+        // and UTF-8 are injective encodings of the same content, so the
+        // result matches byte equality exactly.
         return metaBool(lhs === rhs);
       case "Ne":
         return metaBool(lhs !== rhs);
       case "Lt":
-        return metaBool(lhs < rhs);
+        return metaBool(compareTextUtf8Bytes(lhs, rhs) < 0);
       case "Le":
-        return metaBool(lhs <= rhs);
+        return metaBool(compareTextUtf8Bytes(lhs, rhs) <= 0);
       case "Gt":
-        return metaBool(lhs > rhs);
+        return metaBool(compareTextUtf8Bytes(lhs, rhs) > 0);
       case "Ge":
-        return metaBool(lhs >= rhs);
+        return metaBool(compareTextUtf8Bytes(lhs, rhs) >= 0);
       case "Sub":
       case "Mul":
       case "Div":
@@ -1774,6 +2481,9 @@ export class MetaVm {
       case "AddChecked":
       case "SubChecked":
       case "MulChecked":
+      case "WrapAdd":
+      case "WrapSub":
+      case "WrapMul":
       case "BitAnd":
       case "BitOr":
       case "BitXor":
@@ -1795,17 +2505,46 @@ export class MetaVm {
   /**
    * Evaluate a `UnaryOp`.
    *
-   * @param op      - The unary operator.
-   * @param operand - The operand.
-   * @param locals  - The locals array.
+   * @param op           - The unary operator.
+   * @param operand      - The operand.
+   * @param locals       - The locals array.
+   * @param resultTypeId - The interned result type of the `UnaryOp`
+   *                       rvalue, used to range-check integer `Neg`
+   *                       against the destination width (Master Plan
+   *                       §17.11 runtime parity).
    * @returns The resulting `MetaValue`.
    */
-  private evalUnaryOp(op: UnaryOp, operand: Operand, locals: MetaValue[]): MetaValue {
+  private evalUnaryOp(
+    op: UnaryOp,
+    operand: Operand,
+    locals: MetaValue[],
+    resultTypeId: TypeId,
+  ): MetaValue {
     const v: MetaValue = this.evalOperand(operand, locals);
     if (v.kind === "Int") {
       switch (op) {
-        case "Neg":
-          return metaInt(-v.n);
+        case "Neg": {
+          // Spec §7.7: negating the most-negative value of a signed type
+          // (or any non-zero unsigned value) overflows the result type.
+          // The runtime lowers `Neg` through the same checked-subtract
+          // helper as binary `-` (Master Plan §17.11), which panics
+          // "Integer overflow"; a compile-time constant arithmetic
+          // overflow is a strict compiler error, so the CTFE rejects the
+          // out-of-range result exactly like the overflowing binary
+          // operations in `evalIntBinOp`.
+          const raw: bigint = -v.n;
+          const rangeRes: LookupResult<IntRange> = this.intOperandRange(resultTypeId);
+          if (rangeRes.ok && (raw < rangeRes.value.min || raw > rangeRes.value.max)) {
+            this.emitError(
+              E0503_CTFE_ARITHMETIC_TRAP,
+              `CTFE: integer overflow in '-': 0 - ${v.n} = ${raw} does not fit ` +
+                `${rangeRes.value.prim} range [${rangeRes.value.min}, ${rangeRes.value.max}]`,
+              null,
+            );
+            return metaInt(0n);
+          }
+          return metaInt(raw);
+        }
         case "Not":
           return metaBool(v.n === 0n);
         case "BitNot":
@@ -1824,6 +2563,24 @@ export class MetaVm {
         case "Neg":
         case "BitNot":
           // Negation and bitwise-not are not defined for booleans.
+          return metaUnit();
+        default: {
+          const _exhaustive: never = op;
+          void _exhaustive;
+          return metaUnit();
+        }
+      }
+    }
+    if (v.kind === "Float") {
+      switch (op) {
+        case "Neg":
+          // IEEE 754 negation is an exact sign flip (it cannot change a
+          // value's precision), so no width re-rounding is needed:
+          // -fround(x) === fround(-x).
+          return metaFloat(-v.value);
+        case "Not":
+        case "BitNot":
+          // Logical and bitwise negation are integer/boolean operators.
           return metaUnit();
         default: {
           const _exhaustive: never = op;
@@ -1860,7 +2617,8 @@ export class MetaVm {
    * Whether a primitive type is unsigned (U8..U128, Bool, Char).
    *
    * Bool and Char are treated as unsigned for truncation purposes (Bool
-   * is 1-bit, Char is 21-bit, but both are non-negative in Aster).
+   * is 1-bit; Char is the 32-bit unsigned `aster_Char_t` code-point
+   * storage, so both are non-negative in Aster).
    */
   private static isUnsignedPrim(prim: PrimitiveType): boolean {
     return (
@@ -1876,6 +2634,102 @@ export class MetaVm {
   }
 
   /**
+   * Reduce an unbounded integer into a type's representable range with
+   * two's-complement wraparound semantics.
+   *
+   * This is the exact arithmetic the runtime wrapping helpers (Master
+   * Plan §17.11) implement via the unsigned C type:
+   * `(${cType})((${unsignedCType})a OP (${unsignedCType})b)` keeps the
+   * low `bit_width` bits and reinterprets them in the type's range. The
+   * reduction `(value - min) mod (max - min + 1) + min` produces the
+   * same bit pattern for every input, so a folded wrapping constant is
+   * bit-for-bit identical to the runtime computation.
+   *
+   * @param value - The unbounded integer to reduce.
+   * @param range - The destination type's representable range.
+   * @returns The wrapped value inside `[range.min, range.max]`.
+   */
+  private static wrapIntoRange(value: bigint, range: IntRange): bigint {
+    const size: bigint = range.max - range.min + 1n;
+    const offset: bigint = value - range.min;
+    const reduced: bigint = ((offset % size) + size) % size;
+    return reduced + range.min;
+  }
+
+  /**
+   * The bit width of a width-tracked primitive integer type.
+   *
+   * Used by the shift evaluation to enforce the runtime's shift-range
+   * trap (Master Plan §17.11: `shift < 0 || shift >= bit_width` panics)
+   * against the `BinOp` rvalue's own result type. `Isize`/`Usize` are
+   * width-tracked at 64 bits, matching {@link MetaVm.PRIM_BITS}. Types
+   * without a concrete width — unbounded meta-level integers, or the
+   * `Error` poison type — yield `notFound`, in which case the shift
+   * guard falls back to the allocation cap only.
+   *
+   * @param typeId - The interned type to measure.
+   * @returns `ok` with the bit width, or `notFound` when the type is
+   *          not a width-tracked primitive integer.
+   */
+  private intOperandBitWidth(typeId: TypeId): LookupResult<number> {
+    if (this.typeReprResolver === null) {
+      return notFound<number>();
+    }
+    const repr: TypeRepr | null = this.typeReprResolver(typeId);
+    if (repr === null || repr.kind !== "Primitive") {
+      return notFound<number>();
+    }
+    const bits: number | undefined = MetaVm.PRIM_BITS.get(repr.prim);
+    if (bits === undefined) {
+      return notFound<number>();
+    }
+    return ok<number, NotFound>(bits);
+  }
+
+  /**
+   * Inclusive representable-value range of the `BinOp` result type.
+   *
+   * Used by the integer arithmetic evaluation to (a) reject overflowing
+   * default `+`/`-`/`*`/`/` operations as strict compile-time errors
+   * (Spec §7.7) and (b) reduce `+%`/`-%`/`*%` results two's-complement
+   * style into the range, matching the runtime's checked and wrapping
+   * helpers (Master Plan §17.11). Types without a concrete width —
+   * unbounded meta-level integers, or the `Error` poison type — yield
+   * `notFound`, in which case the arithmetic falls back to unbounded
+   * bigint semantics.
+   *
+   * @param typeId - The interned type to measure.
+   * @returns `ok` with the value range, or `notFound` when the type is
+   *          not a width-tracked primitive integer.
+   */
+  private intOperandRange(typeId: TypeId): LookupResult<IntRange> {
+    if (this.typeReprResolver === null) {
+      return notFound<IntRange>();
+    }
+    const repr: TypeRepr | null = this.typeReprResolver(typeId);
+    if (repr === null || repr.kind !== "Primitive") {
+      return notFound<IntRange>();
+    }
+    const bits: number | undefined = MetaVm.PRIM_BITS.get(repr.prim);
+    if (bits === undefined) {
+      return notFound<IntRange>();
+    }
+    const width: bigint = BigInt(bits);
+    if (MetaVm.isUnsignedPrim(repr.prim)) {
+      return ok<IntRange, NotFound>({
+        min: 0n,
+        max: (1n << width) - 1n,
+        prim: repr.prim,
+      });
+    }
+    return ok<IntRange, NotFound>({
+      min: -(1n << (width - 1n)),
+      max: (1n << (width - 1n)) - 1n,
+      prim: repr.prim,
+    });
+  }
+
+  /**
    * Evaluate a MIR `Cast` rvalue (§12.4 CTFE, §7.7 `as` cast).
    *
    * The cast applies the target type's semantics to the evaluated operand:
@@ -1888,6 +2742,13 @@ export class MetaVm {
    *  - **Integer → Float**: converts via `Number()` (may lose precision for
    *    large i128/u128; acceptable for CTFE where float consts are rare).
    *  - **Float → Integer**: truncates toward zero via `Math.trunc`.
+   *  - **Integer/Bool → Char**: reduces the source mod 2³² (the exact
+   *    `uint32_t` conversion the codegen emits for `as Char`), then
+   *    validates the Unicode scalar-value invariant: surrogates
+   *    (U+D800..U+DFFF) and code points above U+10FFFF are rejected
+   *    with a diagnostic instead of folding a Char no Char value may
+   *    hold (Spec §6.4.1 UB-sanitizer; the lexer applies the same
+   *    invariant to Char literals per §8.5).
    *  - **Non-numeric casts** (struct → interface, enum → enum, etc.):
    *    return the operand unchanged (the typechecker guarantees the cast
    *    is valid; CTFE treats them as identity at the value level).
@@ -1926,6 +2787,11 @@ export class MetaVm {
       if (v.kind === "Bool") {
         return v;
       }
+      if (v.kind === "Float") {
+        // C `(bool)d` is `d != 0`; IEEE NaN compares unequal to zero, so
+        // a NaN float casts to true — the host `!==` mirrors that.
+        return metaBool(v.value !== 0);
+      }
       return metaBool(false);
     }
     // Integer target: truncate/widen the source integer.
@@ -1947,19 +2813,119 @@ export class MetaVm {
     if (bits !== undefined && v.kind === "Bool") {
       return metaInt(v.b ? 1n : 0n);
     }
-    // Char target: store the codepoint as an integer.
+    // Char target: the codegen emits a plain C conversion to the
+    // `uint32_t` code-point storage (`(aster_Char_t)(expr)`), so the
+    // folded value must first be reduced mod 2^32 exactly as C does
+    // (bigint `&` on a negative source yields the same low-32-bit
+    // pattern as the two's-complement C conversion). The converted
+    // value is then validated against Char's Unicode scalar-value
+    // invariant: a Char is a single Unicode code point, so surrogate
+    // halves (U+D800..U+DFFF) and values above U+10FFFF are not values
+    // a Char may hold. The lexer already rejects non-scalar escapes in
+    // Char literals (Spec §8.5), and per the CTFE UB-sanitizer rule
+    // (Spec §6.4.1) a constant cast that would produce such an invalid
+    // Char traps here instead of folding a value the type cannot hold.
+    // Runtime `as Char` casts keep the defined plain-C conversion; the
+    // invariant gate is compile-time-only, so a folded result (always
+    // scalar-valid) and the runtime conversion can never diverge.
     if (prim === "Char" && v.kind === "Int") {
-      const charMask: bigint = 0x1fffffn;
-      return metaInt(v.n & charMask);
+      const charStorageMask: bigint = 0xffffffffn;
+      const codePoint: bigint = v.n & charStorageMask;
+      if (codePoint > 0x10ffffn || (codePoint >= 0xd800n && codePoint <= 0xdfffn)) {
+        this.emitError(
+          E0504_CTFE_INVALID_CONSTANT_OPERATION,
+          `CTFE: cast of ${v.n} to Char yields U+${codePoint.toString(16).toUpperCase()}, ` +
+            "which is not a Unicode scalar value (surrogates U+D800..U+DFFF and values above U+10FFFF are not valid Char code points)",
+          null,
+        );
+        return metaInt(0n);
+      }
+      return metaInt(codePoint);
     }
-    // Float target: convert from integer.
+    // Bool → Char: C converts a `_Bool` operand to exactly 0 or 1.
+    if (prim === "Char" && v.kind === "Bool") {
+      return metaInt(v.b ? 1n : 0n);
+    }
+    // Integer target from a float source: C truncates toward zero, but
+    // the plain C cast the runtime emits has undefined behavior for
+    // non-finite or out-of-range values. Per the CTFE UB-sanitizer rule
+    // (Spec §6.4.1) the evaluation traps with a diagnostic instead of
+    // folding a value the runtime would not define.
+    if (bits !== undefined && v.kind === "Float") {
+      const src: number = v.value;
+      if (!Number.isFinite(src)) {
+        this.emitError(
+          E0504_CTFE_INVALID_CONSTANT_OPERATION,
+          `CTFE: float-to-integer cast of ${src} to ${prim} is not finite and would be undefined at runtime`,
+          null,
+        );
+        return metaInt(0n);
+      }
+      const truncated: bigint = BigInt(Math.trunc(src));
+      const rangeRes: LookupResult<IntRange> = this.intOperandRange(type);
+      if (rangeRes.ok && (truncated < rangeRes.value.min || truncated > rangeRes.value.max)) {
+        this.emitError(
+          E0504_CTFE_INVALID_CONSTANT_OPERATION,
+          `CTFE: float-to-integer cast of ${src} to ${prim} is out of range ` +
+            `[${rangeRes.value.min}, ${rangeRes.value.max}] and would be undefined at runtime`,
+          null,
+        );
+        return metaInt(0n);
+      }
+      return metaInt(truncated);
+    }
+    // Float target: convert from integer or float source. C float casts
+    // round to nearest, which is exactly what `Number(bigint)` does for
+    // int→double and `Math.fround` for anything→float.
     if (prim === "F32" || prim === "F64") {
       if (v.kind === "Int") {
-        return { kind: "Int", n: v.n };
+        return metaFloat(prim === "F32" ? Math.fround(Number(v.n)) : Number(v.n));
+      }
+      if (v.kind === "Float") {
+        return metaFloat(prim === "F32" ? Math.fround(v.value) : v.value);
+      }
+      if (v.kind === "Bool") {
+        return metaFloat(v.b ? 1 : 0);
       }
     }
     // Default: identity (typechecker guarantees validity).
     return v;
+  }
+
+  /**
+   * The width-corrected IEEE 754 value of a MIR float constant.
+   *
+   * The lexer stores float literals as host doubles; an F32 constant
+   * must be rounded to single precision so the folded value matches the
+   * C `float` the runtime computes with. F64 constants pass through
+   * unchanged (host doubles are IEEE 754 doubles).
+   *
+   * @param constant - The MIR `Float` constant.
+   * @returns The constant's value in its declared width.
+   */
+  private floatValueOfConstant(constant: Extract<Constant, { kind: "Float" }>): number {
+    if (this.floatTypeIdIsF32(constant.type)) {
+      return Math.fround(constant.value);
+    }
+    return constant.value;
+  }
+
+  /**
+   * Whether an interned type resolves to the F32 primitive.
+   *
+   * Defaults to `false` (F64 semantics) when the type resolver is
+   * unavailable or the type is not a primitive, matching the language's
+   * rule that unconstrained float literals default to F64.
+   *
+   * @param typeId - The interned type.
+   * @returns `true` when the type is the F32 primitive.
+   */
+  private floatTypeIdIsF32(typeId: TypeId): boolean {
+    if (this.typeReprResolver === null) {
+      return false;
+    }
+    const repr: TypeRepr | null = this.typeReprResolver(typeId);
+    return repr !== null && repr.kind === "Primitive" && repr.prim === "F32";
   }
 
   /**
@@ -2161,7 +3127,11 @@ export class MetaVm {
       case "Int":
         return metaInt(constant.value);
       case "Float":
-        return metaInt(BigInt(Math.trunc(constant.value)));
+        // The constant carries its interned type, so an F32 literal is
+        // rounded to single precision here: the folded value must match
+        // the C `float` the runtime computes with, not the host double
+        // the lexer parsed.
+        return metaFloat(this.floatValueOfConstant(constant));
       case "Bool":
         return metaBool(constant.value);
       case "Char":
@@ -2180,10 +3150,32 @@ export class MetaVm {
         // This lets const/static initializers that reference other
         // consts (e.g. `const T = S + 2`) resolve `S` to its actual
         // value instead of Unit (which previously produced `{0}` in
-        // emitted C — PROJECT_STATUS_REPORT §4.3).
+        // emitted C.
         const cached: MetaValue | undefined = this.constValueCache.get(constant.defId);
         if (cached !== undefined) {
           return cached;
+        }
+        // Spec §11.5 (type-as-value): a GlobalRef whose DefId denotes a
+        // nominal TYPE synthesizes a TypeHandle arena value — this is
+        // how a `type T` meta-call argument (`select_type_by_size(
+        // CompactStruct)`) carries the type's identity into the callee
+        // frame. Without this, the argument evaluates to `Unit` and
+        // every layout query inside the callee (`size_of(T)`) can only
+        // produce 0.
+        if (this.typeEntryNameProvider !== null) {
+          const typeName: string | null = this.typeEntryNameProvider(constant.defId);
+          if (typeName !== null) {
+            const typeNode = {
+              kind: "Path" as const,
+              path: {
+                segments: [{ name: typeName, generics: [], span: SYNTHETIC_SPAN }],
+                span: SYNTHETIC_SPAN,
+              },
+              span: SYNTHETIC_SPAN,
+            };
+            const handle: AstHandleId = this.allocAst(typeNode, UNTAGGED_HYGIENE_ID, null);
+            return { kind: "TypeHandle", id: handle };
+          }
         }
         return metaUnit();
       }
@@ -2208,21 +3200,297 @@ export class MetaVm {
       return metaUnit();
     }
     let v: MetaValue = locals[localIdx] ?? metaUnit();
+    // §6.4.1: fold the place's STATIC type alongside its projection chain
+    // so the Deref projection can classify the operation (Ref = transparent
+    // vs Ptr = unverifiable). Starts from the base local's declared type;
+    // an unresolvable step makes the rest of the chain unknown.
+    let staticType: LookupResult<TypeId> = this.baseLocalStaticType(localIdx);
     for (const proj of place.projections) {
-      v = this.applyProjection(v, proj, locals);
+      v = this.applyProjection(v, proj, locals, staticType.ok ? staticType.value : null);
+      staticType = this.foldStaticType(staticType, proj);
     }
     return v;
   }
 
   /**
+   * The declared static type of a frame local.
+   *
+   * Reads the currently executing body ({@link evalBodyStack} top) — the
+   * only frame whose places are being evaluated at this moment.
+   *
+   * @param localIdx - The local's index.
+   * @returns The local's declared `TypeId`, or failure when the body or
+   *          declaration is unavailable.
+   */
+  private baseLocalStaticType(localIdx: number): LookupResult<TypeId> {
+    const body: MirBody | undefined = this.evalBodyStack[this.evalBodyStack.length - 1];
+    if (body === undefined) {
+      return notFound<TypeId>();
+    }
+    const decl: LocalDecl | undefined = body.locals[localIdx];
+    if (decl === undefined) {
+      return notFound<TypeId>();
+    }
+    return ok<TypeId, NotFound>(decl.type);
+  }
+
+  /**
+   * Fold one projection step of the place-projection static type walk.
+   *
+   * Mirrors the CfgBuilder's own place typing (`projectOneType` /
+   * `inferExprType` Deref): `Deref` peels Ref / Ptr / MutBypass to their
+   * inner, `Index` steps into Span / Array element types, `Downcast`
+   * yields the enum variant's payload type (single value or tuple),
+   * `Field` resolves through the nominal field-type oracle (structs,
+   * unions, enums) or structurally (tuples, records). An unknown input
+   * type, or a step the walk cannot resolve, keeps the rest of the
+   * chain unknown (failure) — the Deref decision then falls back to the
+   * fail-closed scalar rule.
+   *
+   * @param current - The static type before the projection (failure =
+   *                  already unknown).
+   * @param proj    - The projection step.
+   * @returns The static type after the projection, or failure when
+   *          unknown.
+   */
+  private foldStaticType(current: LookupResult<TypeId>, proj: Projection): LookupResult<TypeId> {
+    if (!current.ok) {
+      return current;
+    }
+    const repr: LookupResult<TypeRepr> = this.resolveTypeRepr(current.value);
+    if (!repr.ok) {
+      return notFound<TypeId>();
+    }
+    switch (proj.kind) {
+      case "Deref":
+        if (
+          repr.value.kind === "Ref" ||
+          repr.value.kind === "Ptr" ||
+          repr.value.kind === "MutBypass"
+        ) {
+          return ok<TypeId, NotFound>(repr.value.inner);
+        }
+        return notFound<TypeId>();
+      case "Index":
+        if (repr.value.kind === "Span" || repr.value.kind === "Array") {
+          return ok<TypeId, NotFound>(repr.value.elem);
+        }
+        return notFound<TypeId>();
+      case "Subslice":
+        if (repr.value.kind === "Span") {
+          return current;
+        }
+        return notFound<TypeId>();
+      case "Downcast":
+        if (repr.value.kind === "Enum") {
+          return this.nominalFieldType(repr.value.defId, repr.value.args, proj.variantIndex);
+        }
+        return notFound<TypeId>();
+      case "Field":
+        if (repr.value.kind === "Tuple") {
+          const elem: TypeId | undefined = repr.value.elems[proj.index];
+          if (elem !== undefined) {
+            return ok<TypeId, NotFound>(elem);
+          }
+          return notFound<TypeId>();
+        }
+        if (
+          repr.value.kind === "Struct" ||
+          repr.value.kind === "Union" ||
+          repr.value.kind === "Enum"
+        ) {
+          return this.nominalFieldType(repr.value.defId, repr.value.args, proj.index);
+        }
+        if (repr.value.kind === "StructRecord") {
+          return this.structRecordFieldType(repr.value, proj.index, proj.deferredName);
+        }
+        return notFound<TypeId>();
+      default: {
+        const _exhaustive: never = proj;
+        void _exhaustive;
+        return notFound<TypeId>();
+      }
+    }
+  }
+
+  /**
+   * Resolve a `TypeId` through the wired {@link typeReprResolver}.
+   *
+   * @param typeId - The interned type handle.
+   * @returns The canonical `TypeRepr`, or failure when no resolver is
+   *          wired (unit-test VMs) or the id is out of range.
+   */
+  private resolveTypeRepr(typeId: TypeId): LookupResult<TypeRepr> {
+    if (this.typeReprResolver === null) {
+      return notFound<TypeRepr>();
+    }
+    const repr: TypeRepr | null = this.typeReprResolver(typeId);
+    if (repr === null) {
+      return notFound<TypeRepr>();
+    }
+    return ok<TypeRepr, NotFound>(repr);
+  }
+
+  /**
+   * The `TypeId` of one member field / variant payload of a nominal type
+   * (struct, union, or enum), via the wired field-type oracle.
+   *
+   * @param defId  - The nominal type's DefId.
+   * @param args   - The concrete generic arguments.
+   * @param index  - The declaration-order field / variant index.
+   * @returns The field's `TypeId`, or failure when unavailable.
+   */
+  private nominalFieldType(
+    defId: DefId,
+    args: readonly TypeId[],
+    index: number,
+  ): LookupResult<TypeId> {
+    if (this.nominalFieldTypesProvider === null) {
+      return notFound<TypeId>();
+    }
+    const fields: LookupResult<readonly TypeId[]> = this.nominalFieldTypesProvider(defId, args);
+    if (!fields.ok) {
+      return notFound<TypeId>();
+    }
+    const ty: TypeId | undefined = fields.value[index];
+    if (ty === undefined) {
+      return notFound<TypeId>();
+    }
+    return ok<TypeId, NotFound>(ty);
+  }
+
+  /**
+   * The `TypeId` of one field of an open structural record (§4.5).
+   *
+   * MIR `Field` projections on bound records carry the canonical
+   * (alphabetical) index — with the source name in `deferredName` when
+   * the projection was lowered through a generic bound. Names win when
+   * present; otherwise the alphabetical key order indexes the map.
+   *
+   * @param repr         - The record's `TypeRepr`.
+   * @param index        - The projection's (alphabetical) field index.
+   * @param deferredName - The source field name, when carried.
+   * @returns The field's `TypeId`, or failure when unavailable.
+   */
+  private structRecordFieldType(
+    repr: Extract<TypeRepr, { readonly kind: "StructRecord" }>,
+    index: number,
+    deferredName: string | undefined,
+  ): LookupResult<TypeId> {
+    if (deferredName !== undefined) {
+      const named: TypeId | undefined = repr.fields.get(deferredName);
+      if (named !== undefined) {
+        return ok<TypeId, NotFound>(named);
+      }
+      return notFound<TypeId>();
+    }
+    const names: string[] = [...repr.fields.keys()].sort();
+    const name: string | undefined = names[index];
+    if (name === undefined) {
+      return notFound<TypeId>();
+    }
+    const ty: TypeId | undefined = repr.fields.get(name);
+    if (ty === undefined) {
+      return notFound<TypeId>();
+    }
+    return ok<TypeId, NotFound>(ty);
+  }
+
+  /**
+   * Record a `MetaValue` as a pointer with a known pointee (§6.4.1 — see
+   * {@link knownPointeeTags}).
+   *
+   * @param v - The pointer's underlying value (tagged by identity).
+   * @returns The same value, for call-site ergonomics.
+   */
+  private tagKnownPointee(v: MetaValue): MetaValue {
+    if (v.kind !== "Unit") {
+      this.knownPointeeTags.set(v, true);
+    }
+    return v;
+  }
+
+  /**
+   * Whether a `MetaValue` is a pointer with a known pointee (§6.4.1).
+   *
+   * @param v - The value to inspect.
+   * @returns `true` when the value was tagged by `addr` / `Borrow` (or a
+   *          clone thereof).
+   */
+  private isKnownPointee(v: MetaValue): boolean {
+    return this.knownPointeeTags.get(v) === true;
+  }
+
+  /**
+   * Classify one `Deref` projection per §6.4.1 (see {@link DerefVerdict}).
+   *
+   * @param value      - The value being dereferenced.
+   * @param staticType - The value's static `TypeId` per the projection-type
+   *                     walk, or `null` when unavailable.
+   * @returns The trap verdict (`"raw-pointer"` / `"unverified"`), or
+   *          failure for a transparent dereference (no trap).
+   */
+  private classifyDerefTrap(
+    value: MetaValue,
+    staticType: TypeId | null,
+  ): LookupResult<DerefVerdict> {
+    if (staticType !== null) {
+      const repr: LookupResult<TypeRepr> = this.resolveTypeRepr(staticType);
+      if (repr.ok && repr.value.kind === "Ptr") {
+        // A raw pointer whose pointee the interpreter can NAME (the
+        // transparent `addr(x)` / Borrow model: the pointer value IS the
+        // pointee value) is verifiable — the dereference yields that
+        // value, including through `as ptr T` retyping casts (identity at
+        // the value level). Untagged pointer values (null, integer-forged
+        // addresses, foreign provenance) have no pointee in the
+        // interpreter's model — dereferencing them is the unverifiable
+        // operation §6.4.1 traps, whatever shape the value has.
+        if (this.isKnownPointee(value)) {
+          return notFound<DerefVerdict>();
+        }
+        return ok<DerefVerdict, NotFound>("raw-pointer");
+      }
+      // Ref / MutBypass are transparent (the pointee IS the value in
+      // CTFE); any other known non-pointer type is likewise transparent
+      // (CfgBuilder emits Deref only for ref/ptr/autoderef shapes — a
+      // non-ref/ptr declared type here is the closure env-mapping
+      // capture whose declared type is the captured T itself).
+      return notFound<DerefVerdict>();
+    }
+    // Unknown static type. Scalars are the ambiguous shape — a `ref int`
+    // and a `ptr int` dereference flow the same MetaValue — so they fail
+    // closed unless the value carries known-pointee provenance; everything
+    // else keeps the pre-existing transparent behavior. (`Const(Null)`
+    // materializes as `Unit` in the value model, so there is no distinct
+    // null value shape to trap here.)
+    if (value.kind === "Int" || value.kind === "Float" || value.kind === "Bool") {
+      if (this.isKnownPointee(value)) {
+        return notFound<DerefVerdict>();
+      }
+      return ok<DerefVerdict, NotFound>("unverified");
+    }
+    return notFound<DerefVerdict>();
+  }
+
+  /**
    * Apply a single projection to a `MetaValue`.
    *
-   * @param value    - The base value.
-   * @param proj     - The projection.
-   * @param locals   - The locals array (for nested index operands).
+   * @param value      - The base value.
+   * @param proj       - The projection.
+   * @param locals     - The locals array (for nested index operands).
+   * @param staticType - The static `TypeId` of `value` per the caller's
+   *                     projection-type walk, or `null` when unknown. The
+   *                     `Deref` projection consults it to classify the
+   *                     operation (§6.4.1: Ref = transparent, Ptr = the
+   *                     unverifiable-operation E0501 trap).
    * @returns The resulting `MetaValue`.
    */
-  private applyProjection(value: MetaValue, proj: Projection, locals: MetaValue[]): MetaValue {
+  private applyProjection(
+    value: MetaValue,
+    proj: Projection,
+    locals: MetaValue[],
+    staticType: TypeId | null = null,
+  ): MetaValue {
     switch (proj.kind) {
       case "Field": {
         // Field access: index into Array items. Text/Bytes are treated as
@@ -2234,7 +3502,7 @@ export class MetaVm {
         }
         if (value.kind === "Text") {
           if (proj.index === 1) {
-            return metaInt(BigInt(value.s.length));
+            return metaInt(utf8TextByteLength(value.s));
           }
           if (proj.index === 0) {
             return value;
@@ -2273,9 +3541,52 @@ export class MetaVm {
         }
         return metaUnit();
       }
-      case "Deref":
-        // References are first-class in CTFE; deref returns the underlying.
+      case "Deref": {
+        // §6.4.1 operation-level UB-sanitizer: the trap fires at the
+        // UNVERIFIABLE OPERATION, never at the enclosing unsafe function.
+        // The place's STATIC type decides — a `ref int` and a `ptr int`
+        // dereference flow the exact same scalar MetaValue, so the value's
+        // shape cannot classify the operation:
+        //
+        //  - static type Ptr            -> raw-pointer dereference. The
+        //    interpreter has no address space, so the pointee is
+        //    unverifiable: E0501 at the operation, for every value shape
+        //    (a ptr-to-aggregate holding the transparent pointee copy is
+        //    exactly as unverifiable as a null one).
+        //  - static type Ref/MutBypass  -> transparent. References are
+        //    first-class in CTFE — dereferencing yields the underlying
+        //    value (`ref int` derefs are legitimate; unsafe Text/Span
+        //    views flow MutBypass and stay legal).
+        //  - other known static type    -> transparent. CfgBuilder emits
+        //    Deref only for ref/ptr/autoderef shapes; a non-ref/ptr
+        //    declared type here is the closure env-mapping capture whose
+        //    declared type is the captured T itself.
+        //  - unknown static type        -> fail closed on scalar-shaped
+        //    values (a scalar pointee is precisely the shape that cannot
+        //    be verified without the type — it could be either a legal
+        //    `ref int` or an unverifiable `ptr int`); aggregates, text,
+        //    bytes, and arena handles stay transparent (no address-space
+        //    semantics involved — the pre-existing behavior).
+        const trap: LookupResult<DerefVerdict> = this.classifyDerefTrap(value, staticType);
+        if (trap.ok) {
+          const enclosing: DefId | undefined = this.evalDefIdStack[this.evalDefIdStack.length - 1];
+          const inUnsafeFn: boolean =
+            enclosing !== undefined &&
+            this.unsafeFunctionProvider !== null &&
+            this.unsafeFunctionProvider(enclosing);
+          const detail: string =
+            trap.value === "raw-pointer"
+              ? "deref of a raw pointer is unverifiable in CTFE"
+              : "deref cannot be verified in CTFE (place static type unavailable)";
+          this.emitError(
+            E0501_UNSAFE_UNVERIFIABLE_IN_CTFE,
+            inUnsafeFn ? `${detail} (unsafe function)` : detail,
+            enclosing ?? null,
+          );
+          return metaUnit();
+        }
         return value;
+      }
       case "Subslice": {
         const fromVal: MetaValue = this.evalOperand(proj.from, locals);
         const toVal: MetaValue = this.evalOperand(proj.to, locals);
@@ -2297,14 +3608,115 @@ export class MetaVm {
         }
         return metaUnit();
       }
-      case "Downcast":
-        // Enum variant downcast: the discriminant is the variant index.
+      case "Downcast": {
+        // Enum variant downcast (Master Plan §17.24 / Spec §7.2.1): yields
+        // the variant's payload — the scalar itself for a single-field
+        // variant, the field tuple for a multi-field variant. Tagged
+        // enum/Maybe aggregates carry their fields as the payload list, so
+        // the projection unwraps accordingly; the multi-field tuple view
+        // shares the same items array so writes through the view land in
+        // the original value. Untagged values (ordinary arrays, legacy
+        // shapes) keep the identity behavior.
+        if (value.kind === "Array") {
+          const tag: number | undefined = this.enumVariantTags.get(value);
+          if (tag !== undefined) {
+            if (value.items.length === 1) {
+              return value.items[0]!;
+            }
+            if (value.items.length > 1) {
+              return { kind: "Array", items: value.items };
+            }
+            return metaUnit();
+          }
+        }
         return value;
+      }
       default: {
         const _exhaustive: never = proj;
         void _exhaustive;
         return metaUnit();
       }
+    }
+  }
+
+  /**
+   * Produce an exclusively-owned deep copy of a MetaValue for binding into
+   * a frame slot or aggregate item (Master Plan §12.4 "In-Place Register
+   * Mutation" precondition).
+   *
+   * §12.4 mandates mutating primitive wrappers in place so tight CTFE loops
+   * do not allocate a fresh object per store. That optimization is only
+   * sound when every wrapper reachable from a local slot is exclusively
+   * owned by that slot: an aliased wrapper mutated in place would corrupt
+   * every other reference (caller locals, the const-value cache, query-
+   * memoized CTFE results) with no diagnostic. Ownership is established at
+   * each binding boundary by cloning here; kinds whose payload is immutable
+   * (arena handles, `TypeInfo`, `Field`, `Unit`) are shared as-is.
+   *
+   * @param v - The value to copy.
+   * @returns A value safe to mutate in place from the owning slot.
+   */
+  private cloneSlotValue(v: MetaValue): MetaValue {
+    const knownPointee: boolean = this.knownPointeeTags.get(v) === true;
+    const clone: MetaValue = this.cloneSlotValueInner(v);
+    if (knownPointee) {
+      // A cloned pointer value keeps its provenance (§6.4.1): the clone
+      // denotes the same known pointee as the original.
+      this.knownPointeeTags.set(clone, true);
+    }
+    return clone;
+  }
+
+  /**
+   * The {@link cloneSlotValue} worker (tag propagation handled by the
+   * wrapper).
+   *
+   * @param v - The value to copy.
+   * @returns A value safe to mutate in place from the owning slot.
+   */
+  private cloneSlotValueInner(v: MetaValue): MetaValue {
+    switch (v.kind) {
+      case "Int":
+        return { kind: "Int", n: v.n };
+      case "Float":
+        return { kind: "Float", value: v.value };
+      case "Bool":
+        return { kind: "Bool", b: v.b };
+      case "Text":
+        return { kind: "Text", s: v.s };
+      case "Bytes":
+        return { kind: "Bytes", data: v.data.slice() };
+      case "Array": {
+        const clone: MetaValue = {
+          kind: "Array",
+          items: v.items.map((item: MetaValue): MetaValue => this.cloneSlotValue(item)),
+        };
+        // Enum/Maybe aggregates carry their variant index in the identity-
+        // keyed side table (Master Plan §17.24). A cloned value is a
+        // distinct identity, so the tag must be re-registered for the clone
+        // or Discriminant/Downcast would misread it as untagged and fold
+        // matches to the wrong arm.
+        const tag: number | undefined = this.enumVariantTags.get(v);
+        if (tag !== undefined) {
+          this.enumVariantTags.set(clone, tag);
+        }
+        return clone;
+      }
+      case "AstList":
+        return {
+          kind: "AstList",
+          items: v.items.map((item: MetaValue): MetaValue => this.cloneSlotValue(item)),
+        };
+      case "DeclHandle":
+      case "ExprHandle":
+      case "TypeHandle":
+      case "PatHandle":
+      case "TypeInfo":
+      case "Field":
+      case "Unit":
+        // DeclHandle/ExprHandle/TypeHandle/PatHandle are opaque arena ids;
+        // TypeInfo/Field/Unit carry immutable payloads — sharing is sound.
+        return v;
     }
   }
 
@@ -2319,11 +3731,23 @@ export class MetaVm {
     if (place.projections.length === 0) {
       const localIdx: number = place.local;
       if (localIdx >= 0 && localIdx < locals.length) {
-        // Master Plan §12.4 / Phase 5 item 9: mutate primitive MetaValue
-        // wrappers in-place when the destination kind matches, so tight
-        // CTFE loops (e.g. `i += 1`) do not allocate a fresh object per
-        // store.
-        locals[localIdx] = assignMetaValueInPlace(locals[localIdx], value);
+        const dest: MetaValue | undefined = locals[localIdx];
+        const bound: MetaValue = assignMetaValueInPlace(dest, value);
+        if (bound === value && dest !== value) {
+          // §12.4 slot ownership: the kind-match in-place path did not
+          // apply, so the slot is taking over a new wrapper. Bind an
+          // exclusive deep copy — the wrapper may be aliased by another
+          // slot, the caller's frame, or the const-value cache, and any
+          // subsequent in-place mutation of this slot must never be
+          // observable through those references.
+          locals[localIdx] = this.cloneSlotValue(value);
+        } else {
+          // Master Plan §12.4 / Phase 5 item 9: the kind-match path
+          // mutated the slot's own exclusively-owned wrapper in place, so
+          // tight CTFE loops (e.g. `i += 1`) do not allocate a fresh
+          // object per store.
+          locals[localIdx] = bound;
+        }
       }
       return;
     }
@@ -2333,13 +3757,23 @@ export class MetaVm {
       return;
     }
     let container: MetaValue = locals[localIdx] ?? metaUnit();
+    // §6.4.1: walk the static type alongside the container projections
+    // exactly as evalPlace does, so a Deref intermediate (e.g. storing
+    // through `*ptr.field`) hits the same operation-level classification.
+    let staticType: LookupResult<TypeId> = this.baseLocalStaticType(localIdx);
     // We walk all but the last projection, then mutate via the last.
     const lastIdx: number = place.projections.length - 1;
     if (lastIdx < 0) {
       return;
     }
     for (let i: number = 0; i < lastIdx; i++) {
-      container = this.applyProjection(container, place.projections[i]!, locals);
+      container = this.applyProjection(
+        container,
+        place.projections[i]!,
+        locals,
+        staticType.ok ? staticType.value : null,
+      );
+      staticType = this.foldStaticType(staticType, place.projections[i]!);
     }
     const last: Projection = place.projections[lastIdx]!;
     if (last.kind === "Field" || last.kind === "Index") {
@@ -2358,9 +3792,10 @@ export class MetaVm {
           while (container.items.length <= idx) {
             container.items.push(metaUnit());
           }
-          // Mutate the array slot. We rely on the fact that Array is mutable
-          // in JavaScript; the MetaValue items themselves remain immutable.
-          container.items[idx] = value;
+          // Mutate the array slot. §12.4 slot ownership: the stored value
+          // may be a reference to another slot's wrapper (or a const-cache
+          // entry); bind an exclusive copy so the element is not aliased.
+          container.items[idx] = this.cloneSlotValue(value);
         }
       }
     }
@@ -2394,6 +3829,7 @@ export class MetaVm {
     fnDefId: DefId,
     args: readonly MetaValue[],
     callerDefId: DefId,
+    argTypeInfos: readonly CtfeArgTypeInfo[] = [],
   ): Promise<MetaValue> {
     // Single compiler-internal arena-construction primitive (Phase 5 item 3).
     // Recognized by Intrinsic-Space Canonical ID before fun-kind checks.
@@ -2408,6 +3844,7 @@ export class MetaVm {
       fnDefId,
       args,
       callerDefId,
+      argTypeInfos,
     );
     if (intrinsicResult.ok) {
       return intrinsicResult.value;
@@ -2446,7 +3883,7 @@ export class MetaVm {
   private executeArenaConstructCall(args: readonly MetaValue[], callerDefId: DefId): MetaValue {
     if (this.arenaConstructOwner === null) {
       this.emitError(
-        E0403_META_CALLS_NON_CONST,
+        E0505_CTFE_EVALUATOR_FAULT,
         `AST_ARENA_CONSTRUCT: QuoteExpander owner is not wired`,
         callerDefId,
       );
@@ -2454,7 +3891,7 @@ export class MetaVm {
     }
     if (args.length < 2) {
       this.emitError(
-        E0403_META_CALLS_NON_CONST,
+        E0504_CTFE_INVALID_CONSTANT_OPERATION,
         `AST_ARENA_CONSTRUCT: expected category Int and variant Text`,
         callerDefId,
       );
@@ -2464,7 +3901,7 @@ export class MetaVm {
     const varArg: MetaValue = args[1]!;
     if (catArg.kind !== "Int" || varArg.kind !== "Text") {
       this.emitError(
-        E0403_META_CALLS_NON_CONST,
+        E0504_CTFE_INVALID_CONSTANT_OPERATION,
         `AST_ARENA_CONSTRUCT: category must be Int and variant must be Text`,
         callerDefId,
       );
@@ -2477,7 +3914,23 @@ export class MetaVm {
     if (!this.tick()) {
       return metaUnit();
     }
-    return this.arenaConstructOwner.executeArenaConstruct(category, variant, fields);
+    // A malformed construction is an evaluator fault (E0505),
+    // never a silent Unit — QuoteExpander's materialize faults surface
+    // here with their message so quote synthesis cannot fail silently.
+    const constructed: Result<MetaValue, string> = this.arenaConstructOwner.executeArenaConstruct(
+      category,
+      variant,
+      fields,
+    );
+    if (constructed.ok) {
+      return constructed.value;
+    }
+    this.emitError(
+      E0505_CTFE_EVALUATOR_FAULT,
+      `AST_ARENA_CONSTRUCT failed for category ${category} variant "${variant}": ${constructed.error}`,
+      callerDefId,
+    );
+    return metaUnit();
   }
 
   /**
@@ -2498,6 +3951,7 @@ export class MetaVm {
     fnDefId: DefId,
     args: readonly MetaValue[],
     callerDefId: DefId,
+    argTypeInfos: readonly CtfeArgTypeInfo[] = [],
   ): Promise<LookupResult<MetaValue>> {
     // The intrinsic name is looked up via the builtin table. We use the
     // DefId to find the name, then dispatch.
@@ -2505,7 +3959,7 @@ export class MetaVm {
     if (!name.ok) {
       return notFound<MetaValue>();
     }
-    return this.tryInterceptIntrinsicByName(name.value, args, callerDefId);
+    return this.tryInterceptIntrinsicByName(name.value, args, callerDefId, argTypeInfos);
   }
 
   /**
@@ -2514,6 +3968,8 @@ export class MetaVm {
    * @param name        - Intrinsic name (e.g. `ast_ident_new`).
    * @param args        - Call arguments.
    * @param callerDefId - Calling function DefId.
+   * @param argTypeInfos - Static argument type information recovered from
+   *                      the calling body (empty when unavailable).
    * @returns `LookupResult<MetaValue>` — succeeds with the result, or fails
    *          with `NotFound` when the name is not an intrinsic.
    */
@@ -2521,6 +3977,7 @@ export class MetaVm {
     name: string,
     args: readonly MetaValue[],
     callerDefId: DefId,
+    argTypeInfos: readonly CtfeArgTypeInfo[] = [],
   ): Promise<LookupResult<MetaValue>> {
     switch (name) {
       // Literal constructor intrinsics (core.meta.ast Expr::from_*).
@@ -2531,7 +3988,7 @@ export class MetaVm {
         const textArg: MetaValue = args[0];
         if (textArg.kind !== "Text") {
           this.emitError(
-            E0403_META_CALLS_NON_CONST,
+            E0504_CTFE_INVALID_CONSTANT_OPERATION,
             `${name}: expected Text argument, got ${textArg.kind}`,
             callerDefId,
           );
@@ -2554,7 +4011,7 @@ export class MetaVm {
         const textArg: MetaValue = args[0];
         if (textArg.kind !== "Text") {
           this.emitError(
-            E0403_META_CALLS_NON_CONST,
+            E0504_CTFE_INVALID_CONSTANT_OPERATION,
             `${name}: expected Text argument, got ${textArg.kind}`,
             callerDefId,
           );
@@ -2714,7 +4171,7 @@ export class MetaVm {
         const a: MetaValue = args[0];
         if (a.kind !== "TypeHandle") {
           this.emitError(
-            E0403_META_CALLS_NON_CONST,
+            E0504_CTFE_INVALID_CONSTANT_OPERATION,
             `type_info: expected TypeHandle, got ${a.kind}`,
             callerDefId,
           );
@@ -2723,7 +4180,7 @@ export class MetaVm {
         const entry: LookupResult<ArenaEntry> = this.derefAst(a.id);
         if (!entry.ok) {
           this.emitError(
-            E0403_META_CALLS_NON_CONST,
+            E0504_CTFE_INVALID_CONSTANT_OPERATION,
             `type_info: TypeHandle is not in the arena`,
             callerDefId,
           );
@@ -2737,7 +4194,7 @@ export class MetaVm {
           info = this.typeInfoProvider(entry.value.payload);
         } else {
           this.emitError(
-            E0403_META_CALLS_NON_CONST,
+            E0505_CTFE_EVALUATOR_FAULT,
             `type_info: reflection provider is not wired`,
             callerDefId,
           );
@@ -2745,7 +4202,7 @@ export class MetaVm {
         }
         if (info === null) {
           this.emitError(
-            E0403_META_CALLS_NON_CONST,
+            E0504_CTFE_INVALID_CONSTANT_OPERATION,
             `type_info: cannot resolve TypeHandle to a nominal signature`,
             callerDefId,
           );
@@ -2760,7 +4217,7 @@ export class MetaVm {
         const a: MetaValue = args[0];
         if (a.kind !== "TypeInfo") {
           this.emitError(
-            E0403_META_CALLS_NON_CONST,
+            E0504_CTFE_INVALID_CONSTANT_OPERATION,
             `type_info_fields: expected TypeInfo, got ${a.kind}`,
             callerDefId,
           );
@@ -2838,9 +4295,13 @@ export class MetaVm {
       case "addr":
         // CTFE pointers are the underlying values (Leak Boundary checked
         // at return). `addr(x)` yields `x` so unsafe Text/Span views that
-        // reinterpret `addr(*self)` as a fat pointer keep working.
+        // reinterpret `addr(*self)` as a fat pointer keep working. The
+        // yielded value is tagged with its pointer provenance (§6.4.1):
+        // a dereference of this pointer has a known pointee — the value
+        // itself — and is therefore verifiable (transparent) instead of
+        // an E0501 unverifiable operation.
         return ok<MetaValue, NotFound>(
-          args.length > 0 && args[0] !== undefined ? args[0] : metaUnit(),
+          args.length > 0 && args[0] !== undefined ? this.tagKnownPointee(args[0]) : metaUnit(),
         );
       case "as_slice": {
         // `Text.as_slice` / `Bytes.as_slice`: under CTFE the value already
@@ -2860,7 +4321,7 @@ export class MetaVm {
           return ok<MetaValue, NotFound>(metaInt(BigInt(a.items.length)));
         }
         if (a.kind === "Text") {
-          return ok<MetaValue, NotFound>(metaInt(BigInt(a.s.length)));
+          return ok<MetaValue, NotFound>(metaInt(utf8TextByteLength(a.s)));
         }
         if (a.kind === "Bytes") {
           return ok<MetaValue, NotFound>(metaInt(BigInt(a.data.length)));
@@ -2938,28 +4399,115 @@ export class MetaVm {
           }
           return ok<MetaValue, NotFound>(metaInt(0n));
         }
+        // Static-type layout path (Spec §2.1 line 52): when the argument
+        // is a plain value operand (e.g. `size_of(structValue)`), the
+        // result is the layout of the operand's TYPE — the same quantity
+        // the C codegen emits as `sizeof(...)` / `_Alignof(...)`. The
+        // orchestrator wires the CTypeLayout-backed provider; when it is
+        // not wired (unit tests) the result stays 0.
+        const argTypeInfo: CtfeArgTypeInfo | undefined = argTypeInfos[0];
+        if (
+          argTypeInfo !== undefined &&
+          argTypeInfo.baseType !== undefined &&
+          this.typeLayoutProvider !== null
+        ) {
+          const layout: { readonly size: number; readonly align: number } | null =
+            this.typeLayoutProvider(argTypeInfo.baseType, argTypeInfo.projections);
+          if (layout !== null) {
+            if (name === "size_of") {
+              return ok<MetaValue, NotFound>(metaInt(BigInt(layout.size)));
+            }
+            if (name === "align_of") {
+              return ok<MetaValue, NotFound>(metaInt(BigInt(layout.align)));
+            }
+          }
+        }
         return ok<MetaValue, NotFound>(metaInt(0n));
       }
       // Phase 9 item 4: capability-gated host operations. Always trap when
-      // the defining package has not granted the bit (E0401).
+      // the defining package has not granted the bit (E0401). The GRANTED
+      // path is real now — env reads and file I/O actually
+      // touch the host (that is the entire meaning of granting the
+      // capability); network fetches remain a loud E0504 unsupported-
+      // operation trap because the CTFE host has no synchronous network
+      // client, and a silent Unit return was the inert-grant defect.
       case "env_get":
       case "env_var":
       case "read_env": {
         if (!this.allowReadEnv(callerDefId)) {
           return ok<MetaValue, NotFound>(metaUnit());
         }
-        // Capability granted: still no host I/O in this host-safe CTFE —
-        // return empty rather than reading process.env (deterministic).
-        return ok<MetaValue, NotFound>(metaText(""));
+        const nameArg: MetaValue | undefined = args[0];
+        if (nameArg === undefined || nameArg.kind !== "Text") {
+          this.emitError(
+            E0504_CTFE_INVALID_CONSTANT_OPERATION,
+            "env_get requires a compile-time Text argument naming the variable",
+            callerDefId,
+          );
+          return ok<MetaValue, NotFound>(metaUnit());
+        }
+        const value: string | undefined = process.env[nameArg.s];
+        return ok<MetaValue, NotFound>(metaText(value ?? ""));
       }
       case "fs_read":
+      case "file_read": {
+        if (!this.allowFilesystem(callerDefId)) {
+          return ok<MetaValue, NotFound>(metaUnit());
+        }
+        const pathArg: MetaValue | undefined = args[0];
+        if (pathArg === undefined || pathArg.kind !== "Text") {
+          this.emitError(
+            E0504_CTFE_INVALID_CONSTANT_OPERATION,
+            "file_read requires a compile-time Text argument naming the path",
+            callerDefId,
+          );
+          return ok<MetaValue, NotFound>(metaUnit());
+        }
+        try {
+          const contents: string = hostReadFileSync(pathArg.s, "utf8");
+          return ok<MetaValue, NotFound>(metaText(contents));
+        } catch (e: unknown) {
+          const msg: string = e instanceof Error ? e.message : String(e);
+          this.emitError(
+            E0504_CTFE_INVALID_CONSTANT_OPERATION,
+            `file_read("${pathArg.s}") failed at compile time: ${msg}`,
+            callerDefId,
+          );
+          return ok<MetaValue, NotFound>(metaUnit());
+        }
+      }
       case "fs_write":
-      case "file_read":
       case "file_write": {
         if (!this.allowFilesystem(callerDefId)) {
           return ok<MetaValue, NotFound>(metaUnit());
         }
-        return ok<MetaValue, NotFound>(metaUnit());
+        const writePathArg: MetaValue | undefined = args[0];
+        const writeDataArg: MetaValue | undefined = args[1];
+        if (
+          writePathArg === undefined ||
+          writePathArg.kind !== "Text" ||
+          writeDataArg === undefined ||
+          writeDataArg.kind !== "Text"
+        ) {
+          this.emitError(
+            E0504_CTFE_INVALID_CONSTANT_OPERATION,
+            "file_write requires compile-time Text arguments (path, contents)",
+            callerDefId,
+          );
+          return ok<MetaValue, NotFound>(metaUnit());
+        }
+        try {
+          hostWriteFileSync(writePathArg.s, writeDataArg.s, "utf8");
+          return ok<MetaValue, NotFound>(metaUnit());
+        } catch (e: unknown) {
+          const msg: string = e instanceof Error ? e.message : String(e);
+          this.emitError(
+            E0504_CTFE_INVALID_CONSTANT_OPERATION,
+            `file_write("${writePathArg.s}") failed at compile time: ${msg}`,
+            callerDefId,
+          );
+          return ok<MetaValue, NotFound>(metaUnit());
+        }
       }
       case "net_fetch":
       case "http_get":
@@ -2967,6 +4515,14 @@ export class MetaVm {
         if (!this.allowNetwork(callerDefId)) {
           return ok<MetaValue, NotFound>(metaUnit());
         }
+        // Granted, but the CTFE host has no synchronous network client —
+        // a silent Unit return here was the inert-grant defect;
+        // an unsupported host operation at compile time is a loud E0504.
+        this.emitError(
+          E0504_CTFE_INVALID_CONSTANT_OPERATION,
+          "network fetches are not supported by the compile-time evaluator host",
+          callerDefId,
+        );
         return ok<MetaValue, NotFound>(metaUnit());
       }
       case "subprocess_spawn":
@@ -2977,7 +4533,7 @@ export class MetaVm {
       }
       case "panic":
         this.emitError(
-          E0403_META_CALLS_NON_CONST,
+          E0504_CTFE_INVALID_CONSTANT_OPERATION,
           `CTFE: panic called at compile time`,
           callerDefId,
         );
@@ -2985,7 +4541,7 @@ export class MetaVm {
       case "spawn":
       case "await":
         this.emitError(
-          E0403_META_CALLS_NON_CONST,
+          E0504_CTFE_INVALID_CONSTANT_OPERATION,
           `CTFE: async intrinsic "${name}" cannot be invoked at compile time`,
           callerDefId,
         );
@@ -3007,12 +4563,36 @@ export class MetaVm {
   private intrinsicNameProvider: ((defId: DefId) => string | null) | null = null;
 
   /**
+   * The type-entry-name lookup callback (Spec §11.5 type-as-value).
+   *
+   * Set by the compiler driver before evaluation begins. Maps a DefId to
+   * its source-level TYPE name when the DefId denotes a nominal type
+   * (`struct` / `enum` / `union` / `interface` / `typeAlias` /
+   * `opaqueType`), and returns `null` for every other DefId (functions,
+   * consts, statics, intrinsics). Used by `evalConstant` to synthesize a
+   * `TypeHandle` when a MIR `GlobalRef` operand names a type in value
+   * position (e.g. a `type T` meta-call argument lowered by the
+   * CfgBuilder).
+   */
+  private typeEntryNameProvider: ((defId: DefId) => string | null) | null = null;
+
+  /**
    * Set the intrinsic-name lookup callback.
    *
    * @param provider - The callback.
    */
   public setIntrinsicNameProvider(provider: (defId: DefId) => string | null): void {
     this.intrinsicNameProvider = provider;
+  }
+
+  /**
+   * Set the type-entry-name lookup callback (Spec §11.5 type-as-value).
+   *
+   * @param provider - Maps a nominal-type DefId to its source name, or
+   *                   `null` when the DefId does not denote a type.
+   */
+  public setTypeEntryNameProvider(provider: (defId: DefId) => string | null): void {
+    this.typeEntryNameProvider = provider;
   }
 
   /**
@@ -3112,6 +4692,38 @@ export class MetaVm {
   }
 
   /**
+   * Recover an operand's static type information from the enclosing body's
+   * local declarations.
+   *
+   * Constant operands carry their own TypeId (when the constant variant
+   * has one). `Use` operands resolve to their base local's declared type
+   * plus the place's projection chain; the projection folding itself
+   * happens on the orchestrator side (which owns the type interner).
+   *
+   * @param op   - The operand.
+   * @param body - The enclosing MIR body.
+   * @returns The operand's static type information.
+   */
+  private argTypeInfoOf(op: Operand, body: MirBody): CtfeArgTypeInfo {
+    if (op.kind === "Const") {
+      const withType =
+        op.value.kind === "Int" ||
+        op.value.kind === "Float" ||
+        op.value.kind === "Null" ||
+        op.value.kind === "GlobalRef";
+      return {
+        baseType: withType ? (op.value as { readonly type: TypeId }).type : undefined,
+        projections: [],
+      };
+    }
+    const decl: LocalDecl | undefined = body.locals[op.place.local];
+    return {
+      baseType: decl?.type,
+      projections: op.place.projections,
+    };
+  }
+
+  /**
    * Determine whether a `MetaValue` is truthy.
    *
    * @param v - The value.
@@ -3125,6 +4737,9 @@ export class MetaVm {
       return v.n !== 0n;
     }
     if (v.kind === "Text") {
+      // Emptiness is encoding-independent: an empty host string encodes
+      // to zero UTF-8 bytes and a non-empty one to at least one byte, so
+      // the host code-unit count is a valid byte-view emptiness test.
       return v.s.length > 0;
     }
     if (v.kind === "Array" || v.kind === "AstList") {
@@ -3132,6 +4747,62 @@ export class MetaVm {
     }
     return false;
   }
+}
+
+/**
+ * The UTF-8 byte length of a Text value's contents.
+ *
+ * Text is specified as a fat pointer holding a start address and a byte
+ * length over a UTF-8 byte buffer, and the emitted C observes exactly
+ * those bytes (`aster_text_t` is a `uint8_t` span). The MetaVm holds
+ * Text contents as a host string whose `length` counts UTF-16 code
+ * units, so every CTFE length must be converted to the UTF-8 byte count
+ * here to stay in parity with the runtime. The C string-literal escaper
+ * encodes through the same `TextEncoder` UTF-8 mapping, so both sides
+ * observe identical bytes (the language already rejects surrogate
+ * halves in literals, so the encoder's substitution behavior is
+ * unreachable for well-formed Text).
+ *
+ * @param s - The host string contents of a Text value.
+ * @returns The length of the contents in UTF-8 bytes.
+ */
+function utf8TextByteLength(s: string): bigint {
+  return BigInt(new TextEncoder().encode(s).length);
+}
+
+/**
+ * Compare two Text values' UTF-8 byte sequences lexicographically.
+ *
+ * The runtime orders Text with a byte-wise `memcmp` over the UTF-8
+ * buffers, and UTF-8 byte order preserves code-point order. Comparing
+ * the host string's UTF-16 code units instead would order supplementary
+ * characters (encoded as surrogate pairs) inconsistently with the
+ * byte view, so the CTFE compares the encoded bytes.
+ *
+ * @param lhs - The left operand's host string contents.
+ * @param rhs - The right operand's host string contents.
+ * @returns A negative value when `lhs` orders first, zero when the
+ *          contents are equal, and a positive value when `rhs` orders
+ *          first.
+ */
+function compareTextUtf8Bytes(lhs: string, rhs: string): number {
+  const lhsBytes: Uint8Array = new TextEncoder().encode(lhs);
+  const rhsBytes: Uint8Array = new TextEncoder().encode(rhs);
+  const shared: number = Math.min(lhsBytes.length, rhsBytes.length);
+  for (let i: number = 0; i < shared; i++) {
+    const a: number = lhsBytes[i]!;
+    const b: number = rhsBytes[i]!;
+    if (a !== b) {
+      return a < b ? -1 : 1;
+    }
+  }
+  if (lhsBytes.length < rhsBytes.length) {
+    return -1;
+  }
+  if (lhsBytes.length > rhsBytes.length) {
+    return 1;
+  }
+  return 0;
 }
 
 /**

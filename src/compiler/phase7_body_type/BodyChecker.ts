@@ -59,6 +59,11 @@ import { TypeInterner, voidType, neverType } from "../common/Types";
 import type { Scope } from "../phase4_resolve/DefTable";
 import { Scope as ScopeClass, lookupInScopeChain } from "../phase4_resolve/DefTable";
 import { ConformanceEnv } from "../phase4_resolve/ConformanceEnv";
+import {
+  UsingConformMaskSet,
+  type UsingConformDirective,
+  type CarriedWitnessExtraction,
+} from "../phase4_resolve/UsingConformMasks";
 import type {
   SignatureChecker,
   Signature,
@@ -94,7 +99,7 @@ import {
   type HygieneContext,
 } from "../phase6_meta_ctfe/HygieneContext";
 
-/** E0424: `Nat` used as a runtime value type (audit §10.8). */
+/** E0424: `Nat` used as a runtime value type. */
 const E0424_NAT_RUNTIME_TYPE: string = "E0424";
 
 /**
@@ -113,7 +118,7 @@ function isNatTypeRepr(repr: TypeRepr): boolean {
 
 /**
  * Whether a return type is a known heap-owning library type that cannot
- * cross the CTFE→runtime boundary (Spec §6.4.1 / audit §2.3).
+ * cross the CTFE→runtime boundary (Spec §6.4.1).
  *
  * @param repr    - The return type representation.
  * @param checker - Signature checker for DefId → name lookup.
@@ -209,7 +214,7 @@ export function nullCrossModuleTypeResolver(): CrossModuleTypeResolver {
  */
 /**
  * Per-expression typing facts produced by Phase 7 for consumption by
- * Phase 8 {@link CfgBuilder} (remediation Phase 2 item 1). CfgBuilder
+ * Phase 8 {@link CfgBuilder}. CfgBuilder
  * must not re-guess these semantic facts from raw AST alone.
  */
 export interface TypedExprInfo {
@@ -224,7 +229,7 @@ export interface TypedExprInfo {
   readonly resolvedCalleeDefId: DefId | null;
   /**
    * Quote result category from Phase 7 expected-type selection
-   * (remediation Phase 4 item 8). `null` when the expression is not a
+   *. `null` when the expression is not a
    * `Quote` or the category could not be determined.
    */
   readonly quoteCategory: QuoteCategory | null;
@@ -232,7 +237,7 @@ export interface TypedExprInfo {
 
 /**
  * Quote result category selected by Phase 7 typed expected types
- * (remediation Phase 4 / Master Plan §12.3).
+ * / Master Plan §12.3).
  */
 export type QuoteCategory = "Decl" | "Expr" | "TypeNode" | "Pattern" | "DeclIdent" | "AstList";
 
@@ -254,6 +259,14 @@ export interface TypedBody {
   /** Whether the function body diverges on all paths (returns/breaks). */
   readonly diverges: boolean;
   /**
+   * Number of diagnostics the Phase 7 checker emitted while checking THIS
+   * body (the diagnostics-array delta across this body's check window,
+   * including nested demands). Zero with a poisoned body means no
+   * diagnostic anywhere explained the poison — the actual
+   * poison-leak case.
+   */
+  readonly bodyDiagnosticCount: number;
+  /**
    * Per-expression typing keyed by AST object identity (same `Expr`
    * nodes the MIR lowerer walks).
    */
@@ -273,6 +286,7 @@ function emptyTypedBody(defId: DefId): TypedBody {
     stmtCount: 0,
     deferCount: 0,
     diverges: false,
+    bodyDiagnosticCount: 0,
     exprTyping: new Map(),
   };
 }
@@ -305,6 +319,21 @@ export class BodyChecker {
   private readonly inProgress: Set<number> = new Set();
   /** The accumulated body-typecheck diagnostics. */
   private readonly diagnostics: BodyTypeError[] = [];
+  /**
+   * Plan §20.1 diagnostic exactness: cross-layer spawn thread-safety
+   * violation keys registered by Phase 7's ExprChecker, consumed by the
+   * Phase-8 AsyncBorrowCheck so a single (code, span, type) violation is
+   * reported once. Aggregated across bodies (the ExprChecker is per-body).
+   */
+  private readonly spawnViolationKeys: Set<string> = new Set();
+  /**
+   * The cross-layer spawn thread-safety violation keys Phase 7 recorded.
+   * Consumed by BorrowChecker when constructing the Phase-8
+   * {@link AsyncBorrowCheck}.
+   */
+  public get spawnViolationKeysRef(): ReadonlySet<string> {
+    return this.spawnViolationKeys;
+  }
   /**
    * Completed `ctfe_eval` results for `where` predicates, keyed by
    * {@link whereCtfeCacheKey}. Filled by the `typecheck_body` provider
@@ -342,6 +371,30 @@ export class BodyChecker {
   private readonly moduleScopes: Map<number, Scope> = new Map();
   /** The lookup from DefId -> enclosing module's ConformanceEnv Σ. */
   private readonly moduleConformanceEnvs: Map<number, ConformanceEnv> = new Map();
+  /**
+   * The lookup from DefId -> the owning module symbol's DefId. Phase 7
+   * body-nested declarations (§10.2: internal names bound here, not by the
+   * declaration pass) allocate permanent DefIds anchored to this parent so
+   * `packageForDefId` can walk the ownership chain and the AMU Sec-3
+   * promotion (Phase 7 item 8) can canonicalize MIR references to them.
+   */
+  private readonly moduleDefIdByFunDecl: Map<number, DefId> = new Map();
+  /**
+   * The lookup from DefId -> the scope chain ROOT for the body walk
+   * (Spec §6.2 file-scoped imports): the declaring FILE's import scope,
+   * whose parent chain reaches the module scope. `null` when the body
+   * should root directly at the module scope (synthetic/AMU-primed).
+   */
+  private readonly chainRootByFunDecl: Map<number, Scope> = new Map();
+  /**
+   * Module-level `using conform` directives lexically active at each
+   * declaration, accumulated across registered modules (Master Plan
+   * §15.1 #4 / Spec §11.4.2 #4). `checkFunctionBody` pushes the
+   * function's directives onto the body context's mask set before the
+   * body walk.
+   */
+  private readonly moduleUsingConformMasksByDef: Map<DefId, readonly UsingConformDirective[]> =
+    new Map();
   /**
    * Global union of every registered module's ConformanceEnv witnesses.
    *
@@ -406,7 +459,7 @@ export class BodyChecker {
   /**
    * Cached DefId of `core::unsafe_detach`, discovered lazily from any
    * registered module scope that binds the name in the value namespace
-   * (audit §10.7).
+   *.
    */
   private unsafeDetachDefId: DefId | null = null;
   /**
@@ -584,6 +637,15 @@ export class BodyChecker {
    *                                 provided (e.g. for callers that
    *                                 haven't been updated yet).
    */
+  /**
+   * The scope chain root registered for `defId`'s body (Spec §6.2
+   * file-scoped imports), or `null` when the body roots at the module
+   * scope directly.
+   */
+  public chainRootFor(defId: DefId): Scope | null {
+    return this.chainRootByFunDecl.get(defId) ?? null;
+  }
+
   public registerFunDecl(
     defId: DefId,
     decl: FunDecl,
@@ -591,10 +653,18 @@ export class BodyChecker {
     conformanceEnv: ConformanceEnv,
     extendStaticMethods: ReadonlyMap<string, DefId>,
     extendInstanceMethods: ReadonlyMap<string, DefId> = new Map<string, DefId>(),
+    moduleDefId: DefId | null = null,
+    chainRootScope: Scope | null = null,
   ): void {
     this.funDecls.set(defId, decl);
     this.moduleScopes.set(defId, moduleScope);
     this.moduleConformanceEnvs.set(defId, conformanceEnv);
+    if (moduleDefId !== null) {
+      this.moduleDefIdByFunDecl.set(defId, moduleDefId);
+    }
+    if (chainRootScope !== null) {
+      this.chainRootByFunDecl.set(defId, chainRootScope);
+    }
     // Merge the global union into the per-function map so that
     // cross-module static methods (e.g. Ident::new from an AMU-backed
     // dependency package) are visible to the body typechecker's
@@ -655,6 +725,47 @@ export class BodyChecker {
     for (const witness of conformanceEnv.all) {
       this.globalConformanceEnv.register(witness);
     }
+  }
+
+  /**
+   * Register the module-level `using conform` directives lexically
+   * active at each declaration of a resolved module (Master Plan §15.1
+   * #4 / Spec §11.4.2 #4). Accumulates across modules: DefIds are
+   * globally unique, so per-module maps merge without collision.
+   *
+   * @param masksByDef - The `usingConformMasksByDef` map from the
+   *                     module's `ResolvedModule`.
+   */
+  public registerModuleUsingConformMasks(
+    masksByDef: ReadonlyMap<DefId, readonly UsingConformDirective[]>,
+  ): void {
+    for (const [defId, directives] of masksByDef) {
+      this.moduleUsingConformMasksByDef.set(defId, directives);
+    }
+  }
+
+  /**
+   * Deferred `using conform from m` carried-witness extractions keyed by
+   * the enclosing function's DefId (Spec §11.4.6 #4). Populated during
+   * body checking when a directive's instance expression's type mentions
+   * an interface-bounded generic parameter of the enclosing declaration;
+   * consumed by the Monomorphizer at stamp time, which resolves each
+   * extraction's concrete carried witness and pins it with a span-scoped
+   * mask. Accumulates across modules (DefIds are globally unique).
+   */
+  private readonly carriedWitnessExtractionsByDef: Map<DefId, CarriedWitnessExtraction[]> =
+    new Map();
+
+  /**
+   * The collected deferred carried-witness extractions, keyed by the
+   * enclosing function's DefId — handed to the Monomorphizer (Phase 9),
+   * which resolves and pins them at stamp time (Spec §11.4.6 #4).
+   */
+  public get carriedWitnessExtractionsRef(): ReadonlyMap<
+    DefId,
+    readonly CarriedWitnessExtraction[]
+  > {
+    return this.carriedWitnessExtractionsByDef;
   }
 
   /**
@@ -868,9 +979,18 @@ export class BodyChecker {
     }
     this.inProgress.add(key);
     try {
+      // Snapshot the diagnostics array so the TypedBody records how many
+      // diagnostics THIS body's check window produced. Phase 8's
+      // poison guard uses this to distinguish "poison already diagnosed"
+      // (cascade suppression) from "poison with no explanation" (the
+      // actual leak the E0400 covers).
+      const diagMark: number = this.diagnostics.length + this.effectDiagnostics.length;
       const result: TypedBody = this.checkFunctionBody(defId, decl);
-      this.cache.set(key, result);
-      return result;
+      const bodyDiagnosticCount: number =
+        this.diagnostics.length + this.effectDiagnostics.length - diagMark;
+      const withCount: TypedBody = { ...result, bodyDiagnosticCount };
+      this.cache.set(key, withCount);
+      return withCount;
     } finally {
       this.inProgress.delete(key);
     }
@@ -952,9 +1072,21 @@ export class BodyChecker {
       extendInstanceMethods,
       this.crossModuleTypeResolver,
       sig.whereClauses,
+      this.moduleDefIdByFunDecl.get(defId) ?? null,
+      this.chainRootByFunDecl.get(defId) ?? null,
     );
     bodyContext.isConstFun = isConstFun;
     bodyContext.isMetaFun = isMetaFun;
+    bodyContext.funDefId = defId;
+    bodyContext.registerCarriedWitnessExtraction = (extraction: CarriedWitnessExtraction): void => {
+      let list: CarriedWitnessExtraction[] | undefined =
+        this.carriedWitnessExtractionsByDef.get(defId);
+      if (list === undefined) {
+        list = [];
+        this.carriedWitnessExtractionsByDef.set(defId, list);
+      }
+      list.push(extraction);
+    };
     bodyContext.whereCtfeHost = this.whereCtfeHost;
     // Phase 6 item 8: free names in expanded quote AST resolve against the
     // synthesizing macro's origin module (e.g. `stdout` from `std.println`).
@@ -976,7 +1108,23 @@ export class BodyChecker {
       }
       return "runtime";
     };
-    // Spec §11.2 / audit §2.22: verify the function's own `where`
+    // Master Plan §15.1 #4 / Spec §11.4.2 #4: module-level `using
+    // conform` directives that textually precede this declaration mask
+    // overlapping witnesses for the WHOLE body (their lexical scope is
+    // the remainder of the file). Push them before the body walk; the
+    // body-level directives are pushed at their source position by the
+    // StmtChecker/ExprChecker statement-list walks.
+    const moduleUsingConformMasks: readonly UsingConformDirective[] =
+      this.moduleUsingConformMasksByDef.get(defId) ?? [];
+    for (const directive of moduleUsingConformMasks) {
+      // A directive whose witness never resolved already failed loudly at
+      // its own site (E0801/E0802 in the binding pass); it masks nothing.
+      if (directive.witnessId === "") {
+        continue;
+      }
+      bodyContext.usingConformMasks.push(directive);
+    }
+    // Spec §11.2: verify the function's own `where`
     // clauses are satisfiable in this module (Case 35 is a declaration
     // with no call site — call-site-only checking would miss it).
     if (sig.whereClauses.length > 0) {
@@ -992,8 +1140,30 @@ export class BodyChecker {
         this.whereCtfeHost,
       );
       whereSolver.solve(sig.whereClauses, whereSubsts, decl.span);
+      // Phase 5's `diagnoseUndecidableWhereExprs` already reported a
+      // statically-undecidable predicate for THIS declaration (loop-
+      // invariant — computed once for the whole solver result set).
+      const phase5Undecidable: boolean = this.signatureChecker.errorsRef.some(
+        (se) =>
+          se.defId === defId &&
+          se.code === "E0613" &&
+          se.message === "invalid where predicate (not a decidable compile-time proposition)",
+      );
       for (const d of whereSolver.diagnosticsRef) {
-        this.diagnostics.push(this.attributeDiagnostic(d));
+        // Plan §20.1 diagnostic exactness: the solver's undecidable
+        // fallback re-reports the SAME defect Phase 5 already diagnosed
+        // at the precise clause span — one defect must yield one
+        // diagnostic, so the Phase-7 whole-decl-span spelling is
+        // suppressed. Solver diagnostics of any other shape (conformance
+        // violations, CTFE failures) are Phase 7's exclusive
+        // responsibility and always surface.
+        const isDuplicateUndecidable: boolean =
+          phase5Undecidable &&
+          d.code === "E0613" &&
+          d.message === "invalid where predicate (not a decidable compile-time proposition)";
+        if (!isDuplicateUndecidable) {
+          this.diagnostics.push(this.attributeDiagnostic(d));
+        }
       }
     }
     // Construct the effect checker with the function's effect context.
@@ -1005,6 +1175,7 @@ export class BodyChecker {
       this.signatureChecker,
       effectChecker,
       bodyContext,
+      this.spawnViolationKeys,
     );
     // Phase 6 item 10: attribute generated-syntax diagnostics to the
     // active macro invocation span when expansion context is installed.
@@ -1014,7 +1185,7 @@ export class BodyChecker {
         this.diagnosticExpansion.related,
       );
     }
-    // Spec §6.4.1 / audit §2.3: a `const fun` must not return a
+    // Spec §6.4.1: a `const fun` must not return a
     // heap-owning library type across the CTFE→runtime boundary.
     if (isConstFun && returnType !== null) {
       const retRepr = this.interner.resolve(returnType);
@@ -1026,7 +1197,7 @@ export class BodyChecker {
         });
       }
     }
-    // Spec §4.1 / audit §10.8: reject `Nat` as a runtime return type.
+    // Spec §4.1: reject `Nat` as a runtime return type.
     if (returnType !== null && isNatTypeRepr(this.interner.resolve(returnType))) {
       this.diagnostics.push({
         code: E0424_NAT_RUNTIME_TYPE,
@@ -1061,44 +1232,62 @@ export class BodyChecker {
     // uses, so Tier 3 method resolution can correlate the receiver's
     // TypeVar id back to the matching `where T: ...` clause.
     bodyContext.pushScope();
+    // Bind the function's generic parameters FIRST. This includes the
+    // synthesized `Self` generic parameter of an `extend Iface` method
+    // (the signature checker allocates it together with the implicit
+    // `where Self: Iface` bound so Tier 3 can dispatch interface-self
+    // calls). That binding is AUTHORITATIVE: the nominal-type `Self`
+    // fallback below would otherwise insert a WRONG `Self` first —
+    // e.g. binding `Self` to the RETURN type's DefId for
+    // `extend Reader do fun read_line(self: mut Self) -> String` — and
+    // Tier 3's clause matcher would then compare `Self`=ReturnDefId
+    // against the receiver TypeVar=SyntheticSelfDefId and silently
+    // reject the clause (E0421 on a method that exists on the bound
+    // interface).
+    const hasSyntheticSelfGeneric: boolean = sig.genericParams.some((pid: DefId): boolean => {
+      const sym = this.signatureChecker.defTableRef.lookup(pid);
+      return sym !== undefined && sym.kind === "genericParam" && sym.name === "Self";
+    });
     // Resolve `Self` for methods inside structs/enums/unions/interfaces/conforms/extends.
     let selfDefId: DefId | null = null;
-    if (sig.params.length > 0) {
-      let pTy: TypeRepr = sig.params[0]!.ty;
-      while (
-        pTy.kind === "Ref" ||
-        pTy.kind === "MutBypass" ||
-        pTy.kind === "Ptr" ||
-        pTy.kind === "Maybe"
-      ) {
-        pTy = this.interner.resolve(pTy.inner);
+    if (!hasSyntheticSelfGeneric) {
+      if (sig.params.length > 0) {
+        let pTy: TypeRepr = sig.params[0]!.ty;
+        while (
+          pTy.kind === "Ref" ||
+          pTy.kind === "MutBypass" ||
+          pTy.kind === "Ptr" ||
+          pTy.kind === "Maybe"
+        ) {
+          pTy = this.interner.resolve(pTy.inner);
+        }
+        if (
+          pTy.kind === "Struct" ||
+          pTy.kind === "Enum" ||
+          pTy.kind === "Union" ||
+          pTy.kind === "Opaque"
+        ) {
+          selfDefId = pTy.defId;
+        }
       }
-      if (
-        pTy.kind === "Struct" ||
-        pTy.kind === "Enum" ||
-        pTy.kind === "Union" ||
-        pTy.kind === "Opaque"
-      ) {
-        selfDefId = pTy.defId;
-      }
-    }
-    if (selfDefId === null && sig.returnType !== null) {
-      let rTy: TypeRepr = sig.returnType;
-      while (
-        rTy.kind === "Ref" ||
-        rTy.kind === "MutBypass" ||
-        rTy.kind === "Ptr" ||
-        rTy.kind === "Maybe"
-      ) {
-        rTy = this.interner.resolve(rTy.inner);
-      }
-      if (
-        rTy.kind === "Struct" ||
-        rTy.kind === "Enum" ||
-        rTy.kind === "Union" ||
-        rTy.kind === "Opaque"
-      ) {
-        selfDefId = rTy.defId;
+      if (selfDefId === null && sig.returnType !== null) {
+        let rTy: TypeRepr = sig.returnType;
+        while (
+          rTy.kind === "Ref" ||
+          rTy.kind === "MutBypass" ||
+          rTy.kind === "Ptr" ||
+          rTy.kind === "Maybe"
+        ) {
+          rTy = this.interner.resolve(rTy.inner);
+        }
+        if (
+          rTy.kind === "Struct" ||
+          rTy.kind === "Enum" ||
+          rTy.kind === "Union" ||
+          rTy.kind === "Opaque"
+        ) {
+          selfDefId = rTy.defId;
+        }
       }
     }
     if (selfDefId !== null) {
@@ -1140,6 +1329,19 @@ export class BodyChecker {
     let bodyType: TypeId = this.interner.intern(voidType());
     let diverges: boolean = false;
     const body: FunBody = decl.body as FunBody;
+    // §11.4.6 #4: the function body's textual end, recorded for the
+    // walk — a `using conform from m` directive at function-body level
+    // derives its extraction's lexical range from it. An empty body
+    // (`do end`) has no statement span to record.
+    const bodyListEnd: SourceSpan | null =
+      body.kind === "Expr"
+        ? body.expr.span
+        : body.stmts.length > 0
+          ? body.stmts[body.stmts.length - 1]!.span
+          : null;
+    if (bodyListEnd !== null) {
+      exprChecker.pushStmtListEnd(bodyListEnd);
+    }
     if (body.kind === "Expr") {
       bodyType = exprChecker.checkExpr(body.expr, returnType);
       exprChecker.diagnoseEscapingBorrowClosure(body.expr, body.expr.span);
@@ -1205,7 +1407,13 @@ export class BodyChecker {
         }
       }
     }
-    // Pop the body scope.
+    if (bodyListEnd !== null) {
+      exprChecker.popStmtListEnd();
+    }
+    // Pop the body scope. Module-level and body-level `using conform`
+    // masks die with the body (their lexical scope never escapes the
+    // enclosing function).
+    bodyContext.usingConformMasks.popTo(0);
     bodyContext.popScope();
     // Collect diagnostics from the ExprChecker (Phase 6 item 10 attribution).
     for (const d of exprChecker.diagnosticsRef) {
@@ -1217,11 +1425,14 @@ export class BodyChecker {
     // Run the linear type checker (Phase 7, §13.5). The linear checker
     // verifies that every `Task[T]` binding is consumed by `await`,
     // `cancel`, or `unsafe_detach` before scope exit (E0610). It also
-    // detects Task-with-borrowed-regions moved into MutBypass (E0611),
-    // unsafe_detach of tasks with captured borrows (E0612 / §12.5),
-    // and Unique loans held across `await` (E0710 / Yield Invalidation).
-    // Consumption sites are matched by DefId (audit §10.7), not by name.
-    const moduleScopeForLinear: Scope = moduleScope;
+    // detects Task-with-borrowed-regions moved into MutBypass (E0611)
+    // and unsafe_detach of tasks with captured borrows (E0612 / §12.5).
+    // The E0710 yield check is Phase 8 AsyncBorrowCheck's (§14.8).
+    // Consumption sites are matched by DefId, not by name.
+    // Spec §6.2 file-scoped imports: consumption matching (unsafe_detach)
+    // resolves names through the declaring file's import scope when one
+    // exists — the import binding lives there, not in the module scope.
+    const moduleScopeForLinear: Scope = this.chainRootFor(defId) ?? moduleScope;
     // Bridge the converted `LookupResult<DefId>`-returning resolvers to
     // the legacy `DefId | null` LinearTypeChecker option contract. The
     // const-initializer ternaries below are acceptable coercions per the
@@ -1230,6 +1441,16 @@ export class BodyChecker {
     const unsafeDetachResult: LookupResult<DefId> =
       this.resolveUnsafeDetachDefId(moduleScopeForLinear);
     const unsafeDetachId: DefId | null = unsafeDetachResult.ok ? unsafeDetachResult.value : null;
+    // Spec §12.1: Task[T] bindings are tracked by their TYPECHECKED type
+    // (async-fun calls, `async do` blocks, and `spawn` shapes alike), not
+    // only by the syntactic spawn form. The typing map and the Task
+    // predicate come from the ExprChecker that just typechecked this
+    // body, so the linear pass observes the same types the MIR lowerer
+    // will.
+    const typingForLinear: ReadonlyMap<
+      Expr,
+      { readonly typeId: TypeId; readonly resolvedCalleeDefId: DefId | null }
+    > = exprChecker.peekExprTyping();
     const linearChecker: LinearTypeChecker = new LinearTypeChecker(this.interner, {
       unsafeDetachDefId: unsafeDetachId,
       resolveValuePathDefId: (path: Path): DefId | null => {
@@ -1237,6 +1458,13 @@ export class BodyChecker {
         const id: DefId | null = r.ok ? r.value : null;
         return id;
       },
+      typeOfExpr: (expr: Expr): TypeId | null => {
+        const info = typingForLinear.get(expr);
+        return info !== undefined ? info.typeId : null;
+      },
+      isTaskTypeId: (typeId: TypeId): boolean => exprChecker.isTaskType(typeId),
+      exprCapturesLocalBorrowRegions: (expr: Expr): boolean =>
+        exprChecker.exprCapturesLocalBorrowRegions(expr),
     });
     linearChecker.checkFunction(decl, isAsync);
     for (const d of linearChecker.diagnosticsRef) {
@@ -1256,13 +1484,18 @@ export class BodyChecker {
       stmtCount,
       deferCount: bodyContext.deferStack.length,
       diverges,
+      // Overwritten by typecheckBody with the real diagnostics-window
+      // delta; zero here keeps any direct caller of checkFunctionBody
+      // honest (a body checked without a window is treated as undiagnosed
+      // poison, which fails loud rather than silent).
+      bodyDiagnosticCount: 0,
       exprTyping: exprChecker.takeExprTyping(),
     };
   }
 
   /**
    * Resolve the canonical DefId of `core::unsafe_detach` from a module
-   * scope (audit §10.7). Caches the first successful lookup.
+   * scope. Caches the first successful lookup.
    *
    * @param moduleScope - A module scope that may bind `unsafe_detach`.
    * @returns `LookupResult<DefId>` — succeeds with the DefId when
@@ -1381,6 +1614,17 @@ export interface BodyContext {
    */
   readonly conformanceEnv: ConformanceEnv | null;
   /**
+   * The active `using conform` mask set for this body (Master Plan
+   * §15.1 #4 / Spec §11.4.2 #4). Module-level directives lexically
+   * covering this function are pushed by the BodyChecker for the
+   * whole body walk; body-level `using conform` statements are pushed
+   * by the StmtChecker at their source position (via
+   * {@link ExprChecker.processUsingConformDecl}) and popped when the
+   * enclosing statement list exits. Witness-selection sites consult
+   * it so `E0801` ambiguity has the Spec-mandated recovery path.
+   */
+  readonly usingConformMasks: UsingConformMaskSet;
+  /**
    * The enclosing module's `extendStaticMethods` map, used to resolve
    * qualified static-method calls of the form `TypeName.method()`.
    * May be `null` for tests that don't wire up the extend-static-method
@@ -1423,8 +1667,23 @@ export interface BodyContext {
    */
   readonly whereClauses: readonly WhereClause[];
   /**
+   * The owning module symbol's DefId (§10.2). Phase 7 allocates permanent
+   * DefIds for body-nested declarations anchored to this parent so AMU
+   * canonical-ID linkage can resolve their ownership. `null` only for
+   * contexts constructed without module registration (tests).
+   */
+  readonly moduleDefId: DefId | null;
+  /**
+   * The declaring FILE's import scope (Spec §6.2 file-scoped imports),
+   * when one is interposed between the body scopes and the module scope.
+   * `lookupLocal` against it resolves imported aliases without seeing
+   * function-body locals. `null` when the body roots directly at the
+   * module scope (synthetic/AMU-primed decls, tests).
+   */
+  readonly fileImportScope: Scope | null;
+  /**
    * Whether the enclosing function is a `const fun` (Spec §6.4.1 /
-   * audit §2.4). Call sites inside a const fun may only target other
+   * see the const-fun evaluation rules). Call sites inside a const fun may only target other
    * `const` / `meta` functions.
    */
   readonly isConstFun: boolean;
@@ -1464,12 +1723,31 @@ export interface BodyContext {
    * @returns `"meta"` / `"const"` / `"runtime"` / `"extern"`.
    */
   funKindOf(defId: DefId): "meta" | "const" | "runtime" | "extern";
+  /**
+   * The enclosing function's own DefId (the `typecheckBody` query key).
+   * `null` only for contexts constructed outside a function walk (tests).
+   * `using conform from m` directives (Spec §11.4.6 #4) key their
+   * deferred carried-witness extractions on it for Phase 9.
+   */
+  funDefId: DefId | null;
+  /**
+   * Register a deferred `using conform from m` carried-witness
+   * extraction for the enclosing function (Spec §11.4.6 #4). Resolved
+   * and pinned at Phase 9 stamp time via the Monomorphizer.
+   */
+  registerCarriedWitnessExtraction(extraction: CarriedWitnessExtraction): void;
   /** Push a child scope. */
   pushScope(): void;
   /** Pop the current scope. */
   popScope(): void;
-  /** Bind a local name into the current scope (value namespace). */
-  bindLocal(name: string, type: TypeId, mutable?: boolean): void;
+  /** Bind a local name into the current scope (value namespace).
+   *
+   * `hygieneId` threads the §11.7 hygiene tag of the
+   * declaring pattern through to `Scope.insert`, so a macro expansion's
+   * `var f` is keyed `f#hN` and can coexist with a user's bare `f`.
+   * Untagged (undefined/0) bindings keep the bare-name key.
+   */
+  bindLocal(name: string, type: TypeId, mutable?: boolean, hygieneId?: number): void;
   /**
    * Whether a currently-bound local is mutable (`var`).
    * Fails with `NotFound` when `name` is not a local in the scope chain.
@@ -1480,7 +1758,7 @@ export interface BodyContext {
    */
   isLocalMutable(name: string): LookupResult<boolean>;
   /**
-   * Mark a local as holding a Unique-capture closure (audit §2.2).
+   * Mark a local as holding a Unique-capture closure.
    */
   markUniqueCaptureLocal(name: string): void;
   /**
@@ -1577,6 +1855,16 @@ export interface BodyContext {
 class BodyContextImpl implements BodyContext {
   /** The scope stack (top of stack = current scope). */
   private readonly scopeStack: Scope[] = [];
+  /**
+   * The REAL module scope (module-top declarations). Distinct from the
+   * scope-stack bottom when §6.2 file-scoped imports interpose a file
+   * import scope as the chain root: `moduleScope`-getter consumers use
+   * `lookupLocal` against module-top tables, while chain walks from
+   * `currentScope` traverse the file scope first.
+   */
+  private readonly moduleScopeRef: Scope;
+  /** The declaring file's import scope, or `null` (see BodyContext). */
+  readonly fileImportScope: Scope | null;
   /** The defer expression stack (LIFO). */
   readonly deferStack: Expr[] = [];
   /**
@@ -1589,11 +1877,11 @@ class BodyContextImpl implements BodyContext {
   private readonly localTypes: Map<DefId, TypeId> = new Map();
   /**
    * Side table mapping local names to mutability (`true` = `var`,
-   * `false` = `let`). Spec §5.1 / audit §2.1.
+   * `false` = `let`). Spec §5.1
    */
   private readonly localMutability: Map<string, boolean> = new Map();
   /**
-   * Locals that hold Unique-capture closures (audit §2.2). Calling
+   * Locals that hold Unique-capture closures. Calling
    * through a `let`-bound name in this set is forbidden.
    */
   private readonly uniqueCaptureLocals: Set<string> = new Set();
@@ -1630,6 +1918,11 @@ class BodyContextImpl implements BodyContext {
    */
   readonly conformanceEnv: ConformanceEnv | null;
   /**
+   * The active `using conform` mask set for this body (Master Plan
+   * §15.1 #4 / Spec §11.4.2 #4). See {@link BodyContext.usingConformMasks}.
+   */
+  readonly usingConformMasks: UsingConformMaskSet = new UsingConformMaskSet();
+  /**
    * The enclosing module's `extendStaticMethods` map, used to resolve
    * qualified static-method calls of the form `TypeName.method()`.
    */
@@ -1657,6 +1950,13 @@ class BodyContextImpl implements BodyContext {
    */
   readonly whereClauses: readonly WhereClause[];
   /**
+   * The owning module symbol's DefId (§10.2). Phase 7 allocates permanent
+   * DefIds for body-nested declarations anchored to this parent so AMU
+   * canonical-ID linkage can resolve their ownership. `null` only for
+   * contexts constructed without module registration (tests).
+   */
+  readonly moduleDefId: DefId | null;
+  /**
    * Whether the enclosing function is a `const fun` (Spec §6.4.1).
    * When true, call sites may only target other `const`/`meta` functions.
    */
@@ -1670,8 +1970,8 @@ class BodyContextImpl implements BodyContext {
    */
   whereCtfeHost: WhereCtfeHost | null;
   /**
-   * Origin-module name resolver for expanded quote free names
-   * (Phase 6 item 8). Defaults to `notFound<DefId>()` until wired by
+   * Origin-module name resolver for expanded quote free names.
+   * Defaults to `notFound<DefId>()` until wired by
    * BodyChecker.
    */
   resolveOriginModuleName: (
@@ -1681,9 +1981,27 @@ class BodyContextImpl implements BodyContext {
   ) => LookupResult<DefId>;
   /**
    * Classify a callee DefId as `meta` / `const` / `runtime` / `extern`
-   * for const-fun purity checks (audit §2.4).
+   * for const-fun purity checks.
    */
   funKindOf: (defId: DefId) => "meta" | "const" | "runtime" | "extern";
+  /**
+   * The enclosing function's own DefId (the `typecheckBody` query key).
+   * `null` only for contexts constructed outside a function walk (tests).
+   * `using conform from m` directives (Spec §11.4.6 #4) key their
+   * deferred carried-witness extractions on it for Phase 9.
+   */
+  funDefId: DefId | null = null;
+  /**
+   * Register a deferred `using conform from m` carried-witness
+   * extraction for the enclosing function (Spec §11.4.6 #4). Wired by
+   * the BodyChecker's `checkFunctionBody` to the per-function
+   * extraction collector; defaults to a no-op (tests).
+   */
+  registerCarriedWitnessExtraction: (extraction: CarriedWitnessExtraction) => void = (
+    _extraction: CarriedWitnessExtraction,
+  ): void => {
+    void _extraction;
+  };
 
   /**
    * Construct a `BodyContextImpl`.
@@ -1741,7 +2059,13 @@ class BodyContextImpl implements BodyContext {
     extendInstanceMethods: ReadonlyMap<string, DefId> | null = null,
     crossModuleTypeResolver: CrossModuleTypeResolver = nullCrossModuleTypeResolver(),
     whereClauses: readonly WhereClause[] = [],
+    moduleDefId: DefId | null = null,
+    chainRootScope: Scope | null = null,
   ) {
+    this.moduleScopeRef = moduleScope;
+    this.fileImportScope =
+      chainRootScope !== null && chainRootScope !== moduleScope ? chainRootScope : null;
+    this.scopeStack.push(chainRootScope ?? moduleScope);
     this.returnType = returnType;
     this.raisesSet = raisesSet;
     this.conformanceEnv = conformanceEnv;
@@ -1760,7 +2084,7 @@ class BodyContextImpl implements BodyContext {
     this.extendInstanceMethods = extendInstanceMethods;
     this.crossModuleTypeResolver = crossModuleTypeResolver;
     this.whereClauses = whereClauses;
-    this.scopeStack.push(moduleScope);
+    this.moduleDefId = moduleDefId;
     this.initialContext = makeFunctionEffectContext(raisesSet, isAsync, isUnsafe);
     this.isConstFun = false;
     this.isMetaFun = false;
@@ -1771,14 +2095,9 @@ class BodyContextImpl implements BodyContext {
     };
   }
 
-  /** The module-top scope (bottom of the stack). */
+  /** The module-top scope (module-top declarations; `lookupLocal` target). */
   public get moduleScope(): Scope {
-    const bottom: Scope | undefined = this.scopeStack[0];
-    if (bottom === undefined) {
-      // Unreachable: the stack is initialized with the module scope.
-      return new ScopeClass(null);
-    }
-    return bottom;
+    return this.moduleScopeRef;
   }
 
   /** The current scope (top of the stack). */
@@ -1811,7 +2130,7 @@ class BodyContextImpl implements BodyContext {
    * @param mutable  - Whether the binding is `var` (`true`) or `let`
    *                   (`false`). Defaults to `false`.
    */
-  public bindLocal(name: string, type: TypeId, mutable: boolean = false): void {
+  public bindLocal(name: string, type: TypeId, mutable: boolean = false, hygieneId?: number): void {
     if (name === "_") {
       return;
     }
@@ -1822,7 +2141,7 @@ class BodyContextImpl implements BodyContext {
     // all bindings in this body (Spec §6.4: each local binding receives
     // a distinct DefId).
     const ephemeralId: DefId = this.allocEphemeralDefId();
-    this.currentScope.insert("value", name, ephemeralId, SYNTHETIC_SPAN_PLACEHOLDER);
+    this.currentScope.insert("value", name, ephemeralId, SYNTHETIC_SPAN_PLACEHOLDER, hygieneId);
     // Record the local's TypeId in the side table so that downstream
     // `localTypeOf(ephemeralId)` queries can recover the type without
     // going through `signatureOf(DefId)` (which only knows about
@@ -1847,7 +2166,7 @@ class BodyContextImpl implements BodyContext {
   }
 
   /**
-   * Mark a local as holding a Unique-capture closure (audit §2.2).
+   * Mark a local as holding a Unique-capture closure.
    *
    * @param name - The local name.
    */

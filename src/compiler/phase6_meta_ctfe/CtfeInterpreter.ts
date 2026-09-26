@@ -4,7 +4,7 @@
  *
  * Compile-Time Function Evaluation (CTFE) interpreter.
  *
- * Per Master Plan §12.4 / remediation Phase 2, CTFE evaluates MIR produced
+ * Per Master Plan §12.4, CTFE evaluates MIR produced
  * exclusively by Phase 8 `mir_of`. There is no private AST→MIR builder.
  *
  * The interpreter inherits from {@link MetaVm} and shares the AST arena,
@@ -29,7 +29,7 @@ export type FunKindProvider = (defId: DefId) => "meta" | "const" | "runtime" | "
 
 /**
  * Async MIR demand callback: resolves a DefId to Phase-8 `mir_of` result
- * through the active query context (remediation Phase 2 item 9).
+ * through the active query context.
  */
 export type AsyncMirDemander = (defId: DefId) => Promise<LookupResult<MirFunction>>;
 
@@ -77,7 +77,7 @@ export class CtfeInterpreter extends MetaVm {
 
   /**
    * Access the QuoteExpander that owns quote compilation and arena
-   * construction (remediation Phase 5).
+   * construction.
    *
    * @returns The bound {@link QuoteExpander}.
    */
@@ -101,15 +101,6 @@ export class CtfeInterpreter extends MetaVm {
    * @param _resolver - Unused.
    */
   public setFieldIndexResolver(_resolver: ((fieldName: string) => number | null) | null): void {
-    void _resolver;
-  }
-
-  /**
-   * Enum-variant resolvers are unused after private AST→MIR removal (no-op).
-   *
-   * @param _resolver - Unused.
-   */
-  public setEnumVariantIndexResolver(_resolver: ((key: string) => number | null) | null): void {
     void _resolver;
   }
 

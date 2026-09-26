@@ -165,6 +165,20 @@ const RECOGNIZED_INTRINSIC_OPS: ReadonlySet<string> = new Set<string>([
   "array_len",
   "span_len",
   "span_ptr",
+  // Capability-gated host operations (§11.5 / §14.6.3): the MetaVm's
+  // interception table dispatches these by name and the defining
+  // package's `meta_capabilities` record gates every dispatch with
+  // E0401. They are compiler builtins, not C operators, and are legal
+  // `@intrinsic` names so meta/const code can reach the sandboxed host
+  // services the manifest grant exists to authorize.
+  "env_get",
+  "env_var",
+  "read_env",
+  "fs_read",
+  "file_read",
+  "fs_write",
+  "file_write",
+  "net_fetch",
 ]);
 
 /**
@@ -187,12 +201,7 @@ const AUTO_DERIVABLE_INTERFACES: ReadonlySet<string> = new Set<string>([
  * The set of attribute names that are valid on struct / enum / union
  * declarations (layout attributes).
  */
-const LAYOUT_ATTRIBUTES: ReadonlySet<string> = new Set<string>([
-  "repr",
-  "packed",
-  "align",
-  "derive",
-]);
+const LAYOUT_ATTRIBUTES: ReadonlySet<string> = new Set<string>(["repr", "packed", "align"]);
 
 /**
  * The set of attribute names that are valid on function declarations.
@@ -232,9 +241,16 @@ export class AttributeEval {
    * @param errors - The shared error accumulator.
    * @param defId  - The DefId of the declaration being evaluated.
    */
-  public constructor(errors: SignatureError[], defId: bigint | null) {
+  private readonly resolveMacroName: ((name: string) => boolean) | null;
+
+  public constructor(
+    errors: SignatureError[],
+    defId: bigint | null,
+    resolveMacroName?: (name: string) => boolean,
+  ) {
     this.errors = errors;
     this.defId = defId;
+    this.resolveMacroName = resolveMacroName ?? null;
   }
 
   /**
@@ -277,6 +293,19 @@ export class AttributeEval {
       this.emitError(
         E0410_ATTRIBUTE_INVALID_TARGET,
         `Attribute @${name} is only valid on struct / enum / union declarations; got ${decl.kind}`,
+        attr.span,
+      );
+      return;
+    }
+    // `@derive` declares interface conformance. It is meaningful on
+    // struct-like declarations AND on type aliases — in particular on
+    // `opaque type` declarations (Spec §11.5/§11.6: AST handles are
+    // by-value arena objects and carry `@derive(Copy)` to declare
+    // their value semantics under the §5.2 Move Rules).
+    if (name === "derive" && !isStructLike && !isTypeAlias) {
+      this.emitError(
+        E0410_ATTRIBUTE_INVALID_TARGET,
+        `Attribute @${name} is only valid on struct / enum / union / opaque type declarations; got ${decl.kind}`,
         attr.span,
       );
       return;
@@ -383,10 +412,22 @@ export class AttributeEval {
       }
       return;
     }
-    // Unknown attribute: not necessarily an error (custom attributes are
-    // permitted for tooling); silently accept.
+    // Spec §13.2: "Unknown annotations are compile errors unless provided
+    // by imported meta packages." A meta package provides an attribute by
+    // declaring a `meta fun` with the attribute's name — i.e. a macro-
+    // namespace binding reachable from this module's scope chain. Names
+    // that resolve there are meta-provided and accepted; everything else
+    // is a compile error (previously silently accepted).
     void isInterface;
     void isTypeAlias;
+    if (this.resolveMacroName !== null && this.resolveMacroName(name)) {
+      return;
+    }
+    this.emitError(
+      E0410_ATTRIBUTE_INVALID_TARGET,
+      `unknown attribute @${name}: not a compiler-recognized annotation and not provided by an imported meta package (Spec §13.2)`,
+      attr.span,
+    );
   }
 
   /**

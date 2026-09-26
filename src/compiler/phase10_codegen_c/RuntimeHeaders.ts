@@ -33,15 +33,26 @@
  */
 
 import { readFileSync, existsSync } from "node:fs";
-import { resolve } from "node:path";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import type { PanicStrategy } from "../common/PanicStrategy";
 
 /**
  * The path to the embedded C runtime header directory.
  *
  * Per Master Plan §2 Repository Layout, the runtime headers live at
- * `src/libaster/c_runtime/`.
+ * `src/libaster/c_runtime/`. The path is derived from this module's own
+ * location (the same discipline as `CompilerBuildStamp.projectRootDir`)
+ * so builds are independent of the compiler process's working directory:
+ * a CWD-relative `resolve("src/libaster/c_runtime")` silently degraded
+ * every standalone build launched outside the repository root to a
+ * stub-header output that failed at the host C compiler.
  */
-export const RUNTIME_HEADERS_DIR: string = resolve("src/libaster/c_runtime");
+export const RUNTIME_HEADERS_DIR: string = resolve(
+  dirname(dirname(dirname(fileURLToPath(import.meta.url)))),
+  "libaster",
+  "c_runtime",
+);
 
 /**
  * The file name of the master prelude header emitted into the output
@@ -60,6 +71,22 @@ export const EXECUTOR_HEADER_NAME: string = "aster_executor.h";
  * `src/libaster/c_runtime/`).
  */
 export const ATOMICS_HEADER_NAME: string = "aster_atomics.h";
+
+/**
+ * Feature-test macro block emitted before every system include in every
+ * generated C file.
+ *
+ * The driver compiles with `-std=c11` (strict ANSI mode), and strict mode
+ * hides POSIX declarations (`sched_yield`, `nanosleep`) from the C library
+ * headers unless a feature-test macro is defined before the first system
+ * header. The guard lets an earlier definition in the including file win.
+ */
+export const POSIX_FEATURE_TEST_MACROS: string = `/* Feature-test macros precede every system include so strict -std=c11
+ * translations still declare the POSIX interfaces the runtime uses. */
+#if !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
+`;
 
 /**
  * The file name of the single-translation-unit runtime definitions
@@ -108,31 +135,40 @@ export function readAtomicsHeader(): string {
  *
  * The prelude contains:
  *
- *  1. The ZST macros (Master Plan §16.2.1).
- *  2. The primitive type typedefs (§17.1).
- *  3. The span/text/bytes typedefs (§17.2).
- *  4. The Range/RangeInclusive typedefs (§17.22).
- *  5. The panic/unwind runtime (§17.9): the thread-local unwind chain,
- *     the `aster_panic()` macro, and the `aster_is_unwinding()`
- *     intrinsic.
- *  6. The checked-arithmetic runtime helpers (§17.11).
- *  7. The bounds-checking runtime helpers (§17.12).
- *  8. The common closure/task vtable typedefs (§17.7, §17.13).
+ *  1. The compiler-family portability macros (§6.2.1 compiler matrix).
+ *  2. The ZST macros (Master Plan §16.2.1).
+ *  3. The primitive type typedefs (§17.1).
+ *  4. The span/text/bytes typedefs (§17.2).
+ *  5. The Range/RangeInclusive typedefs (§17.22).
+ *  6. The panic runtime (§7.6.1 / §17.9): the `aster_panic()` macro and
+ *     the `aster_is_unwinding()` intrinsic. Under the default `"unwind"`
+ *     strategy this includes the thread-local unwind chain (`setjmp`/
+ *     `longjmp` frames); under `"abort"` the unwind chain is absent and
+ *     a panic halts the process at the panic site (Spec §7.6.1:
+ *     unwinding completely disabled, all destructors bypassed).
+ *  7. The checked-arithmetic runtime helpers (§17.11).
+ *  8. The bounds-checking runtime helpers (§17.12).
+ *  9. The common closure/task vtable typedefs (§17.7, §17.13).
  *
  * The prelude is included by EVERY generated `.c` file via the standard
  * preamble. It is emitted exactly once per build.
  *
+ * @param panicStrategy - The selected panic strategy. Must be passed
+ *                        explicitly by every caller (a defaulted
+ *                        parameter would let a call site silently keep the
+ *                        unwind machinery alive under `--panic abort`).
  * @returns The full text of `aster_prelude.h`.
  */
-export function generatePreludeHeader(): string {
+export function generatePreludeHeader(panicStrategy: PanicStrategy): string {
   const parts: string[] = [];
   parts.push(PRELUDE_HEADER_BANNER);
+  parts.push(PRELUDE_PORTABILITY_MACROS);
   parts.push(PRELUDE_ZST_MACROS);
   parts.push(PRELUDE_PRIMITIVE_TYPES);
   parts.push(PRELUDE_SPAN_TEXT_BYTES);
   parts.push(PRELUDE_RANGE_TYPES);
   parts.push(PRELUDE_TYPEINFO_VTABLE);
-  parts.push(PRELUDE_UNWIND_RUNTIME);
+  parts.push(panicStrategy === "abort" ? PRELUDE_PANIC_ABORT_RUNTIME : PRELUDE_UNWIND_RUNTIME);
   parts.push(PRELUDE_CHECKED_ARITHMETIC);
   parts.push(PRELUDE_BOUNDS_CHECKS);
   parts.push(PRELUDE_CLOSURE_TASK_VTABLES);
@@ -155,9 +191,33 @@ export function generatePreludeHeader(): string {
  * prelude previously used as in-header initializers, so the runtime
  * semantics are unchanged.
  *
+ * Under the `"abort"` panic strategy the prelude declares no unwind
+ * globals (Spec §7.6.1: unwinding completely disabled), so this file
+ * defines nothing — it is still emitted (with an explanatory comment)
+ * to keep the per-build file set and link invocation stable.
+ *
+ * @param panicStrategy - The selected panic strategy (passed explicitly;
+ *                        see {@link generatePreludeHeader}).
  * @returns The full text of `aster_runtime.c`.
  */
-export function generateRuntimeC(): string {
+export function generateRuntimeC(panicStrategy: PanicStrategy): string {
+  if (panicStrategy === "abort") {
+    return `/*
+ * aster_runtime.c — Aster-generated runtime definitions file.
+ *
+ * This file is generated by the asterc compiler. Do not edit by hand.
+ *
+ * Built with --panic abort (Spec §7.6.1): unwinding is completely
+ * disabled, so there are no thread-local unwind globals to define —
+ * the prelude declares none and a panic aborts at the panic site.
+ * This translation unit is still emitted (empty) so the per-build
+ * file set and the link invocation remain stable across strategies.
+ */
+${POSIX_FEATURE_TEST_MACROS}
+#include "aster_executor.h"
+#include "aster_prelude.h"
+`;
+  }
   return `/*
  * aster_runtime.c — Aster-generated runtime definitions file.
  *
@@ -172,6 +232,7 @@ export function generateRuntimeC(): string {
  * .c files. It carries no executable code beyond the three definitions
  * and exists solely to satisfy the linker.
  */
+${POSIX_FEATURE_TEST_MACROS}
 #include "aster_executor.h"
 #include "aster_prelude.h"
 
@@ -212,14 +273,16 @@ const PRELUDE_HEADER_BANNER: string = `/*
 #ifndef ASTER_PRELUDE_H
 #define ASTER_PRELUDE_H
 
+${POSIX_FEATURE_TEST_MACROS}
 #include <stdint.h>
 #include <stddef.h>
 #include <stdbool.h>
 #include <limits.h>
-#include <setjmp.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
+/* <setjmp.h> is included only by the unwind-strategy panic runtime
+ * block below; --panic abort builds never reference setjmp/longjmp. */
 
 /* NOTE: aster_executor.h is NOT included here. It is included by each
  * .c file's standard preamble (before this header is reached via
@@ -261,6 +324,24 @@ const PRELUDE_ZST_MACROS: string = `
 /* The canonical ZST value type (Aster Void in value position). */
 typedef struct { ASTER_ZST_MEMBER; } aster_void_t;`;
 
+const PRELUDE_PORTABILITY_MACROS: string = `/* ============================================================================
+ * Compiler-family portability macros (Master Plan §6.2.1 compiler matrix).
+ * ========================================================================== */
+#if defined(__GNUC__) || defined(__clang__)
+#define ASTER_UNUSED             __attribute__((unused))
+#define ASTER_PACK_PUSH
+#define ASTER_PACKED_STRUCT_ATTR __attribute__((packed))
+#define ASTER_PACK_POP
+#define ASTER_ALIGNED_STRUCT(n)  struct __attribute__((aligned(n)))
+#else
+#define ASTER_UNUSED
+#define ASTER_PACK_PUSH          __pragma(pack(push, 1))
+#define ASTER_PACKED_STRUCT_ATTR
+#define ASTER_PACK_POP           __pragma(pack(pop))
+#define ASTER_ALIGNED_STRUCT(n)  __declspec(align(n)) struct
+#endif
+`;
+
 const PRELUDE_PRIMITIVE_TYPES: string = `
 /* ============================================================================
  * Primitive type typedefs (Master Plan §17.1).
@@ -278,9 +359,17 @@ typedef int64_t  aster_I64_t;
 #if defined(__SIZEOF_INT128__)
 typedef __int128          aster_I128_t;
 typedef unsigned __int128 aster_U128_t;
+#elif defined(_MSC_VER)
+/* MSVC has no __int128: the soft two-limb struct carries an explicit
+ * 16-byte alignment so the C layout matches the transpiler's computed
+ * align_of(I128/U128) = 16 (Master Plan §17.1). */
+typedef __declspec(align(16)) struct { uint64_t lo; uint64_t hi; } aster_I128_t;
+typedef __declspec(align(16)) struct { uint64_t lo; uint64_t hi; } aster_U128_t;
 #else
-typedef struct { uint64_t lo; uint64_t hi; } aster_I128_t;
-typedef struct { uint64_t lo; uint64_t hi; } aster_U128_t;
+/* Other targets without a native 128-bit type keep the same 16-byte
+ * alignment contract through the aligned attribute. */
+typedef struct __attribute__((aligned(16))) { uint64_t lo; uint64_t hi; } aster_I128_t;
+typedef struct __attribute__((aligned(16))) { uint64_t lo; uint64_t hi; } aster_U128_t;
 #endif
 typedef uint8_t  aster_U8_t;
 typedef uint16_t aster_U16_t;
@@ -315,10 +404,13 @@ const PRELUDE_SPAN_TEXT_BYTES: string = `
  * enable zero-overhead conversions and standard C library string
  * interop (Spec §4.1).
  *
- * Shared borrows (\`ref Text\` / \`ref Bytes\`) use the \`const\`-qualified
- * data pointer variants so C callers cannot mutate through a shared
- * Aster borrow without a cast (Spec §17.2). Owned / mutable views keep
- * the non-const \`aster_text_t\` / \`aster_bytes_t\` forms.
+ * §17.2 is explicit that \`data_ptr\` does NOT use the C \`const\` keyword
+ * even for shared borrows ("Aster's type system handles all mutation
+ * bounds checking. Emitting \`const\` would cause noisy compiler warnings
+ * during valid safe pointer casting/reborrowing operations"), so a
+ * single non-const typedef family serves \`Text\` / \`Bytes\` / \`ref Text\` /
+ * \`ref Bytes\` alike — there are deliberately NO const-qualified
+ * \`_ref_\` variant structs.
  * ========================================================================== */
 typedef struct aster_span_uint8_t_t_s {
     uint8_t* data_ptr;
@@ -327,16 +419,7 @@ typedef struct aster_span_uint8_t_t_s {
 
 typedef aster_span_uint8_t_t aster_text_t;
 typedef aster_span_uint8_t_t aster_bytes_t;
-
-typedef struct {
-    const uint8_t* data_ptr;
-    size_t         len;
-} aster_text_ref_t;
-
-typedef struct {
-    const uint8_t* data_ptr;
-    size_t         len;
-} aster_bytes_ref_t;`;
+`;
 
 const PRELUDE_RANGE_TYPES: string = `
 /* ============================================================================
@@ -387,7 +470,55 @@ typedef struct {
     size_t               fields_len;
 } aster_TypeInfo_t;`;
 
+/**
+ * The panic runtime emitted under `--panic abort` (Spec §7.6.1):
+ * unwinding is completely disabled — destructors are bypassed on the
+ * panic path and the process halts instantly at the panic site.
+ *
+ * No unwind-chain machinery exists in this mode: no `_aster_unwind_frame_t`,
+ * no thread-local globals, no `setjmp`/`longjmp`, no
+ * `_aster_continue_unwind`. The diagnostic surface (`aster_panic()`
+ * printing file/line/message) and the §17.9 intrinsic surface
+ * (`aster_is_unwinding()`, `aster_panic_message()`) are preserved;
+ * in this mode `aster_is_unwinding()` is constantly false because a
+ * panic never unwinds — it terminates the process.
+ */
+const PRELUDE_PANIC_ABORT_RUNTIME: string = `
+/* ============================================================================
+ * Panic runtime — --panic abort (Spec §7.6.1).
+ *
+ * Unwinding is COMPLETELY DISABLED: a panic prints its diagnostic and
+ * halts the process instantly at the panic site. All destructors
+ * (defer blocks / Finalizer methods) are bypassed on the panic path.
+ * Safe code must never rely on panic unwinding for memory safety —
+ * it is strictly a mechanism for clean teardown of resources, and
+ * this mode opts out of it entirely.
+ *
+ * There is intentionally NO unwind chain here: no setjmp/longjmp, no
+ * thread-local frame stack. aster_is_unwinding() is constantly false
+ * because no unwinding can ever be in progress.
+ * ========================================================================== */
+static inline ASTER_UNUSED _Noreturn void _aster_panic_impl(const char* msg, const char* file, int line) {
+    fprintf(stderr, "panic at %s:%d: %s\\n", file, line, msg);
+    /* Process termination flushes stdio: buffered stdout written before
+     * the panic must not be silently lost to abort() (which itself
+     * never flushes). */
+    fflush(NULL);
+    abort();
+}
+#define aster_panic(msg) _aster_panic_impl((msg), __FILE__, __LINE__)
+
+static inline uint8_t aster_is_unwinding(void) {
+    return 0;
+}
+
+static inline const char* aster_panic_message(void) {
+    return (const char*)NULL;
+}`;
+
 const PRELUDE_UNWIND_RUNTIME: string = `
+#include <setjmp.h>
+
 /* ============================================================================
  * Panic and Unwinding runtime (Master Plan §17.9).
  *
@@ -418,9 +549,10 @@ static inline const char* aster_panic_message(void) {
     return _aster_panic_msg;
 }
 
-static inline __attribute__((unused)) _Noreturn void _aster_panic_impl(const char* msg, const char* file, int line) {
+static inline ASTER_UNUSED _Noreturn void _aster_panic_impl(const char* msg, const char* file, int line) {
     if (_aster_is_unwinding) {
         fprintf(stderr, "Double panic detected during unwinding, aborting\\n");
+        fflush(NULL);
         abort();
     }
     _aster_is_unwinding = 1;
@@ -429,6 +561,11 @@ static inline __attribute__((unused)) _Noreturn void _aster_panic_impl(const cha
     if (_aster_unwind_top != NULL) {
         longjmp(_aster_unwind_top->_jb, 1);
     }
+    /* Process termination flushes stdio: buffered stdout written before
+     * the panic must not be silently lost to abort(). (abort() itself
+     * never flushes; exit()-style termination semantics apply here
+     * because the panic diagnostic path has already run.) */
+    fflush(NULL);
     abort();
 }
 #define aster_panic(msg) _aster_panic_impl((msg), __FILE__, __LINE__)
@@ -437,10 +574,11 @@ static inline __attribute__((unused)) _Noreturn void _aster_panic_impl(const cha
  * has executed. Called from the cleanup label of a function that
  * observed _aster_is_unwinding.
  */
-static inline __attribute__((unused)) _Noreturn void _aster_continue_unwind(void) {
+static inline ASTER_UNUSED _Noreturn void _aster_continue_unwind(void) {
     if (_aster_unwind_top != NULL) {
         longjmp(_aster_unwind_top->_jb, 1);
     }
+    fflush(NULL);
     abort();
 }`;
 
@@ -462,7 +600,7 @@ interface IntegerHelperSpec {
 
 /**
  * Specs for every Aster integer type that requires checked / wrapping /
- * shift helpers (Master Plan §17.11; audit §3.1–§3.3).
+ * shift helpers (Master Plan §17.11).
  *
  * `I128` / `U128` are handled separately because their representation
  * depends on `__SIZEOF_INT128__`.
@@ -483,11 +621,18 @@ const INTEGER_HELPER_SPECS: readonly IntegerHelperSpec[] = [
 /**
  * Emit checked +, -, *, /, rem helpers for one integer width.
  *
+ * Signed division has a second overflow shape besides division by zero:
+ * `MIN / -1` (and `MIN % -1`, computed by the same hardware divide) is
+ * undefined behavior in C because the quotient does not fit the type.
+ * Spec §7.7 mandates a deterministic panic for integer overflow, so for
+ * signed widths the div/rem helpers trap that shape as "Integer
+ * overflow", exactly like the checked add/sub/mul helpers.
+ *
  * @param spec - The integer width descriptor.
  * @returns C source for the helpers.
  */
 function emitCheckedHelpers(spec: IntegerHelperSpec): string {
-  const { suffix, cType } = spec;
+  const { suffix, cType, bits, signed } = spec;
   const lines: string[] = [];
   for (const [op, builtin] of [
     ["add", "add"],
@@ -502,13 +647,21 @@ function emitCheckedHelpers(spec: IntegerHelperSpec): string {
       `}`,
     );
   }
+  // The most-negative value of the signed C type, from <stdint.h>
+  // (fixed widths) — INTPTR_MIN covers the pointer-sized `isize`.
+  const signedMinExpr: string = bits === 0 ? "INTPTR_MIN" : `INT${bits}_MIN`;
+  const divOverflowGuard: readonly string[] = signed
+    ? [`    if (b == (${cType})-1 && a == ${signedMinExpr}) aster_panic("Integer overflow");`]
+    : [];
   lines.push(
     `static inline ${cType} _aster_div_${suffix}(${cType} a, ${cType} b) {`,
     `    if (b == (${cType})0) aster_panic("Division by zero");`,
+    ...divOverflowGuard,
     `    return a / b;`,
     `}`,
     `static inline ${cType} _aster_rem_${suffix}(${cType} a, ${cType} b) {`,
     `    if (b == (${cType})0) aster_panic("Division by zero");`,
+    ...divOverflowGuard,
     `    return a % b;`,
     `}`,
   );
@@ -567,7 +720,7 @@ function emitShiftHelpers(spec: IntegerHelperSpec): string {
  * On GCC/Clang (`__SIZEOF_INT128__`) these use `__int128` with the
  * same `__builtin_*_overflow` pattern as narrower widths. On platforms
  * without native 128-bit integers the soft `lo`/`hi` struct path is
- * used (Master Plan §17.11; audit §3.1).
+ * used (Master Plan §17.11).
  *
  * @returns C source for the 128-bit helpers.
  */
@@ -591,10 +744,12 @@ static inline aster_I128_t _aster_mul_i128(aster_I128_t a, aster_I128_t b) {
 }
 static inline aster_I128_t _aster_div_i128(aster_I128_t a, aster_I128_t b) {
     if (b == 0) aster_panic("Division by zero");
+    if (b == (aster_I128_t)-1 && a == (aster_I128_t)(0 - ((aster_U128_t)1 << 127))) aster_panic("Integer overflow");
     return a / b;
 }
 static inline aster_I128_t _aster_rem_i128(aster_I128_t a, aster_I128_t b) {
     if (b == 0) aster_panic("Division by zero");
+    if (b == (aster_I128_t)-1 && a == (aster_I128_t)(0 - ((aster_U128_t)1 << 127))) aster_panic("Integer overflow");
     return a % b;
 }
 static inline aster_I128_t _aster_wrap_add_i128(aster_I128_t a, aster_I128_t b) {
@@ -868,7 +1023,7 @@ static inline size_t _aster_bounds_check(size_t idx, size_t len) {
     if (idx >= len) aster_panic("Index out of bounds");
     return idx;
 }
-/* Per Master Plan §1.1 Issue 4: failable indexing helper.
+/* Per Master Plan §1.1: failable indexing helper.
  * Returns 1 (true) if idx < len, 0 (false) otherwise.
  * Used by the C codegen for the failable index pattern a[?i]
  * (Spec §7.8) to decide between Maybe.some and Maybe.none
@@ -976,8 +1131,11 @@ static inline void* _aster_spawn_value(const void* value, size_t size) {
 
 /* ---------------------------------------------------------------------------
  * _aster_await_task — blocking wait used only from synchronous C (sync
- * await, and implicit drive of an async fun constructor). Master Plan
- * §17.13: this is the only blocking-await site.
+ * await, and implicit drive of an async fun constructor). Spec §14.7.1
+ * keeps main strictly synchronous while mandating that async work be
+ * drivable through primitives that "explicitly block the main thread to
+ * poll tasks to completion"; Spec §12.7.2 supplies the join hooks this
+ * implements.
  *
  * Spawned tasks complete on a worker thread; this helper joins through
  * aster_poll_spawned and must not call vtable->poll (that would race
@@ -1016,62 +1174,168 @@ const PRELUDE_FOOTER: string = `
 `;
 
 /**
+ * The signature form of the user's `main` function, derived from its
+ * resolved {@link Signature} (Spec §14.7.1 restricts `main` to exactly
+ * four forms; the wrapper adapts to the declared form).
+ */
+export interface MainWrapperForm {
+  /**
+   * Whether `main` declares the Spec §14.7.1 argument parameter
+   * (`args: ref Span[Text]`). When true the wrapper translates the OS
+   * `argv` vectors into a `Span[Text]` per Master Plan §17.21 and
+   * passes it as the single argument.
+   */
+  readonly takesArgs: boolean;
+  /**
+   * The C type of the `args` parameter as emitted in `main`'s own
+   * definition (a pointer to the `Span[Text]` layout type) — used in
+   * the forward declaration so the declaration matches the definition.
+   */
+  readonly argsParamCType: string | null;
+  /** Whether `main` returns `I32` (its return value becomes the exit code). */
+  readonly returnsI32: boolean;
+  /**
+   * Whether `main` is declared `raises`. Per Spec §14.7.3 an error
+   * propagating past `main` aborts with a non-zero exit code after
+   * running the runtime's panic reporting.
+   */
+  readonly raises: boolean;
+  /**
+   * The C type name of the `Result[Void|I32, E]` record `main` returns
+   * when {@link raises} is set (`null` otherwise).
+   */
+  readonly resultRecordCType: string | null;
+  /**
+   * When {@link takesArgs}, the C typedef text for the `Span[Text]`
+   * parameter type (exactly as emitted for `main`'s definition), so
+   * the wrapper's forward declaration names the same type without
+   * including the program's workspace header.
+   */
+  readonly argsTypedefText: string | null;
+}
+
+/**
  * The complete text of the `aster_main_wrapper.c` template for executable
- * packages (Master Plan §17.21).
+ * packages (Master Plan §17.21 / Spec §14.7.2).
  *
- * The template references the user's mangled `main` function via the
- * mangled-name argument. The wrapper:
+ * The wrapper:
  *
  *  1. Initialises the async executor via `aster_executor_init(0)`.
- *  2. Invokes the user's mangled `main` function.
- *  3. Calls `aster_executor_shutdown()` to tear down worker threads.
- *  4. Returns 0 to the OS.
+ *  2. Translates the null-terminated `argv` pointers into a
+ *     stack-allocated `Span[Text]` (heap fallback beyond 256 entries,
+ *     freed after shutdown) when `main` declares the argument parameter,
+ *     and invokes the user's mangled `main` with it.
+ *  3. Translates `main`'s return value into the OS exit code (always 0
+ *     for `Void` mains); an error propagating past `main` aborts
+ *     non-zero via `aster_panic` (Spec §14.7.3).
+ *  4. Calls `aster_executor_shutdown()` to tear down worker threads.
  *
  * @param userMainMangledName - The mangled C symbol name of the user's
  *                              `main` function.
+ * @param form                - The declared `main` signature form.
  * @returns The complete text of `aster_main_wrapper.c`.
  */
-export function generateMainWrapper(userMainMangledName: string): string {
+export function generateMainWrapper(userMainMangledName: string, form: MainWrapperForm): string {
+  const returnTypeC: string = form.raises
+    ? (form.resultRecordCType ?? "void")
+    : form.returnsI32
+      ? "int32_t"
+      : "void";
+  const paramListC: string = form.takesArgs ? `${form.argsParamCType ?? "void*"} args` : "void";
+  const invocationArgs: string = form.takesArgs ? "&_args" : "";
+  const invocation: string = form.returnsI32
+    ? `int32_t _main_ret = ${userMainMangledName}(${invocationArgs});`
+    : form.raises
+      ? `${form.resultRecordCType ?? "void"} _main_res = ${userMainMangledName}(${invocationArgs});`
+      : `${userMainMangledName}(${invocationArgs});`;
+  const exitTranslation: string = form.raises
+    ? [
+        "    /* Spec §14.7.3: an error propagating past `main` aborts non-zero. */",
+        "    if (_main_res._is_err) {",
+        '        aster_panic("unhandled error escaped main");',
+        "    }",
+        form.returnsI32 ? "    return _main_ret;" : "    return 0;",
+      ].join("\n")
+    : form.returnsI32
+      ? [
+          "    /* Spec §14.7.2 item 3: translate main's return value into the exit code. */",
+          "    return _main_ret;",
+        ].join("\n")
+      : ["    /* Spec §14.7.2 item 3: a Void main yields exit code 0. */", "    return 0;"].join(
+          "\n",
+        );
+  const argvTranslation: string = form.takesArgs
+    ? [
+        "    /* Master Plan §17.21: convert OS args into the required Aster text",
+        "     * structs. To prevent stack exhaustion via massive argument lists",
+        "     * (e.g. via xargs), stack-allocate reasonable sizes and fall back",
+        "     * to the heap for large lists. */",
+        "    aster_text_t* _arg_texts;",
+        "    uint8_t _needs_free = 0;",
+        "",
+        "    if (argc <= 256) {",
+        "        _arg_texts = (aster_text_t*)alloca(sizeof(aster_text_t) * (size_t)argc);",
+        "    } else {",
+        "        _arg_texts = (aster_text_t*)malloc(sizeof(aster_text_t) * (size_t)argc);",
+        "        if (!_arg_texts) abort(); /* Out of memory */",
+        "        _needs_free = 1;",
+        "    }",
+        "",
+        "    for (int i = 0; i < argc; i++) {",
+        "        size_t len = strlen((const char*)argv[i]);",
+        "        _arg_texts[i].data_ptr = (uint8_t*)argv[i];",
+        "        _arg_texts[i].len = len;",
+        "    }",
+        "",
+        "    /* Construct the final span (Spec §14.7.2: stack-allocated Span[Text]). */",
+        `    ${(form.argsParamCType ?? "void*").replace(/\*$/, "")} _args = { _arg_texts, (size_t)argc };`,
+      ].join("\n")
+    : [
+        "    /* Spec §14.7.1: this main form declares no parameter list. Mark",
+        "     * argc/argv unused to silence -Wunused-parameter warnings. */",
+        "    (void)argc;",
+        "    (void)argv;",
+      ].join("\n");
+  const freeTranslation: string = form.takesArgs ? "    if (_needs_free) free(_arg_texts);\n" : "";
   return `/*
  * aster_main_wrapper.c — OS entry point wrapper for executable packages.
  *
  * This file is generated by the asterc compiler. Do not edit by hand.
  *
- * Per Master Plan §17.21, the C compiler produces this wrapper as the
- * actual OS entry point. It bootstraps the async executor runtime,
- * invokes the user's mangled main function (which per
- * the Aster language specification takes no parameters and returns
- * Void), then shuts the executor down. The OS argv values are
- * not forwarded because Aster's \`main\` has no
- * parameter list — programs that need argv should declare a separate
- * entry point and read it via the \`std.args\` accessor.
+ * Per Master Plan §17.21 / Spec §14.7.2, the C compiler produces this
+ * wrapper as the actual OS entry point. It bootstraps the async executor
+ * runtime, translates the null-terminated argv pointers into an
+ * inherently safe stack-allocated Span[Text] when main declares the
+ * argument parameter, invokes the user's mangled main function, and
+ * translates the return value into the OS exit code (0 for Void).
  */
+${POSIX_FEATURE_TEST_MACROS}
 #define ASTER_EXECUTOR_IMPL
 #include "aster_executor.h"
 #include "aster_prelude.h"
 
-/* Forward declare the mangled user's main function. Per the Aster
- * language specification, \`main\` takes no parameters and returns
- * Void. The wrapper invokes it with no arguments. */
-extern void ${userMainMangledName}(void);
+#include <stdlib.h>
+#include <string.h>
+
+${form.argsTypedefText ?? ""}
+/* Forward declare the mangled user's main function with its exact
+ * Spec §14.7.1 signature so the declaration matches the definition. */
+extern ${returnTypeC} ${userMainMangledName}(${paramListC});
 
 int main(int argc, char** argv) {
-    /* argv/argc are unused — Aster's main takes no parameters. Mark
-     * them with (void) casts to silence -Wunused-parameter warnings. */
-    (void)argc;
-    (void)argv;
+${argvTranslation}
 
     /* Bootstrap the async executor before any user code runs.
      * thread_count == 0 → auto-scale to the host CPU core count. */
     aster_executor_init(0);
 
     /* Invoke user's code. */
-    ${userMainMangledName}();
+    ${invocation}
 
     /* Tear down worker threads and pending tasks. */
     aster_executor_shutdown();
-
-    return 0;
+${freeTranslation}
+${exitTranslation}
 }
 `;
 }

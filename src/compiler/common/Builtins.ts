@@ -289,8 +289,11 @@ const INTRINSIC_TYPES: readonly (readonly [name: string, genericParamNames: read
     ["Void", []],
     ["Never", []],
     ["Text", []],
-    // `Bytes` is structurally a `Span[Byte]` view (Spec §4.1) but has its
-    // own `TypeRepr` variant. It carries no generic parameters of its own.
+    // `Bytes` is structurally a `Span[Byte]` view (Spec §4.1). Like `Text`,
+    // it resolves to the `Span[U8]` TypeRepr in both annotation position
+    // (`SignatureCheck.builtinTypeRepr`) and as the builtin's self type
+    // (`SignatureCheck.intrinsicTypeRepr`). It carries no generic
+    // parameters of its own.
     ["Bytes", []],
     // `Span[T]` is a fat-pointer view over a contiguous run of `T`.
     ["Span", ["T"]],
@@ -432,14 +435,19 @@ export function builtinDefIdByName(name: string): DefId | null {
  * Look up the reserved {@link DefId} for a {@link PrimitiveType}.
  *
  * @param prim - The primitive type.
- * @returns The DefId for that primitive.
+ * @returns The DefId for that primitive, or `null` when no builtin entry
+ *   is registered for it (callers fail closed).
  */
-export function builtinDefIdForPrim(prim: PrimitiveType): DefId {
+export function builtinDefIdForPrim(prim: PrimitiveType): DefId | null {
   const e: BuiltinEntry | undefined = PRIMITIVE_BUILTINS.get(prim);
-  if (e === undefined) {
-    return FIRST_BUILTIN_DEF_ID;
-  }
-  return e.defId;
+  // The previous miss path returned FIRST_BUILTIN_DEF_ID —
+  // Bool's DefId — silently. `PrimitiveType` is a closed union and
+  // `BUILTINS` registers an entry for every member, so a miss is an
+  // internal invariant violation; returning Bool's ID made every
+  // conformance lookup for the offending primitive resolve against
+  // Bool's methods (silent wrong behavior). The lookup is now total
+  // over the registered set and callers fail closed on `null`.
+  return e !== undefined ? e.defId : null;
 }
 
 /**
@@ -461,7 +469,7 @@ export function isBuiltinDefId(defId: DefId): boolean {
 
 /**
  * Intrinsic-space payload index of the single compiler-internal AST-arena
- * construction primitive (remediation Phase 4 / Phase 7 item 2).
+ * construction primitive / Phase 7 item 2).
  *
  * Placed high in the 30-bit payload so it cannot collide with sequential
  * session DefIds (`0…N`) that share the Intrinsic high-bits tag `00` before
@@ -473,7 +481,7 @@ export const AST_ARENA_CONSTRUCT_INTRINSIC_INDEX: number = 0x3f00_0100;
 
 /**
  * Canonical DefId of the single AST-arena construction primitive in
- * Intrinsic Canonical-ID Space (remediation Phase 4 item 2 / Phase 7 item 2).
+ * Intrinsic Canonical-ID Space Phase 7 item 2).
  *
  * Quote-constructor MIR calls this DefId with:
  * `(categoryCode: Int, variantKind: Str, ...fieldOperands)`.

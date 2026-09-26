@@ -20,7 +20,7 @@
  * already canonicalized `TypeId`s by Phase 5.
  */
 
-import type { TypeId, TypeRepr, PrimitiveType, TypeInterner } from "../common/Types";
+import type { TypeId, TypeRepr, PrimitiveType, TypeInterner, AssocBound } from "../common/Types";
 import { makeTypeId } from "../common/Types";
 import type { DefId, SymbolEntry } from "../common/Symbol";
 import type { DefTable } from "../phase4_resolve/DefTable";
@@ -33,6 +33,7 @@ import {
   signatureHasCAbiLayout,
 } from "../phase5_signature_type/SignatureCheck";
 import type { CodegenIceReporter } from "./CodegenIce";
+import { lengthExceedsExactRange } from "../common/LengthGuard";
 import { ok, notFound, type LookupResult, type NotFound } from "../common/Result";
 import {
   mangleTypeNameWithArgs,
@@ -128,7 +129,7 @@ export class CTypeLayout {
   /**
    * Optional ICE reporter. `layoutOf` of `Error`, unsubstituted
    * `TypeVar`, or associated-type / generic-param / `Self` / `Nat`
-   * Opaque is always `F0906` / `F0907` (Master Plan §17 / Issue 6).
+   * Opaque is always `F0906` / `F0907` (Master Plan §17).
    * There is no header/vtable exemption: if C is demanded for those
    * types, codegen is incomplete and must ICE.
    */
@@ -180,6 +181,31 @@ export class CTypeLayout {
    * instantiation that demanded C layout.
    */
   private readonly layoutWalk: string[] = [];
+  /**
+   * Per-enum-TypeId record of which variants carry payload members,
+   * recorded by {@link layoutEnum} while it emits the variant structs.
+   *
+   * This is the single source of truth for the union-membership rule:
+   * a variant's `_data.<variant>` union member exists exactly when its
+   * substituted payload contributes at least one non-ZST member. Drop
+   * lowering and variant injection query it via
+   * {@link enumVariantHasPayload} so no call site ever re-derives the
+   * decision (the previous re-derivation laid out the RAW, unsubstituted
+   * variant payload — an F0907 for any generic enum with payloads, and
+   * inverted ZST semantics when a type argument is a ZST).
+   */
+  private readonly enumVariantPayloadFlags: Map<TypeId, boolean[]> = new Map();
+
+  /**
+   * Per-enum-TypeId variant struct typedef names (parallel to the enum's
+   * signature field order), recorded by {@link layoutEnum} while the
+   * variant structs are emitted — the same single-source-of-truth
+   * discipline as {@link enumVariantPayloadFlags}. Consumed by the
+   * variant-injection lowering to build the Master Plan §17.4 mandated
+   * memset+tag+copy sequence (the payload store needs the variant
+   * struct's typedef name for the whole-member copy).
+   */
+  private readonly enumVariantStructNames: Map<TypeId, string[]> = new Map();
 
   /**
    * Construct a `CTypeLayout`.
@@ -218,7 +244,7 @@ export class CTypeLayout {
   /**
    * Whether {@link layoutOf} would ICE because `typeId` is `Error`, an
    * unsubstituted `TypeVar`, or an associated-type / generic-param /
-   * `Self` / `Nat` Opaque (Master Plan §17 / Issue 6).
+   * `Self` / `Nat` Opaque (Master Plan §17).
    *
    * Callers use this to skip unspecialized generic templates rather than
    * demanding C layout for types that are not C symbols. If layout is
@@ -440,6 +466,25 @@ export class CTypeLayout {
     }
     const sig: Signature = this.checker.signatureOf(structReprRes.value.defId);
     return signatureHasCAbiLayout(sig);
+  }
+
+  /**
+   * Whether `typeId` is a `@repr(transparent)` struct (Spec §13.2 /
+   * Master Plan §17.4): its emitted C type is a BARE typedef of the
+   * single non-ZST field's type — the wrapper is stripped, so member
+   * access through it is identity and aggregate construction is the
+   * inner value itself.
+   *
+   * @param typeId - Candidate type (Ref/Ptr layers are peeled).
+   * @returns `true` when the type is a transparent struct.
+   */
+  public isTransparentStruct(typeId: TypeId): boolean {
+    const structReprRes: LookupResult<TypeRepr> = this.peelToStructRepr(typeId);
+    if (!structReprRes.ok || structReprRes.value.kind !== "Struct") {
+      return false;
+    }
+    const sig: Signature = this.checker.signatureOf(structReprRes.value.defId);
+    return sig.layout !== null && sig.layout.repr.kind === "Transparent";
   }
 
   /**
@@ -749,7 +794,7 @@ export class CTypeLayout {
   /**
    * Compute the layout for a struct type (Master Plan §17.3).
    *
-   * Per Master Plan remediation Phase 4, this method also:
+   * This method also:
    *  - Produces a distinct C typedef per generic instantiation by
    *    including type-argument fingerprints in the mangled name (so
    *    `Matrix[F32,4,4]` ≠ `Matrix[F32,2,2]`).
@@ -778,11 +823,73 @@ export class CTypeLayout {
     const typeArgFingerprints: string[] = this.computeTypeArgFingerprints(args);
     const cTypeName: string = mangleTypeNameWithArgs(modulePath, name, typeArgFingerprints);
     const isReprC: boolean = signatureHasCAbiLayout(sig);
+    // @repr(transparent) (Spec §13.2 / Master Plan §17.4): "Strips the
+    // struct wrapper completely. The C-emitter just emits a `typedef`
+    // mapping directly to the inner type." The emitted C type is a bare
+    // typedef of the single non-ZST field's type; size/align are the
+    // field's EXACTLY (no trailing round-up — a transparent wrapper of
+    // an odd-sized inner must not grow). Field projections through the
+    // wrapper lower as identity (CExprLowering consults
+    // {@link isTransparentStruct}); more or fewer than one non-ZST field
+    // is a contract violation and fails loudly (F0906), never a silent
+    // wrapper.
+    if (layout !== null && layout.repr.kind === "Transparent") {
+      this.defIdsInProgress.add(defId);
+      try {
+        let innerRecord: CTypeRecord | null = null;
+        for (let fi: number = 0; fi < fields.length; fi += 1) {
+          const f: FieldInfo = fields[fi]!;
+          const fieldTy: TypeRepr = this.instantiatedFieldType(defId, args, f.ty, fi);
+          if (fieldTy.kind === "Error") {
+            this.ice?.(
+              "F0906",
+              `layoutOf Error type during @repr(transparent) struct ${name} field ${f.name}`,
+            );
+            continue;
+          }
+          const fieldLayout: CTypeRecord = this.layoutOf(this.interner.intern(fieldTy));
+          if (fieldLayout.isZst) {
+            // §16.2.1 #2: ZST fields are stripped from composite layouts
+            // — a transparent wrapper may carry any number of them.
+            continue;
+          }
+          if (innerRecord !== null) {
+            this.ice?.(
+              "F0906",
+              `@repr(transparent) struct ${name} has more than one non-ZST field — ` +
+                `the emitted C type cannot map to a single inner type`,
+            );
+            continue;
+          }
+          innerRecord = fieldLayout;
+        }
+        if (innerRecord === null) {
+          this.ice?.(
+            "F0906",
+            `@repr(transparent) struct ${name} has no non-ZST field — no inner type to map to`,
+          );
+          innerRecord = this.layoutOf(this.interner.intern({ kind: "Void" }));
+        }
+        const repr: TypeRepr = { kind: "Struct", defId, args: [...args] };
+        const typedefText: string = `typedef ${innerRecord.cTypeName} ${cTypeName};`;
+        return {
+          typeId,
+          repr,
+          cTypeName,
+          isZst: false,
+          requiresTypedef: true,
+          typedefText,
+          sizeOf: innerRecord.sizeOf,
+          alignOf: innerRecord.alignOf,
+        };
+      } finally {
+        this.defIdsInProgress.delete(defId);
+      }
+    }
     this.defIdsInProgress.add(defId);
     try {
       const fieldDecls: string[] = [];
-      let totalSize: number = 0;
-      let maxAlign: number = 1;
+      const structMembers: { sizeOf: number; alignOf: number }[] = [];
       let hasNonZstField: boolean = false;
       for (let fi: number = 0; fi < fields.length; fi += 1) {
         const f: FieldInfo = fields[fi]!;
@@ -829,10 +936,7 @@ export class CTypeLayout {
           this.layoutWalk.pop();
           fieldDecls.push(fp.decl);
           hasNonZstField = true;
-          totalSize += fp.sizeOf;
-          if (fp.alignOf > maxAlign) {
-            maxAlign = fp.alignOf;
-          }
+          structMembers.push({ sizeOf: fp.sizeOf, alignOf: fp.alignOf });
           continue;
         }
         const fieldLayout: CTypeRecord = this.layoutOf(this.interner.intern(fieldTy));
@@ -843,17 +947,28 @@ export class CTypeLayout {
         }
         hasNonZstField = true;
         fieldDecls.push(`    ${fieldLayout.cTypeName} ${sanitizeCIdent(f.name)};`);
-        totalSize += fieldLayout.sizeOf;
-        if (fieldLayout.alignOf > maxAlign) {
-          maxAlign = fieldLayout.alignOf;
-        }
+        structMembers.push({ sizeOf: fieldLayout.sizeOf, alignOf: fieldLayout.alignOf });
       }
       const structBody: string =
         fieldDecls.length > 0 ? fieldDecls.join("\n") : "    ASTER_ZST_MEMBER;";
       const isZst: boolean = !hasNonZstField;
       const repr: TypeRepr = { kind: "Struct", defId, args: [...args] };
-      const attrs: string = this.layoutAttributes(layout);
-      const typedefText: string = `typedef struct ${attrs}${cTypeName}_s {\n${structBody}\n} ${cTypeName};`;
+      const attrs: { prefix: string; spec: string; suffix: string } = this.layoutAttributes(layout);
+      const typedefText: string = `${attrs.prefix}typedef struct ${attrs.spec}${cTypeName}_s {\n${structBody}\n} ${cTypeName};${attrs.suffix}`;
+      // The computed size/align must be the C model of the
+      // EXACT typedef emitted above, computed over the INSTANTIATED
+      // field layouts. Phase 5's `sig.layout` numbers are the generic
+      // TEMPLATE's — computed on unsubstituted TypeVars (size 0) — so
+      // trusting them under-reported every generic instantiation; and
+      // the repr attributes (packed / align(N)) must participate because
+      // the emitted typedef carries the corresponding ASTER_PACK /
+      // ASTER_ALIGNED attributes, which change C's padding behavior.
+      const structRepr = layout !== null ? layout.repr : ({ kind: "Default" } as const);
+      const paddedStruct: { readonly size: number; readonly align: number } = this.padCompositeSize(
+        structMembers,
+        structRepr.kind === "Packed",
+        structRepr.kind === "Align" ? structRepr.n : null,
+      );
       return {
         typeId,
         repr,
@@ -861,8 +976,8 @@ export class CTypeLayout {
         isZst,
         requiresTypedef: true,
         typedefText,
-        sizeOf: isZst ? 0 : layout !== null ? layout.size : totalSize,
-        alignOf: isZst ? 1 : layout !== null ? layout.align : maxAlign,
+        sizeOf: isZst ? 0 : paddedStruct.size,
+        alignOf: isZst ? 1 : paddedStruct.align,
       };
     } finally {
       this.defIdsInProgress.delete(defId);
@@ -1180,6 +1295,164 @@ export class CTypeLayout {
   }
 
   /**
+   * Compute the payload members of one enum variant, exactly as they are
+   * emitted into the variant's isolated struct (Master Plan §17.4 #2).
+   *
+   * The variant's RAW payload type is substituted here — the single
+   * substitution point for every payload-membership decision. Generic
+   * enums store variant payloads in terms of their own type parameters,
+   * so any consumer that lays out the raw payload hits an unsubstituted
+   * `TypeVar` (F0907 — TypeVars have no C layout); every consumer goes
+   * through this helper instead.
+   *
+   * ZST members are elided exactly as the emitted struct does: a member
+   * whose layout is ZST contributes nothing. A variant whose payload is
+   * a `StructRecord`/`Tuple` keeps one member per non-ZST leaf; a bare
+   * payload keeps the single `_0` member.
+   *
+   * @param rawPayloadTy - The variant's payload type as stored in the
+   *                       signature (possibly in terms of the enum's
+   *                       own generic parameters).
+   * @param subst        - The enum instantiation's generic substitution.
+   * @returns The C members (name, type, size, alignment) in order.
+   */
+  private variantPayloadMembers(
+    rawPayloadTy: TypeRepr,
+    subst: Map<number, TypeId>,
+  ): {
+    readonly cTypeName: string;
+    readonly member: string;
+    readonly sizeOf: number;
+    readonly alignOf: number;
+  }[] {
+    const payloadTy: TypeRepr = this.substituteTypeVars(rawPayloadTy, subst);
+    if (payloadTy.kind === "StructRecord") {
+      // Members are emitted in CANONICAL ALPHABETICAL order — the same
+      // order layoutStructRecord uses for struct members and the MIR
+      // Field projections / aggregate construction use (see
+      // CfgBuilder.sortedStructRecordFieldNames). Iterating the
+      // declaration-ordered map instead would place members in a
+      // different order than every projection site assumes.
+      const sortedNames: string[] = Array.from(payloadTy.fields.keys()).sort();
+      const members: {
+        readonly cTypeName: string;
+        readonly member: string;
+        readonly sizeOf: number;
+        readonly alignOf: number;
+      }[] = [];
+      for (const fname of sortedNames) {
+        const fl: CTypeRecord = this.layoutOf(payloadTy.fields.get(fname)!);
+        if (fl.isZst) {
+          continue;
+        }
+        members.push({
+          cTypeName: fl.cTypeName,
+          member: sanitizeCIdent(fname),
+          sizeOf: fl.sizeOf,
+          alignOf: fl.alignOf,
+        });
+      }
+      return members;
+    }
+    if (payloadTy.kind === "Tuple") {
+      const members: {
+        readonly cTypeName: string;
+        readonly member: string;
+        readonly sizeOf: number;
+        readonly alignOf: number;
+      }[] = [];
+      for (let ei: number = 0; ei < payloadTy.elems.length; ei += 1) {
+        const fl: CTypeRecord = this.layoutOf(payloadTy.elems[ei]!);
+        if (fl.isZst) {
+          continue;
+        }
+        members.push({
+          cTypeName: fl.cTypeName,
+          member: `_${ei}`,
+          sizeOf: fl.sizeOf,
+          alignOf: fl.alignOf,
+        });
+      }
+      return members;
+    }
+    // Single anonymous payload (tuple-of-one stored as bare type).
+    const fieldLayout: CTypeRecord = this.layoutOf(this.interner.intern(payloadTy));
+    if (fieldLayout.isZst) {
+      return [];
+    }
+    return [
+      {
+        cTypeName: fieldLayout.cTypeName,
+        member: "_0",
+        sizeOf: fieldLayout.sizeOf,
+        alignOf: fieldLayout.alignOf,
+      },
+    ];
+  }
+
+  /**
+   * Whether the variant at `variantIndex` of the enum laid out as
+   * `enumTypeId` carries payload members — i.e. whether the emitted
+   * parent struct has a `_data.<variant>` union member for it.
+   *
+   * The flags are recorded by {@link layoutEnum} while the variant
+   * structs are emitted, so this is the emitted C's membership by
+   * construction, not a re-derivation. The parent's layout must have
+   * been computed (every reference site does this first: the variant
+   * structs only exist inside the parent's typedef); the `layoutOf`
+   * demand here is O(1) on the cache hit.
+   *
+   * @param enumTypeId   - TypeId of the parent enum as laid out.
+   * @param variantIndex - Index of the variant in the enum's signature.
+   * @returns Whether the variant's isolated struct has payload members.
+   */
+  public enumVariantHasPayload(enumTypeId: TypeId, variantIndex: number): boolean {
+    this.layoutOf(enumTypeId);
+    const flags: readonly boolean[] | undefined = this.enumVariantPayloadFlags.get(enumTypeId);
+    if (flags === undefined || variantIndex < 0 || variantIndex >= flags.length) {
+      const walk: string =
+        this.layoutWalk.length > 0 ? ` during ${this.layoutWalk.join(" / ")}` : "";
+      this.ice?.(
+        "F0907",
+        `enum variant payload membership unknown (TypeId ${enumTypeId as number}, variant ${variantIndex})${walk}`,
+      );
+      // Conservative: assume the member exists. A spurious member
+      // surfaces as a loud C compile error; wrongly skipping one would
+      // silently corrupt payload access / finalization.
+      return true;
+    }
+    return flags[variantIndex]!;
+  }
+
+  /**
+   * The C typedef name of the isolated variant struct for the variant at
+   * `variantIndex` of the enum laid out as `enumTypeId` — the exact name
+   * {@link layoutEnum} emitted (same fingerprints), so the
+   * variant-injection lowering's payload store references a typedef that
+   * exists by construction.
+   *
+   * @param enumTypeId   - TypeId of the parent enum as laid out.
+   * @param variantIndex - Index of the variant in the enum's signature.
+   * @returns The variant struct's C typedef name.
+   */
+  public enumVariantStructNameOf(enumTypeId: TypeId, variantIndex: number): string {
+    this.layoutOf(enumTypeId);
+    const names: readonly string[] | undefined = this.enumVariantStructNames.get(enumTypeId);
+    if (names === undefined || variantIndex < 0 || variantIndex >= names.length) {
+      const walk: string =
+        this.layoutWalk.length > 0 ? ` during ${this.layoutWalk.join(" / ")}` : "";
+      this.ice?.(
+        "F0907",
+        `enum variant struct name unknown (TypeId ${enumTypeId as number}, variant ${variantIndex})${walk}`,
+      );
+      // Unreachable in practice (the ICE above aborts lowering); the
+      // parent's own name keeps the signature total for the compiler.
+      return this.layoutOf(enumTypeId).cTypeName;
+    }
+    return names[variantIndex]!;
+  }
+
+  /**
    * Compute the layout for an enum type (Master Plan §17.4).
    */
   private layoutEnum(typeId: TypeId, defId: DefId, args: readonly TypeId[]): CTypeRecord {
@@ -1197,6 +1470,11 @@ export class CTypeLayout {
     try {
       const variantDecls: string[] = [];
       const variantStructDecls: string[] = [];
+      const variantStructNames: string[] = [];
+      // Per-variant payload-membership flags, recorded as the variant
+      // structs are emitted and reused verbatim for the union below and
+      // by enumVariantHasPayload() consumers — one source of truth.
+      const variantHasPayload: boolean[] = [];
       let maxPayloadSize: number = 0;
       let maxPayloadAlign: number = 1;
       let hasPayload: boolean = false;
@@ -1215,49 +1493,12 @@ export class CTypeLayout {
         // Emit the isolated variant struct (§17.4 #2). Empty-variant
         // structs (ZSTs) emit only the ASTER_ZST_MEMBER.
         const variantCName: string = `${mangleName({ modulePath, itemName: name, typeArgFingerprints, witnessShort: null })}_${sanitizedVariantName}_t`;
-        const payloadDecls: string[] = [];
-        const payloadTy: TypeRepr = this.substituteTypeVars(f.ty, subst);
+        variantStructNames.push(variantCName);
         this.layoutWalk.push(`enum ${name} variant ${f.name}`);
-        if (payloadTy.kind === "StructRecord") {
-          for (const [fname, ftid] of payloadTy.fields) {
-            const fl: CTypeRecord = this.layoutOf(ftid);
-            if (fl.isZst) {
-              continue;
-            }
-            payloadDecls.push(`    ${fl.cTypeName} ${sanitizeCIdent(fname)};`);
-            maxPayloadSize += fl.sizeOf;
-            if (fl.alignOf > maxPayloadAlign) {
-              maxPayloadAlign = fl.alignOf;
-            }
-            hasPayload = true;
-          }
-        } else if (payloadTy.kind === "Tuple") {
-          for (let ei: number = 0; ei < payloadTy.elems.length; ei += 1) {
-            const fl: CTypeRecord = this.layoutOf(payloadTy.elems[ei]!);
-            if (fl.isZst) {
-              continue;
-            }
-            payloadDecls.push(`    ${fl.cTypeName} _${ei};`);
-            maxPayloadSize += fl.sizeOf;
-            if (fl.alignOf > maxPayloadAlign) {
-              maxPayloadAlign = fl.alignOf;
-            }
-            hasPayload = true;
-          }
-        } else {
-          const payloadFieldTy: TypeRepr = this.substituteTypeVars(payloadTy, subst);
-          const fieldLayout: CTypeRecord = this.layoutOf(this.interner.intern(payloadFieldTy));
-          if (!fieldLayout.isZst) {
-            // Single anonymous payload (tuple-of-one stored as bare type).
-            payloadDecls.push(`    ${fieldLayout.cTypeName} _0;`);
-            maxPayloadSize += fieldLayout.sizeOf;
-            if (fieldLayout.alignOf > maxPayloadAlign) {
-              maxPayloadAlign = fieldLayout.alignOf;
-            }
-            hasPayload = true;
-          }
-        }
+        const members = this.variantPayloadMembers(f.ty, subst);
         this.layoutWalk.pop();
+        variantHasPayload.push(members.length > 0);
+        const payloadDecls: string[] = members.map((m) => `    ${m.cTypeName} ${m.member};`);
         const body: string =
           payloadDecls.length > 0 ? payloadDecls.join("\n") : "    ASTER_ZST_MEMBER;";
         // Use a UNIQUE struct tag for each variant (derived from the
@@ -1265,12 +1506,29 @@ export class CTypeLayout {
         // the parent enum's struct tag for all variants causes
         // `redefinition of struct` errors at C compile time.
         variantStructDecls.push(`typedef struct ${variantCName}_s {\n${body}\n} ${variantCName};`);
+        if (members.length > 0) {
+          // The variant STRUCT is what enters the union — its
+          // C size (padded members + trailing round-up) is the union
+          // member's size, not the raw sum of payload member bytes
+          // (`{ U8; U64; }` occupies 16 bytes, not 9).
+          const variantSize: { readonly size: number; readonly align: number } =
+            this.padCompositeSize(members);
+          if (variantSize.size > maxPayloadSize) {
+            maxPayloadSize = variantSize.size;
+          }
+          if (variantSize.align > maxPayloadAlign) {
+            maxPayloadAlign = variantSize.align;
+          }
+          hasPayload = true;
+        }
       }
+      this.enumVariantPayloadFlags.set(typeId, variantHasPayload);
+      this.enumVariantStructNames.set(typeId, variantStructNames);
       variantDecls.push(`} ${tagTypeName};`);
       // Emit the parent enum struct: tag + union of variants.
       const unionLines: string[] = [];
-      for (const f of fields) {
-        const sanitizedVariantName: string = sanitizeCIdent(f.name);
+      for (let i: number = 0; i < fields.length; i += 1) {
+        const sanitizedVariantName: string = sanitizeCIdent(fields[i]!.name);
         // The variant struct reference MUST use the same type-arg
         // fingerprints as the variant struct typedef emitted above.
         // Without this, the typedef name and the union member name
@@ -1278,15 +1536,27 @@ export class CTypeLayout {
         // `Result[T, E]` would typedef `Result_T_E_Ok_t` but reference
         // `Result_Ok_t` in the union — a C compile error).
         const vStruct: string = `${mangleName({ modulePath, itemName: name, typeArgFingerprints, witnessShort: null })}_${sanitizedVariantName}_t`;
-        const layout: CTypeRecord = this.layoutOf(this.interner.intern(f.ty));
-        if (layout.isZst) {
+        // Union membership mirrors the emitted variant struct exactly
+        // (same substitution, same ZST elision) — a variant struct that
+        // carries no payload members has no `_data` slot. Re-deriving
+        // this from the RAW payload laid out the enum's unsubstituted
+        // TypeVars (F0907 for every generic enum with payloads).
+        if (!variantHasPayload[i]!) {
           continue;
         }
         unionLines.push(`        ${vStruct} ${sanitizedVariantName};`);
       }
       const unionBody: string = unionLines.join("\n");
+      // The tag is stored as an explicit `uint64_t` — the
+      // §6.6 Usize discriminant model — instead of a C enum whose size
+      // is implementation-defined (the old 1/2/4-byte tag-size guesses
+      // disagreed with the C compiler's 4-byte enum, so every computed
+      // enum size/align diverged from the emitted typedef). The
+      // `typedef enum` above remains the namespace for the per-variant
+      // tag constants; every consumer switch/assigns them into the
+      // uint64_t member, which C converts exactly.
       const parentBody: string =
-        `typedef struct ${cTypeName}_s {\n    ${tagTypeName} _tag;\n` +
+        `typedef struct ${cTypeName}_s {\n    uint64_t _tag;\n` +
         (unionBody.length > 0
           ? `    union {\n${unionBody}\n    } _data;\n} ${cTypeName};`
           : `} ${cTypeName};`);
@@ -1295,7 +1565,9 @@ export class CTypeLayout {
         `${variantStructDecls.join("\n\n")}\n\n` +
         `${parentBody}`;
       const repr: TypeRepr = { kind: "Enum", defId, args: [...args] };
-      const tagSize: number = fields.length <= 256 ? 1 : fields.length <= 65536 ? 2 : 4;
+      const tagged: { readonly size: number; readonly align: number } = this.taggedCompositeSize(
+        hasPayload ? [{ sizeOf: maxPayloadSize, alignOf: maxPayloadAlign }] : [],
+      );
       return {
         typeId,
         repr,
@@ -1303,8 +1575,8 @@ export class CTypeLayout {
         isZst: false,
         requiresTypedef: true,
         typedefText: allDecls,
-        sizeOf: tagSize + (hasPayload ? maxPayloadSize : 0),
-        alignOf: Math.max(tagSize, maxPayloadAlign),
+        sizeOf: tagged.size,
+        alignOf: tagged.align,
       };
     } finally {
       this.defIdsInProgress.delete(defId);
@@ -1354,6 +1626,9 @@ export class CTypeLayout {
       // aggregates compile cleanly.
       const typedefText: string = `typedef union ${cTypeName}_s {\n${body}\n} ${cTypeName};`;
       const repr: TypeRepr = { kind: "Union", defId, args: [...args] };
+      // A C union's size is its maximum member size ROUNDED UP
+      // to the union's alignment — `union { [U32; 3]; U64; }` is 16, not
+      // 12. The raw max under-reported every padded union.
       return {
         typeId,
         repr,
@@ -1361,7 +1636,7 @@ export class CTypeLayout {
         isZst: false,
         requiresTypedef: true,
         typedefText,
-        sizeOf: maxSize,
+        sizeOf: this.alignUpTo(maxSize, maxAlign),
         alignOf: maxAlign,
       };
     } finally {
@@ -1562,29 +1837,33 @@ export class CTypeLayout {
       isZst: false,
       requiresTypedef: true,
       typedefText,
-      sizeOf: layout !== null ? layout.size : 1,
-      alignOf: layout !== null ? layout.align : 1,
+      // The record must describe the EMITTED shell — a struct
+      // whose only member is `uint8_t _opaque[N]` has C size N and C
+      // alignment 1 (the byte-array member forces it), regardless of the
+      // declaration's Phase-5 layout numbers.
+      sizeOf: opaqueSize,
+      alignOf: 1,
     };
   }
 
   /**
    * Compute the layout for a reference type (Master Plan §17.16).
    *
-   * Shared (`ref`) borrows of `Text` / `Bytes` lower to the
-   * `const`-qualified fat-pointer variants so C cannot mutate through
-   * the data pointer without a cast (Spec §17.2). Mutable borrows keep
-   * the non-const `aster_text_t*` / `aster_bytes_t*` forms.
+   * §17.2's canonical span emission is explicit that `data_ptr` "does not
+   * use the C `const` keyword even for `ref`, because Aster's type system
+   * handles all mutation bounds checking. Emitting `const` would cause
+   * noisy compiler warnings during valid safe pointer casting/reborrowing
+   * operations." Shared (`ref`) and mutable borrows of `Text` / `Bytes`
+   * therefore lower to the SAME non-const `aster_text_t*` /
+   * `aster_bytes_t*` pointer forms — the zero-overhead Text/Bytes ↔
+   * Span[U8] interop of §4.1 (e.g. `as_slice`'s
+   * `*(addr(*self) as ptr ref Span[Byte])` transmute) relies on the
+   * pointer types being IDENTICAL, which a distinct const-qualified
+   * struct type would break.
    */
   private layoutRef(typeId: TypeId, inner: TypeId, mutable: boolean): CTypeRecord {
     const innerLayout: CTypeRecord = this.layoutOf(inner);
-    let cTypeName: string = `${innerLayout.cTypeName}*`;
-    if (!mutable) {
-      if (innerLayout.cTypeName === "aster_text_t") {
-        cTypeName = "aster_text_ref_t*";
-      } else if (innerLayout.cTypeName === "aster_bytes_t") {
-        cTypeName = "aster_bytes_ref_t*";
-      }
-    }
+    const cTypeName: string = `${innerLayout.cTypeName}*`;
     const repr: TypeRepr = { kind: "Ref", inner, mutable };
     return {
       typeId,
@@ -1626,6 +1905,145 @@ export class CTypeLayout {
   }
 
   /**
+   * Round `value` up to the next multiple of `align`.
+   *
+   * Purely arithmetic on purpose: JavaScript bitwise operators truncate
+   * to int32 and would silently corrupt layout arithmetic at 2 GiB and
+   * beyond (see SignatureCheck.alignUp for the same reasoning).
+   *
+   * @param value - The value to round.
+   * @param align - The alignment (power of 2 in practice).
+   * @returns The rounded value.
+   */
+  private alignUpTo(value: number, align: number): number {
+    if (align <= 1) {
+      return value;
+    }
+    return Math.ceil(value / align) * align;
+  }
+
+  /**
+   * C composite padding model shared by every structural size
+   * computation (the "structural sizeof ignores padding" root fix).
+   *
+   * INVARIANT: for every typedef this class emits, the computed
+   * `sizeOf`/`alignOf` must equal C's `sizeof`/`_Alignof` for that exact
+   * typedef. ISO C places each struct member at the next offset aligned
+   * to the member's alignment and rounds the total size up to the
+   * composite's alignment; a raw byte-sum silently diverges whenever
+   * padding exists — and every consumer of these numbers (the async
+   * Task[T] memcpy paths, `_aster_spawn_value`'s byte copy, the CTFE /
+   * MetaVm reflection oracles) would then read or report the wrong byte
+   * extent with no diagnostic.
+   *
+   * @param members - Non-ZST members in declaration order.
+   * @param packed  - `@packed` declaration: pack(1) semantics — no
+   *                  padding anywhere, alignment 1 (both the GCC
+   *                  `packed` attribute and the MSVC `pack(push, 1)`
+   *                  pragma that the prelude emits).
+   * @param alignN  - `@align(N)` declaration: the struct's alignment is
+   *                  at least N (GCC `aligned(N)` attribute / MSVC
+   *                  `declspec(align(N))` — both max(N, natural)).
+   * @returns Size/alignment exactly as the C compiler computes them.
+   */
+  private padCompositeSize(
+    members: ReadonlyArray<{ readonly sizeOf: number; readonly alignOf: number }>,
+    packed: boolean = false,
+    alignN: number | null = null,
+  ): { readonly size: number; readonly align: number } {
+    if (packed) {
+      let packedSize: number = 0;
+      for (const m of members) {
+        packedSize += m.sizeOf;
+      }
+      return { size: packedSize, align: 1 };
+    }
+    let offset: number = 0;
+    let align: number = 1;
+    for (const m of members) {
+      if (m.alignOf > align) {
+        align = m.alignOf;
+      }
+      offset = this.alignUpTo(offset, m.alignOf) + m.sizeOf;
+    }
+    if (alignN !== null && alignN > align) {
+      align = alignN;
+    }
+    return { size: this.alignUpTo(offset, align), align };
+  }
+
+  /**
+   * C union size/alignment model: the union's size
+   * is the maximum member size ROUNDED UP to the union's alignment (the
+   * maximum member alignment), so `union { [U32; 3]; U64; }` is 16, not
+   * 12.
+   *
+   * @param members - Non-ZST members.
+   * @returns Size/alignment exactly as the C compiler computes them.
+   */
+  private unionCompositeSize(
+    members: ReadonlyArray<{ readonly sizeOf: number; readonly alignOf: number }>,
+  ): { readonly size: number; readonly align: number } {
+    let maxSize: number = 0;
+    let align: number = 1;
+    for (const m of members) {
+      if (m.sizeOf > maxSize) {
+        maxSize = m.sizeOf;
+      }
+      if (m.alignOf > align) {
+        align = m.alignOf;
+      }
+    }
+    return { size: this.alignUpTo(maxSize, align), align };
+  }
+
+  /**
+   * Size/alignment model for a tagged composite of the shape the
+   * emitted sum/enum/Maybe typedefs use:
+   * `struct { uint64_t _tag; union-or-member … _data; }` (the tag is
+   * stored as an explicit `uint64_t`, matching the
+   * §6.6 "Usize-sized tag" model in SignatureCheck and removing the
+   * implementation-defined size of a C enum from every layout
+   * computation; the `typedef enum` remains solely as the namespace for
+   * the tag constants, which every consumer compares/assigns into the
+   * uint64_t member).
+   *
+   * @param dataMembers - The payload members of the `_data` union (may
+   *                      be empty for a payload-less enum).
+   * @param directData  - When the payload is a direct member (Maybe's
+   *                      `_data: T`) rather than a union, its size is
+   *                      used verbatim (no union round-up — the member's
+   *                      own size is already alignment-complete).
+   * @returns The composite's size/alignment as C computes them.
+   */
+  private taggedCompositeSize(
+    dataMembers: ReadonlyArray<{ readonly sizeOf: number; readonly alignOf: number }>,
+    directData: boolean = false,
+  ): { readonly size: number; readonly align: number } {
+    const data: { readonly size: number; readonly align: number } = directData
+      ? (() => {
+          let maxSize: number = 0;
+          let align: number = 1;
+          for (const m of dataMembers) {
+            if (m.sizeOf > maxSize) {
+              maxSize = m.sizeOf;
+            }
+            if (m.alignOf > align) {
+              align = m.alignOf;
+            }
+          }
+          return { size: maxSize, align };
+        })()
+      : this.unionCompositeSize(dataMembers);
+    const structAlign: number = Math.max(8, data.align);
+    const dataOffset: number = this.alignUpTo(8, structAlign);
+    return {
+      size: this.alignUpTo(dataOffset + data.size, structAlign),
+      align: structAlign,
+    };
+  }
+
+  /**
    * Compute the layout for a tuple type (Master Plan §17.23).
    */
   private layoutTuple(typeId: TypeId, elems: readonly TypeId[]): CTypeRecord {
@@ -1637,8 +2055,6 @@ export class CTypeLayout {
     const elemCNames: string[] = elemLayouts.map((l: CTypeRecord) => l.cTypeName);
     const cTypeName: string = mangleTupleTypeName(elemCNames);
     const fieldDecls: string[] = [];
-    let totalSize: number = 0;
-    let maxAlign: number = 1;
     let hasNonZstField: boolean = false;
     for (let i: number = 0; i < elemLayouts.length; i += 1) {
       const l: CTypeRecord = elemLayouts[i]!;
@@ -1647,14 +2063,19 @@ export class CTypeLayout {
       }
       hasNonZstField = true;
       fieldDecls.push(`    ${l.cTypeName} _${i};`);
-      totalSize += l.sizeOf;
-      if (l.alignOf > maxAlign) {
-        maxAlign = l.alignOf;
-      }
     }
     const body: string = fieldDecls.length > 0 ? fieldDecls.join("\n") : "    ASTER_ZST_MEMBER;";
     const typedefText: string = `typedef struct ${cTypeName}_s {\n${body}\n} ${cTypeName};`;
     const repr: TypeRepr = { kind: "Tuple", elems: [...elems] };
+    // Tuples never carry a Phase-5 LayoutInfo (no DefId), so
+    // this structural model is the ONLY size source — it must apply the
+    // C padding rules (the emitted `struct { _0; _1; … }` is padded by
+    // the C compiler) rather than a raw byte-sum.
+    const padded: { readonly size: number; readonly align: number } = this.padCompositeSize(
+      elemLayouts
+        .filter((l: CTypeRecord) => !l.isZst)
+        .map((l: CTypeRecord) => ({ sizeOf: l.sizeOf, alignOf: l.alignOf })),
+    );
     return {
       typeId,
       repr,
@@ -1662,8 +2083,8 @@ export class CTypeLayout {
       isZst: !hasNonZstField,
       requiresTypedef: true,
       typedefText,
-      sizeOf: totalSize,
-      alignOf: maxAlign,
+      sizeOf: padded.size,
+      alignOf: padded.align,
     };
   }
 
@@ -1681,9 +2102,14 @@ export class CTypeLayout {
     }
     const elemLayout: CTypeRecord = this.layoutOf(elem);
     const cTypeName: string = mangleArrayTypeName(elemLayout.cTypeName, resolvedLength);
-    const len: number = Number(resolvedLength);
     if (elemLayout.isZst) {
       // ZST array: zero-length char array extension (§16.2.1 #3).
+      // No numeric length is consumed on this path: the size is 0 and the
+      // mangled name formats the `bigint` length directly, so an exact
+      // `number` conversion is not required here. (The
+      // `Array { elem: Void, length }` const-argument encoding is itself a
+      // ZST array, which is why the representability guard below must not
+      // run for ZST element layouts.)
       const typedefText: string = `typedef struct ${cTypeName}_s { ASTER_ZST_MEMBER; } ${cTypeName};`;
       const repr: TypeRepr = { kind: "Array", elem, length: resolvedLength };
       return {
@@ -1697,6 +2123,32 @@ export class CTypeLayout {
         alignOf: 1,
       };
     }
+    if (lengthExceedsExactRange(resolvedLength)) {
+      // Fail closed: the resolved length (including a const-path length
+      // materialized from `arrayLengthConsts` above) cannot convert into
+      // the JS `number` domain exactly, so the C array bound and the
+      // size-of product would silently round. Emit the fatal ICE and
+      // return a poisoned record — the ICE aborts the compilation and
+      // discards every translation unit, so the record never reaches
+      // emission.
+      const walk: string =
+        this.layoutWalk.length > 0 ? ` during ${this.layoutWalk.join(" / ")}` : "";
+      this.ice?.(
+        "F0903",
+        `array length ${resolvedLength} is outside the representable range 0..(2^53 - 1)${walk}`,
+      );
+      return {
+        typeId,
+        repr: { kind: "Array", elem, length: resolvedLength },
+        cTypeName,
+        isZst: false,
+        requiresTypedef: false,
+        typedefText: null,
+        sizeOf: 0,
+        alignOf: 1,
+      };
+    }
+    const len: number = Number(resolvedLength);
     const typedefText: string = `typedef struct ${cTypeName}_s { ${elemLayout.cTypeName} _data[${len}]; } ${cTypeName};`;
     const repr: TypeRepr = { kind: "Array", elem, length: resolvedLength };
     return {
@@ -1842,9 +2294,22 @@ export class CTypeLayout {
     }
     const unionBody: string =
       unionDecls.length > 0 ? `    union {\n${unionDecls.join("\n")}\n    } _data;` : "";
-    const parentBody: string = `typedef struct ${cTypeName}_s {\n    ${cTypeName}_tag_t _tag;\n${unionBody}\n} ${cTypeName};`;
+    // The tag is stored as an explicit `uint64_t` — the
+    // §6.6/§17.5 tag model is an Usize-wide discriminant, and a C enum's
+    // size is implementation-defined (4 bytes on the GCC/Clang/MSVC x64
+    // targets), which made every computed sum size disagree with the
+    // emitted typedef. The `typedef enum` above remains solely as the
+    // namespace for the tag constants; every consumer (switch, `==`,
+    // compound-literal `._tag =`) assigns/compares the constant into the
+    // uint64_t member, which C converts exactly.
+    const parentBody: string = `typedef struct ${cTypeName}_s {\n    uint64_t _tag;\n${unionBody}\n} ${cTypeName};`;
     const typedefText: string = `${tagDecls.join("\n")}\n\n${parentBody}`;
     const repr: TypeRepr = { kind: "Sum", arms: [...arms] };
+    const tagged: { readonly size: number; readonly align: number } = this.taggedCompositeSize(
+      armLayouts
+        .filter((l: CTypeRecord) => !l.isZst)
+        .map((l: CTypeRecord) => ({ sizeOf: l.sizeOf, alignOf: l.alignOf })),
+    );
     return {
       typeId,
       repr,
@@ -1852,8 +2317,8 @@ export class CTypeLayout {
       isZst: false,
       requiresTypedef: true,
       typedefText,
-      sizeOf: 8 + Math.max(...armLayouts.map((l: CTypeRecord) => l.sizeOf), 0),
-      alignOf: Math.max(8, ...armLayouts.map((l: CTypeRecord) => l.alignOf)),
+      sizeOf: tagged.size,
+      alignOf: tagged.align,
     };
   }
 
@@ -1906,8 +2371,7 @@ export class CTypeLayout {
       }
     }
     const fieldDecls: string[] = [];
-    let totalSize: number = 0;
-    let maxAlign: number = 1;
+    const recordMembers: { sizeOf: number; alignOf: number }[] = [];
     for (const name of fieldNames) {
       const ty: TypeId = fields.get(name)!;
       const fieldLayout: CTypeRecord = this.layoutOf(ty);
@@ -1915,10 +2379,7 @@ export class CTypeLayout {
         continue;
       }
       fieldDecls.push(`    ${fieldLayout.cTypeName} ${sanitizeCIdent(name)};`);
-      totalSize += fieldLayout.sizeOf;
-      if (fieldLayout.alignOf > maxAlign) {
-        maxAlign = fieldLayout.alignOf;
-      }
+      recordMembers.push({ sizeOf: fieldLayout.sizeOf, alignOf: fieldLayout.alignOf });
     }
     const body: string = fieldDecls.length > 0 ? fieldDecls.join("\n") : "    ASTER_ZST_MEMBER;";
     // Generate a unique name based on the field names + types.
@@ -1928,6 +2389,10 @@ export class CTypeLayout {
     const cTypeName: string = `_record_${sanitizeCIdent(fingerprint)}_t`;
     const typedefText: string = `typedef struct ${cTypeName}_s {\n${body}\n} ${cTypeName};`;
     const repr: TypeRepr = { kind: "StructRecord", fields, open };
+    // The emitted struct is padded by the C compiler — the
+    // computed size/align must be the padded model, not the raw byte-sum.
+    const padded: { readonly size: number; readonly align: number } =
+      this.padCompositeSize(recordMembers);
     return {
       typeId,
       repr,
@@ -1935,8 +2400,8 @@ export class CTypeLayout {
       isZst: fieldDecls.length === 0,
       requiresTypedef: true,
       typedefText,
-      sizeOf: totalSize,
-      alignOf: maxAlign,
+      sizeOf: fieldDecls.length === 0 ? 0 : padded.size,
+      alignOf: fieldDecls.length === 0 ? 1 : padded.align,
     };
   }
 
@@ -1960,6 +2425,14 @@ export class CTypeLayout {
     typeId: TypeId,
     interfaces: ReadonlyArray<{ defId: DefId; args: TypeId[] }>,
   ): CTypeRecord {
+    // The canonical interned repr carries the
+    // existential's assocBounds (Spec §6.9); the reconstructed record
+    // must agree with it instead of hardcoding `[]`.
+    const sourceRepr: TypeRepr = this.interner.resolve(typeId);
+    let assocBounds: ReadonlyArray<AssocBound> = [];
+    if (sourceRepr.kind === "Any") {
+      assocBounds = sourceRepr.assocBounds;
+    }
     // Single-interface existential: 2-word fat pointer (data + vtable).
     // The vtable typedef is emitted by `CCodegen.emitInterfaceVtableTypedefs`
     // using `mangleVtableTypeName(modulePath, interfaceName)`. We
@@ -1973,7 +2446,7 @@ export class CTypeLayout {
       const vtableCName: string = mangleVtableTypeName(modulePath, ifaceName);
       const existentialCName: string = mangleExistentialTypeName(modulePath, ifaceName);
       const typedefText: string = `typedef struct ${existentialCName}_s {\n    void* _data;\n    const ${vtableCName}* _vtable;\n} ${existentialCName};`;
-      const repr: TypeRepr = { kind: "Any", interfaces, assocBounds: [] };
+      const repr: TypeRepr = { kind: "Any", interfaces, assocBounds };
       return {
         typeId,
         repr,
@@ -2001,7 +2474,7 @@ export class CTypeLayout {
       .map((n: string, i: number) => `    const ${n}* _vt_${i};`)
       .join("\n");
     const typedefText: string = `typedef struct ${cTypeName}_s {\n    void* _data;\n${vtFields}\n} ${cTypeName};`;
-    const repr: TypeRepr = { kind: "Any", interfaces, assocBounds: [] };
+    const repr: TypeRepr = { kind: "Any", interfaces, assocBounds };
     return {
       typeId,
       repr,
@@ -2627,11 +3100,29 @@ export class CTypeLayout {
         return this.layoutStruct(typeId, taskBinding.defId, [result]);
       }
     }
-    // Fallback: if the core module is not available (e.g. during
-    // incremental testing), use the standalone async lowering layout.
+    // Fallback: if the core module is not available (single-file /
+    // ephemeral-manifest builds), emit the SAME field layout as
+    // core.aster's `@repr(C) struct Task[T]` — `coro_ptr`, `vtable`,
+    // `consumed`, `is_spawned`. Every consumer hardcodes those names:
+    // the async constructor (CAsyncLowering `_task.coro_ptr = _frame`),
+    // the spawn/await intrinsics (CExprLowering `X.coro_ptr`,
+    // `X.consumed = 1`, `X.is_spawned`), cancel lowering (CStmtLowering
+    // `.coro_ptr = NULL`), and the runtime join helper
+    // (`_aster_await_task(coro_ptr, vtable, is_spawned)`). The previous
+    // fallback layout (`_frame`/`_ready`/`_cancelled`) matched nothing
+    // and made single-file await builds emit non-compiling C with
+    // reported success. `aster_Bool_t` (prelude typedef for
+    // uint8_t) mirrors core's `consumed: Bool`/`is_spawned: Bool`
+    // fields; size 8+8+1+1 → padded 24, align 8, as before.
     const resultLayout: CTypeRecord = this.layoutOf(result);
     const cTypeName: string = mangleTaskTypeName(resultLayout.cTypeName);
-    const typedefText: string = `typedef struct ${cTypeName}_s {\n    void* _frame;\n    const aster_task_vtable_t* _vtable;\n    uint8_t _ready;\n    uint8_t _cancelled;\n} ${cTypeName};`;
+    const typedefText: string =
+      `typedef struct ${cTypeName}_s {\n` +
+      `    void* coro_ptr;\n` +
+      `    const aster_task_vtable_t* vtable;\n` +
+      `    aster_Bool_t consumed;\n` +
+      `    aster_Bool_t is_spawned;\n` +
+      `} ${cTypeName};`;
     const repr: TypeRepr = { kind: "Task", result };
     return {
       typeId,
@@ -2690,10 +3181,20 @@ export class CTypeLayout {
         alignOf: 8,
       };
     }
-    // Standard tagged union for non-pointer payloads.
+    // Standard tagged union for non-pointer payloads. The tag
+    // is stored as an explicit `uint64_t` (matching layoutSum/layoutEnum
+    // and the §6.6 Usize-discriminant model), and the computed size/align
+    // are the C model of the emitted typedef — the previous `1 + inner`
+    // computation counted neither the real tag width nor the padding
+    // that C inserts between the 8-byte tag and an aligned `_data`
+    // member (`Maybe[U64]` occupies 16 bytes, not 9).
     const typedefText: string =
       `typedef enum { ${cTypeName}_tag_none = 0, ${cTypeName}_tag_some = 1 } ${cTypeName}_tag_t;\n` +
-      `typedef struct ${cTypeName}_s {\n    ${cTypeName}_tag_t _tag;\n    ${innerLayout.cTypeName} _data;\n} ${cTypeName};`;
+      `typedef struct ${cTypeName}_s {\n    uint64_t _tag;\n    ${innerLayout.cTypeName} _data;\n} ${cTypeName};`;
+    const tagged: { readonly size: number; readonly align: number } = this.taggedCompositeSize(
+      [{ sizeOf: innerLayout.sizeOf, alignOf: innerLayout.alignOf }],
+      true,
+    );
     return {
       typeId,
       repr,
@@ -2701,8 +3202,8 @@ export class CTypeLayout {
       isZst: false,
       requiresTypedef: true,
       typedefText,
-      sizeOf: 1 + innerLayout.sizeOf,
-      alignOf: Math.max(1, innerLayout.alignOf),
+      sizeOf: tagged.size,
+      alignOf: tagged.align,
     };
   }
 
@@ -2761,26 +3262,38 @@ export class CTypeLayout {
   }
 
   /**
-   * Convert a {@link LayoutInfo} repr to the C-level attribute string.
+   * Convert a {@link LayoutInfo} repr into the macro tokens that apply
+   * the repr to a struct definition, in compiler-portable form: the
+   * prelude's portability macros expand per compiler family (GCC/Clang
+   * use attribute syntax, MSVC uses the pack pragma and declspec
+   * alignment — Master Plan §17.14 and §6.2.1).
    *
    * @param layout - The layout info, or `null` for default layout.
-   * @returns The C attribute string (e.g. `__attribute__((packed)) `).
+   * @returns `prefix` lines emitted before `typedef`, `spec` tokens
+   *          emitted between `struct` and the tag, and `suffix` lines
+   *          emitted after the typedef's closing `;`.
    */
-  private layoutAttributes(layout: LayoutInfo | null): string {
+  private layoutAttributes(layout: LayoutInfo | null): {
+    prefix: string;
+    spec: string;
+    suffix: string;
+  } {
     if (layout === null) {
-      return "";
+      return { prefix: "", spec: "", suffix: "" };
     }
     switch (layout.repr.kind) {
       case "Default":
-        return "";
       case "C":
-        return "";
       case "Transparent":
-        return "";
+        return { prefix: "", spec: "", suffix: "" };
       case "Packed":
-        return "__attribute__((packed)) ";
+        return {
+          prefix: "ASTER_PACK_PUSH\n",
+          spec: "ASTER_PACKED_STRUCT_ATTR ",
+          suffix: "\nASTER_PACK_POP",
+        };
       case "Align":
-        return `__attribute__((aligned(${layout.repr.n}))) `;
+        return { prefix: "", spec: `ASTER_ALIGNED_STRUCT(${layout.repr.n}) `, suffix: "" };
     }
   }
 
@@ -2849,6 +3362,21 @@ export class CTypeLayout {
       `    };\n` +
       `} ${cTypeName};`;
 
+    // C-true model of the emitted result struct — the union of
+    // the ok/err payloads (rounded up to its alignment), placed after the
+    // 1-byte `_is_err` flag at the next aligned offset, with the total
+    // rounded up to the struct's alignment.
+    const unionSize: { readonly size: number; readonly align: number } = this.unionCompositeSize([
+      { sizeOf: okLayout.sizeOf, alignOf: okLayout.alignOf },
+      { sizeOf: errLayout.sizeOf, alignOf: errLayout.alignOf },
+    ]);
+    const structAlign: number = Math.max(1, unionSize.align);
+    const dataOffset: number = this.alignUpTo(1, structAlign);
+    const resultSize: { readonly size: number; readonly align: number } = {
+      size: this.alignUpTo(dataOffset + unionSize.size, structAlign),
+      align: structAlign,
+    };
+
     return {
       typeId: makeTypeId(-1),
       repr: { kind: "Error" },
@@ -2856,8 +3384,12 @@ export class CTypeLayout {
       isZst: false,
       requiresTypedef: true,
       typedefText,
-      sizeOf: 1 + Math.max(okLayout.sizeOf, errLayout.sizeOf),
-      alignOf: Math.max(okLayout.alignOf, errLayout.alignOf),
+      // The computed size must be the C model of the emitted
+      // `{ uint8_t _is_err; union { _ok; _err; }; }` — flag, padding to
+      // the union's alignment, union, trailing round-up. The previous
+      // `1 + max(ok, err)` computation counted none of those steps.
+      sizeOf: resultSize.size,
+      alignOf: resultSize.align,
     };
   }
 }
@@ -2952,6 +3484,13 @@ export function primitiveSizeOf(prim: PrimitiveType): number {
 
 /**
  * Compute the alignment in bytes of an Aster primitive type.
+ *
+ * The values model the Master Plan's 64-bit host targets (LP64):
+ * `Isize`/`Usize` are pointer-sized 8 bytes, matching the `intptr_t` /
+ * `size_t` C types of §17.1. I128/U128 alignment is 16 on every compiler
+ * family: GCC/Clang provide it through the native `__int128` type, and
+ * the prelude's soft two-limb fallback struct is explicitly 16-byte
+ * aligned so the transpiler-side and C-side layouts agree everywhere.
  *
  * @param prim - The Aster primitive type name.
  * @returns The alignment in bytes.

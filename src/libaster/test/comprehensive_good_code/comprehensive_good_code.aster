@@ -9,7 +9,7 @@ module test.comprehensive_good_code
 // Validates file-scoped imports and namespace segregation (Section 4.6, 6.2).
 // `Text` and `Bytes` act as borrowed views natively (Section 4.1).
 use core.{Add, Text, Bytes, Span, Bool, Maybe, Byte}
-use core.meta.ast.{Decl, TypeNode, Ident}
+use core.meta_ast.{Decl, TypeNode, Ident}
 use std.{Writer, IOError}
 
 fun print_text(msg: Text) do
@@ -139,15 +139,15 @@ fun test_reborrow() do
     
     // `long_span` has a long liveness region Origin.
     let long_span: ref Span[U8] = buffer[0..32]
-    let view = BufferView[U8] { data: long_span }
+    let buffer_view = BufferView[U8] { data: long_span }
     
     // The compiler must synthesize an ephemeral shallow struct here via
     // Structural Reborrowing to pass the invariant generic without moving
     // and invalidating `long_span` in the caller scope.
-    read_view(view)
+    read_view(buffer_view)
     
-    // This is valid because `view` was structurally reborrowed, not moved.
-    let x = view.data.len
+    // This is valid because `buffer_view` was structurally reborrowed, not moved.
+    let x = buffer_view.data.len
 end
 
 // 6. INTERFACES, GATs, AND CONFORMANCES
@@ -173,9 +173,9 @@ conform ArenaAllocator to Allocator do
     type Ptr[T] = ArenaPtr[T]
     
     fun alloc[U](self: mut Self, value: U) -> ArenaPtr[U] do
-        let ptr = ArenaPtr[U] { addr: self.offset }
+        let arena_ptr = ArenaPtr[U] { addr: self.offset }
         self.offset += size_of(U)
-        ptr // implicit return
+        arena_ptr // implicit return
     end
 end
 

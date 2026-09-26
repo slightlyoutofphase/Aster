@@ -551,7 +551,7 @@ The `QueryDatabase` (`driver/Driver.ts`) MUST implement strict, async-safe cycle
 
 The CLI accepts:
 ```text
-asterc build <package.manifest | single.aster> [--output <dir>] [--emit c|amu|obj|ast-json|ir-json] [--cc <path>] [--panic abort|unwind] [--profile-meta] [--allow-meta-*] [--ctfe-step-limit <number>] [--max-errors <number>] [-Werror] [-Wno-<warning-code>] [--format human|json]
+asterc build <package.manifest | single.aster> [--output <dir>] [--emit c|amu|obj|bin|ast-json|ir-json] [--cc <path>] [--panic abort|unwind] [--profile-meta] [--allow-meta-*] [--ctfe-step-limit <number>] [--max-errors <number>] [-Werror] [-Wno-<warning-code>] [--format human|json]
 asterc pkg lock <package.manifest_or_dir>
 ```
 
@@ -1406,7 +1406,7 @@ The `EffectChecker` and `BodyChecker` must cooperate to enforce the structural a
 
 ### 13.5.1 Spawn Capture Analysis and Anti-Leak Bounds
 
-To satisfy the data-race-free guarantees of safe code (§9.1) **without** relying on implicit "auto-traits" (like Rust's `Send`/`Sync`), Aster enforces thread safety purely through **Structural Exclusivity** and **Linear Anti-Leak Bounds**. Phase 7 (`BodyChecker` and `LinearTypeChecker`) analyzes `spawn` environments to enforce these rules.
+To satisfy the data-race-free guarantees of safe code (§9.1) **without** relying on implicit "auto-traits" (like Rust's `Send`/`Sync`) or any library-level literal interfaces, Aster enforces thread safety purely through **Structural Exclusivity**, **Compiler-Enforced Thread Safety Rulesets**, and **Linear Anti-Leak Bounds**. Phase 7 (`BodyChecker` and `LinearTypeChecker`) analyzes `spawn` environments to enforce these rules.
 
 ```text
 [spawn expr] ──► Capture Environment Analysis ──► Determine Mode (move, ref, mut)
@@ -1415,15 +1415,17 @@ To satisfy the data-race-free guarantees of safe code (§9.1) **without** relyin
                                                          └──► move: Empty bounds (Safe for unsafe_detach)
 ```
 
-#### 13.5.1.1 Concurrency Capability Invariants
-The solver queries the Conformance Environment (Σ) to assert compliance with two built-in capability interfaces:
-1. **`Send` Boundary:** Any value captured by value (`move`) inside a `spawn` block, or transmitted through a standard library communication channel, must conform to the `Send` interface.
-2. **`Share` Boundary:** Any reference (`ref T`) captured by a parallel task or shared across concurrent execution contexts must conform to the `Share` interface.
+#### 13.5.1.1 Thread Safety Concepts and Compiler-Enforced Rulesets
+There is **not** (and was never meant to be) any kind of library-level literal `Send` or `Share` interface in Aster. The equivalent of what those represent in other programming languages are rather intended to be literally **THREAD SAFETY CONCEPTS / RULESETS** that are wholly and deterministically enforced internally by the Aster compiler/transpiler itself.
+
+During typechecking of concurrent contexts, the compiler performs structural type analysis to enforce these internal thread safety invariants:
+1. **`Send` Safety Ruleset (Thread Transferability):** Any value captured by value (`move`) inside a `spawn` block, or transmitted through a standard library communication channel, must satisfy the internal `Send` thread safety ruleset (verifying that the type contains no thread-unsafe state or unshared interior mutability like `MutBypass`).
+2. **`Share` Safety Ruleset (Concurrent Reference Sharing):** Any reference (`ref T`) captured by a parallel task or shared across concurrent execution contexts must satisfy the internal `Share` thread safety ruleset (verifying that `T` contains no thread-unsafe interior mutability like `MutBypass`).
 
 #### 13.5.1.2 Capture and Parameter Analysis
-- **Spawn Block Captures:** During typechecking of `spawn expr` and `spawn move async do` constructs, the solver analyzes the environment of the synthesized task structure. If a captured variable's type fails to satisfy the `Send` bound, the compiler rejects the program with `E0616: Captured type [T] inside spawn block does not conform to Send`.
-- **Reference Shared Checking:** If a task captures a shared reference `ref T` to a local variable, the compiler asserts that `T` conforms to `Share`. If `T` does not conform to `Share` (such as a type containing a thread-unsafe interior-mutability cell), the compiler rejects the program with `E0617: Shared reference to thread-unsafe type [T] captured by parallel task`.
-- **FFI Capability Check:** The compiler strictly prevents passing generic parameters that do not conform to `Send` into any foreign concurrent scheduler API.
+- **Spawn Block Captures:** During typechecking of `spawn expr` and `spawn move async do` constructs, the solver analyzes the environment of the synthesized task structure. If a captured variable's type fails to satisfy the internal `Send` thread safety ruleset, the compiler rejects the program with `E0616: Captured type [T] inside spawn block violates Send thread safety ruleset`.
+- **Reference Shared Checking:** If a task captures a shared reference `ref T` to a local variable, the compiler asserts that `T` satisfies the internal `Share` thread safety ruleset. If `T` fails to satisfy the `Share` ruleset (such as a type containing a thread-unsafe interior-mutability cell like `MutBypass`), the compiler rejects the program with `E0617: Shared reference to thread-unsafe type [T] violates Share thread safety ruleset`.
+- **FFI Capability Check:** The compiler strictly prevents passing generic parameters that violate the internal `Send` thread safety ruleset into any foreign concurrent scheduler API.
 
 ### 13.6 Object Safety (§6.9)
 
@@ -1457,6 +1459,13 @@ No disjunction inside `where`. No recursive bounds. Unknown predicates: `E0613: 
 **Source:** `phase8_borrow/` (orchestrated by `BorrowChecker.ts`)
 
 When `mir_of(DefId)` executes, it demands `typecheck_body(DefId)` and then performs **The Great Lowering**. The AST is completely converted into flat MIR basic blocks. The hierarchical AST is discarded; all subsequent queries (Monomorphization, AMU emission, C Codegen) strictly consume this MIR. This implements the formalism from §9.7 of the specification. The key insight is that this checker operates on the Control Flow Graph (CFG), not the raw AST.
+
+The Phase 8 pipeline is partitioned into distinct modular components orchestrated by `BorrowChecker.ts`:
+- **`BorrowChecker.ts`**: Main Phase 8 orchestrator. Coordinates CFG construction, Region Graph building, liveness analysis, loan tracking, async yield borrow verification, anti-leak bound verification, and MIR basic block emission.
+- **`CfgBuilder.ts`**: Converts typified AST bodies into flat MIR Control Flow Graphs (CFG), lowering control structures, drops, and async yield/suspension points into SSA-style basic blocks.
+- **`RegionGraph.ts`**: Constructs lifetime/region dependency graphs and origin sets, tracking loan liveness and region unification (`depends`) across basic blocks.
+- **`LoanTracker.ts`**: Tracks active shared (`ref`) and unique (`mut`) loans, enforcing aliasing invariants, structural reborrowing, and invalidation rules (§9.7.2).
+- **`AsyncBorrowCheck.ts`**: Validates async state machine continuations, `await` yield points (`Suspend`), scoped spawning borrow bounds (§12.2, §12.6), anti-leak boundaries (§12.2.1), and compiler-enforced thread safety rulesets.
 
 ### 14.1 CFG Construction (`CfgBuilder.ts`)
 
@@ -1514,10 +1523,23 @@ A struct with borrow fields captures the union of all field origins. When return
 
 ### 14.8 Async Borrow Analysis (`AsyncBorrowCheck.ts`)
 
-Per §12.6:
-- For each `await` suspension point in an async function's CFG, verify that no unique loan (`mut`) active at the suspension point is also accessible from the parent's CFG.
-- The **Yield Invalidation Theorem (§12.6)**: if a task holds `L(P, Unique)`, the parent cannot access `P` until the task is destructed.
-- `spawn` with borrow capture: attach `depends` constraints to the returned `Task[T]` linking it to the parent's borrow regions.
+`AsyncBorrowCheck.ts` performs specialized CFG-level borrow analysis for asynchronous state machines, `spawn` execution contexts, and yield boundaries (§12.2, §12.6):
+
+1. **Yield Invalidation Verification (§12.6):**
+   - For each `await` yield/suspension point (`Suspend` instruction) in an async function's MIR CFG, `AsyncBorrowCheck.ts` verifies that no unique loan (`mut`) active across the suspension boundary is concurrently accessible or mutated from the parent context.
+   - Formally implements the **Yield Invalidation Theorem (§12.6)**: if a task holds $L(P, \text{Unique})$, the parent's CFG recognizes $P$ as locked and cannot transition $P$ until the task's state machine is fully destructed.
+
+2. **Scoped Spawning Borrow Unification (§12.2):**
+   - When `spawn` captures local stack references (e.g., `ref Database` or `mut Database`), `AsyncBorrowCheck.ts` intrinsically attaches `depends(...)` origin constraints to the resulting `Task[T]` join handle.
+   - Unifies the parent stack frame's CFG liveness constraint with the task handle's object termination, proving that spawned tasks cannot outlive captured stack variables.
+
+3. **Linear Anti-Leak Bound Enforcement (§12.2.1):**
+   - In conjunction with `BorrowChecker.ts`, `AsyncBorrowCheck.ts` verifies the **Transitivity of the Linear Anti-Leak Bound**: any `Task[T]` (or composite struct containing a `Task[T]`) carrying a `depends(...)` constraint linked to local borrow regions is categorically forbidden from being moved into `MutBypass[T]`.
+   - Violations trigger compiler diagnostic `E0611: Task with borrowed regions cannot be moved into MutBypass`.
+
+4. **Compiler-Enforced Thread Safety Verification:**
+   - Evaluates structural type invariants for values transferred (`move`) or references shared (`ref`) across async task and thread boundaries.
+   - Asserts that references shared across task boundaries contain no unshared interior mutability (`MutBypass`), enforcing the compiler's internal `Share` thread safety ruleset deterministically without relying on any literal library interfaces.
 
 ### 14.9 MutBypass
 

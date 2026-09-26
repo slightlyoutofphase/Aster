@@ -132,7 +132,11 @@ export function internKey(queryName: string, key: unknown): QueryKey {
     return `${queryName}:${String(key)}`;
   }
   if (Array.isArray(key)) {
-    return `${queryName}:${key.map((k) => String(k)).join(",")}`;
+    // JSON.stringify, not a `join(",")`: a comma-joined form collides
+    // across shapes (`[1,2]` vs the string `"1,2"` vs `["1,2"]` all
+    // interned identically) and flattens nested arrays/objects into
+    // `[object Object]` garbage. JSON round-trips the shape exactly.
+    return `${queryName}:${JSON.stringify(key)}`;
   }
   // Master Plan §3.2.1: `monomorphize(DefId, Substs)` interned as
   // `"monomorphize:${defId}:${typeId},..."` (plus const / witness stamps).
@@ -315,7 +319,7 @@ export class Driver {
     }
 
     // §18.5.1: record the demand edge for AMU Section 6 serialization.
-    // Issue 3.5: include the query name so invalidateByIrChange can
+    // Include the query name so invalidateByIrChange can
     // distinguish signature-only edges from IR-body edges.
     //
     // The canonical IDs are extracted from the RAW key values (before

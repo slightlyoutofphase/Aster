@@ -36,7 +36,7 @@
  *  6. Populates the {@link Workspace} with the loaded packages, modules, and
  *     files, returning a {@link WorkspaceDag} summary to the caller.
  *
- * Phase 8 source-free dependency load (remediation plan verification matrix):
+ * Phase 8 source-free dependency load (source-free verification matrix):
  * when `denyDependencySource` is set, or a dependency's `.aster` tree is
  * unavailable while a validated AMU exists for the parent-recorded SRI lock,
  * the dependency is registered without reading source. Identity is taken from
@@ -52,6 +52,7 @@ import { join, resolve, dirname, basename, sep, relative } from "node:path";
 import { err, ok, notFound, type Result, type LookupResult, type NotFound } from "../common/Result";
 import { SYNTHETIC_SPAN, makeFileId } from "../common/Span";
 import { makeModuleId, type ModuleId } from "../common/Symbol";
+import { COMPILER_STAMP_SIDECAR_FILENAME, compilerBuildStamp } from "../common/CompilerBuildStamp";
 import type { DiagnosticEngine, Diagnostic } from "../driver/DiagnosticEngine";
 import type { Workspace, PackageManifest } from "../driver/Workspace";
 import {
@@ -107,6 +108,86 @@ export const E0305_HASH_MISMATCH: string = "E0305";
  * (delegate method collision).
  */
 export const E0309_IO_FAILURE: string = "E0309";
+
+/**
+ * The diagnostic code emitted when a dependency's declared package version
+ * does not satisfy the version constraint recorded for it in the parent's
+ * manifest `dependencies` block (the constraint was parsed and
+ * threaded through discovery, but never checked — dead metadata).
+ *
+ * Constraint grammar (conventional caret semantics; the SRI hash remains
+ * the strict identity lock per Spec §14.6.5 — this is the secondary
+ * compatibility gate):
+ *  - `*`                      → any version
+ *  - `^X.Y.Z`                 → same major, (minor, patch) ≥ (Y, Z)
+ *  - `X.Y.Z`                  → exact equality
+ * A constraint or actual version that does not parse as one of these
+ * shapes fails CLOSED as a violation (an unparseable constraint cannot
+ * be proven satisfied).
+ */
+export const E0310_VERSION_MISMATCH: string = "E0310";
+
+/**
+ * Parse a `X.Y.Z` version string into its numeric components.
+ *
+ * @param v - The version text (without any `^` prefix).
+ * @returns `ok` with `[major, minor, patch]`, or `notFound` when the text
+ *          is not a well-formed three-component numeric version.
+ */
+function parseVersionTriple(v: string): LookupResult<readonly [number, number, number]> {
+  const parts: readonly string[] = v.split(".");
+  if (parts.length !== 3) {
+    return notFound<readonly [number, number, number]>();
+  }
+  const nums: number[] = [];
+  for (const p of parts) {
+    if (!/^[0-9]+$/.test(p)) {
+      return notFound<readonly [number, number, number]>();
+    }
+    nums.push(Number.parseInt(p, 10));
+  }
+  return ok<readonly [number, number, number], NotFound>([nums[0]!, nums[1]!, nums[2]!]);
+}
+
+/**
+ * Whether an actual package version satisfies a dependency version
+ * constraint (see {@link E0310_VERSION_MISMATCH} for the grammar).
+ *
+ * @param constraint - The constraint recorded in the parent's manifest.
+ * @param actual     - The dependency's own declared version.
+ * @returns `true` when satisfied; `false` for violations and for any
+ *          unparseable constraint or actual version (fail-closed).
+ */
+export function versionSatisfiesConstraint(constraint: string, actual: string): boolean {
+  if (constraint === "*") {
+    return true;
+  }
+  const actualTripleRes: LookupResult<readonly [number, number, number]> =
+    parseVersionTriple(actual);
+  if (!actualTripleRes.ok) {
+    return false;
+  }
+  const actualTriple: readonly [number, number, number] = actualTripleRes.value;
+  if (constraint.startsWith("^")) {
+    const cRes: LookupResult<readonly [number, number, number]> = parseVersionTriple(
+      constraint.slice(1),
+    );
+    if (!cRes.ok) {
+      return false;
+    }
+    const c: readonly [number, number, number] = cRes.value;
+    return (
+      actualTriple[0] === c[0] &&
+      (actualTriple[1] > c[1] || (actualTriple[1] === c[1] && actualTriple[2] >= c[2]))
+    );
+  }
+  const eRes: LookupResult<readonly [number, number, number]> = parseVersionTriple(constraint);
+  if (!eRes.ok) {
+    return false;
+  }
+  const e: readonly [number, number, number] = eRes.value;
+  return actualTriple[0] === e[0] && actualTriple[1] === e[1] && actualTriple[2] === e[2];
+}
 
 /**
  * The finalized output of Phase 1: a structural `WorkspaceDag` mapping each
@@ -514,6 +595,24 @@ export class PackageLoader {
       const pkgDir: string = disc.dir;
       const isRoot: boolean = disc.expectedHash === null;
 
+      // Dependency version-constraint enforcement. The parent's
+      // recorded constraint was threaded through discovery but never
+      // consulted, so a dependency declaring an incompatible version
+      // loaded silently. Fail closed E0310 for violations (and for
+      // unparseable constraint/actual shapes — an unproven constraint is
+      // a violation). Applies to both the AMU-only and source paths.
+      if (
+        disc.expectedVersion !== null &&
+        !versionSatisfiesConstraint(disc.expectedVersion, manifest.version)
+      ) {
+        const d: Diagnostic = makeLoadDiagnostic(
+          E0310_VERSION_MISMATCH,
+          `dependency ${manifest.name} declares version ${manifest.version}, which does not satisfy the constraint ${disc.expectedVersion} recorded by its dependent`,
+        );
+        this.diagnostics.emit(d);
+        return err<readonly Diagnostic[], WorkspaceDag>([d]);
+      }
+
       // Phase 8 source-free / AMU-only dependency path.
       // Root always requires source. Dependencies may load from a validated
       // AMU when source is denied or the `.aster` tree is unavailable.
@@ -601,6 +700,21 @@ export class PackageLoader {
           return err<readonly Diagnostic[], WorkspaceDag>([d]);
         }
       }
+      // Self-hash verification — the parent-anchored check above
+      // only fires when a parent recorded an expected hash, and the ROOT
+      // package has no parent at all, so a package's OWN declared `hash`
+      // (stamped by `aster pkg lock`) was never verified against its
+      // content: a tampered or stale root manifest sailed through with
+      // its declared identity contradicting the sources on disk. Every
+      // source-path package that declares a self-hash now proves it.
+      if (manifest.hash !== null) {
+        const selfResult = this.sri.verifySelfHash(manifest, manifestBytes, fileMap);
+        if (!selfResult.ok) {
+          const d: Diagnostic = makeLoadDiagnostic(E0305_HASH_MISMATCH, selfResult.error);
+          this.diagnostics.emit(d);
+          return err<readonly Diagnostic[], WorkspaceDag>([d]);
+        }
+      }
 
       // Register the package and its modules in the workspace (source path).
       this.workspace.registerPackage(manifest, pkgDir, true);
@@ -681,7 +795,9 @@ export class PackageLoader {
    *
    * Accepts the package only when:
    *  - the parent recorded a non-null SRI lock, and
-   *  - `.aster-cache/<hash>/module.amu` exists, and
+   *  - `.aster-cache/<hash>/module.amu` exists in a directory carrying the
+   *    running compiler's build stamp (matching `CacheManager`'s generation
+   *    gate), and
    *  - the AMU header magic/version match and `moduleHash` equals the
    *    parent lock (low 64 bits), matching {@link CacheManager} validation.
    *
@@ -1055,7 +1171,7 @@ function readFileUtf8(path: string): Result<{ text: string; bytes: Uint8Array },
  *
  * Examples:
  *  - `core.aster` → `core`
- *  - `core.meta.ast.aster` → `core.meta.ast`
+ *  - `core.meta_ast.aster` → `core.meta_ast`
  *  - `subdir/file.aster` → `subdir.file`
  *
  * @param relativePath - The POSIX-style relative path from the package root.
@@ -1097,6 +1213,26 @@ function defaultSearchPaths(): readonly string[] {
 const HASH_LOW64_MASK: bigint = 0xffff_ffff_ffff_ffffn;
 
 /**
+ * Whether `dir` carries the running compiler's build stamp, i.e. whether its
+ * `module.amu` was produced by this compiler generation. Mirrors
+ * `CacheManager`'s generation gate: any read failure counts as a mismatch,
+ * and unmarked directories are legacy artifacts of an earlier compiler
+ * generation that must be rebuilt.
+ *
+ * @param dir - Cache directory to check.
+ * @returns `true` iff the stamp sidecar exists and equals the current stamp.
+ */
+function isCurrentGenerationCacheDir(dir: string): boolean {
+  try {
+    return (
+      readFileSync(join(dir, COMPILER_STAMP_SIDECAR_FILENAME), "utf8") === compilerBuildStamp()
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Locate `module.amu` for a package identity under `cacheRoot`.
  *
  * Prefers the canonical `0x` + 16-hex-digit directory (low 64 bits). If
@@ -1104,15 +1240,23 @@ const HASH_LOW64_MASK: bigint = 0xffff_ffff_ffff_ffffn;
  * the same low 64 bits so a 256-bit manifest hash used as a directory
  * name still identifies the AMU required by Section 2.
  *
+ * Both the canonical directory and every scanned sibling must carry the
+ * running compiler's build stamp: an identity-hash match produced by a
+ * different compiler generation is stale by definition and is skipped, so
+ * source-free loads rebuild or fail loudly instead of linking pre-generation
+ * code.
+ *
  * @param cacheRoot - AMU cache root.
  * @param packageHash - Package identity hash (64-bit or 256-bit).
- * @returns `ok(path)` when `module.amu` exists; `notFound` otherwise.
+ * @returns `ok(path)` when a current-generation `module.amu` exists;
+ *          `notFound` otherwise.
  */
 function findAmuPathForPackageHash(cacheRoot: string, packageHash: bigint): LookupResult<string> {
   const low: bigint = packageHash & HASH_LOW64_MASK;
   const canonicalKey: string = `0x${low.toString(16).padStart(16, "0")}`;
-  const canonical: string = join(cacheRoot, canonicalKey, "module.amu");
-  if (existsSync(canonical)) {
+  const canonicalDir: string = join(cacheRoot, canonicalKey);
+  const canonical: string = join(canonicalDir, "module.amu");
+  if (existsSync(canonical) && isCurrentGenerationCacheDir(canonicalDir)) {
     return ok<string, NotFound>(canonical);
   }
   if (!existsSync(cacheRoot)) {
@@ -1137,8 +1281,9 @@ function findAmuPathForPackageHash(cacheRoot: string, packageHash: bigint): Look
     if ((dirHash & HASH_LOW64_MASK) !== low) {
       continue;
     }
-    const candidate: string = join(cacheRoot, entry, "module.amu");
-    if (existsSync(candidate)) {
+    const candidateDir: string = join(cacheRoot, entry);
+    const candidate: string = join(candidateDir, "module.amu");
+    if (existsSync(candidate) && isCurrentGenerationCacheDir(candidateDir)) {
       return ok<string, NotFound>(candidate);
     }
   }

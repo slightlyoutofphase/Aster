@@ -36,16 +36,28 @@ import type { DefId, SymbolEntry } from "../common/Symbol";
 import type { SignatureChecker, Signature } from "../phase5_signature_type/SignatureCheck";
 import type { DefTable } from "../phase4_resolve/DefTable";
 import { CTypeLayout, sanitizeCIdent } from "./CTypeLayout";
+import {
+  buildSumArmInjection,
+  freshInjectionTempName,
+  type SumInjectionSequence,
+} from "./SumInjection";
 import { IntrinsicRegistry, getSharedIntrinsicRegistry } from "./IntrinsicRegistry";
+import {
+  CHECKED_ARITH_INTRINSICS,
+  checkedArithHelperSuffix,
+  isFloatOperandType,
+  lowerCheckedArithHelper,
+} from "./CheckedArith";
 import { F0901_MISSING_CALLEE, type CodegenIceCode, type CodegenIceReporter } from "./CodegenIce";
+import { lengthExceedsExactRange } from "../common/LengthGuard";
 import {
   mangleLocalName,
   mangleBlockLabel,
   mangleName,
   mangleTypeInfoAccessorName,
-  mangleEnumVariantTag,
   mangleStringLiteralName,
   mangleStaticName,
+  mangleTypeName,
 } from "./CMangler";
 
 export type ProjectionTypeReason =
@@ -106,7 +118,7 @@ export type MonoCalleeResolver = (
  * receiver to the mangled C symbol of the concrete conform method
  * (Master Plan §15, §17.20).
  *
- * Per the audit report Issue 1, when Phase 9 has fully resolved a
+ * When Phase 9 has fully resolved a
  * call on a concrete receiver, the codegen must emit a direct call
  * (or a correctly-stamped vtable call) to the concrete implementation
  * rather than emitting a residual empty stub. This callback is
@@ -119,11 +131,25 @@ export type MonoCalleeResolver = (
  * @returns The mangled C symbol of the concrete implementation, or
  *          `NotFound` if no concrete conformance is known.
  */
+/**
+ * A concretely-resolved interface-method
+ * implementation. `intrinsicName` carries the concrete method's
+ * `@intrinsic("...")` token when present — an intrinsic conform method
+ * (e.g. core.ops.impls' `U64::add` = `@intrinsic("+")`) has NO C body,
+ * so the call must be intercepted at the call site, never named as a
+ * plain C symbol.
+ */
+export interface ConcreteMethodImpl {
+  readonly cName: string;
+  readonly defId: DefId;
+  readonly intrinsicName: string | undefined;
+}
+
 export type ConcreteMethodResolver = (
   ifaceMethodDefId: DefId,
   ifaceDefId: DefId,
   recvTypeId: TypeId,
-) => LookupResult<string>;
+) => LookupResult<ConcreteMethodImpl>;
 
 /**
  * Registers a Master Plan §17.7 function-item trampoline and returns
@@ -284,7 +310,7 @@ export class CExprLowering {
   private readonly monoCalleeResolver: MonoCalleeResolver | null;
   /**
    * Resolves interface-method calls on concrete receivers to the
-   * concrete conform method's mangled C symbol (audit Issue 1 / §15 / §17.20).
+   * concrete conform method's mangled C symbol (§15 / §17.20).
    * When `null`, non-existential interface-method calls fall through
    * to the residual stub path.
    */
@@ -307,6 +333,27 @@ export class CExprLowering {
    * a concrete type for operands whose own declared type is `Error`.
    */
   private localTypes: Map<number, TypeId> = new Map();
+  /**
+   * Variant-injection form: pre-statement lines queued by
+   * expression-position §6.4 injections (aggregate-literal fields) during
+   * {@link lowerRvalue}. The statement lowering drains the buffer and
+   * emits the lines before the consuming statement.
+   */
+  private pendingInjectionLines: string[] = [];
+  /**
+   * Shared injection-temp counter (variant-injection form). The
+   * CExprLowering instance is shared with CStmtLowering, so ONE counter
+   * serves every injection site in the function — temp names can never
+   * collide across statement- and expression-position sequences.
+   */
+  private readonly injectionTempCounter: { next: number } = { next: 0 };
+  /**
+   * The set of injection temp names minted by {@link freshInjectionTemp}
+   * for this function. The statement lowering's composite-assignment
+   * guards consult {@link isInjectionTemp} so a mandated-sequence temp
+   * (a fully-built composite value) is never mistaken for a scalar.
+   */
+  private readonly injectedTemps: Set<string> = new Set<string>();
 
   /**
    * Per-function env-mapping table for closure-body locals (Master
@@ -364,7 +411,7 @@ export class CExprLowering {
    * @param reportUnresolvedCallee - Receives unresolved direct-call failures.
    * @param monoCalleeResolver - Optional MonoIr specialized-callee resolver.
    * @param concreteMethodResolver - Optional resolver for interface-method
-   *                             calls on concrete receivers (audit Issue 1).
+   *                             calls on concrete receivers.
    */
   public constructor(
     interner: TypeInterner,
@@ -446,6 +493,51 @@ export class CExprLowering {
   }
 
   /**
+   * Drain the pending §6.4 injection pre-statement lines queued during
+   * the last expression lowering (variant-injection form).
+   *
+   * The statement lowering calls this AFTER lowering an rvalue and BEFORE
+   * emitting the consuming statement, so the mandated memset+tag+copy
+   * sequences execute in the same block, ahead of the value's use.
+   *
+   * @returns The queued lines in queue order (possibly empty).
+   */
+  public drainPendingInjectionLines(): readonly string[] {
+    if (this.pendingInjectionLines.length === 0) {
+      return [];
+    }
+    const lines: string[] = this.pendingInjectionLines;
+    this.pendingInjectionLines = [];
+    return lines;
+  }
+
+  /**
+   * Reserve a fresh compiler-reserved temp identifier for a §6.4
+   * injection sequence (shared counter — see `injectionTempCounter`).
+   * The minted name is recorded as an injection temp so the statement
+   * lowering's braceness guards classify it as a composite value.
+   *
+   * @returns A unique `_aster_inj_N` identifier.
+   */
+  public freshInjectionTemp(): string {
+    const name: string = freshInjectionTempName(this.injectionTempCounter);
+    this.injectedTemps.add(name);
+    return name;
+  }
+
+  /**
+   * Whether `name` is an injection-sequence temp minted by
+   * {@link freshInjectionTemp} — i.e. a fully-built tagged composite
+   * value (Master Plan §17.4 memset+tag+copy sequence), never a scalar.
+   *
+   * @param name - Candidate C expression (usually a whole lowered value).
+   * @returns `true` when the expression IS an injection temp.
+   */
+  public isInjectionTemp(name: string): boolean {
+    return this.injectedTemps.has(name);
+  }
+
+  /**
    * Share the per-function local-type table with the statement lowering.
    *
    * The statement lowering populates this map from the MIR locals and
@@ -523,6 +615,24 @@ export class CExprLowering {
     },
   ): void {
     this.envMappings.set(localId, envMapping);
+  }
+
+  /**
+   * Remove any env-mapping registered for a local id.
+   *
+   * Nested-body lowerings (closure bodies inside async poll bodies)
+   * reuse the shared `envMappings` table, and MIR local ids from
+   * different bodies numerically overlap. A stale `_f->_lN` mapping
+   * registered by an enclosing poll body would otherwise leak into the
+   * closure's exec function (whose locals are plain stack locals),
+   * producing C that references an undeclared `_f`. The nested body
+   * lowering clears the mapping for every local it does NOT itself
+   * env-map.
+   *
+   * @param localId - The local id whose mapping must be dropped.
+   */
+  public clearEnvMapping(localId: number): void {
+    this.envMappings.delete(localId);
   }
 
   /**
@@ -608,6 +718,22 @@ export class CExprLowering {
           return `((/* unknown GlobalRef DefId ${c.defId} */) 0)`;
         }
         const modulePath: string = this.modulePathOf(c.defId);
+        // Spec §11.5 (type-as-value): a GlobalRef whose DefId denotes a
+        // nominal TYPE (a `type T` meta-call argument / `size_of(T)`
+        // type operand lowered by the CfgBuilder) references the type
+        // itself, not a runtime symbol. Emit the mangled C typedef name
+        // so C-level consumers (`sizeof(...)` / `_Alignof(...)` in the
+        // IntrinsicRegistry) receive a valid type operand.
+        const isTypeEntry: boolean =
+          entry.kind === "struct" ||
+          entry.kind === "enum" ||
+          entry.kind === "union" ||
+          entry.kind === "interface" ||
+          entry.kind === "typeAlias" ||
+          entry.kind === "opaqueType";
+        if (isTypeEntry) {
+          return mangleTypeName(modulePath, entry.name);
+        }
         const mangled: string =
           this.functionNameMangler !== null
             ? this.functionNameMangler(c.defId, modulePath, entry.name)
@@ -688,8 +814,7 @@ export class CExprLowering {
    * operand lowering both use, so an emitted `&(_aster_pkg__NAME)`
    * address-of expression resolves to the same object the value read
    * does. Used by the statement lowering's const use-site
-   * materialization elision (codegen improvement review Finding 9
-   * item 5).
+   * materialization elision.
    *
    * @param defId - The const/static DefId.
    * @returns `ok` with the mangled symbol, or `err` (NotFound) when the
@@ -751,7 +876,7 @@ export class CExprLowering {
   private lowerIntConstant(value: bigint, type: TypeId): string {
     const record = this.layout.layoutOf(type);
     const cTypeName: string = record.cTypeName;
-    // Issue 13: When the constant's type is a pointer (e.g. `String_t*`
+    // When the constant's type is a pointer (e.g. `String_t*`
     // from a Cast of 0 to a struct pointer), emit `0` (not a typed cast)
     // so comparison code can cast it to the correct comparison type. A
     // pointer-typed `0` is NULL; emitting `((String_t*)0)` would cause
@@ -796,7 +921,7 @@ export class CExprLowering {
   /**
    * Lower a string constant.
    *
-   * Per §17.2 / Issue 16, string literals compile to `static const char[]`
+   * Per §17.2, string literals compile to `static const char[]`
    * arrays in `.rodata` (NUL-terminated). The lowered expression is the
    * address of the array, typed as `const char*` (not `uint8_t*`). This
    * makes the literal directly usable with `printf`/`puts`/`fprintf`
@@ -815,13 +940,16 @@ export class CExprLowering {
    * Lower a byte-string constant.
    *
    * Byte strings (`Bytes`) are NOT NUL-terminated and may contain
-   * arbitrary bytes including embedded NULs. They are emitted as
-   * `static const uint8_t[]` (not `char[]`) to reflect their binary
-   * nature. The lowered expression is the address cast to `uint8_t*`.
+   * arbitrary bytes including embedded NULs and bytes ≥ 0x80. The byte
+   * sequence is escaped BYTE-EXACTLY (`escapeCStringBytes`) — never
+   * round-tripped through a latin1 string and the UTF-8 text escaper,
+   * which would expand every byte ≥ 0x80 into two UTF-8 bytes and
+   * silently corrupt the `.rodata` contents. It is pooled like any
+   * literal (deduplicated by its escaped C form) and the lowered
+   * expression is the array address cast to `uint8_t*`.
    */
   private lowerBytesConstant(value: Uint8Array): string {
-    const text: string = Buffer.from(value).toString("latin1");
-    const index: number = this.internStringLiteral(text);
+    const index: number = this.internEscapedLiteral(escapeCStringBytes(value));
     return `(uint8_t*)${this.stringLiteralSymbol(index)}`;
   }
 
@@ -829,7 +957,7 @@ export class CExprLowering {
    * §19-mangled symbol for a pooled string literal in this function.
    *
    * When a translation-unit-wide {@link WorkspaceLiteralPool} is
-   * installed (codegen improvement review Finding 9 item 2), the symbol
+   * installed, the symbol
    * is the pool's content-deduplicated one, so identical literal text
    * across every function in the TU resolves to a single definition.
    *
@@ -858,15 +986,32 @@ export class CExprLowering {
    * @returns The literal's index in the pool.
    */
   public internStringLiteral(value: string): number {
-    const existing: number | undefined = this.stringLiteralIndex.get(value);
+    return this.internEscapedLiteral(escapeCStringLiteral(value));
+  }
+
+  /**
+   * Intern an ALREADY-ESCAPED C string-literal body into the per-function
+   * literal pool.
+   *
+   * The pool stores escaped forms (not source text): the escaped C literal
+   * is a byte-exact, injective key, so text literals and raw byte-string
+   * literals dedup correctly (identical byte content ⟺ identical escaped
+   * form ⟺ one shared `.rodata` array) while byte sequences ≥ 0x80 can
+   * never be widened by a text-encoding step.
+   *
+   * @param escaped - The escaped C string-literal body, including quotes.
+   * @returns The literal's index in the pool.
+   */
+  private internEscapedLiteral(escaped: string): number {
+    const existing: number | undefined = this.stringLiteralIndex.get(escaped);
     if (existing !== undefined) {
       return existing;
     }
     const index: number = this.stringLiterals.length;
-    this.stringLiterals.push(value);
-    this.stringLiteralIndex.set(value, index);
+    this.stringLiterals.push(escaped);
+    this.stringLiteralIndex.set(escaped, index);
     if (this.sharedLiterals !== null) {
-      this.sharedLiteralSymbols.push(this.sharedLiterals.intern(value));
+      this.sharedLiteralSymbols.push(this.sharedLiterals.internEscaped(escaped));
     } else {
       this.sharedLiteralSymbols.push(null);
     }
@@ -926,20 +1071,32 @@ export class CExprLowering {
     // computed once per local and memoized in {@link #globalSymbolCache}
     // so repeated references don't re-resolve the module path.
     const globalDefId: DefId | undefined = this.globalDefIds.get(localIdNum);
+    // The global-alias base name feeds the same projection
+    // walk the normal-local path uses below. A field path rooted at a
+    // const/static (`P.a`, `S.field = x`) lowers to
+    // `_aster_pkg__P.a` / `_aster_pkg__S.field` — a direct C access on
+    // the global's storage object. The previous early return rendered
+    // only the bare global symbol and discarded every projection, so a
+    // projected alias produced an invalid composite cast at C level.
+    let baseName: string;
     if (globalDefId !== undefined) {
       const cached: string | undefined = this.globalSymbolCache.get(localIdNum);
       if (cached !== undefined) {
-        return cached;
+        baseName = cached;
+      } else {
+        const modulePath: string = this.modulePathOf(globalDefId);
+        const entry: SymbolEntry | undefined = this.defTable.lookup(globalDefId);
+        const staticName: string =
+          entry !== undefined
+            ? entry.name
+            : `_aster_${modulePath.split(/\.|::/).join("__")}__static`;
+        const mangled: string = mangleStaticName(modulePath, staticName);
+        this.globalSymbolCache.set(localIdNum, mangled);
+        baseName = mangled;
       }
-      const modulePath: string = this.modulePathOf(globalDefId);
-      const entry: SymbolEntry | undefined = this.defTable.lookup(globalDefId);
-      const staticName: string =
-        entry !== undefined ? entry.name : `_aster_${modulePath.split(/\.|::/).join("__")}__static`;
-      const mangled: string = mangleStaticName(modulePath, staticName);
-      this.globalSymbolCache.set(localIdNum, mangled);
-      return mangled;
+    } else {
+      baseName = mangleLocalName(localIdNum, this.localNames.get(localIdNum) ?? null);
     }
-    const baseName: string = mangleLocalName(localIdNum, this.localNames.get(localIdNum) ?? null);
     // Error-typed locals with projections cannot be expressed as C
     // (Master Plan §6.3 / F0906).
     if (p.projections.length > 0) {
@@ -984,8 +1141,7 @@ export class CExprLowering {
    * MUST use this method instead of reading `TypeRepr.length` directly,
    * otherwise const-generic arrays will be bounds-checked against `0`
    * and panic on every access — a direct violation of the Master Plan
-   * §1.1 "Bounds-Checked Indexing" mandate and Master Plan §17.12
-   * Issue 1.
+   * §1.1 "Bounds-Checked Indexing" mandate and Master Plan §17.12.
    *
    * @param arrayTypeId - The `TypeId` of the `[T; N]` array type.
    * @returns The resolved element count, or `0n` if the type is not an
@@ -999,7 +1155,7 @@ export class CExprLowering {
   /**
    * Emit a bounds-checked index expression, folding the check away when
    * both the index and the bound are compile-time integers and the check
-   * provably passes (codegen improvement review Finding 4).
+   * provably passes.
    *
    * Semantics preservation argument: `_aster_bounds_check(idx, len)`
    * panics iff `(size_t)idx >= (size_t)len` and otherwise returns `idx`.
@@ -1060,6 +1216,29 @@ export class CExprLowering {
   ): ProjectionResult {
     switch (proj.kind) {
       case "Field": {
+        // @repr(transparent) (Spec §13.2 / Master Plan §17.4): the
+        // wrapper struct's C type is a bare typedef of its single
+        // non-ZST field's type, so a field projection through it is
+        // IDENTITY — the base expression IS the inner value. A Ref/Ptr
+        // base dereferences (the pointer's pointee type is the inner
+        // type itself). Projected type tracking continues with the
+        // field's (inner) type so subsequent projections chain correctly.
+        if (currentType !== undefined && this.layout.isTransparentStruct(currentType)) {
+          const curReprT: TypeRepr = this.interner.resolve(currentType);
+          const throughPointer: boolean = curReprT.kind === "Ref" || curReprT.kind === "Ptr";
+          const valueTypeId: TypeId =
+            throughPointer && (curReprT.kind === "Ref" || curReprT.kind === "Ptr")
+              ? curReprT.inner
+              : currentType;
+          const fieldTypeResT: Result<TypeId, FieldLookupReason> = this.lookupFieldTypeByIndex(
+            valueTypeId,
+            proj.index,
+          );
+          return {
+            expr: throughPointer ? `(*${expr})` : expr,
+            projectedType: fieldTypeResT.ok ? fieldTypeResT.value : undefined,
+          };
+        }
         // Determine the field name. For named-field structs
         // (Struct/Enum/Union/StructRecord), look up the field name by
         // index from the signature or the StructRecord's fields map.
@@ -1178,7 +1357,7 @@ export class CExprLowering {
         //  - Unknown / Error: fall back to `._data[${index}]` (default fallback, which produces valid C for arrays).
         //
         // Per Master Plan §1.1 "Bounds-Checked Indexing" mandate and
-        // Master Plan §17.12 Issue 1, every dynamic index that
+        // Master Plan §17.12, every dynamic index that
         // reaches generated C MUST be guarded by `_aster_bounds_check`
         // prior to the memory access, for both `Span[T]` / `Text` /
         // `Bytes` and fixed-size arrays. Only raw `Ptr<T>` indexing
@@ -1200,8 +1379,8 @@ export class CExprLowering {
             // (e.g. `[T; Rows * Cols]`) are checked against the
             // evaluated constant rather than the raw `0n` sentinel.
             // When the index is itself a compile-time integer strictly
-            // below N, the check provably passes and is folded away
-            // (Finding 4); a failing constant index keeps the runtime
+            // below N, the check provably passes and is folded away;
+            // a failing constant index keeps the runtime
             // call so the defined panic path is unchanged.
             const arrayLenBig: bigint = this.resolveArrayLength(currentType);
             const arrayLen: string = String(arrayLenBig);
@@ -1229,6 +1408,19 @@ export class CExprLowering {
           }
           if (baseRepr.kind === "Ptr") {
             // Ptr<T>: raw pointer — no bounds check (no length metadata).
+            // Master Plan §17.16.1: ZST pointees are intercepted
+            // — every element shares the base address (stride 0), so the
+            // subscript is elided to the deref-of-base form. The 0-size
+            // struct load/store through `(*p)` moves no bytes, satisfying
+            // the dereference-elision mandate, and no C pointer-stride
+            // arithmetic (which may evaluate empty structs as 1 byte on
+            // some compilers) is ever emitted.
+            if (this.layout.layoutOf(baseRepr.inner).isZst) {
+              return {
+                expr: `(*${expr})`,
+                projectedType: baseRepr.inner,
+              };
+            }
             return {
               expr: `${expr}[${rawIndexExpr}]`,
               projectedType: baseRepr.inner,
@@ -1250,7 +1442,7 @@ export class CExprLowering {
               // Ref<[T; N]>: bounds-check against the compile-time length N.
               // Use the layout-resolved length for const-generic arrays.
               // Constant in-bounds indices fold the check away exactly
-              // as for the direct-array case above (Finding 4).
+              // as for the direct-array case above.
               const arrayLenBig: bigint = this.resolveArrayLength(innerTypeId);
               const arrayLen: string = String(arrayLenBig);
               const checkedIdx: string = this.boundsCheckCall(
@@ -1273,6 +1465,13 @@ export class CExprLowering {
             }
             if (innerRepr.kind === "Ptr") {
               // Ref<Ptr<T>>: raw pointer — no bounds check.
+              // ZST pointees elide the subscript (§17.16.1).
+              if (this.layout.layoutOf(innerRepr.inner).isZst) {
+                return {
+                  expr: `(*${expr})`,
+                  projectedType: innerRepr.inner,
+                };
+              }
               return {
                 expr: `(*${expr})[${rawIndexExpr}]`,
                 projectedType: innerRepr.inner,
@@ -1280,6 +1479,13 @@ export class CExprLowering {
             }
           }
         }
+        // An Index on an unknown base — the previous fallback
+        // emitted an unguarded `${expr}._data[idx]` with no bounds check
+        // and no diagnostic.
+        this.reportIce(
+          "F0903",
+          `Index projection on an unknown base type; the previous fallback emitted an unguarded '._data[idx]' access`,
+        );
         return {
           expr: `${expr}._data[${rawIndexExpr}]`,
           projectedType: undefined,
@@ -1292,7 +1498,7 @@ export class CExprLowering {
         // `from` to `to` produces `{ &data_ptr[from], to - from }`.
         //
         // Per Master Plan §1.1 "Bounds-Checked Indexing" mandate and
-        // Master Plan §17.12 Issue 1, both `from` and `to` are
+        // Master Plan §17.12, both `from` and `to` are
         // validated via `_aster_bounds_check` before being used in
         // pointer arithmetic. For a range `[from, to)` on a
         // collection of length `len`, both `from` and `to` must be
@@ -1337,7 +1543,7 @@ export class CExprLowering {
             // Both endpoints are validated against `N + 1` (a [from, to)
             // range allows from/to == N for an empty tail slice); when
             // both bounds are compile-time integers inside `[0, N]` the
-            // checks provably pass and fold away (Finding 4).
+            // checks provably pass and fold away.
             const arrayLenBig: bigint =
               innerTypeId !== undefined ? this.resolveArrayLength(innerTypeId) : innerRepr.length;
             const arrayLen: string = String(arrayLenBig);
@@ -1359,6 +1565,14 @@ export class CExprLowering {
               projectedType: this.interner.intern({ kind: "Span", elem: innerRepr.elem }),
             };
           }
+          // A Subslice on an unknown non-Span/non-Array base —
+          // the previous fallback emitted `${expr}._data` (fabricating a
+          // field the base may not have) with no diagnostic.
+          this.reportIce(
+            "F0903",
+            `Subslice projection on a non-Span/non-Array base type (${innerRepr.kind}); the previous fallback emitted a fabricated '._data' access`,
+          );
+          return { expr: `${expr}._data`, projectedType: undefined };
         }
         return { expr: `${expr}._data`, projectedType: undefined };
       }
@@ -1722,7 +1936,7 @@ export class CExprLowering {
       // → `[F32; 16]`). Using bare `substituteTypeVarsForCodegen` would
       // leave const-generic array lengths as the `0n` sentinel, causing
       // `_aster_bounds_check` to panic on every array index access
-      // (Master Plan §17.12 Issue 1).
+      // (Master Plan §17.12).
       let fieldTy: TypeRepr = sig.fields[index]!.ty;
       if (innerRepr.args.length > 0 && sig.genericParams.length > 0) {
         fieldTy = this.layout.instantiatedFieldType(
@@ -1792,8 +2006,7 @@ export class CExprLowering {
   }
 
   /**
-   * The C type name of an operand when it can be determined statically
-   * (codegen improvement review Finding 9 item 1).
+   * The C type name of an operand when it can be determined statically.
    *
    * Used to skip provably no-op casts: when an operand's C type already
    * equals the cast target, the C cast is a no-op and the operand is
@@ -1830,34 +2043,30 @@ export class CExprLowering {
    * overflow behavior.
    */
   private lowerBinOp(op: BinaryOp, lhs: Operand, rhs: Operand, type: TypeId): string {
-    // If the BinOp's declared result type is Error (poison), recover a
-    // concrete type from the operands (constants or refined local
-    // types). This handles the common case where the body typechecker
-    // propagated Error into the BinOp's `.type` field even when one
-    // operand was a correctly-typed literal.
-    let effectiveType: TypeId = type;
+    const effectiveType: TypeId = type;
     const typeRepr: TypeRepr = this.interner.resolve(type);
     if (typeRepr.kind === "Error") {
-      const recoveredRes: LookupResult<TypeId> = this.firstConcreteOperandType([lhs, rhs]);
-      if (recoveredRes.ok) {
-        effectiveType = recoveredRes.value;
-      }
+      // The previous lowering GUESSED the
+      // BinOp's result type from the first non-Error operand. A guessed
+      // type is the silent-wrong-data class — the guess can disagree
+      // with the destination local's actual type (and with the other
+      // operand's width), producing silently mis-typed C. An
+      // Error-stamped BinOp at codegen is a checker-contract violation:
+      // Phase 7 must stamp the operator's resolved result type.
+      this.reportIce(
+        "F0903",
+        "BinOp result type is Error (poison) at C codegen; the previous lowering guessed the first non-Error operand's type — Phase 7 must stamp the operator's resolved result type",
+      );
+      return "";
     }
     const record = this.layout.layoutOf(effectiveType);
     const cTypeName: string = record.cTypeName;
-    // Detect the unrecovered-Error case: the effective type resolves
-    // to `void*` (the codegen's representation of Error-typed locals).
-    // This occurs when the body typechecker failed to resolve a
-    // conformance witness (e.g. `Vector2 + Vector2` should resolve via
-    // `conform Vector2 to Add[Vector2]` but the witness wasn't found,
-    // so the BinOp's type was stamped as Error → void*). For
-    // arithmetic/bitwise ops, void* operands are invalid in standard
-    // C — emit `NULL` (zero pointer) instead. The destination cast
-    // (which is also void* in this case) accepts NULL without
-    // complaint. For comparison ops on void* operands, gcc allows
-    // pointer comparison directly, so we emit the comparison without
-    // casting. The proper fix is in Phase 7's conformance resolution
-    // to find the witness and stamp the correct result type.
+    // A `void*` result type here is now a LEGAL pointer-to-void BinOp
+    // (e.g. `p == q` on `*void` operands) — the Error-stamped case that
+    // used to reach this point as an implicit void* was converted to a
+    // fail-closed F0903 above. Arithmetic/
+    // bitwise on void* stays invalid C and fails closed below; void*
+    // comparisons are legal C and emit directly.
     const isVoidPtrResult: boolean = cTypeName === "void*";
     const isArithBitwise: boolean =
       op === "Add" ||
@@ -1871,6 +2080,9 @@ export class CExprLowering {
       op === "AddChecked" ||
       op === "SubChecked" ||
       op === "MulChecked" ||
+      op === "WrapAdd" ||
+      op === "WrapSub" ||
+      op === "WrapMul" ||
       op === "Shl" ||
       op === "Shr";
     if (isVoidPtrResult && isArithBitwise) {
@@ -1909,9 +2121,12 @@ export class CExprLowering {
       op === "AddChecked" ||
       op === "SubChecked" ||
       op === "MulChecked" ||
+      op === "WrapAdd" ||
+      op === "WrapSub" ||
+      op === "WrapMul" ||
       op === "Shl" ||
       op === "Shr";
-    // Issue 12: For COMPARISON operators (Lt/Le/Gt/Ge/Eq/Ne), the result
+    // For COMPARISON operators (Lt/Le/Gt/Ge/Eq/Ne), the result
     // type is Bool (uint8_t in C), but the OPERANDS should NOT be narrowed
     // to uint8_t — that would truncate e.g. `size_t` values to `uint8_t`
     // before the comparison, changing the semantics. Instead, comparison
@@ -1924,9 +2139,21 @@ export class CExprLowering {
     const castOperands: boolean = !isLogical && !isCheckedArith && !isComparison;
     let lhsExpr: string = this.lowerOperand(lhs);
     let rhsExpr: string = this.lowerOperand(rhs);
+    // Master Plan §17.16.1 Offset Elision: a pointer Add/Sub
+    // targeting a ZST pointee returns the BASE POINTER unmodified —
+    // standard C may evaluate empty structs as 1 byte, so a raw
+    // `(p + i)` could advance i bytes instead of the mandated 0. The
+    // BinOp's declared type names the pointer; its inner is the ZST.
+    if (
+      (op === "Add" || op === "Sub") &&
+      typeRepr.kind === "Ptr" &&
+      this.layout.layoutOf(typeRepr.inner).isZst
+    ) {
+      return `(${lhsExpr})`;
+    }
     // For comparison operators, cast operands to the WIDER of their own
     // types (not the Bool result type) to preserve the comparison's full
-    // width (Issue 12). This handles `size_t < uint8_t` by casting the
+    // width. This handles `size_t < uint8_t` by casting the
     // uint8_t operand UP to size_t, not the size_t DOWN to uint8_t.
     if (isComparison && !isVoidPtrResult) {
       const lhsTypeRes: LookupResult<TypeId> = this.operandTypeIdStrict(lhs);
@@ -1987,7 +2214,7 @@ export class CExprLowering {
         rhsExpr = `((${compareType})(${rhsExpr}))`;
       }
     }
-    // Issue 13: For comparison operators with void* result (Error-typed
+    // For comparison operators with void* result (Error-typed
     // BinOp result), OR when either operand's lowered expression contains
     // a pointer cast, cast both operands to int64_t so pointer-typed
     // operands are compared as integers. Without this, a comparison like
@@ -2051,6 +2278,12 @@ export class CExprLowering {
         return this.emitCheckedArith("sub", cTypeName, lhsExpr, rhsExpr, "-", true);
       case "MulChecked":
         return this.emitCheckedArith("mul", cTypeName, lhsExpr, rhsExpr, "*", true);
+      case "WrapAdd":
+        return this.emitWrapArith("wrap_add", cTypeName, lhsExpr, rhsExpr);
+      case "WrapSub":
+        return this.emitWrapArith("wrap_sub", cTypeName, lhsExpr, rhsExpr);
+      case "WrapMul":
+        return this.emitWrapArith("wrap_mul", cTypeName, lhsExpr, rhsExpr);
       case "BitAnd":
         return `(${lhsExpr} & ${rhsExpr})`;
       case "BitOr":
@@ -2081,6 +2314,36 @@ export class CExprLowering {
   }
 
   /**
+   * Emit a wrapping arithmetic helper call (`+%`/`-%`/`*%`, Spec §7.7:
+   * two's-complement reduction into the operand width) for the given
+   * integer C type. Wrapping ops are integer-only — a non-integer type
+   * reaching here is a codegen ICE, never a raw-operator fallback.
+   *
+   * @param op        - Helper op name (`"wrap_add"`, `"wrap_sub"`,
+   *                    `"wrap_mul"`).
+   * @param cTypeName - Destination C type name.
+   * @param lhsExpr   - Lowered left operand.
+   * @param rhsExpr   - Lowered right operand.
+   * @returns The C expression text.
+   */
+  private emitWrapArith(
+    op: "wrap_add" | "wrap_sub" | "wrap_mul",
+    cTypeName: string,
+    lhsExpr: string,
+    rhsExpr: string,
+  ): string {
+    const suffixRes: LookupResult<string> = this.arithHelperSuffix(cTypeName);
+    if (!suffixRes.ok) {
+      this.reportUnresolvedCallee?.(
+        "F0903",
+        `wrapping arithmetic ${op} on non-integer type ${cTypeName}`,
+      );
+      return "";
+    }
+    return `_aster_${op}_${suffixRes.value}(${lhsExpr}, ${rhsExpr})`;
+  }
+
+  /**
    * Map a C primitive type name to the `_aster_*_<suffix>` helper suffix
    * used by {@link RuntimeHeaders} checked-arithmetic helpers.
    *
@@ -2089,35 +2352,7 @@ export class CExprLowering {
    *          integer width with a dedicated helper.
    */
   private arithHelperSuffix(cTypeName: string): LookupResult<string> {
-    switch (cTypeName) {
-      case "int8_t":
-        return ok<string, NotFound>("i8");
-      case "int16_t":
-        return ok<string, NotFound>("i16");
-      case "int32_t":
-        return ok<string, NotFound>("i32");
-      case "int64_t":
-        return ok<string, NotFound>("i64");
-      case "aster_I128_t":
-        return ok<string, NotFound>("i128");
-      case "intptr_t":
-        return ok<string, NotFound>("isize");
-      case "uint8_t":
-        return ok<string, NotFound>("u8");
-      case "uint16_t":
-        return ok<string, NotFound>("u16");
-      case "uint32_t":
-        return ok<string, NotFound>("u32");
-      case "uint64_t":
-        return ok<string, NotFound>("u64");
-      case "aster_U128_t":
-        return ok<string, NotFound>("u128");
-      case "size_t":
-        return ok<string, NotFound>("usize");
-      default: {
-        return notFound<string>();
-      }
-    }
+    return checkedArithHelperSuffix(cTypeName);
   }
 
   /**
@@ -2163,10 +2398,14 @@ export class CExprLowering {
    * monomorphization or vtable dispatch) would bypass the overflow /
    * division-by-zero / shift-range checks mandated by §1.1.
    *
+   * Delegates to the shared {@link lowerCheckedArithHelper} — the single
+   * source of truth also used by the vtable trampoline builder's
+   * existential-slot inlining.
+   *
    * @param intrinsicName - The intrinsic name (e.g. `"+"`, `"<<"`).
    * @param args          - The lowered C expression arguments.
    * @param argTypeIds    - The TypeIds of the arguments.
-   * @returns The checked helper C expression, or `null` if the intrinsic
+   * @returns The checked helper C expression, or `NotFound` if the intrinsic
    *          is not an arithmetic intrinsic or the operand type is unknown.
    */
   private lowerCheckedArithIntrinsic(
@@ -2174,49 +2413,7 @@ export class CExprLowering {
     args: readonly string[],
     argTypeIds: readonly TypeId[],
   ): LookupResult<string> {
-    if (args.length !== 2 || argTypeIds.length < 2) {
-      return notFound<string>();
-    }
-    const lhsExpr: string = args[0]!;
-    const rhsExpr: string = args[1]!;
-    // Resolve the operand type from the first argument (the LHS).
-    const lhsTypeId: TypeId = argTypeIds[0]!;
-    const lhsRepr: TypeRepr = this.interner.resolve(lhsTypeId);
-    if (lhsRepr.kind !== "Primitive") {
-      return notFound<string>();
-    }
-    const lhsLayout = this.layout.layoutOf(lhsTypeId);
-    const cTypeName: string = lhsLayout.cTypeName;
-    const suffixRes: LookupResult<string> = this.arithHelperSuffix(cTypeName);
-    if (!suffixRes.ok) {
-      return notFound<string>();
-    }
-    const suffix: string = suffixRes.value;
-    switch (intrinsicName) {
-      case "+":
-        return ok<string, NotFound>(`_aster_add_${suffix}(${lhsExpr}, ${rhsExpr})`);
-      case "-":
-        return ok<string, NotFound>(`_aster_sub_${suffix}(${lhsExpr}, ${rhsExpr})`);
-      case "*":
-        return ok<string, NotFound>(`_aster_mul_${suffix}(${lhsExpr}, ${rhsExpr})`);
-      case "/":
-        return ok<string, NotFound>(`_aster_div_${suffix}(${lhsExpr}, ${rhsExpr})`);
-      case "%":
-        return ok<string, NotFound>(`_aster_rem_${suffix}(${lhsExpr}, ${rhsExpr})`);
-      case "<<":
-        return ok<string, NotFound>(`_aster_shl_${suffix}(${lhsExpr}, ${rhsExpr})`);
-      case ">>":
-        return ok<string, NotFound>(`_aster_shr_${suffix}(${lhsExpr}, ${rhsExpr})`);
-      case "+%":
-        return ok<string, NotFound>(`((int64_t)((uint64_t)${lhsExpr} + (uint64_t)${rhsExpr}))`);
-      case "-%":
-        return ok<string, NotFound>(`((int64_t)((uint64_t)${lhsExpr} - (uint64_t)${rhsExpr}))`);
-      case "*%":
-        return ok<string, NotFound>(`((int64_t)((uint64_t)${lhsExpr} * (uint64_t)${rhsExpr}))`);
-      default: {
-        return notFound<string>();
-      }
-    }
+    return lowerCheckedArithHelper(this.interner, this.layout, intrinsicName, args, argTypeIds);
   }
 
   /**
@@ -2239,31 +2436,6 @@ export class CExprLowering {
     const suffixRes: LookupResult<string> = this.arithHelperSuffix(cTypeName);
     const resolved: string = suffixRes.ok ? suffixRes.value : "i64";
     return `_aster_${op}_${resolved}(${lhsExpr}, ${rhsExpr})`;
-  }
-
-  /**
-   * Scan a list of operands and return the first operand's type that
-   * resolves to a non-Error TypeRepr. For `Const` operands, the type
-   * comes from the constant's own `.type` field; for `Use` operands,
-   * the type comes from the shared `localTypes` map (refined by the
-   * statement lowering).
-   *
-   * @param operands - The operands to scan.
-   * @returns The first concrete `TypeId`, or `undefined`.
-   */
-  private firstConcreteOperandType(operands: readonly Operand[]): LookupResult<TypeId> {
-    for (const op of operands) {
-      const opTypeRes: LookupResult<TypeId> = this.operandTypeId(op);
-      if (!opTypeRes.ok) {
-        continue;
-      }
-      const opRepr: TypeRepr = this.interner.resolve(opTypeRes.value);
-      if (opRepr.kind === "Error") {
-        continue;
-      }
-      return ok<TypeId, NotFound>(opTypeRes.value);
-    }
-    return notFound<TypeId>();
   }
 
   /**
@@ -2526,7 +2698,7 @@ export class CExprLowering {
       // `Matrix[F32,4,4].data`) yield the concrete field type. Using
       // bare `substituteTypeVarsForCodegen` would leave const-generic
       // array lengths as the `0n` sentinel, causing
-      // `_aster_bounds_check` to panic on every access (Issue 1).
+      // `_aster_bounds_check` to panic on every access.
       let fieldTy: TypeRepr = sig.fields[index]!.ty;
       if (innerRepr.args.length > 0 && sig.genericParams.length > 0) {
         fieldTy = this.layout.instantiatedFieldType(
@@ -2562,13 +2734,42 @@ export class CExprLowering {
 
   /**
    * Lower a unary operator.
+   *
+   * `Neg` on an integer result type emits the same checked subtraction
+   * helper the binary `-` lowering uses (§17.11): `-x` is `0 - x`, and
+   * negating the type's most-negative value (or any non-zero unsigned
+   * value) is integer overflow, which Spec §7.7 requires to trap
+   * deterministically — plain C `(-x)` is signed-negation undefined
+   * behavior for the most-negative value and silently wraps for
+   * unsigned operands. Float result types keep the plain IEEE 754 sign
+   * flip, which cannot overflow.
+   *
+   * @param op      - The unary operator.
+   * @param operand - The operand.
+   * @param type    - The result type of the `UnaryOp` rvalue.
+   * @returns The C expression text.
    */
   private lowerUnaryOp(op: UnaryOp, operand: Operand, type: TypeId): string {
     const expr: string = this.lowerOperand(operand);
-    void type;
     switch (op) {
-      case "Neg":
+      case "Neg": {
+        // Route integer negation through the checked-subtract helper so
+        // the overflow trap matches binary `-` and the CTFE's
+        // range-checked fold (the CTFE evaluates `Neg` against the same
+        // result type). Non-integer (float) and unknown/Error result
+        // types keep the plain sign flip: IEEE 754 negation cannot
+        // overflow, and Error-typed operands are already poisoned
+        // translations.
+        const typeRepr: TypeRepr = this.interner.resolve(type);
+        if (typeRepr.kind === "Primitive") {
+          const cTypeName: string = this.layout.layoutOf(type).cTypeName;
+          const suffixRes: LookupResult<string> = this.arithHelperSuffix(cTypeName);
+          if (suffixRes.ok) {
+            return `_aster_sub_${suffixRes.value}(0, ${expr})`;
+          }
+        }
         return `(-${expr})`;
+      }
       case "Not":
         return `(!${expr})`;
       case "BitNot":
@@ -2676,7 +2877,7 @@ export class CExprLowering {
       if (opType !== undefined) {
         const opLayout = this.layout.layoutOf(opType);
         isOpPointer = opLayout.cTypeName === "void*" || opLayout.cTypeName.endsWith("*");
-        // Per Master Plan §17.12 Issue 2: also recognise the operand
+        // Per Master Plan §17.12: also recognise the operand
         // as a pointer when its Aster type is Ref or Ptr, even if the C
         // type name does not end with `*` (e.g. a typedef to a pointer).
         // This ensures pointer-to-pointer casts emit a direct C cast
@@ -2697,7 +2898,7 @@ export class CExprLowering {
     if (!isTargetPointer && isOpPointer && !this.isCompositeType(type)) {
       return `((${record.cTypeName})((uintptr_t)(${expr})))`;
     }
-    // Finding 9 item 1: a cast whose source C type already equals the
+    // A cast whose source C type already equals the
     // target C type is a semantic no-op — emit the operand bare. This
     // sits after every validation branch above, all of which compare
     // against DIFFERENT C types (float→pointer, aggregate→primitive,
@@ -2714,8 +2915,7 @@ export class CExprLowering {
 
   /**
    * Wrap an expression in a C cast to `cTypeName` unless the operand's
-   * own C type is already exactly that type (codegen improvement review
-   * Finding 9 item 1).
+   * own C type is already exactly that type.
    *
    * The cast is load-bearing whenever the widths differ (narrowing /
    * widening), when the operand type is unknown (the conservative
@@ -2794,13 +2994,33 @@ export class CExprLowering {
         const record = this.layout.layoutOf(typeId);
         return `((${record.cTypeName}){ 0 })`;
       }
-      case "Sum":
-      case "Never":
-      case "TypeVar":
+      case "Sum": {
+        // A Sum has a real C layout — the zero value is the
+        // all-zero struct (tag 0 = the first arm with a zeroed payload),
+        // not a bare `0` (invalid C for a struct-typed destination and
+        // silently wrong data where a cast absorbed it).
+        const record = this.layout.layoutOf(typeId);
+        return `((${record.cTypeName}){ 0 })`;
+      }
       case "Task":
       case "MutBypass":
-      case "Maybe":
+      case "Maybe": {
+        // All three are struct-layout wrappers — the zero value
+        // is the zeroed struct, never a bare `0`.
+        const record = this.layout.layoutOf(typeId);
+        return `((${record.cTypeName}){ 0 })`;
+      }
+      case "TypeVar":
+        // F0907: an unsubstituted TypeVar reached C layout (CodegenIce).
+        this.reportIce("F0907", "zero value requested for an unsubstituted TypeVar at codegen");
+        return "0";
       case "Error":
+        // F0906: Error-typed (poison) value at codegen (CodegenIce).
+        this.reportIce("F0906", "zero value requested for an Error-typed value at codegen");
+        return "0";
+      case "Never":
+        // Never-typed values are unreachable by construction (the panic
+        // landing / noreturn paths own them); a bare 0 is never consumed.
         return "0";
     }
   }
@@ -2808,11 +3028,11 @@ export class CExprLowering {
   /**
    * Lower a `ref` expression (borrow).
    *
-   * Issue 13: When the borrowed place's lowered expression is not an
+   * When the borrowed place's lowered expression is not an
    * lvalue (e.g. `NULL` from a Null constant), `&NULL` is invalid C.
    * That is `fatal` `F0903`.
    *
-   * Per Master Plan §17.12 Issue 2: When the borrowed place's type
+   * Per Master Plan §17.12: When the borrowed place's type
    * is `Ref<T>` or `Ptr<T>` (the place already holds a pointer value),
    * and the place has no projections (whole-local borrow), taking
    * `&(ptr_local)` gives a pointer-to-pointer. This is incorrect for
@@ -2832,7 +3052,7 @@ export class CExprLowering {
       this.reportIce("F0903", `ref of non-lvalue place: ${placeExpr}`);
       return "";
     }
-    // Per Master Plan §17.12 Issue 2: when the place's type is
+    // Per Master Plan §17.12: when the place's type is
     // already a pointer (Ref or Ptr) and the place has no projections,
     // the place already holds an address. Taking `&(ptr_local)` would
     // create a pointer-to-pointer, which is wrong for the
@@ -2937,18 +3157,26 @@ export class CExprLowering {
    * field (e.g. assigning `FormatOptions` to `Span.len`).
    */
   private lowerAggregate(ty: TypeId, fields: readonly Operand[]): string {
-    // If the Aggregate's declared type is Error (poison), recover a
-    // concrete type from the field operands. This handles the case
-    // where the body typechecker stamped the aggregate's type as Error
-    // even when the fields are correctly typed.
-    let effectiveType: TypeId = ty;
     const tyRepr: TypeRepr = this.interner.resolve(ty);
-    if (tyRepr.kind === "Error" && fields.length > 0) {
-      const recoveredRes: LookupResult<TypeId> = this.firstConcreteOperandType(fields);
-      if (recoveredRes.ok) {
-        effectiveType = recoveredRes.value;
-      }
+    if (tyRepr.kind === "Error") {
+      // The previous lowering GUESSED the
+      // aggregate's concrete type from the first non-Error field operand
+      // (and silently emitted `((void*){ 0 })` for the zero-field case).
+      // A guessed type is the silent-wrong-data class — the field layout
+      // of the guess can disagree with the destination local's actual
+      // type. An Error-stamped Aggregate at codegen is a
+      // checker-contract violation: Phase 7 must stamp the aggregate's
+      // concrete type.
+      this.reportIce(
+        "F0903",
+        `aggregate literal declared type is Error (poison) at C codegen (${fields.length} field operands); the previous lowering guessed the first non-Error field operand's type — Phase 7 must stamp the aggregate's concrete type`,
+      );
+      return "";
     }
+    // The declared type is concrete (the Error case fails closed above);
+    // the former operand-type guessing mutated `effectiveType`, so it was
+    // a `let` — the value never changes now.
+    const effectiveType: TypeId = ty;
     // Enum variant construction (Master Plan §17.4): stamp the parent
     // enum tag. Unit variants have no payload operands; payload-bearing
     // variants pack operands into `_data.<variant>`.
@@ -2961,6 +3189,16 @@ export class CExprLowering {
     // Tagged: `{ ._tag = some, ._data = v }` / `{ ._tag = none }`.
     if (effectiveReprEarly.kind === "Maybe") {
       return this.lowerMaybeAggregate(effectiveReprEarly, fields);
+    }
+    // @repr(transparent) (Spec §13.2 / Master Plan §17.4): the wrapper
+    // struct is STRIPPED — its C type is a bare typedef of the single
+    // non-ZST field's type, so constructing the wrapper IS constructing
+    // the inner value. Emit the operand bare (the destination's C type
+    // and the operand's type coincide through the typedef).
+    if (effectiveReprEarly.kind === "Struct" && this.layout.isTransparentStruct(effectiveType)) {
+      if (fields.length === 1) {
+        return this.lowerOperand(fields[0]!);
+      }
     }
     const record = this.layout.layoutOf(effectiveType);
     const cTypeName: string = record.cTypeName;
@@ -2984,6 +3222,17 @@ export class CExprLowering {
     // `int64_t`).
     const isPrimitiveMultiOp: boolean = !this.isCompositeType(effectiveType) && fields.length > 1;
     if (isPrimitiveMultiOp) {
+      // Fail closed. The previous emission kept only the first
+      // operand — "the remaining operands' data is lost" (its own words),
+      // a silent wrong-data class for every Text/Bytes-style aggregate
+      // the checker mis-stamped as a primitive. The root fix belongs in
+      // Phase 7 (stamp the aggregate's declared type as the composite);
+      // until that lands, an occurrence here is a loud contract-violation
+      // report, never silent data loss.
+      this.reportIce(
+        "F0903",
+        `multi-operand Aggregate declared as primitive type ${cTypeName} (${fields.length} operands); the previous lowering silently kept only the first operand — Phase 7 must stamp the composite type`,
+      );
       const firstExpr: string = this.lowerOperand(fields[0]!);
       return `((${cTypeName})${firstExpr})`;
     }
@@ -3003,23 +3252,29 @@ export class CExprLowering {
     // operand in `{ ... }` to produce a properly nested C initializer.
     const fieldTypeIds: TypeId[] | null = this.compositeFieldTypes(effectiveType);
     const fieldExprs: string[] = fields.map((f: Operand, idx: number) => {
-      // Issue 16: String-literal → Span[U8] coercion in struct field
+      // String/byte-string literal → Span[U8] coercion in struct field
       // initializers. When a field's type is Span[U8] and the operand is
-      // a string literal, construct a proper span literal instead of the
-      // raw pointer (which would discard const from the now-const char[]
-      // string literal pool). Cast through (void*) to avoid
-      // -Wdiscarded-qualifiers.
+      // a string or byte-string literal, construct a proper span literal
+      // instead of the raw pointer (which would discard const from the
+      // now-const char[] literal pool). Cast through (void*) to avoid
+      // -Wdiscarded-qualifiers. The span length is the pooled bytes'
+      // count: UTF-8 byte length for text, raw sequence length for
+      // byte strings.
       if (
         f.kind === "Const" &&
-        f.value.kind === "Str" &&
+        (f.value.kind === "Str" || f.value.kind === "Bytes") &&
         fieldTypeIds !== null &&
         idx < fieldTypeIds.length
       ) {
         const fieldRepr: TypeRepr = this.interner.resolve(fieldTypeIds[idx]!);
         if (fieldRepr.kind === "Span") {
-          const strPtr: string = this.emitStringLiteral(f.value.value);
-          const strLen: number = f.value.value.length;
-          return `{ .data_ptr = (uint8_t*)(void*)${strPtr}, .len = (size_t)${strLen} }`;
+          const litPtr: string =
+            f.value.kind === "Str"
+              ? this.emitStringLiteral(f.value.value)
+              : this.emitBytesLiteral(f.value.value);
+          const litLen: number =
+            f.value.kind === "Str" ? utf8ByteLength(f.value.value) : f.value.value.length;
+          return `{ .data_ptr = (uint8_t*)(void*)${litPtr}, .len = (size_t)${litLen} }`;
         }
       }
       if (
@@ -3140,8 +3395,31 @@ export class CExprLowering {
           }
         }
         // Composite-vs-primitive mismatch after analysis is an ICE
-        // (Master Plan §17 / F0903), not a silent zero.
+        // (Master Plan §17 / F0903), not a silent zero — unless the
+        // field is an anonymous Sum and the operand is one of its arm
+        // types: Spec §6.4 injection in the Master Plan §17.4 mandated
+        // memset+tag+copy form, never a raw scalar store (invalid C, or
+        // inside a brace initializer silently brace-elided into the
+        // Sum's tag member). The mandated sequence's pre-statement lines
+        // are queued on the expression lowering's pending buffer; the
+        // statement lowering (CStmtLowering.lowerAssign) drains it before
+        // the consuming assignment line.
         if (opLayout.cTypeName !== fieldLayout.cTypeName) {
+          if (this.interner.resolve(fieldTypeId).kind === "Sum") {
+            const injectionRes: LookupResult<SumInjectionSequence> = buildSumArmInjection(
+              this.interner,
+              this.layout,
+              fieldTypeId,
+              operandTypeId,
+              expr,
+              f,
+              freshInjectionTempName(this.injectionTempCounter),
+            );
+            if (injectionRes.ok) {
+              this.pendingInjectionLines.push(...injectionRes.value.preLines);
+              return injectionRes.value.expr;
+            }
+          }
           this.reportIce(
             "F0903",
             `aggregate ${cTypeName} field[${idx}] type ${fieldLayout.cTypeName} vs operand ${opLayout.cTypeName}`,
@@ -3173,42 +3451,207 @@ export class CExprLowering {
    * Lower an Aggregate whose type is an isolated enum variant
    * (Master Plan §17.4 variant injection).
    *
-   * Emits a parent-enum compound literal with `._tag` set to the
-   * variant's tag constant. Unit variants have no `_data` member;
-   * payload-bearing variants pack operands into `_data.<variant>`.
+   * Builds the MANDATED injection sequence: a clean-zeroed parent-enum
+   * temp (`memset`), the `._tag` stamp, and the payload member copy.
+   * Unit variants have no `_data` member; payload-bearing variants copy
+   * operands into `_data.<variant>`.
    *
    * @param repr   - The EnumVariant TypeRepr.
    * @param fields - Payload operands (empty for unit variants).
-   * @returns The C compound-literal expression.
+   * @returns The C expression naming the injected temp (the mandated
+   *   sequence's pre-lines are queued on the pending buffer).
    */
   private lowerEnumVariantAggregate(
     repr: Extract<TypeRepr, { kind: "EnumVariant" }>,
     fields: readonly Operand[],
   ): string {
-    const entry: SymbolEntry | undefined = this.defTable.lookup(repr.enumDefId);
-    const enumName: string = entry !== undefined ? entry.name : `anon_${repr.enumDefId as number}`;
-    const modulePath: string = this.modulePathOf(repr.enumDefId);
     const parentTypeId: TypeId = this.interner.intern({
       kind: "Enum",
       defId: repr.enumDefId,
       args: [...repr.args],
     });
     const parentRecord = this.layout.layoutOf(parentTypeId);
-    const tagConst: string = mangleEnumVariantTag(
-      modulePath,
-      enumName,
-      sanitizeCIdent(repr.variantName),
+    // The tag constant is derived from the PARENT RECORD's fingerprinted
+    // C type name — the exact prefix CTypeLayout.layoutEnum uses when it
+    // declares `<cTypeName>_tag_<variant>`. Deriving the constant from
+    // the module path + source name alone (without the type-arg
+    // fingerprints) referenced an identifier that does not exist for
+    // any generic enum instantiation.
+    const tagConst: string = `${parentRecord.cTypeName}_tag_${sanitizeCIdent(repr.variantName)}`;
+    // Resolve each payload operand's declared field type so the operand
+    // is coerced to the field's full C value. The variant payload lives
+    // in a nested variant struct (`_0` / named fields): the initializer
+    // `{ e0, e1, ... }` assigns positionally, and C brace elision
+    // silently flattens a bare composite-typed operand into the field
+    // struct's FIRST SCALAR MEMBER. For a `Text`/`Span`-typed payload
+    // that discarded the `.len` (a `Color.blue("wxyz")` payload stored
+    // `data_ptr` with `len == 0` — silently truncated payload, exit
+    // success). Mirror {@link lowerAggregate}'s per-field coercion:
+    // string/byte-string literals targeting a Span field emit the full
+    // `{ .data_ptr, .len }` span literal; composite-typed operands are
+    // explicitly cast to the field's C type so brace elision can never
+    // reinterpret them.
+    const payloadFieldTypes: readonly (TypeId | null)[] = this.enumVariantPayloadFieldTypes(
+      repr,
+      fields.length,
     );
-    if (fields.length === 0) {
-      return `((${parentRecord.cTypeName}){ ._tag = ${tagConst} })`;
-    }
-    // Payload lives in a nested variant struct (`_0` / named fields).
-    // Always brace-init so a single scalar becomes `{ val }` rather than
-    // assigning a scalar to a struct-typed `_data.<variant>` member.
-    const payloadExprs: string[] = fields.map((f: Operand) => this.lowerOperand(f));
+    const payloadExprs: string[] = fields.map((f: Operand, idx: number) =>
+      this.lowerEnumVariantPayloadOperand(f, payloadFieldTypes[idx] ?? null),
+    );
     const variantField: string = sanitizeCIdent(repr.variantName);
-    const payloadInit: string = `{ ${payloadExprs.join(", ")} }`;
-    return `((${parentRecord.cTypeName}){ ._tag = ${tagConst}, ._data.${variantField} = ${payloadInit} })`;
+    // Variant-injection form: the Master Plan §17.4 MANDATED
+    // injection sequence replaces the compound literal. A compound
+    // literal assigned to the destination copies indeterminate PADDING
+    // bytes from the literal's own storage (stack leakage into the
+    // destination); the mandated form clean-zeroes the ENTIRE footprint
+    // first, stamps the tag, then copies the payload member:
+    //
+    //   enum_t _aster_inj_N;
+    //   memset(&_aster_inj_N, 0, sizeof(enum_t));
+    //   _aster_inj_N._tag = <tag>;
+    //   _aster_inj_N._data.<variant> = ((variant_t){ e0, e1 });
+    //
+    // The pre-statement lines are queued on the expression lowering's
+    // pending buffer; the statement lowering drains them before the
+    // consuming statement. The payload store is a whole-variant-member
+    // copy of a typed compound literal — the mandate's own shape
+    // (`injected._data.circle = circle_val; // Safe copy`).
+    const tmp: string = this.freshInjectionTemp();
+    const preLines: string[] = [
+      `${parentRecord.cTypeName} ${tmp};`,
+      `memset(&${tmp}, 0, sizeof(${parentRecord.cTypeName}));`,
+      `${tmp}._tag = ${tagConst};`,
+    ];
+    if (fields.length > 0) {
+      const variantStructName: string = this.layout.enumVariantStructNameOf(
+        parentTypeId,
+        this.enumVariantIndex(repr),
+      );
+      preLines.push(
+        `${tmp}._data.${variantField} = ((${variantStructName}){ ${payloadExprs.join(", ")} });`,
+      );
+    }
+    this.pendingInjectionLines.push(...preLines);
+    return tmp;
+  }
+
+  /**
+   * The signature-order index of this variant within its parent enum
+   * (used to recover the variant struct typedef name recorded by
+   * {@link CTypeLayout.layoutEnum}).
+   *
+   * @param repr - The EnumVariant TypeRepr.
+   * @returns The variant's index in the parent enum's fields.
+   */
+  private enumVariantIndex(repr: Extract<TypeRepr, { kind: "EnumVariant" }>): number {
+    const sig: Signature = this.checker.signatureOf(repr.enumDefId);
+    return sig.fields.findIndex((fi) => fi.name === repr.variantName);
+  }
+
+  /**
+   * Resolve the declared field type of each variant-payload operand
+   * (generic-argument-substituted), used by
+   * {@link lowerEnumVariantPayloadOperand} to coerce the operand to the
+   * field's full C value.
+   *
+   * A bare payload (`Color.blue(Text)`) contributes its own type; a
+   * tuple payload contributes its element types; a struct-record
+   * payload contributes its fields in the canonical alphabetical order
+   * (the same order CTypeLayout.layoutStructRecord lays out).
+   *
+   * @param repr       - The EnumVariant TypeRepr being constructed.
+   * @param fieldCount - The payload operand count (bounds the result).
+   * @returns One TypeId per operand (or `null` where unresolvable).
+   */
+  private enumVariantPayloadFieldTypes(
+    repr: Extract<TypeRepr, { kind: "EnumVariant" }>,
+    fieldCount: number,
+  ): readonly (TypeId | null)[] {
+    const missing: (TypeId | null)[] = Array.from({ length: fieldCount }, () => null);
+    const sig: Signature = this.checker.signatureOf(repr.enumDefId);
+    const variantIdx: number = sig.fields.findIndex((fi) => fi.name === repr.variantName);
+    if (variantIdx < 0) {
+      return missing;
+    }
+    let payloadTy: TypeRepr = sig.fields[variantIdx]!.ty;
+    if (repr.args.length > 0 && sig.genericParams.length > 0) {
+      payloadTy = this.layout.instantiatedFieldType(
+        repr.enumDefId,
+        [...repr.args],
+        sig.fields[variantIdx]!.ty,
+        variantIdx,
+      );
+    }
+    if (payloadTy.kind === "Tuple") {
+      // `elems` entries are already interned TypeIds — return them
+      // as-is (re-interning a TypeId number would fabricate a new,
+      // wrong type).
+      return [...payloadTy.elems];
+    }
+    if (payloadTy.kind === "StructRecord") {
+      const sortedNames: string[] = Array.from(payloadTy.fields.keys()).sort();
+      return sortedNames.map((name) => {
+        const fieldTy: TypeId | undefined = payloadTy.fields.get(name);
+        return fieldTy !== undefined ? fieldTy : null;
+      });
+    }
+    if (payloadTy.kind === "Void") {
+      return missing;
+    }
+    return [this.interner.intern(payloadTy)];
+  }
+
+  /**
+   * Lower one variant-payload operand to its C initializer expression.
+   *
+   * @param f           - The payload operand.
+   * @param fieldTypeId - The payload field's declared type (or `null`).
+   * @returns The C expression initializing that field.
+   */
+  private lowerEnumVariantPayloadOperand(f: Operand, fieldTypeId: TypeId | null): string {
+    // String / byte-string literal → Span[U8] payload coercion (the
+    // enum-variant counterpart of {@link lowerAggregate}'s struct-field
+    // span-literal path). Without it the payload stores only the pooled
+    // pointer; brace elision assigns it to `.data_ptr` and the `.len`
+    // stays zero — a silently truncated payload.
+    if (
+      f.kind === "Const" &&
+      (f.value.kind === "Str" || f.value.kind === "Bytes") &&
+      fieldTypeId !== null
+    ) {
+      const fieldRepr: TypeRepr = this.interner.resolve(fieldTypeId);
+      if (fieldRepr.kind === "Span") {
+        const litPtr: string =
+          f.value.kind === "Str"
+            ? this.emitStringLiteral(f.value.value)
+            : this.emitBytesLiteral(f.value.value);
+        const litLen: number =
+          f.value.kind === "Str" ? utf8ByteLength(f.value.value) : f.value.value.length;
+        const fieldCType: string = this.layout.layoutOf(fieldTypeId).cTypeName;
+        return `((${fieldCType}){ .data_ptr = (uint8_t*)(void*)${litPtr}, .len = (size_t)${litLen} })`;
+      }
+    }
+    const expr: string = this.lowerOperand(f);
+    // Composite-typed operand initializing a composite-typed field:
+    // emit an explicit cast to the field's C type. The bare operand is
+    // a struct lvalue/reference that C brace elision would flatten into
+    // the nested field struct's first scalar member (the same
+    // silent-truncation hazard as the span-literal case).
+    if (fieldTypeId !== null) {
+      const operandTypeRes: LookupResult<TypeId> = this.operandTypeIdStrict(f);
+      if (
+        operandTypeRes.ok &&
+        this.isCompositeType(fieldTypeId) &&
+        this.isCompositeType(operandTypeRes.value)
+      ) {
+        const operandCType: string = this.layout.layoutOf(operandTypeRes.value).cTypeName;
+        const fieldCType: string = this.layout.layoutOf(fieldTypeId).cTypeName;
+        if (operandCType === fieldCType) {
+          return `((${fieldCType})${expr})`;
+        }
+      }
+    }
+    return expr;
   }
 
   /**
@@ -3350,8 +3793,21 @@ export class CExprLowering {
         // wrapping when the element type is itself composite).
         // Use the layout-resolved length so const-generic arrays
         // (e.g. `[T; Rows * Cols]`) expand to the correct element
-        // count rather than `0` (Master Plan §17.12 Issue 1).
-        const len: number = Number(this.resolveArrayLength(typeId));
+        // count rather than `0` (Master Plan §17.12).
+        const arrayLength: bigint = this.resolveArrayLength(typeId);
+        if (lengthExceedsExactRange(arrayLength)) {
+          // Fail closed: the expansion loop runs in the JS `number`
+          // domain, so a length outside the exactly representable range
+          // would silently expand to a different element count (or loop
+          // forever on an `Infinity` conversion). The ICE aborts the
+          // compilation and discards every translation unit.
+          this.reportIce(
+            "F0903",
+            `array element expansion for TypeId ${typeId as number} would need ${arrayLength} elements (outside the representable range 0..(2^53 - 1))`,
+          );
+          return [];
+        }
+        const len: number = Number(arrayLength);
         const out: TypeId[] = [];
         for (let i: number = 0; i < len; i += 1) {
           out.push(repr.elem);
@@ -3516,6 +3972,19 @@ export class CExprLowering {
     const record = this.layout.layoutOf(type);
     const cTypeName: string = record.cTypeName;
     const value: string = this.lowerOperand(operand);
+    if (lengthExceedsExactRange(count)) {
+      // Fail closed: the element-copy loop runs in the JS `number`
+      // domain, so a count outside the exactly representable range would
+      // silently emit a different element count (and a negative count
+      // would emit an empty initializer). The ICE aborts the compilation
+      // and discards every translation unit, so the inert one-element
+      // initializer returned here never reaches a written file.
+      this.reportIce(
+        "F0903",
+        `repeat count ${count} is outside the representable range 0..(2^53 - 1)`,
+      );
+      return `((${cTypeName}){ { ${value} } })`;
+    }
     const n: number = Number(count);
     const parts: string[] = [];
     for (let i: number = 0; i < n; i += 1) {
@@ -3627,7 +4096,7 @@ export class CExprLowering {
             }
             return rawCall;
           }
-          // Non-existential interface-method call (Issue 1: per
+          // Non-existential interface-method call (per
           // Master Plan §18.5, every interface-method call
           // on a concrete, fully-monomorphized receiver must be
           // lowered to a direct call or a correctly-stamped vtable
@@ -3643,13 +4112,38 @@ export class CExprLowering {
             recvTypeId !== undefined &&
             entry.parentModule !== null
           ) {
-            const concreteNameRes: LookupResult<string> = this.concreteMethodResolver(
+            const concreteImplRes: LookupResult<ConcreteMethodImpl> = this.concreteMethodResolver(
               calleeDefId,
               entry.parentModule,
               recvTypeId,
             );
-            if (concreteNameRes.ok) {
-              return `${concreteNameRes.value}(${args.join(", ")})`;
+            if (concreteImplRes.ok) {
+              const impl: ConcreteMethodImpl = concreteImplRes.value;
+              // An @intrinsic witness method
+              // (core.ops.impls' `U64::add` = `@intrinsic("+")` & co.)
+              // has NO C body — the call MUST go through the same
+              // intrinsic interception the generic callee path uses
+              // (checked arithmetic helpers per §17.11, §16.3.3
+              // borrowstrip, §17.20 no-fallback), never through a plain
+              // C symbol that no TU defines.
+              if (impl.intrinsicName !== undefined) {
+                const implSig: Signature = this.checker.signatureOf(impl.defId);
+                const dispatched: LookupResult<string> = this.dispatchIntrinsicCall(
+                  impl.intrinsicName,
+                  implSig,
+                  args,
+                  argTypeIds,
+                );
+                if (dispatched.ok) {
+                  return dispatched.value;
+                }
+                this.reportUnresolvedCallee?.(
+                  "F0904",
+                  `no intercept registered for @intrinsic("${impl.intrinsicName}") on conformance method`,
+                );
+                return "";
+              }
+              return `${impl.cName}(${args.join(", ")})`;
             }
           }
           // Fallback: try the mono callee resolver. If Phase 9
@@ -3696,33 +4190,15 @@ export class CExprLowering {
       const calleeSigForMono: Signature = this.checker.signatureOf(calleeDefId);
       const intrinsicName: string | undefined = this.findIntrinsicName(calleeSigForMono);
       if (intrinsicName !== undefined) {
-        // Residual `@intrinsic("type_info")` after the RuntimeInfo
-        // accessor rewrite missed this Call. Spec §17.20 forbids a
-        // silent NULL fallback; fail closed with E0413.
-        if (intrinsicName === "type_info") {
-          this.reportUnresolvedCallee?.(
-            "F0904",
-            `residual @intrinsic("type_info") without RuntimeInfo accessor rewrite`,
-          );
-          return "";
-        }
-        const callback = this.intrinsics.lookup(intrinsicName);
-        if (callback !== undefined) {
-          // For type-argument intrinsics (size_of, align_of), the lowered
-          // arg expression is `NULL` (because the argument is a type, not
-          // a value). Replace it with the C type name derived from the
-          // argTypeId so the intrinsic callback emits `sizeof(uint64_t)`
-          // instead of `sizeof(NULL)`.
-          if (intrinsicName === "size_of" || intrinsicName === "align_of") {
-            const resolvedArgTypes: readonly TypeId[] =
-              argTypeIds ?? (recvTypeId !== undefined ? [recvTypeId] : []);
-            const typeArgs: string[] = resolvedArgTypes.map((tid: TypeId): string => {
-              const layout = this.layout.layoutOf(tid);
-              return layout.cTypeName;
-            });
-            return callback(typeArgs, this.reportUnresolvedCallee ?? undefined);
-          }
-          return callback(args, this.reportUnresolvedCallee ?? undefined);
+        const dispatched: LookupResult<string> = this.dispatchIntrinsicCall(
+          intrinsicName,
+          calleeSigForMono,
+          args,
+          argTypeIds,
+          recvTypeId,
+        );
+        if (dispatched.ok) {
+          return dispatched.value;
         }
         this.reportUnresolvedCallee?.(
           "F0904",
@@ -3770,10 +4246,13 @@ export class CExprLowering {
         const typeEntry: SymbolEntry | undefined = this.defTable.lookup(calleeDefId);
         if (typeEntry !== undefined) {
           const modulePath: string = this.modulePathOf(calleeDefId);
-          const accessorName: string =
-            this.functionNameMangler !== null
-              ? this.functionNameMangler(calleeDefId, modulePath, `${typeEntry.name}__type_info`)
-              : mangleTypeInfoAccessorName(modulePath, typeEntry.name);
+          // The accessor symbol MUST come from the same single source of
+          // truth the definition side uses (CCodegen's
+          // mangleTypeInfoAccessorName): the composed text
+          // `${name}__type_info` must never be re-fed through the generic
+          // function mangler, whose §19 uniqueness escape would rewrite
+          // the `__type_info` run and diverge from the definition.
+          const accessorName: string = mangleTypeInfoAccessorName(modulePath, typeEntry.name);
           return `${accessorName}(${args.join(", ")})`;
         }
       }
@@ -3799,7 +4278,7 @@ export class CExprLowering {
         // Builtins are intercepted via the
         // IntrinsicRegistry by their source name.
         if (entry.parentModule === null) {
-          // Per Master Plan §17.12 Issue 2: The `addr` builtin
+          // Per Master Plan §17.12: The `addr` builtin
           // unconditionally wraps its argument in `&(...)`. But when
           // the argument is already a pointer (Ref/Ptr) — e.g. the
           // result of a Borrow from a Subslice — taking `&(pointer)`
@@ -3945,7 +4424,7 @@ export class CExprLowering {
       }
     }
     // Poison / unresolved direct callees. Fail closed: emit E0901 and do not
-    // produce a callable C expression (Master Plan §17 / Wave 3).
+    // produce a callable C expression (Master Plan §17).
     const funcKind: string =
       funcOperand === null
         ? "null-func"
@@ -4066,11 +4545,188 @@ export class CExprLowering {
   }
 
   /**
+   * Emit a byte-string literal operand: intern the byte sequence into the
+   * literal pool and return the C expression referencing its `.rodata`
+   * array (a `uint8_t*`).
+   *
+   * @param value - The raw byte sequence (from a `b"..."` literal).
+   * @returns The C expression (e.g. `(uint8_t*)_aster_…_str_literal_ws_0`).
+   */
+  public emitBytesLiteral(value: Uint8Array): string {
+    return this.lowerBytesConstant(value);
+  }
+
+  /**
    * Find the `@intrinsic("...")` attribute's string value in a signature.
    *
    * @param sig - The signature.
    * @returns The intrinsic name, or `undefined` if not annotated.
    */
+
+  /**
+   * Shared @intrinsic call-site dispatch, used by
+   * BOTH the generic-callee path and the concrete-witness-method path
+   * (an `@intrinsic("+")` conform method such as core.ops.impls'
+   * `U64::add` has no C body — the call site must intercept it).
+   *
+   * Handles the type_info residual gate, §16.3.3 borrowstrip, §17.11
+   * checked arithmetic, §17.7 size_of/align_of type arguments, and the
+   * plain registry callback.
+   *
+   * @param intrinsicName - The `@intrinsic("...")` token.
+   * @param calleeSig     - The signature CARRYING the attribute (checked
+   *                        for @borrowstrip; supplies dispatch types).
+   * @param args          - Lowered C argument expressions.
+   * @param argTypeIds    - Lowered argument TypeIds (may be undefined).
+   * @returns `ok(expression)` when intercepted (the empty string when a
+   *          fail-closed gate already reported), or `NotFound` when no
+   *          intercept is registered for the name (caller reports F0904).
+   */
+  private dispatchIntrinsicCall(
+    intrinsicName: string,
+    calleeSig: Signature,
+    args: readonly string[],
+    argTypeIds: readonly TypeId[] | undefined,
+    recvTypeId?: TypeId,
+  ): LookupResult<string> {
+    // Residual `@intrinsic("type_info")` after the RuntimeInfo
+    // accessor rewrite missed this Call. Spec §17.20 forbids a
+    // silent NULL fallback; fail closed with E0413.
+    if (intrinsicName === "type_info") {
+      this.reportUnresolvedCallee?.(
+        "F0904",
+        `residual @intrinsic("type_info") without RuntimeInfo accessor rewrite`,
+      );
+      return ok<string, NotFound>("");
+    }
+    // Master Plan §16.3.3: when the intercepted callee carries
+    // `@borrowstrip`, strip the pointer indirection from every
+    // `Ref`/`Ptr`-typed argument BEFORE any callback runs. Without
+    // this, an `eq`/`lt` reached through `ref T` conformance args
+    // emitted `&_l3 == &_l4` — a POINTER-IDENTITY comparison of
+    // the two addresses, exactly the §16.3.3 failure mode.
+    let dispatchArgs: readonly string[] = args;
+    let dispatchTypes: readonly TypeId[] | undefined = argTypeIds;
+    if (this.sigHasBorrowStrip(calleeSig)) {
+      dispatchArgs = args.map((argText: string, i: number): string =>
+        this.stripBorrowIndirection(argText, argTypeIds?.[i]),
+      );
+      dispatchTypes =
+        argTypeIds !== undefined
+          ? argTypeIds.map((tid: TypeId): TypeId => this.borrowStrippedTypeId(tid))
+          : undefined;
+    }
+    // Spec §16.3.1 / §17.20 no-fallback: volatile access must
+    // deref through the POINTEE's actual C type. The registry's default
+    // callbacks read/write a single `uint8_t` — silently truncating every
+    // wider access. The typechecker (typeIntrinsicVolatileRead/Write,
+    // E0640 gate) guarantees argument 0 is a raw `Ptr[T]`, so the pointee
+    // C type is always resolvable here; a missing or non-Pointer operand
+    // type at codegen is a contract violation → fail closed F0904.
+    if (intrinsicName === "volatile_read" || intrinsicName === "volatile_write") {
+      const ptrTid: TypeId | undefined = dispatchTypes?.[0];
+      if (ptrTid === undefined) {
+        this.reportUnresolvedCallee?.(
+          "F0904",
+          `@intrinsic("${intrinsicName}") without pointer operand type information (§17.20 no fallback)`,
+        );
+        return ok<string, NotFound>("");
+      }
+      const ptrRepr: TypeRepr = this.interner.resolve(ptrTid);
+      if (ptrRepr.kind !== "Ptr") {
+        this.reportUnresolvedCallee?.(
+          "F0904",
+          `@intrinsic("${intrinsicName}") operand type is not a raw pointer (typechecker contract violated)`,
+        );
+        return ok<string, NotFound>("");
+      }
+      const pointeeCType: string = this.layout.layoutOf(ptrRepr.inner).cTypeName;
+      if (intrinsicName === "volatile_read") {
+        return ok<string, NotFound>(`(*((volatile ${pointeeCType}*)${dispatchArgs[0]!}))`);
+      }
+      return ok<string, NotFound>(
+        `(*((volatile ${pointeeCType}*)${dispatchArgs[0]!}) = (${pointeeCType})(${dispatchArgs[1]!}))`,
+      );
+    }
+    // Master Plan §17.20 #4: expression-position cancellation
+    // awaits (e.g. the `await task.cancel()` method body's
+    // `await aster_await_cancellation(...)` operand call) lower to the
+    // cancellation-Task VALUE construction — the exact form the statement
+    // path (CStmtLowering.tryLowerAsyncCallOrAwait) emits. The previous
+    // registry fallback emitted a blocking
+    // `aster_join_unwinding_spawned(...)` (deadlock class); the
+    // state-machine yield form is only meaningful integrated with an
+    // await, which the statement/poll paths own. The intrinsic's
+    // signature is concrete (`ptr Void -> Void`), so the Task C type is
+    // always `_aster_core__Task__Void_t`.
+    if (intrinsicName === "aster_await_cancellation") {
+      const coro: string = dispatchArgs.length > 0 ? dispatchArgs[0]! : "NULL";
+      return ok<string, NotFound>(
+        `((_aster_core__Task__Void_t){ .coro_ptr = (void*)(${coro}), ` +
+          `.vtable = (void*)&_aster_cancellation_vtable, .consumed = 0, .is_spawned = 1 })`,
+      );
+    }
+    // §17.11 / §1.1 bullet 1: arithmetic operator intrinsics MUST go
+    // through the checked runtime helpers (overflow / division /
+    // shift-range traps) — the registry callbacks emit raw C
+    // operators. Route two-operand arithmetic intrinsics through
+    // {@link lowerCheckedArithIntrinsic} FIRST: integer widths
+    // dispatch to the width-correct helper (including the wrapping
+    // `+%`/`-%`/`*%` helpers); float operands use the registry's
+    // IEEE operator callback (§17.11 mandates trap checks for
+    // integer arithmetic only). Anything else is fail-closed F0904
+    // per §17.20's no-fallback rule.
+    if (CHECKED_ARITH_INTRINSICS.has(intrinsicName)) {
+      if (dispatchArgs.length === 2 && dispatchTypes !== undefined && dispatchTypes.length >= 2) {
+        const checkedRes: LookupResult<string> = this.lowerCheckedArithIntrinsic(
+          intrinsicName,
+          dispatchArgs,
+          dispatchTypes,
+        );
+        if (checkedRes.ok) {
+          return checkedRes;
+        }
+        const isFloatOperand: boolean = isFloatOperandType(this.interner, dispatchTypes[0]!);
+        if (!isFloatOperand) {
+          this.reportUnresolvedCallee?.(
+            "F0904",
+            `@intrinsic("${intrinsicName}") cannot resolve a checked-helper operand type (§17.20 no fallback)`,
+          );
+          return ok<string, NotFound>("");
+        }
+      } else {
+        this.reportUnresolvedCallee?.(
+          "F0904",
+          `@intrinsic("${intrinsicName}") arithmetic dispatch without operand type information (§17.20 no fallback)`,
+        );
+        return ok<string, NotFound>("");
+      }
+    }
+    // For type-argument intrinsics (size_of, align_of), the lowered
+    // arg expression is `NULL` (because the argument is a type, not
+    // a value). Replace it with the C type name derived from the
+    // argTypeId so the intrinsic callback emits `sizeof(uint64_t)`
+    // instead of `sizeof(NULL)`.
+    if (intrinsicName === "size_of" || intrinsicName === "align_of") {
+      const resolvedArgTypes: readonly TypeId[] =
+        dispatchTypes ?? (recvTypeId !== undefined ? [recvTypeId] : []);
+      const typeArgs: string[] = resolvedArgTypes.map((tid: TypeId): string => {
+        const layout = this.layout.layoutOf(tid);
+        return layout.cTypeName;
+      });
+      const typeCallback = this.intrinsics.lookup(intrinsicName);
+      if (typeCallback === undefined) {
+        return notFound<string>();
+      }
+      return ok<string, NotFound>(typeCallback(typeArgs, this.reportUnresolvedCallee ?? undefined));
+    }
+    const callback = this.intrinsics.lookup(intrinsicName);
+    if (callback === undefined) {
+      return notFound<string>();
+    }
+    return ok<string, NotFound>(callback(dispatchArgs, this.reportUnresolvedCallee ?? undefined));
+  }
+
   private findIntrinsicName(sig: Signature): string | undefined {
     const intrinsicAttr = sig.attributes.find((a) => a.name === "intrinsic" && a.args.length > 0);
     if (intrinsicAttr === undefined) {
@@ -4083,6 +4739,72 @@ export class CExprLowering {
       return notStr;
     }
     return arg.value;
+  }
+
+  /**
+   * Whether the signature carries `@borrowstrip` (Master Plan §16.3.3).
+   *
+   * Operator conformances are satisfied by `ref T`, but at the C level
+   * the intercepted intrinsic must perform the raw hardware operation on
+   * the pointee, not a pointer comparison/arithmetic on the address.
+   *
+   * @param sig - The callee's signature.
+   * @returns `true` iff `@borrowstrip` is attached.
+   */
+  private sigHasBorrowStrip(sig: Signature): boolean {
+    return sig.attributes.some((a) => a.name === "borrowstrip");
+  }
+
+  /**
+   * Apply §16.3.3 `@borrowstrip` to one lowered argument: when the
+   * argument's MIR type is a `Ref`/`Ptr`, structurally strip the pointer
+   * indirection so the IntrinsicRegistry callback receives the raw
+   * unboxed value. `&(place)` (the lowered form of a `ref T` argument)
+   * becomes `(*(&(place)))`, collapsing back to the place's value; an
+   * opaque reference variable `p` becomes an explicit deref `(*p)`.
+   * Non-pointer arguments pass through unchanged (a monomorphized site
+   * may already supply raw values).
+   *
+   * @param argText   - The lowered C argument expression.
+   * @param argTypeId - The argument's MIR type, or `undefined`.
+   * @returns The derefenced C expression, or `argText` unchanged.
+   */
+  private stripBorrowIndirection(argText: string, argTypeId: TypeId | undefined): string {
+    let isPointer: boolean = false;
+    if (argTypeId !== undefined) {
+      const repr: TypeRepr = this.interner.resolve(argTypeId);
+      isPointer = repr.kind === "Ref" || repr.kind === "Ptr";
+    }
+    // The call-argument coercion (CStmtLowering) may have taken a VALUE
+    // argument's address (`&(temp)`) to satisfy a `ref T` parameter —
+    // after the MIR types were fixed. Such an argument is a pointer at
+    // the C level even though its MIR type is the pointee value, so the
+    // lowered address-of text is an equally authoritative pointer sign.
+    if (!isPointer && argText.startsWith("&")) {
+      isPointer = true;
+    }
+    if (!isPointer) {
+      return argText;
+    }
+    return `(*(${argText}))`;
+  }
+
+  /**
+   * The §16.3.3 inner type of an argument after borrow stripping: the
+   * pointee for a `Ref`/`Ptr`, otherwise the type itself. Used so the
+   * checked-arithmetic helper selection sees the RAW operand width, not
+   * the reference wrapper.
+   *
+   * @param argTypeId - The argument's MIR type (always defined at the
+   *                    dispatch site — the array element type).
+   * @returns The stripped type.
+   */
+  private borrowStrippedTypeId(argTypeId: TypeId): TypeId {
+    const repr: TypeRepr = this.interner.resolve(argTypeId);
+    if (repr.kind === "Ref" || repr.kind === "Ptr") {
+      return repr.inner;
+    }
+    return argTypeId;
   }
 
   /**
@@ -4117,15 +4839,13 @@ export class CExprLowering {
    * Emit the string-literal pool for this function.
    *
    * The pool is emitted at file scope (not function scope) so it can
-   * be referenced from any function in the translation unit. Per Issue 16,
-   * string literals are emitted as `static const char[]` arrays (NUL-
+   * be referenced from any function in the translation unit. String literals are emitted as `static const char[]` arrays (NUL-
    * terminated) so they are directly usable with `printf`/`puts`/`fprintf`
    * without triggering GCC's `-Wformat` or `-Wpointer-type` warnings.
    *
    * When a TU-wide {@link WorkspaceLiteralPool} is installed, emission
    * is delegated to the pool, which writes only the content-
-   * deduplicated definitions not yet emitted at file scope (codegen
-   * improvement review Finding 9 item 2).
+   * deduplicated definitions not yet emitted at file scope.
    *
    * @param emitter - The C emitter to write to.
    */
@@ -4141,10 +4861,11 @@ export class CExprLowering {
     emitter.appendBlank();
     emitter.appendComment(`String-literal pool for function ${funcKey} (§19 mangled).`);
     for (let i: number = 0; i < this.stringLiterals.length; i += 1) {
-      const value: string = this.stringLiterals[i]!;
-      const escaped: string = escapeCStringLiteral(value);
+      // Entries are stored ALREADY-ESCAPED (see internEscapedLiteral) so
+      // byte-string literals are written byte-exactly; no re-escaping here.
+      const escaped: string = this.stringLiterals[i]!;
       const symbol: string = this.stringLiteralSymbol(i);
-      emitter.appendLine(`static const char ${symbol}[] __attribute__((unused)) = ${escaped};`);
+      emitter.appendLine(`static const char ${symbol}[] ASTER_UNUSED = ${escaped};`);
     }
   }
 
@@ -4170,39 +4891,107 @@ export { mangleBlockLabel };
 
 /**
  * Escape a string for inclusion in a C string-literal initializer
- * (module-level form shared by the per-function pool and the TU-wide
- * {@link WorkspaceLiteralPool}).
+ * (module-level form shared by the per-function pool, the TU-wide
+ * {@link WorkspaceLiteralPool}, and the TypeInfo name literals).
+ *
+ * The string is encoded to UTF-8 bytes first, so non-BMP characters
+ * become their proper multi-byte sequences. Bytes outside the safely
+ * printable ASCII range are emitted as three-digit octal escapes
+ * (`\ooo`) rather than hex escapes (`\xNN`): C hex escapes greedily
+ * consume every following hex-digit character, so a `\xNN` followed
+ * by a literal byte such as `2` or `a` would merge into a single
+ * out-of-range escape. Octal escapes are exactly three digits long
+ * and therefore unambiguous in every position.
  *
  * @param s - The string to escape.
  * @returns The C string-literal text (including surrounding quotes).
  */
-function escapeCStringLiteral(s: string): string {
-  const bytes: number[] = Array.from(new TextEncoder().encode(s));
-  let out: string = '"';
+export function escapeCStringLiteral(s: string): string {
+  const bytes: Uint8Array = new TextEncoder().encode(s);
+  const chunks: string[] = ['"'];
   for (const b of bytes) {
     if (b === 0x22) {
-      out += '\\"';
+      chunks.push('\\"');
     } else if (b === 0x5c) {
-      out += "\\\\";
+      chunks.push("\\\\");
     } else if (b === 0x0a) {
-      out += "\\n";
+      chunks.push("\\n");
     } else if (b === 0x0d) {
-      out += "\\r";
+      chunks.push("\\r");
     } else if (b === 0x09) {
-      out += "\\t";
+      chunks.push("\\t");
     } else if (b >= 0x20 && b < 0x7f) {
-      out += String.fromCharCode(b);
+      chunks.push(String.fromCharCode(b));
     } else {
-      out += `\\x${b.toString(16).padStart(2, "0")}`;
+      chunks.push(`\\${b.toString(8).padStart(3, "0")}`);
     }
   }
-  out += '"';
-  return out;
+  chunks.push('"');
+  return chunks.join("");
 }
 
 /**
- * Translation-unit-wide string-literal pool keyed by literal content
- * (codegen improvement review Finding 9 item 2).
+ * Escape a RAW BYTE SEQUENCE for inclusion in a C string-literal
+ * initializer (byte-string `b"..."` literal pools).
+ *
+ * Unlike {@link escapeCStringLiteral} — which takes TEXT and encodes it to
+ * UTF-8 first — this function escapes the input bytes verbatim, so a byte
+ * sequence containing bytes ≥ 0x80 or embedded NULs is preserved byte-for-
+ * byte in the emitted `.rodata` array. The escape rules are identical to
+ * the text escaper (three-digit octal escapes for non-printable bytes;
+ * never hex escapes, which C's longest-match rule would merge with a
+ * following hex-digit character).
+ *
+ * @param bytes - The raw byte sequence.
+ * @returns The C string-literal text (including surrounding quotes).
+ */
+export function escapeCStringBytes(bytes: Uint8Array): string {
+  const chunks: string[] = ['"'];
+  for (const b of bytes) {
+    if (b === 0x22) {
+      chunks.push('\\"');
+    } else if (b === 0x5c) {
+      chunks.push("\\\\");
+    } else if (b === 0x0a) {
+      chunks.push("\\n");
+    } else if (b === 0x0d) {
+      chunks.push("\\r");
+    } else if (b === 0x09) {
+      chunks.push("\\t");
+    } else if (b >= 0x20 && b < 0x7f) {
+      chunks.push(String.fromCharCode(b));
+    } else {
+      chunks.push(`\\${b.toString(8).padStart(3, "0")}`);
+    }
+  }
+  chunks.push('"');
+  return chunks.join("");
+}
+
+/**
+ * The UTF-8 byte length of a source-level string.
+ *
+ * Emitted `aster_text_t` spans pair a UTF-8 C string literal with the
+ * byte count of its contents. Source strings are held as host strings
+ * whose `length` counts UTF-16 code units, so the byte count must be
+ * computed through the same `TextEncoder` UTF-8 mapping this file's
+ * escaper uses — the counts coincide for ASCII content but diverge for
+ * non-ASCII identifiers and literals (e.g. `é` is 1 code unit but 2
+ * bytes, `🚀` is 2 code units but 4 bytes).
+ *
+ * @param s - The source-level string.
+ * @returns The length of the string's UTF-8 encoding in bytes.
+ */
+export function utf8ByteLength(s: string): number {
+  return new TextEncoder().encode(s).length;
+}
+
+/**
+ * Translation-unit-wide string-literal pool keyed by literal content.
+ *
+ * Deduplicating identical literal text at TU scope shrinks the emitted
+ * C and keeps identical byte sequences in a single `.rodata` entry per
+ * translation unit.
  *
  * Every `CExprLowering` in one module TU that is constructed with the
  * same pool instance registers its literals here instead of defining a
@@ -4219,8 +5008,8 @@ function escapeCStringLiteral(s: string): string {
  * while guaranteeing every referenced symbol is defined before any
  * function body that uses it (the prescan walk flushes at TU top).
  * Pooling is scoped per TU: cross-TU deduplication would require
- * external linkage and is deliberately not attempted (the review
- * notes the host compiler merges identical `.rodata` at -O1+ anyway).
+ * external linkage and is deliberately not attempted (host linkers
+ * already merge identical `.rodata` contents at `-O1` and above).
  */
 export class WorkspaceLiteralPool {
   /** Content → assigned symbol (dedup map). */
@@ -4248,14 +5037,30 @@ export class WorkspaceLiteralPool {
    * @returns The mangled C identifier for the shared definition.
    */
   public intern(content: string): string {
-    const existing: string | undefined = this.symbolByContent.get(content);
+    return this.internEscaped(escapeCStringLiteral(content));
+  }
+
+  /**
+   * Register an ALREADY-ESCAPED C string-literal body and return its
+   * (content-deduplicated) symbol.
+   *
+   * Deduplication is keyed on the escaped C form, which is byte-exact and
+   * injective: identical byte content always yields one shared `.rodata`
+   * array, and raw byte sequences (from `b"..."` literals) can never be
+   * widened by a text-encoding step.
+   *
+   * @param escaped - The escaped C string-literal body, including quotes.
+   * @returns The mangled C identifier for the shared definition.
+   */
+  public internEscaped(escaped: string): string {
+    const existing: string | undefined = this.symbolByContent.get(escaped);
     if (existing !== undefined) {
       return existing;
     }
     const index: number = this.contents.length;
     const symbol: string = mangleStringLiteralName(this.modulePath, "ws", index);
-    this.symbolByContent.set(content, symbol);
-    this.contents.push(content);
+    this.symbolByContent.set(escaped, symbol);
+    this.contents.push(escaped);
     this.symbols.push(symbol);
     return symbol;
   }
@@ -4280,10 +5085,10 @@ export class WorkspaceLiteralPool {
     while (this.definedUpTo < this.contents.length) {
       const i: number = this.definedUpTo;
       this.definedUpTo += 1;
-      const escaped: string = escapeCStringLiteral(this.contents[i]!);
-      emitter.appendLine(
-        `static const char ${this.symbols[i]}[] __attribute__((unused)) = ${escaped};`,
-      );
+      // Entries are stored ALREADY-ESCAPED (see internEscaped) so raw byte
+      // sequences from `b"..."` literals are written byte-exactly.
+      const escaped: string = this.contents[i]!;
+      emitter.appendLine(`static const char ${this.symbols[i]}[] ASTER_UNUSED = ${escaped};`);
     }
   }
 

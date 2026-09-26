@@ -44,8 +44,9 @@
 
 import type { Stmt, Pattern, Decl } from "../phase3_parser/AstNodes";
 import type { SourceSpan } from "../common/Span";
-import type { DefId } from "../common/Symbol";
+import type { DefId, SymbolKind } from "../common/Symbol";
 import type { Namespace } from "../phase4_resolve/DefTable";
+import { symbolKindForDecl } from "../phase4_resolve/NameBinder";
 import type { TypeId } from "../common/Types";
 import type { EffectChecker } from "./EffectChecker";
 import type { ExprChecker } from "./ExprChecker";
@@ -192,7 +193,7 @@ export class StmtChecker {
     moveMode: boolean,
     expected: TypeId | null,
   ): TypeId {
-    // Spec §5.2 / audit §2.6: `let move x = r.field` of a Finalizer
+    // Spec §5.2: `let move x = r.field` of a Finalizer
     // type must emit E0609 (unary `move` already handled in checkMove).
     // Field projections may be FieldAccess or multi-segment Path.
     if (moveMode) {
@@ -231,10 +232,14 @@ export class StmtChecker {
       // (not the initializer's inferred type) — this is what lets
       // `var res: Text | U32 = ""` keep `res` typed as `Text | U32`
       // rather than collapsing to the initializer's `Text` type.
+      // Master Plan §13.1: the initializer's checked type must be
+      // compatible with the annotation (literal fitting, variant
+      // injection, sum-arm matching) — an incompatible initializer is
+      // an error, never a silent reinterpretation of the value.
       const annType: TypeId = this.exprChecker.resolveTypeNode(typeAnn);
-      // Spec §4.1 / audit §10.8: `Nat` is compile-time only.
+      // Spec §4.1: `Nat` is compile-time only.
       this.exprChecker.rejectRuntimeNat(annType, typeAnn.span);
-      void this.exprChecker.checkExpr(init, annType);
+      this.exprChecker.checkInitAgainstDest(init, annType, init.span, "initializer");
       bindType = annType;
     } else if (expected !== null) {
       // Bidirectional inference: propagate the expected type to the
@@ -250,10 +255,25 @@ export class StmtChecker {
     // Bind the pattern (allocates ephemeral DefIds and records each
     // name's TypeId and mutability in the BodyContext).
     this.exprChecker.bindPattern(pattern, bindType, mutable);
-    if (pattern.kind === "Ident" && this.exprChecker.exprCapturesLocalBorrowRegions(init)) {
-      this.exprChecker.noteBorrowedRegionTaskLocal(pattern.name);
+    if (pattern.kind === "Ident") {
+      // Spec §12.2.1 Linear Anti-Leak bookkeeping: record the bound name
+      // when its initializer (a) captures a local borrow region (a
+      // borrow-capturing spawn) or (b) is a value that CONTAINS such a
+      // task — a composite literal over noted locals (`let h = Holder {
+      // t: t }`), a path alias of an already-noted container
+      // (`let h2 = h`), or a composite over those aliases. Container and
+      // alias tracking is what makes a subsequent `MutBypass.new(h)`
+      // see the borrowed task one value indirection deeper; rule 1's
+      // "any struct containing a Task[T]" otherwise stops at the direct
+      // form.
+      if (
+        this.exprChecker.exprCapturesLocalBorrowRegions(init) ||
+        this.exprChecker.exprContainsNotedTaskLocal(init)
+      ) {
+        this.exprChecker.noteBorrowedRegionTaskLocal(pattern.name);
+      }
     }
-    // Spec §8.2 / audit §2.2: Unique-capture closures assigned to a
+    // Spec §8.2: Unique-capture closures assigned to a
     // local must be tracked so call sites can require `var`.
     if (init.kind === "Closure" && this.exprChecker.consumeLastClosureRequiresUnique()) {
       if (pattern.kind === "Ident") {
@@ -300,7 +320,15 @@ export class StmtChecker {
    * are already in the DefTable from Phase 4).
    */
   private checkNestedDecl(decl: Decl): TypeId {
-    let defId: DefId | undefined = (decl as { defId?: DefId }).defId;
+    if (decl.kind === "UsingTypeToInterface" || decl.kind === "UsingFromExpression") {
+      // Master Plan §15.1 #4 / Spec §11.4.2 #4: a body-level `using
+      // conform` directive is processed at its source position — a
+      // valid directive pushes its lexical mask for the remainder of
+      // the enclosing statement list (the statement-list walk pops it
+      // on exit); an invalid one is a loud E0801/E0802/E0803.
+      return this.exprChecker.processUsingConformDecl(decl);
+    }
+    let defId: DefId | undefined = this.exprChecker.signatureChecker.defTableRef.declDefIdOf(decl);
     let ns: Namespace | null = null;
     let nameIdent: import("../phase3_parser/AstNodes").DeclIdent | null = null;
     switch (decl.kind) {
@@ -323,8 +351,6 @@ export class StmtChecker {
       case "Conform":
       case "Extend":
       case "Extern":
-      case "UsingTypeToInterface":
-      case "UsingFromExpression":
       case "UnquoteDecl":
       case "ErrorDecl":
         break;
@@ -332,13 +358,23 @@ export class StmtChecker {
     if (ns !== null && nameIdent !== null) {
       const name: string = this.exprChecker.declIdentName(nameIdent);
       if (defId === undefined) {
-        defId = this.bodyContext.allocEphemeralDefId(
-          ns === "type" ? "struct" : "local",
+        // §10.2 defers internal names to Phase 7 — but a body-nested
+        // declaration is serialized into the enclosing function's MIR, so
+        // its DefId must live in the module's PERMANENT DefId space: the
+        // AMU Sec-3 promotion (Phase 7 items 8/9) canonicalizes MIR
+        // references by ownership, and an ephemeral negative id fails
+        // closed at AMU write time (E0902). Anchoring parentModule to the
+        // owning module symbol gives `packageForDefId` its ownership walk.
+        const kind: SymbolKind | null = symbolKindForDecl(decl);
+        defId = this.exprChecker.signatureChecker.defTableRef.allocDefId(
+          kind ?? (ns === "type" ? "struct" : "local"),
           name,
           nameIdent.span,
+          this.bodyContext.moduleDefId,
         );
-        void defId;
-        (decl as { defId?: DefId }).defId = defId;
+        // Identity lives in the DefTable's WeakMap
+        // side table — no in-place stamp on the shared AST node.
+        this.exprChecker.signatureChecker.defTableRef.setDeclDefId(decl, defId);
       }
       this.bodyContext.currentScope.insert(ns, name, defId, nameIdent.span);
       this.exprChecker.signatureChecker.registerLocalDecl(

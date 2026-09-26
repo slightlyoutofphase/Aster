@@ -3,7 +3,7 @@
  * @module asterc.driver.ctfe_eval_key
  *
  * Deterministically interned `ctfe_eval` query keys (Master Plan §12.1 /
- * remediation Phase 2 item 2).
+ * interned before the provider runs).
  *
  * Macro / const evaluation results must never be keyed solely by callee
  * DefId, raw arena-handle number, or object identity. The key carries the
@@ -127,6 +127,15 @@ function fingerprintMetaValue(v: MetaValue, handleFp?: AstHandleFingerprinter): 
       return `B:${v.b ? "1" : "0"}`;
     case "Int":
       return `I:${v.n.toString()}`;
+    case "Float": {
+      // `Number.prototype.toString` is deterministic and round-trip
+      // exact; IEEE negative zero prints as "0" and is distinguished
+      // explicitly so the two distinct values never share a key.
+      if (Object.is(v.value, -0)) {
+        return "F:-0";
+      }
+      return `F:${v.value.toString()}`;
+    }
     case "Text":
       return `T:${JSON.stringify(v.s)}`;
     case "Bytes":

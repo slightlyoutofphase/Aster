@@ -3,7 +3,7 @@
 
 module test.comprehensive_bad_code_part_macro_recursion
 
-use core.meta.ast.{Decl}
+use core.meta_ast.{Decl}
 
 // 1. MACRO AST SYNTHESIS RECURSION LIMIT (E0405)
 meta fun fail_macro_recursion() -> Decl do

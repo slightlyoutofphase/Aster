@@ -142,6 +142,22 @@ export interface Loan {
    * Loop-iteration regions must not escape into longer-lived storage.
    */
   readonly loopScoped: boolean;
+  /**
+   * `true` for a §12.2 boundary loan: the loan pins a spawn-captured
+   * variable's storage to its spawned `Task[T]` join handle (held by
+   * the handle's local). Spawn-pinned loans enforce LEXICAL
+   * CONTAINMENT only — the parent frame may not overwrite (Assign to
+   * the place), move, or drop the captured variable while the task is
+   * live — but they do NOT lock the variable against further borrows,
+   * because the sanctioned shared-state idiom mediates access through
+   * internally-synchronized (MutBypass-wrapped) types: the parent's
+   * `handle.store(v)` takes a fresh unique borrow of the captured
+   * variable while the task is live, and that must remain legal
+   * (codegen_semantics_smoke's flag/counter handoff pattern). Reads
+   * and further capture borrows of the same variable are likewise
+   * legal (Spec §12.2's concurrent-capture flagship).
+   */
+  readonly spawnPinned: boolean;
 }
 
 /**
@@ -179,13 +195,21 @@ export const E0702_AMBIGUOUS_RETURN_BORROW: string = "E0702";
 
 /**
  * The diagnostic code emitted when a reference to a frame-local place
- * is returned from a function (Spec §9.7.4 / audit §2.12).
+ * is returned from a function (Spec §9.7.4).
  */
 export const E0703_RETURN_LOCAL_REF: string = "E0703";
 
 /**
+ * The diagnostic code emitted when a moved-from binding is read,
+ * written, borrowed, or dropped (Spec §5.2 Move Rules: "Any subsequent
+ * access to a moved-from binding (read, write, or borrow) is a hard
+ * compile error.").
+ */
+export const E0704_USE_OF_MOVED_VALUE: string = "E0704";
+
+/**
  * The diagnostic code emitted when a loop-iteration `ref`/`mut` binding
- * escapes into longer-lived storage (Spec §7.3.3 / audit §2.7).
+ * escapes into longer-lived storage (Spec §7.3.3).
  */
 export const E0704_LOOP_REGION_ESCAPE: string = "E0704";
 
@@ -216,6 +240,7 @@ export class LoanTracker {
   private readonly diagnostics: LoanDiagnostic[] = [];
   /** The next loan ID to allocate (starts at 1; 0 reserved for "no loan"). */
   private nextLoanId: number = 1;
+
   /** The next origin ID to allocate (starts at 1; 0 reserved for "static"). */
   private nextOriginId: number = 1;
   /** The origin→loans map: each origin is the set of loans contributing to it. */
@@ -243,6 +268,56 @@ export class LoanTracker {
    * set (loans killed when the borrowed local is dropped).
    */
   private readonly loansByBorrowedLocal: Map<number, number[]> = new Map();
+  /**
+   * §9.7.4 boundary origin links: `destLocal` → the argument loans the
+   * boundary-returned reference keeps live. Recorded by the borrow
+   * checker when it issues a boundary loan at a `depends` call site:
+   * while the returned reference (held by `destLocal`) is live, the
+   * ORIGINS of the depends arguments are forced to remain live (Spec
+   * §9.7.4 item 3). The RegionGraph's alias transfers co-hold these
+   * loans onto the call destination so a use of the returned reference
+   * extends the argument loans' regions through the normal alias
+   * machinery — closing the interprocedural write-behind-the-returned-
+   * reference hole that a syntactic place mismatch would otherwise
+   * hide (the boundary loan's place is the argument's OWN stack slot /
+   * deref, not the ultimate referent the original borrow captured).
+   */
+  private readonly boundaryCoHolds: Map<number, LoanId[]> = new Map();
+
+  /**
+   * Record the §9.7.4 boundary origin links for a call destination.
+   *
+   * @param destLocal - The call's destination local (holds the returned
+   *                    reference / boundary loans).
+   * @param loanIds   - The depends arguments' loans to keep live while
+   *                    the returned reference is live.
+   */
+  public recordBoundaryCoHold(destLocal: number, loanIds: readonly LoanId[]): void {
+    if (loanIds.length === 0) {
+      return;
+    }
+    const existing: LoanId[] | undefined = this.boundaryCoHolds.get(destLocal);
+    if (existing === undefined) {
+      this.boundaryCoHolds.set(destLocal, [...loanIds]);
+      return;
+    }
+    for (const id of loanIds) {
+      if (!existing.includes(id)) {
+        existing.push(id);
+      }
+    }
+  }
+
+  /**
+   * The §9.7.4 boundary origin links recorded for a call destination.
+   *
+   * @param destLocal - The call's destination local.
+   * @returns The linked depends-argument loan IDs (empty when the call
+   *          has no `depends` boundary).
+   */
+  public boundaryCoHoldsFor(destLocal: number): readonly LoanId[] {
+    return this.boundaryCoHolds.get(destLocal) ?? [];
+  }
 
   /**
    * Allocate a fresh `LoanId`.
@@ -288,6 +363,23 @@ export class LoanTracker {
   }
 
   /**
+   * Plan §20.1 diagnostic exactness: drop diagnostics recorded in
+   * `[start, endExclusive)`. Used by the RegionGraph borrow validation
+   * to remove the redundant read-phase conflict report for a Borrow
+   * instruction when the issue-phase report for the same instruction
+   * already fired (the place is only read in order to issue the loan —
+   * one conflict, one diagnostic).
+   *
+   * @param start          - First diagnostic index to drop.
+   * @param endExclusive   - One past the last diagnostic index to drop.
+   */
+  public dropDiagnosticRange(start: number, endExclusive: number): void {
+    if (endExclusive > start) {
+      this.diagnostics.splice(start, endExclusive - start);
+    }
+  }
+
+  /**
    * Issue a new loan and mark it as live.
    *
    * Per §9.7.2, issuing a loan with mode `Unique` over a place `P`
@@ -306,6 +398,12 @@ export class LoanTracker {
    *                          the `Borrow` instruction), or `null` for
    *                          compiler-synthesized loans. When this local
    *                          is dropped or moved, the loan is killed.
+   * @param loopScoped      - `true` when this loan is the loop's
+   *                          iteration-yield binding loan (Spec §7.3.3);
+   *                          reborrows through such a loan inherit it.
+   * @param spawnPinned     - `true` for a §12.2 spawn-capture boundary
+   *                          loan (lexical containment only; see
+   *                          {@link Loan.spawnPinned}).
    * @returns The newly-issued loan's `LoanId`.
    */
   public issueLoan(
@@ -318,8 +416,15 @@ export class LoanTracker {
     parentLoan: LoanId | null,
     holdingLocal: LocalId | null = null,
     loopScoped: boolean = false,
+    spawnPinned: boolean = false,
   ): LoanId {
     const id: LoanId = this.allocLoanId();
+    // A reborrow through an iteration-yield reference (§7.3.3) inherits
+    // the loop-iteration region boundary: escaping the reborrow escapes
+    // the same iteration-scoped storage the parent loan guards.
+    const inheritedLoopScoped: boolean =
+      loopScoped ||
+      (parentLoan !== null ? (this.loans.get(parentLoan)?.loopScoped ?? false) : false);
     const loan: Loan = {
       id,
       place,
@@ -331,7 +436,8 @@ export class LoanTracker {
       parentLoan,
       invalidated: false,
       holdingLocal,
-      loopScoped,
+      loopScoped: inheritedLoopScoped,
+      spawnPinned,
     };
     this.loans.set(id, loan);
     // Index by CFG site for the RegionGraph's `def` set.
@@ -381,19 +487,59 @@ export class LoanTracker {
   }
 
   /**
+   * Collect the transitive `parentLoan` ancestor ids of a loan
+   * (§9.7.3 reborrow chain).
+   *
+   * @param loanId - The loan whose ancestors to collect.
+   * @returns The ancestor loan ids (empty when `parentLoan` is null).
+   */
+  public ancestorsOf(loanId: LoanId): Set<LoanId> {
+    const out: Set<LoanId> = new Set();
+    let cur: LoanId | null = loanId;
+    while (cur !== null) {
+      const loan: Loan | undefined = this.loans.get(cur);
+      if (loan === undefined || loan.parentLoan === null) {
+        break;
+      }
+      out.add(loan.parentLoan);
+      cur = loan.parentLoan;
+    }
+    return out;
+  }
+
+  /**
    * Check whether issuing a new loan over `place` with `mode` conflicts
    * with any currently-live loan. Emits `E0701` on conflict (but still
    * permits the issue to proceed — the compiler continues analyzing
    * the rest of the CFG).
    *
-   * @param place - The borrowed place.
-   * @param mode  - The loan mode.
-   * @param span  - The source span for diagnostics.
+   * @param place  - The borrowed place.
+   * @param mode   - The loan mode.
+   * @param span   - The source span for diagnostics.
+   * @param except - Loan ids to exempt from the check. A derived loan
+   *                 (§9.7.3 reborrow) passes its parent chain: the
+   *                 child's mutability is subordinate to the loan it
+   *                 derives from, so creating `mut *r` through a live
+   *                 shared loan on `r`'s referent is legal. Subsequent
+   *                 uses still conflict through the ordinary access rules.
    */
-  public validateBorrow(place: Place, mode: LoanMode, span: SourceSpan): void {
+  public validateBorrow(
+    place: Place,
+    mode: LoanMode,
+    span: SourceSpan,
+    except?: ReadonlySet<LoanId>,
+  ): void {
     for (const loanId of this.liveLoans) {
       const loan: Loan | undefined = this.loans.get(loanId);
       if (loan === undefined) {
+        continue;
+      }
+      // Spawn-pinned boundary loans do not lock the variable against
+      // further borrows (see {@link Loan.spawnPinned}).
+      if (loan.spawnPinned) {
+        continue;
+      }
+      if (except !== undefined && except.has(loanId)) {
         continue;
       }
       if (!this.coversEither(loan.place, place)) {
@@ -431,6 +577,11 @@ export class LoanTracker {
       if (loan === undefined) {
         continue;
       }
+      // Spawn-pinned boundary loans never block reads (they are the
+      // §12.2 lexical-containment constraint, not an access lock).
+      if (loan.spawnPinned) {
+        continue;
+      }
       if (loan.mode !== "Unique") {
         continue;
       }
@@ -449,9 +600,56 @@ export class LoanTracker {
   }
 
   /**
+   * Validate a drop of `place` (Spec §9.7.5 drop-time implicit loan).
+   *
+   * A finalizer takes `mut Self`, so every `Drop` implicitly takes a
+   * `mut` loan on the dropped place at the exact CFG node where the
+   * value goes out of scope. A live loan covering the place at that
+   * node is a hard E0701 conflict — the drop would destroy storage a
+   * reference still observes (the dangling-on-scope-exit class). Loans
+   * whose holder had its LAST USE before the drop are not live
+   * (§9.7.2 liveness is use-driven), so ordinary NLL-legal code is
+   * unaffected: this check only fires where the previous behavior
+   * silently erased the conflict (`killLoansForLocal`) and let a
+   * dangling reference read finalized storage.
+   *
+   * The diagnostic is anchored at the LIVE LOAN's issue span (the
+   * borrow site) — scope-exit drops are compiler-generated (span-less),
+   * so the borrow site is the only user-visible anchor that names both
+   * parties of the conflict; the trace carries the dropped place.
+   *
+   * @param place - The place being dropped.
+   */
+  public validateDrop(place: Place): void {
+    for (const loanId of this.liveLoans) {
+      const loan: Loan | undefined = this.loans.get(loanId);
+      if (loan === undefined) {
+        continue;
+      }
+      if (!this.coversEither(loan.place, place)) {
+        continue;
+      }
+      const trace: string = this.formatTrace(loan, place, "Unique", "drop");
+      this.diagnostics.push({
+        code: E0701_BORROW_CONFLICT,
+        message: `cannot drop place ${this.formatPlace(place)}: conflicting ${loan.mode.toLowerCase()} loan is live (Spec §9.7.5 implicit drop-time loan)`,
+        span: loan.span,
+        trace,
+      });
+      return;
+    }
+  }
+
+  /**
    * Validate a write access to `place` (§9.7.2 #2).
    *
-   * Rejects if any live loan (Shared or Unique) covers `place`.
+   * Rejects if any live loan (Shared or Unique) covers `place` or any
+   * of its overlaps (parents/children). The parent direction (loan is
+   * an ancestor of `place`) rejects writes through a borrowed path;
+   * the child direction (a loan on a projection of `place`) rejects
+   * writes to the whole object, which would overwrite the borrowed
+   * field's storage. Disjoint projections (siblings) do not overlap
+   * and remain writable.
    *
    * @param place - The place being written.
    * @param span  - The source span for diagnostics.
@@ -462,7 +660,7 @@ export class LoanTracker {
       if (loan === undefined) {
         continue;
       }
-      if (!this.covers(loan.place, place)) {
+      if (!this.coversEither(loan.place, place)) {
         continue;
       }
       const trace: string = this.formatTrace(loan, place, "Unique", "write");
@@ -479,8 +677,12 @@ export class LoanTracker {
   /**
    * Validate a move access from `place` (§9.7.2 #3).
    *
-   * Rejects if any live loan covers `place`. Also marks the covering
-   * loan(s) as invalidated.
+   * Rejects if any live loan covers `place` or overlaps it
+   * (parents/children): moving the whole object destroys the storage
+   * of every borrowed projection, and moving a projection destroys
+   * storage a whole-object loan covers. Disjoint projections are not
+   * overlaps and remain movable. Also marks the covering loan(s) as
+   * invalidated.
    *
    * @param place - The place being moved.
    * @param span  - The source span for diagnostics.
@@ -492,7 +694,7 @@ export class LoanTracker {
       if (loan === undefined) {
         continue;
       }
-      if (!this.covers(loan.place, place)) {
+      if (!this.coversEither(loan.place, place)) {
         continue;
       }
       const trace: string = this.formatTrace(loan, place, "Unique", "move");
@@ -512,7 +714,7 @@ export class LoanTracker {
 
   /**
    * Validate that a returned reference does not escape a frame-local
-   * place (Spec §9.7.4 / audit §2.12).
+   * place (Spec §9.7.4).
    *
    * A returned holding-local escapes when any of its loans borrows a
    * place whose region is bounded by this stack frame (a bare local
@@ -544,9 +746,39 @@ export class LoanTracker {
   }
 
   /**
+   * Report a use of a moved-from binding (Spec §5.2 Move Rules).
+   *
+   * The move-state dataflow ({@link RegionGraph}) tracks which places
+   * have been moved out on ANY path reaching the current program point
+   * (§5.2 Static Drop Analysis: a move inside a conditional branch
+   * rejects accesses afterwards on the unified path "unless the move is
+   * perfectly symmetric across all branches" — so the possibly-moved
+   * union is the validation state); when an access overlaps a moved
+   * place it calls this reporter with the accessed place and the place
+   * that was moved out.
+   *
+   * @param accessed  - The place whose access is invalid.
+   * @param movedFrom - The place that was moved out (may be the same
+   *   place, an ancestor, or a descendant of `accessed`).
+   * @param span      - Source span of the invalid access.
+   */
+  public reportUseOfMovedValue(accessed: Place, movedFrom: Place, span: SourceSpan): void {
+    const detail: string =
+      movedFrom.local === accessed.local
+        ? ""
+        : ` (moved as part of ${this.formatPlace(movedFrom)})`;
+    this.diagnostics.push({
+      code: E0704_USE_OF_MOVED_VALUE,
+      message: `use of moved value: ${this.formatPlace(accessed)}${detail} was moved out and any further access is a hard error (Spec §5.2)`,
+      span,
+      trace: `§5.2 move violation: access to ${this.formatPlace(accessed)} after move-out of ${this.formatPlace(movedFrom)}`,
+    });
+  }
+
+  /**
    * Validate that a loop-iteration `ref`/`mut` binding is not passed
    * into a call argument that can store it beyond the iteration
-   * (Spec §7.3.3 / audit §2.7).
+   * (Spec §7.3.3).
    *
    * The receiver of a method call (`args[0]` when `hasReceiver`) is
    * exempt when it is the loop binding itself (e.g. `item.method()`),
@@ -671,6 +903,41 @@ export class LoanTracker {
     }
     for (const loanId of toKill) {
       this.liveLoans.delete(loanId);
+    }
+  }
+
+  /**
+   * Validate the DROP of a whole local against live spawn-pinned
+   * boundary loans rooted at it (Spec §12.2 "Lexical Containment":
+   * spawned tasks absolutely cannot outlive the lexical scope of the
+   * variables they captured by reference; §12.6 #3: the parent cannot
+   * drop the place until the `Task[T]` is destructed).
+   *
+   * A live spawn-pinned loan rooted at the dropped local means the
+   * task handle that pinned it has not been consumed yet (await/
+   * cancel would have killed the loan via its holding local), so the
+   * drop would destroy storage the task still references — `E0701`.
+   *
+   * @param place - The place being dropped (a whole local).
+   * @param span  - The source span of the drop.
+   */
+  public validateSpawnPinnedDrop(place: Place, span: SourceSpan): void {
+    for (const loanId of this.liveLoans) {
+      const loan: Loan | undefined = this.loans.get(loanId);
+      if (loan === undefined || !loan.spawnPinned) {
+        continue;
+      }
+      if ((loan.place.local as number) !== (place.local as number)) {
+        continue;
+      }
+      const trace: string = this.formatTrace(loan, place, loan.mode, "drop");
+      this.diagnostics.push({
+        code: E0701_BORROW_CONFLICT,
+        message: `cannot drop place ${this.formatPlace(place)}: a spawned task captured it and has not been awaited or cancelled (Spec §12.2 lexical containment)`,
+        span,
+        trace,
+      });
+      return;
     }
   }
 

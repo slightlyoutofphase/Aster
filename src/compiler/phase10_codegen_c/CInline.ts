@@ -2,13 +2,12 @@
  * @file CInline.ts
  * @module asterc.phase10_codegen_c.c_inline
  *
- * Conservative `@inline` MIR-to-MIR expansion (codegen improvement review
- * Finding 8).
+ * Conservative `@inline` MIR-to-MIR expansion.
  *
  * `@inline` is parsed and validated (Phase 7), serialized into AMU Section 5
  * (Spec §14.3.1), and — before this module existed — emitted as an ordinary
  * standalone C definition whose call sites remained ordinary calls. This
- * module closes that gap with the review's "conservative, explicit-hint-only"
+ * module closes that gap with a "conservative, explicit-hint-only"
  * design:
  *
  * - **Only explicit `@inline` callees are ever expanded.** There is no
@@ -101,7 +100,7 @@ import { type Result } from "../common/Result";
  *
  * @param calleeDefId - The `GlobalRef` DefId of a direct call's callee.
  * @returns `ok` with the callee's MIR body when the callee satisfies
- *          every eligibility rule of Finding 8, or `err` with the
+ *          every eligibility rule, or `err` with the
  *          disqualifying reason (the runtime call is kept — ineligibility
  *          is a legitimate outcome, not a failure of the pass).
  */
@@ -425,6 +424,17 @@ export function applyInlineExpansion(
             {
               kind: "Drop",
               place: remapPlace(instr.place, localOffset, remapOperand),
+              // The guard locals are callee-space locals — remap them by
+              // the same offset so they land on the appended (declared)
+              // copies, not on undeclared caller ids.
+              ...(instr.guard !== undefined
+                ? { guard: makeLocalId((instr.guard as number) + localOffset) }
+                : {}),
+              ...(instr.guardInitialized !== undefined
+                ? {
+                    guardInitialized: makeLocalId((instr.guardInitialized as number) + localOffset),
+                  }
+                : {}),
               ...(instr.span !== undefined ? { span: instr.span } : {}),
             },
           ];

@@ -1,13 +1,26 @@
-module core.meta.ast
+module core.meta_ast
 
 // 1. Primitive AST Opaque Types (Section 11.6)
+// §11.5/§11.6: opaque AST-handle values are BY-VALUE arena objects —
+// plain integer handles into the compiler's arena whose bits may be
+// duplicated freely. §5.2 Copyability requires that to be explicit, so
+// every handle carries @derive(Copy): the meta-programming API (e.g.
+// `args_expr.is_tuple() then args_expr.unwrap_tuple()`) passes handles
+// by value through `self: Expr` receivers and continues to use them,
+// which is only legal for Copy types under the §5.2 Move Rules.
+@derive(Copy)
 pub opaque type Decl
+@derive(Copy)
 pub opaque type TypeNode
+@derive(Copy)
 pub opaque type Ident
+@derive(Copy)
 pub opaque type Expr
+@derive(Copy)
 pub opaque type Pattern
 
 // Special compiler-driven type for meta fun to avoid any confusion with how normal Span / etc. would potentially work in this context
+@derive(Copy)
 pub opaque type AstList[T]
 
 // 2. Downstream Extension of Upstream Core Type (Preserves DAG)
@@ -21,7 +34,9 @@ end
 
 
 // 3. Metaprogramming Reflection Opaque Types (Section 11.10)
+@derive(Copy)
 pub opaque type TypeInfo
+@derive(Copy)
 pub opaque type Field
 
 // 4. Extend Reflection Metadata Types (Allowed inside defining module)

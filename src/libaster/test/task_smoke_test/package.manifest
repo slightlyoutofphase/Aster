@@ -1,14 +1,14 @@
 {
     name: "test_task_smoke",
-    hash: "0xfd5f36cb27492972585ef6af8c212f8096946c55145e85fca32bf7e44005a371",
+    hash: "0x4f465d3c8d24e4df0610c6001729424a23057a2ced4fca58a087cff1ee023f47",
     version: "1.0.0",
     target: "executable",
     modules: [
         "test_smoke_test"
     ],
     dependencies: {
-        "core": { version: "^1.0.0", hash: "0xfcd8db8fbd4b02ce858c17c699e4727bb8bf983750a18de5bd786fc75e5477cf" },
-        "std": { version: "^1.0.0", hash: "0xcf41f58e3ce64b052e163790fadaab406701b0ff1ae0cc53b50ebeb5ff474727" }
+        "core": { version: "^1.0.0", hash: "0x5a1f92a4f883e4261ed319e40c03e4e483133540929ed9d899fb7999226a16f4" },
+        "std": { version: "^1.0.0", hash: "0x5fe2f71245c40a8f7108fb380369736bac90df9a6a123ac3d52d6b8f4377fd3d" }
     },
     meta_capabilities: {
         read_env: false,

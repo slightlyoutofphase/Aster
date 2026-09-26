@@ -44,6 +44,25 @@ import type { SourceSpan } from "../common/Span";
 export type Namespace = "type" | "value" | "macro";
 
 /**
+ * The §6.1 visibility tier of a declaration, recorded on its module-scope
+ * binding at bind time.
+ *
+ * - `"public"` — `pub`: globally visible; importable from any package.
+ * - `"package"` — `pub(...)`: visible at the project (package) level;
+ *   importable from sibling modules of the SAME package only.
+ * - `"private"` — no modifier: visible only within the declaring module.
+ *
+ * Module-scope bindings are the identity record the Namespace Firewall
+ * consults when a cross-module/cross-package name resolution reaches a
+ * foreign namespace. Bindings in file-import scopes (consumer-side
+ * aliases) and nested body scopes never carry the field and are never
+ * gated. A binding that reaches a gate WITHOUT the field fails closed
+ * (treated as `"private"`) — every module-namespace binding site records
+ * the tier, so an absent tier is a wiring bug, never a legitimate state.
+ */
+export type DeclVisibilityTier = "private" | "package" | "public";
+
+/**
  * A single entry in a lexical `Scope`'s name table.
  *
  * Records the `DefId` the name resolves to in this scope, plus the span of
@@ -56,6 +75,13 @@ export interface ScopeBinding {
   readonly defId: DefId;
   /** Where the binding was introduced. */
   readonly span: SourceSpan;
+  /**
+   * §6.1 visibility tier of the bound declaration. Recorded by
+   * module-namespace binding sites (declaration pass, AMU prime path,
+   * prelude); absent on consumer-side aliases (file-import scopes) and
+   * nested body bindings, which the Namespace Firewall never gates.
+   */
+  readonly visibility?: DeclVisibilityTier;
   /**
    * Hygiene id of the binding introduction site (Phase 6 item 8).
    * `0` / absent means untagged (ordinary source or `Ident.new`).
@@ -130,6 +156,7 @@ export class Scope {
     span: SourceSpan,
     hygieneId?: number,
     originModuleId?: number,
+    visibility?: DeclVisibilityTier,
   ): ScopeBinding | null {
     const table: Map<string, ScopeBinding> = this.tableFor(ns);
     // Hygienic bindings coexist with same-name untagged/other-hygiene bindings
@@ -143,6 +170,7 @@ export class Scope {
       name,
       defId,
       span,
+      ...(visibility !== undefined ? { visibility } : {}),
       ...(hygieneId !== undefined && hygieneId !== 0 ? { hygieneId } : {}),
       ...(originModuleId !== undefined ? { originModuleId } : {}),
     });
@@ -171,6 +199,7 @@ export class Scope {
     span: SourceSpan,
     hygieneId?: number,
     originModuleId?: number,
+    visibility?: DeclVisibilityTier,
   ): void {
     const table: Map<string, ScopeBinding> = this.tableFor(ns);
     const key: string = Scope.bindingKey(name, hygieneId);
@@ -178,6 +207,7 @@ export class Scope {
       name,
       defId,
       span,
+      ...(visibility !== undefined ? { visibility } : {}),
       ...(hygieneId !== undefined && hygieneId !== 0 ? { hygieneId } : {}),
       ...(originModuleId !== undefined ? { originModuleId } : {}),
     });
@@ -343,6 +373,12 @@ export class DefTable {
    * of the same workspace DAG (i.e. not a precompiled `.amu` package).
    */
   private readonly moduleScopesByNamespace: Map<string, Scope> = new Map();
+  /**
+   * The Decl → DefId identity side table (see
+   * {@link setDeclDefId}). Keyed weakly by declaration-object identity so
+   * the memoized `parse_file` AST is never mutated.
+   */
+  private readonly declDefIds: WeakMap<object, DefId> = new WeakMap();
 
   /**
    * Allocate the next canonical `DefId` and register a `SymbolEntry` for it.
@@ -383,6 +419,42 @@ export class DefTable {
    */
   public lookup(id: DefId): SymbolEntry | undefined {
     return this.entries.get(id);
+  }
+
+  /**
+   * The Decl → DefId identity side table.
+   *
+   * Phase 4 records which `DefId` it allocated for each declaration here
+   * instead of stamping a `defId` property onto the declaration AST node.
+   * The declaration objects are shared with the MEMOIZED `parse_file`
+   * query result (Master Plan §12.2.1: query results are immutable after
+   * publication), so an in-place stamp was a query-purity violation that
+   * leaked Phase-4 state into every subsequent consumer of the parse (the
+   * `--emit ast-json` payload visibly carried `defId` properties that
+   * were never in the parse). A `WeakMap` keeps the association without
+   * writing to the shared AST and is keyed by object identity, which is
+   * stable for both top-level and body-nested declarations within a
+   * build.
+   *
+   * @param decl - The declaration node (any `Decl` union member).
+   * @param id   - The DefId Phase 4 allocated for it.
+   */
+  public setDeclDefId(decl: object, id: DefId): void {
+    this.declDefIds.set(decl, id);
+  }
+
+  /**
+   * Read the DefId recorded for a declaration by
+   * {@link setDeclDefId} (Phase 4's declaration pass, or Phase 7's
+   * body-nested declaration pass).
+   *
+   * @param decl - The declaration node.
+   * @returns The recorded DefId, or `undefined` when the declaration was
+   *          never bound (e.g. an unquote-declared node deferred to meta
+   *          expansion).
+   */
+  public declDefIdOf(decl: object): DefId | undefined {
+    return this.declDefIds.get(decl);
   }
 
   /**
@@ -430,7 +502,6 @@ export class DefTable {
   public lookupModuleNamespace(namespace: string): Scope | undefined {
     return this.moduleScopesByNamespace.get(namespace);
   }
-
   /**
    * Iterate all registered `SymbolEntry` values.
    */

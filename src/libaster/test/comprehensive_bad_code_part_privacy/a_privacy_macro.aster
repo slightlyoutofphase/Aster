@@ -5,8 +5,8 @@
 
 module test.comprehensive_bad_code_part_privacy.a_privacy_macro
 
-use core.meta.ast.{Expr}
+use core.meta_ast.{Expr}
 
-meta fun inject_secret_call() -> Expr = quote do
+pub meta fun inject_secret_call() -> Expr = quote do
     hidden_secret()
 end

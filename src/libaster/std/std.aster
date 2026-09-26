@@ -7,7 +7,7 @@ use core.{
     U8, U16, U32, U64, U128, Usize,
     F32, F64, Bool, Char
 }
-use core.meta.ast.{Expr, Pattern, Decl, Ident, AstList}
+use core.meta_ast.{Expr, Pattern, Decl, Ident, AstList}
 
 // ============================================================================
 // 1. C FFI Extensions
@@ -63,7 +63,7 @@ conform Heap to Finalizer do
             end
         end
     end
-end	
+end     
 
 // Thread-unsafe reference-counted pointer (Rc equivalent)
 struct CountedInner[T] do
@@ -492,12 +492,14 @@ end
 // 4. Advanced Formatting Engine (Display Trait)
 // ============================================================================
 
+@derive(Copy)
 pub enum Alignment do 
   Left
   Center
   Right
 end
 
+@derive(Copy)
 pub struct FormatOptions do
     pub align: Alignment
     pub fill: Byte
@@ -653,7 +655,7 @@ meta fun impl_display_primitive(type T, const c_fmt_bytes_expr: Expr) -> Decl do
                 
                 var len: Usize = 0
                 // FIXED: Explicitly dereference buf[len] before the cast
-                while len < 64 and *buf[len] as U8 != 0 do len += 1 end
+                while len < 64 and (*buf[len]) as U8 != 0 do len += 1 end
                 
                 unsafe do
                     @repr(C) struct FatPtr do data_ptr: ptr Byte, len: Usize end
@@ -685,7 +687,7 @@ meta fun impl_display_float(type T) -> Decl do
                 end
                 
                 var len: Usize = 0
-                while len < 64 and *buf[len] as U8 != 0 do len += 1 end
+                while len < 64 and (*buf[len]) as U8 != 0 do len += 1 end
                 
                 unsafe do
                     @repr(C) struct FatPtr do data_ptr: ptr Byte, len: Usize end
@@ -718,6 +720,7 @@ end
 // 7. Compile-Time Format Parser & I/O Macros
 // ============================================================================
 
+@derive(Copy)
 pub struct FormatSpec do
     is_placeholder: Bool
     lit: Text
@@ -738,7 +741,7 @@ pub const fun parse_format(fmt: Text) -> [FormatSpec; 16] do
     var i: Usize = 0
     
     while i < len do
-        if (*bytes[i] as U8) == 123 then // '{'
+        if ((*bytes[i]) as U8) == 123 then // '{'
             // Capture preceding literal
             if i > last_idx then
                 let lit_slice = bytes[last_idx..i]
@@ -757,14 +760,14 @@ pub const fun parse_format(fmt: Text) -> [FormatSpec; 16] do
             var opts = FormatOptions.default()
             
             // Basic Specifier Parse Loop
-            while i < len and (*bytes[i] as U8) != 125 do // '}'
-                let ch = *bytes[i] as U8
+            while i < len and ((*bytes[i]) as U8) != 125 do // '}'
+                let ch = (*bytes[i]) as U8
                 if ch == 63 then // '?' (Debug mode)
                     opts.debug = true
                 else if ch == 58 then // ':'
                     // Very simple width parsing for proof of concept
-                    if i + 1 < len and (*bytes[i+1] as U8) >= 48 and (*bytes[i+1] as U8) <= 57 then
-                        opts.width = ((*bytes[i+1] as U8) - 48) as Usize
+                    if i + 1 < len and ((*bytes[i+1]) as U8) >= 48 and ((*bytes[i+1]) as U8) <= 57 then
+                        opts.width = (((*bytes[i+1]) as U8) - 48) as Usize
                         i += 1
                     end
                 end

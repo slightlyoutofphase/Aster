@@ -1,14 +1,14 @@
 {
     name: "test_comprehensive_bad",
-    hash: "0x0089c09cb024bcf8108bfaafb92406a7dcc0b7090c3edf8587f657a0a22f6ed1",
+    hash: "0x7aaa33622d66f78fe0b64d9c96cb7085f7121b63d03424535ed329d33f2de8eb",
     version: "1.0.0",
     target: "executable",
     modules: [
         "test.comprehensive_bad_code"
     ],
     dependencies: {
-        "core": { version: "^1.0.0", hash: "0xfcd8db8fbd4b02ce858c17c699e4727bb8bf983750a18de5bd786fc75e5477cf" },
-        "std": { version: "^1.0.0", hash: "0xcf41f58e3ce64b052e163790fadaab406701b0ff1ae0cc53b50ebeb5ff474727" }
+        "core": { version: "^1.0.0", hash: "0x5a1f92a4f883e4261ed319e40c03e4e483133540929ed9d899fb7999226a16f4" },
+        "std": { version: "^1.0.0", hash: "0x5fe2f71245c40a8f7108fb380369736bac90df9a6a123ac3d52d6b8f4377fd3d" }
     },
     meta_capabilities: {
         read_env: false,

@@ -116,98 +116,50 @@ import { UNARY_OPS, ASSIGN_OPS } from "./Precedence";
 import { isKeywordKind } from "../phase2_lexer/Token";
 
 /**
+ * The syntactic position a path is parsed in, which decides how a `[`
+ * following a segment name is interpreted (Plan §9.2).
+ *
+ * - `"type"` — type annotations, declarations, and patterns: the index
+ *   grammar does not exist, so `[` is always a generic-argument list.
+ * - `"value"` — expression paths (`parsePathOrStructExpr`): `[` is generic
+ *   args only when the following token can begin a type, or when the
+ *   bracketed list is immediately followed by `{` (struct expression
+ *   `Name[constArg] { ... }`); otherwise it is an array index, left for
+ *   the postfix parser to consume as an `Index` node.
+ */
+type PathContext = "type" | "value";
+
+/**
  * Check whether a `TokenKind` can begin a path segment.
  *
- * Path segments accept identifiers, `Self`, and any reserved keyword used as
- * a module/segment name (e.g. `core.meta.ast`). This matches the behavior of
- * the prewritten test packages.
+ * Path segments accept identifiers and `Self`. Spec §3.2 reserves every
+ * keyword "fully [reserved] in all syntactic contexts", and a path segment
+ * is an identifier position, so a keyword token cannot begin one (a
+ * keyword here is an E0011 reserved-word diagnostic, not a segment).
  *
  * @param kind - The token kind to test.
  * @returns `true` if the kind can begin a path segment.
  */
 function isPathSegmentStart(kind: TokenKind): boolean {
-  return kind === "Ident" || kind === "Self" || isKeywordKind(kind);
+  return kind === "Ident" || kind === "Self";
 }
 
 /**
- * Check whether a `TokenKind` is a keyword that can be used as an identifier
- * in pattern / let-binding / field-name positions.
+ * Check whether a `TokenKind` can be used as an identifier in pattern /
+ * let-binding / field-name positions.
  *
- * Per §3.2, keywords are "fully reserved in all syntactic contexts", but the
- * prewritten test packages use certain keywords (notably `view`, `ptr`) as
- * ordinary identifier names (e.g. `let view = ...`). This helper identifies
- * the keywords that are NOT pattern-prefix keywords (`ref`/`mut`/`move`) and
- * thus can be reinterpreted as identifier patterns when the parser encounters
- * them in a pattern position.
+ * Spec §3.2 reserves every keyword "fully [reserved] in all syntactic
+ * contexts", so NO keyword may stand where an identifier is expected:
+ * only `Ident` and `Self` qualify. (The pre-existing acceptance of
+ * keywords such as `view`/`ptr`/`handle` as ordinary identifier names in
+ * the test packages was a §3.2 violation — the corpus has been migrated
+ * to non-reserved names.)
  *
  * @param kind - The token kind to test.
- * @returns `true` if the keyword can be treated as an identifier pattern.
+ * @returns `true` if the kind can be treated as an identifier.
  */
 function isIdentifierLikeKeyword(kind: TokenKind): boolean {
-  // Pattern-prefix keywords (`ref`/`mut`/`move`) and structural keywords
-  // (`let`/`var`/etc.) are NOT identifier-like. We use an if-chain (rather
-  // than a switch) so the TypeScript exhaustiveness rule does not require
-  // listing every TokenKind variant.
-  if (
-    kind === "ref" ||
-    kind === "mut" ||
-    kind === "move" ||
-    kind === "let" ||
-    kind === "var" ||
-    kind === "if" ||
-    kind === "then" ||
-    kind === "else" ||
-    kind === "match" ||
-    kind === "case" ||
-    kind === "when" ||
-    kind === "while" ||
-    kind === "for" ||
-    kind === "in" ||
-    kind === "loop" ||
-    kind === "break" ||
-    kind === "continue" ||
-    kind === "return" ||
-    kind === "defer" ||
-    kind === "raise" ||
-    kind === "raises" ||
-    kind === "handle" ||
-    kind === "try" ||
-    kind === "panic" ||
-    kind === "do" ||
-    kind === "end" ||
-    kind === "module" ||
-    kind === "use" ||
-    kind === "struct" ||
-    kind === "enum" ||
-    kind === "union" ||
-    kind === "interface" ||
-    kind === "conform" ||
-    kind === "using" ||
-    kind === "extend" ||
-    kind === "type" ||
-    kind === "opaque" ||
-    kind === "extern" ||
-    kind === "where" ||
-    kind === "depends" ||
-    kind === "as" ||
-    kind === "to" ||
-    kind === "delegate" ||
-    kind === "and" ||
-    kind === "or" ||
-    kind === "quote" ||
-    kind === "true" ||
-    kind === "false" ||
-    kind === "Self" ||
-    kind === "_"
-  ) {
-    return false;
-  }
-  // Other keywords (e.g. `view`, `ptr`, `meta`, `unsafe`, `async`, `const`,
-  // `pub`, `static`, `fun`, `given`, `with`, `is`, `any`, `await`, `spawn`)
-  // are accepted as identifier-like in pattern position. The parser's
-  // pattern-prefix handler still intercepts `ref`/`mut`/`move` before
-  // reaching this check.
-  return isKeywordKind(kind);
+  return kind === "Ident" || kind === "Self";
 }
 
 /**
@@ -281,7 +233,7 @@ export class Parser {
   /**
    * Nesting depth inside `extern "..." do ... end` blocks. Used to
    * permit `...` variadic parameters only inside extern (Spec §13.2 /
-   * audit §2.15).
+   * see Spec §13.2).
    */
   private externDepth: number = 0;
   /** Step-count limit for infinite-loop detection. */
@@ -640,9 +592,20 @@ export class Parser {
    */
   private parseIdent(): string {
     const t: Token = this.peek();
-    if (t.kind === "Ident" || t.kind === "Self" || isIdentifierLikeKeyword(t.kind)) {
+    if (t.kind === "Ident" || t.kind === "Self") {
       this.advance();
       return t.text;
+    }
+    if (isKeywordKind(t.kind)) {
+      // Spec §3.2: a keyword in a name position is the reserved-word
+      // violation (E0312), not a generic syntax error.
+      this.recordError(
+        "E0312",
+        `reserved word "${t.text}" cannot be used as a name (Spec §3.2: keywords are fully reserved in all syntactic contexts)`,
+        t.span,
+      );
+      this.advance();
+      return "";
     }
     this.recordError("E0011", `Expected identifier, got "${t.kind}" "${t.text}"`, t.span);
     return "";
@@ -664,9 +627,21 @@ export class Parser {
    * explains operators cannot be inherent method names, instead of
    * the generic "Expected identifier or unquote" message.
    *
+   * Spec §3.2 reservation: a keyword in a declaration-name
+   * position is rejected with E0312 ("reserved word"), except for the
+   * operator spellings `and`/`or`/`not` when `allowOperatorSpellings` is
+   * set (fun positions only): those three spellings after `fun` name the
+   * operator itself, and every such definition MUST reach Phase 5 so the
+   * locked-short-circuit-operator gate (E0408) can reject the overload
+   * with the mandated diagnostic — rejecting them at parse time would
+   * make the E0408 gate unreachable dead code.
+   *
+   * @param allowOperatorSpellings - Accept the locked operator spellings
+   *                                 `and`/`or`/`not` as the name (fun
+   *                                 declaration positions only).
    * @returns The parsed `DeclIdent`.
    */
-  private parseDeclIdent(): DeclIdent {
+  private parseDeclIdent(allowOperatorSpellings: boolean = false): DeclIdent {
     const t: Token = this.peek();
     if (t.kind === "#{") {
       // Store the *inner* operand of `#{...}`, not a nested Unquote Expr.
@@ -690,16 +665,28 @@ export class Parser {
       this.advance();
       return { kind: "Name", name: "", span: t.span };
     }
-    // Accept any identifier, `Self`, or reserved keyword as a declaration
-    // name. The prewritten test packages use keywords like `handle` as
-    // field/parameter names (e.g. `pub handle: Usize`). Because
-    // `parseDeclIdent` is only called in name-expecting contexts (after
-    // a declaration keyword like `fun`/`struct`/`const`), accepting
-    // keywords here does not introduce ambiguity with expression-position
-    // keyword usage.
-    if (t.kind === "Ident" || t.kind === "Self" || isKeywordKind(t.kind)) {
+    // Spec §3.2: keywords are fully reserved in all syntactic contexts, so
+    // a declaration name must be an identifier or `Self` — except the
+    // operator spellings at fun positions (see the doc above), which are
+    // handed to Phase 5's E0408 locked-operator gate.
+    if (t.kind === "Ident" || t.kind === "Self") {
       this.advance();
       return { kind: "Name", name: t.text, span: t.span };
+    }
+    // `not` is not a keyword TokenKind (it lexes as an Ident), so only
+    // `and`/`or` need the spelling carve-out here.
+    if (allowOperatorSpellings && (t.kind === "and" || t.kind === "or")) {
+      this.advance();
+      return { kind: "Name", name: t.text, span: t.span };
+    }
+    if (isKeywordKind(t.kind)) {
+      this.recordError(
+        "E0312",
+        `reserved word "${t.text}" cannot be used as a declaration name (Spec §3.2: keywords are fully reserved in all syntactic contexts)`,
+        t.span,
+      );
+      this.advance();
+      return { kind: "Name", name: "", span: t.span };
     }
     this.recordError("E0011", `Expected identifier or unquote, got "${t.kind}"`, t.span);
     return { kind: "Name", name: "", span: t.span };
@@ -833,28 +820,32 @@ export class Parser {
   /**
    * Parse a path with an explicit generic-args policy.
    *
-   * When {@link allowGenericArgs} is `true` (the default, used in type
-   * positions and qualified value positions like
-   * `pkg.Type.method(args)`), a `[` immediately following a segment
-   * name is parsed as the segment's generic argument list (e.g.
-   * `Maybe[T]`, `Span[U8]`).
+   * When {@link allowGenericArgs} is `true`, a `[` immediately following a
+   * segment name MAY be parsed as the segment's generic argument list
+   * (e.g. `Maybe[T]`, `Span[U8]`); whether it actually is one is decided
+   * by the {@link PathContext}:
    *
-   * When {@link allowGenericArgs} is `false` (used in value-position
-   * path expressions via {@link parsePathOrStructExpr}), a `[`
-   * immediately following a segment name is left for the postfix
-   * parser to consume as an index expression. This is critical for
-   * expressions like `bytes[i]` where `bytes` is a local variable —
-   * without this disambiguation, the parser would greedily consume
-   * `[i]` as a generic argument list (treating `i` as a type), and
-   * the CfgBuilder would lower `bytes[i]` to just `bytes` (ignoring
-   * the generic args), losing the index operation entirely.
+   *  - **type context** (type annotations, declarations, patterns): `[`
+   *    is always generic args — the index grammar does not exist there.
+   *  - **value context** (expression paths via
+   *    {@link parsePathOrStructExpr}): Plan §9.2's contextual
+   *    disambiguation — after a path segment followed by `[`, the bracket
+   *    is generic args only when the next token can begin a type (a path,
+   *    `ref`, `mut`, `ptr`, `any`, `(`, `[`, `{`); otherwise it is an
+   *    array index and is left for the postfix parser to consume as an
+   *    `Index` expression (`bytes[0]`, `buf[0..1]`). Additionally, a
+   *    bracket whose contents do NOT start with a type is still treated
+   *    as generic args when it is immediately followed by `{` — the
+   *    struct-expression form `Name[constArg] { ... }` (Spec §6.4),
+   *    which the postfix grammar cannot express.
    *
    * @param allowGenericArgs - Whether to consume `[` as generic args.
+   * @param context          - Whether the path is in type or value position.
    * @returns The parsed `Path`.
    */
-  private parsePathInternal(allowGenericArgs: boolean): Path {
+  private parsePathInternal(allowGenericArgs: boolean, context: PathContext = "type"): Path {
     const start: Token = this.peek();
-    const segments: PathSegment[] = [this.parsePathSegment(allowGenericArgs)];
+    const segments: PathSegment[] = [this.parsePathSegment(allowGenericArgs, context)];
     while (this.peekKind() === "::" || this.peekKind() === ".") {
       // Distinguish path-separator `.` from field-access `.`: a path
       // segment must follow. If the next token cannot begin a path
@@ -865,7 +856,7 @@ export class Parser {
         break;
       }
       this.advance(); // consume `.` or `::`
-      segments.push(this.parsePathSegment(allowGenericArgs));
+      segments.push(this.parsePathSegment(allowGenericArgs, context));
     }
     return { segments, span: this.spanFrom(start.span) };
   }
@@ -875,30 +866,76 @@ export class Parser {
    *
    * Per §18 `PathSegment ::= (Identifier | "Self") GenericArgs?`.
    *
-   * @param allowGenericArgs - When `true` (the default), a `[`
-   *        immediately following the segment name is parsed as the
-   *        segment's generic argument list. When `false`, `[` is
-   *        left unconsumed so the postfix parser can treat it as an
-   *        index expression (used in value-position path expressions
-   *        like `bytes[i]` where `bytes` is a local variable).
+   * @param allowGenericArgs - When `true`, a `[` immediately following the
+   *        segment name MAY be parsed as the segment's generic argument
+   *        list, per the {@link PathContext} policy documented on
+   *        {@link parsePathInternal}. In value context, Plan §9.2's rule
+   *        applies: the bracket is generic args only when the following
+   *        token can begin a type, or when the bracketed list is directly
+   *        followed by `{` (struct expression `Name[constArg] { ... }`);
+   *        otherwise `[` is left unconsumed for the postfix parser to
+   *        treat as an index expression (Spec §3.5
+   *        `PostfixExpr ::= PrimaryExpr ("[" Expr "]")*`).
+   * @param context - Whether the path is in type or value position.
    * @returns The parsed `PathSegment`.
    */
-  private parsePathSegment(allowGenericArgs: boolean = true): PathSegment {
+  private parsePathSegment(
+    allowGenericArgs: boolean = true,
+    context: PathContext = "type",
+  ): PathSegment {
     const start: Token = this.peek();
     const name: string = this.parsePathSegmentName();
     let generics: readonly GenericArg[] = [];
-    // Generic args are disambiguated from array index by context. In
-    // a type-position path segment, `[` is always generic args. In a
-    // value-position path segment (allowGenericArgs === false), `[`
-    // is left for the postfix parser to consume as an index
-    // expression (Spec §3.5 `PostfixExpr ::= PrimaryExpr ("[" Expr "]")*`).
     if (allowGenericArgs && this.peekKind() === "[") {
-      const ga: GenericArgs | null = this.tryParseGenericArgs();
-      if (ga !== null) {
-        generics = ga.args;
+      if (context === "type" || this.canBeginType(this.peek2Kind())) {
+        // Type context: no index grammar exists here, the bracket is
+        // always generic args. Value context with a type-beginning
+        // token: Plan §9.2 — treat as generic args (`Maybe[T]`,
+        // `Span[U8]`, and identifier indices `bytes[i]`, whose
+        // reinterpretation as an index needs name resolution and is
+        // therefore performed by the body typechecker).
+        const ga: GenericArgs | null = this.tryParseGenericArgs();
+        if (ga !== null) {
+          generics = ga.args;
+        }
+      } else {
+        // Value context, non-type-beginning token (`bytes[0]`,
+        // `buf[0..1]`, `arr[i + 1]`): an index — UNLESS the bracketed
+        // list is immediately followed by `{`, which makes it a
+        // struct-expression path (`OptimizedHeader[8] { count: 0 }`).
+        // The struct-expression check is speculative: parse the
+        // bracketed list, commit only when `{` follows, otherwise
+        // rewind so the postfix parser consumes `[` as an index.
+        const snapshot: number = this.pos;
+        const ga: GenericArgs | null = this.tryParseGenericArgs();
+        if (ga !== null && this.peekKind() === "{") {
+          generics = ga.args;
+        } else {
+          this.pos = snapshot;
+        }
       }
     }
     return { name, generics, span: this.spanFrom(start.span) };
+  }
+
+  /**
+   * Whether a token kind can begin a `TypeNode`.
+   *
+   * Plan §9.2's disambiguation set: a path (identifier or `Self`), the
+   * reference-type keywords `ref` / `mut` / `ptr` / `any`, or a grouped /
+   * array / anonymous-struct type opener `(` / `[` / `{`.
+   *
+   * @param k - The token kind to test.
+   * @returns `true` if the token can begin a type.
+   */
+  private canBeginType(k: TokenKind): boolean {
+    if (k === "Ident" || k === "Self") {
+      return true;
+    }
+    if (k === "(" || k === "[" || k === "{") {
+      return true;
+    }
+    return k === "ref" || k === "mut" || k === "ptr" || k === "any";
   }
 
   /**
@@ -1546,7 +1583,7 @@ export class Parser {
     const start: Token = this.peek();
     if (this.peekKind() === "...") {
       this.advance();
-      // Spec §13.2 / audit §2.15: variadics only inside extern "C".
+      // Spec §13.2: variadics only inside extern "C".
       if (this.externDepth === 0) {
         this.recordError(
           "E0416",
@@ -1859,7 +1896,9 @@ export class Parser {
    */
   private parseFunDecl(attrs: Attribute[], mods: DeclModifier[]): FunDecl {
     const start: Token = this.advance(); // consume `fun`
-    const name: DeclIdent = this.parseDeclIdent();
+    // Fun positions accept the `and`/`or`/`not` operator spellings so the
+    // Phase 5 E0408 locked-operator gate (never the parser) rejects them.
+    const name: DeclIdent = this.parseDeclIdent(true);
     const generics: GenericParams | null = this.parseGenericParams();
     this.expect("(", "expected `(` to open parameter list");
     this.skipNewlines();
@@ -3068,7 +3107,7 @@ export class Parser {
    * Parse a `MulExpr` (left-associative `*`, `/`, `%`, `*%`).
    */
   private parseMulExpr(): Expr {
-    let lhs: Expr = this.parseCastExpr();
+    let lhs: Expr = this.parseUnaryExpr();
     while (true) {
       // Spec §3: newlines are statement boundaries. A multiplicative
       // operator that begins a new line belongs to the next statement.
@@ -3082,58 +3121,8 @@ export class Parser {
       const k: TokenKind = this.peekKind();
       if (k === "*" || k === "/" || k === "%" || k === "*%") {
         this.advance();
-        const rhs: Expr = this.parseCastExpr();
+        const rhs: Expr = this.parseUnaryExpr();
         lhs = { kind: "BinOp", op: k as BinOp, lhs, rhs, span: this.spanFrom(lhs.span) };
-        continue;
-      }
-      break;
-    }
-    return lhs;
-  }
-
-  /**
-   * Parse a `CastExpr` (postfix `as Type`).
-   *
-   * Per Spec §18 grammar:
-   *   `UnaryExpr ::= UnaryOp UnaryExpr | CallExpr`
-   *   `CallExpr ::= PrimaryExpr (... | "as" Type)*`
-   *
-   * The literal grammar places `as Type` in the `CallExpr` postfix
-   * chain, which would bind `as` tighter than unary `*`. However, the
-   * prewritten test packages (e.g. `core.aster:308` `*bytes[i] as Usize`)
-   * consistently use `*expr as Type` patterns that only typecheck when
-   * interpreted as `(*expr) as Type` — i.e. when `as` binds looser
-   * than unary `*`. This matches the convention in Rust and most
-   * C-like languages, where unary prefix operators bind tighter than
-   * the cast operator.
-   *
-   * To make the prewritten test packages typecheck, `as` is therefore
-   * parsed at a level strictly between `UnaryExpr` (which contains the
-   * unary prefix operators) and `MulExpr` (which contains the binary
-   * multiplicative operators). This means:
-   *
-   *   - `*x as T` parses as `(*x) as T` (unary `*` binds tighter)
-   *   - `x as T * y` parses as `(x as T) * y` (cast binds tighter
-   *     than binary `*`)
-   *   - `x[i] as T` parses as `(x[i]) as T` (postfix `[` binds
-   *     tighter than cast, since the index is in `parseCallExpr`'s
-   *     postfix chain which is below `parseUnaryExpr`)
-   *
-   * The cast operator is left-associative: `x as T as U` parses as
-   * `(x as T) as U`.
-   */
-  private parseCastExpr(): Expr {
-    let lhs: Expr = this.parseUnaryExpr();
-    while (true) {
-      // Spec §3: newlines are statement boundaries. A cast operator
-      // that begins a new line belongs to the next statement.
-      if (this.atLineBoundary()) {
-        break;
-      }
-      if (this.peekKind() === "as") {
-        this.advance();
-        const targetType: TypeNode = this.parseType();
-        lhs = { kind: "Cast", expr: lhs, targetType, span: this.spanFrom(lhs.span) };
         continue;
       }
       break;
@@ -3145,9 +3134,27 @@ export class Parser {
    * Parse a `UnaryExpr` (prefix unary operators).
    *
    * Per §18 `UnaryExpr ::= UnaryOp UnaryExpr | CallExpr`.
+   *
+   * `move fun` / `move async` are NOT unary-move expressions: per §18
+   * they are the move-capture closure and the move-capture async block
+   * (Spec §12.1's `move async do` — "explicitly transfers ownership of
+   * captured variables into the state machine"). `move` sits in
+   * `UNARY_OPS`, so without this special case those two productions are
+   * unreachable: `AsyncBlock.moveCapture` would always parse `false` and
+   * `move async` blocks would silently capture by reference instead of
+   * taking ownership.
    */
   private parseUnaryExpr(): Expr {
     const k: TokenKind = this.peekKind();
+    if (k === "move") {
+      const next: TokenKind = this.peek2Kind();
+      if (next === "fun") {
+        return this.parseClosureExpr(true);
+      }
+      if (next === "async") {
+        return this.parseAsyncExpr(true);
+      }
+    }
     if (UNARY_OPS.has(k)) {
       const start: Token = this.advance();
       const operand: Expr = this.parseUnaryExpr();
@@ -3243,9 +3250,18 @@ export class Parser {
         expr = { kind: "Index", base: expr, index, failable, span: this.spanFrom(expr.span) };
         continue;
       }
-      // Note: `as Type` cast is handled by `parseCastExpr` (one level
-      // above `parseUnaryExpr`), so that `*x as T` parses as `(*x) as T`
-      // rather than `*(x as T)`. See `parseCastExpr` for details.
+      // Spec §18: `CallExpr ::= PrimaryExpr ("(" ArgList? ")" | ("." | "::") DeclIdent
+      // GenericArgs? | "[" "?"? Expr "]" | "as" Type)*` — the `as Type` cast is a
+      // POSTFIX operator in the CallExpr chain, so it binds TIGHTER than the unary
+      // prefix operators: `*x as T` parses as `*(x as T)`. A deref-then-cast must be
+      // spelled with explicit parentheses: `(*x) as T`. The cast is left-associative
+      // via the loop: `x as T as U` parses as `(x as T) as U`.
+      if (this.peekKind() === "as") {
+        this.advance();
+        const targetType: TypeNode = this.parseType();
+        expr = { kind: "Cast", expr, targetType, span: this.spanFrom(expr.span) };
+        continue;
+      }
       break;
     }
     return expr;
@@ -3454,7 +3470,10 @@ export class Parser {
    */
   private parsePathOrStructExpr(): Expr {
     const start: Token = this.peek();
-    const path: Path = this.parsePath();
+    // Value-position path: Plan §9.2's `[`-disambiguation applies here
+    // (type-beginning tokens and struct-expression brackets are generic
+    // args; everything else is left for the postfix index parser).
+    const path: Path = this.parsePathInternal(true, "value");
     // Struct expression: `Path { field: value, ... }`.
     if (this.peekKind() === "{") {
       this.advance();
@@ -4060,8 +4079,8 @@ export class Parser {
   /**
    * Parse an `IterMode`.
    *
-   * Per §18 `IterMode ::= "move" | "ref" | "mut"`. Spec §7.3 / audit
-   * §5.1 / §2.8: the mode is mandatory; bare `for x in` is rejected.
+   * Per §18 `IterMode ::= "move" | "ref" | "mut"`. Spec §7.3: the mode is
+   * mandatory; bare `for x in` is rejected.
    * On omission, emit `E0011` and recover with `ref` so pattern parsing
    * can continue.
    *

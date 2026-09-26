@@ -40,9 +40,18 @@
  * `validateMove` at each instruction.
  */
 
-import type { MirBody, BasicBlock, MirInstr, Operand, Place, LocalId } from "../mir/MirNodes";
+import type {
+  MirBody,
+  BasicBlock,
+  MirInstr,
+  Operand,
+  Place,
+  LocalId,
+  BlockId,
+} from "../mir/MirNodes";
+import type { TypeId } from "../common/Types";
 import type { LoanTracker, LoanId } from "./LoanTracker";
-import { SYNTHETIC_SPAN, type SourceSpan } from "../common/Span";
+import { SYNTHETIC_SPAN, isSyntheticSpan, type SourceSpan } from "../common/Span";
 
 /**
  * A liveness fact: the set of loan IDs live at a program point.
@@ -63,6 +72,89 @@ export interface LivenessFact {
  */
 export function emptyFact(): LivenessFact {
   return { liveLoans: new Set<number>() };
+}
+
+/**
+ * Canonical string key for a place's projection path (§5.2 move-state
+ * facts). The local id plus a projection-kind/index encoding; the key
+ * is built so that a strict string prefix of the projection segments
+ * corresponds exactly to "is an ancestor place of" (§5.2 Partial
+ * Moves: moving `x.f` invalidates whole-object uses of `x`, while
+ * `x.g` stays valid).
+ *
+ * @param place - The place.
+ * @returns The canonical key.
+ */
+export function placeKey(place: Place): string {
+  const segments: string[] = [`${place.local}`];
+  for (const p of place.projections) {
+    switch (p.kind) {
+      case "Field":
+        segments.push(`F${p.index}`);
+        break;
+      case "Deref":
+        segments.push("D");
+        break;
+      case "Index":
+        segments.push("I");
+        break;
+      case "Subslice":
+        segments.push("S");
+        break;
+      case "Downcast":
+        segments.push(`V${p.variantIndex}`);
+        break;
+    }
+  }
+  return segments.join("/");
+}
+
+/**
+ * Whether two place keys overlap in the §5.2 sense: they root at the
+ * same local AND one projection path is a prefix of the other (one
+ * place is the other or an ancestor of it). An access to either place
+ * invalidates or observes the other.
+ *
+ * @param a - The first key.
+ * @param b - The second key.
+ * @returns `true` when the places overlap.
+ */
+export function placeKeysOverlap(a: string, b: string): boolean {
+  if (a === b) {
+    return true;
+  }
+  return a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
+}
+
+/**
+ * The type providers the §5.2 move/drop analysis walks consume (wired
+ * by the {@link BorrowChecker} from the {@link CfgBuilder}, which owns
+ * the operand/place-type and Copy-conformance facts).
+ */
+export interface MoveAnalysisTypeProviders {
+  /** The §5.2 operand-type query. */
+  readonly typeOfOperand: (operand: Operand) => TypeId | undefined;
+  /**
+   * The §5.2 place-type query (the place's own type — locals plus
+   * field/index/deref projections); `undefined` when unresolvable.
+   */
+  readonly typeOfPlace?: (place: Place) => TypeId | undefined;
+  /** The §5.2 Copy-conformance query. */
+  readonly isCopyType: (typeId: TypeId) => boolean;
+  /** The unmanaged-place query (raw-pointer pointees, dynamic storage). */
+  readonly placeIsUnmanaged: (place: Place) => boolean;
+  /**
+   * The drop-glue query (§9.7.5): whether the type — or any
+   * field, recursively — owns a finalizer. Gates the drop-time
+   * implicit-loan check: a glue-free drop destroys no observed
+   * storage, so a live loan at such a drop is not a conflict (Spec
+   * §9.7.5 scopes the implicit drop-time loan to finalizer types).
+   * Unwired providers keep the conflict check armed for every drop
+   * (fail-closed); the CfgBuilder wires it for main bodies and the
+   * closure/async site metadata wires it for nested bodies, so every
+   * validating walk in the pipeline answers it.
+   */
+  readonly hasDropGlue?: (typeId: TypeId) => boolean;
 }
 
 /**
@@ -96,6 +188,19 @@ export class RegionGraph {
   private loanAliases: Map<number, Set<number>> | null = null;
   /** Per-block `live_in` facts (indexed by block id). */
   private readonly liveIn: Map<number, Set<number>> = new Map();
+  /**
+   * Cross-block reference-alias facts (§9.7.4 origin linking).
+   *
+   * `aliasIn[B][local]` = loans whose holding local was COPIED into
+   * `local` on some path to B (`Copy`/`Assign(Use)` of a reference
+   * value). A returned reference produced by a §9.7.4 boundary loan is
+   * held by the call's destination temp and flows into the caller's
+   * binding through such copies — usually across blocks — so the
+   * loan-liveness use sets must consult these facts to keep the loan
+   * live for as long as the returned reference is used.
+   */
+  private readonly aliasIn: Map<number, Map<number, Set<number>>> = new Map();
+  private readonly aliasOut: Map<number, Map<number, Set<number>>> = new Map();
   /** Per-block `live_out` facts (indexed by block id). */
   private readonly liveOut: Map<number, Set<number>> = new Map();
   /** Per-block `def` sets: loans issued (defined) in this block. */
@@ -108,6 +213,23 @@ export class RegionGraph {
   private readonly successors: Map<number, readonly number[]> = new Map();
   /** Per-block predecessor lists (reverse of `successors`). */
   private readonly predecessors: Map<number, readonly number[]> = new Map();
+
+  /**
+   * Type providers for the §5.2 move-state analysis (wired by the
+   * {@link BorrowChecker} from the {@link CfgBuilder}, which owns the
+   * operand-type and Copy-conformance facts).
+   */
+  private moveTypeProviders: MoveAnalysisTypeProviders | null = null;
+  /**
+   * Per-block `moved_in` facts for the §5.2 move-state analysis: place
+   * keys (see {@link placeKey}) possibly moved-out on ANY path entering
+   * the block, mapped to the place that was moved out (for diagnostics).
+   * Union join — §5.2 Static Drop Analysis rejects accesses on the
+   * unified path of a conditional move "unless the move is perfectly
+   * symmetric across all branches".
+   */
+  private readonly movedIn: Map<number, Map<string, Place>> = new Map();
+  private readonly movedOut: Map<number, Map<string, Place>> = new Map();
 
   /**
    * Construct a `RegionGraph` for the given body.
@@ -123,6 +245,19 @@ export class RegionGraph {
   }
 
   /**
+   * Wire the type providers used by the §5.2 move-state analysis.
+   *
+   * Without providers the analysis still validates explicit `Move`
+   * instructions but cannot classify `Call` arguments / `Return`
+   * values as moves (it does not know their types).
+   *
+   * @param providers - Operand-type and Copy-conformance queries.
+   */
+  public setMoveTypeProviders(providers: MoveAnalysisTypeProviders): void {
+    this.moveTypeProviders = providers;
+  }
+
+  /**
    * Run the backward liveness analysis to a fixed point.
    *
    * Initializes `live_in` and `live_out` to empty sets, computes the
@@ -131,20 +266,29 @@ export class RegionGraph {
    * until no fact changes.
    */
   public analyze(): void {
-    // Step 1: compute def/use/kill and successor lists for each block.
+    // Step 1a: successor lists (needed by both the alias dataflow and
+    // the predecessor computation).
     for (const block of this.body.blocks) {
-      const blockId: number = block.id;
-      this.successors.set(blockId, this.computeSuccessors(block));
+      this.successors.set(block.id, this.computeSuccessors(block));
+      this.liveIn.set(block.id, new Set());
+      this.liveOut.set(block.id, new Set());
+    }
+    // Step 1b: forward alias dataflow (§9.7.4 origin linking). The
+    // def/use/kill sets below depend on these facts (a cross-block read
+    // of a reference copy keeps the copied loan live), so they are
+    // solved before Step 1c. Requires the successor lists from Step
+    // 1a.
+    this.analyzeAliases();
+    // Step 1c: compute def/use/kill for each block (alias-aware).
+    for (const block of this.body.blocks) {
       const sets: {
         readonly def: Set<number>;
         readonly use: Set<number>;
         readonly kill: Set<number>;
       } = this.computeDefUseKill(block);
-      this.defSets.set(blockId, sets.def);
-      this.useSets.set(blockId, sets.use);
-      this.killSets.set(blockId, sets.kill);
-      this.liveIn.set(blockId, new Set());
-      this.liveOut.set(blockId, new Set());
+      this.defSets.set(block.id, sets.def);
+      this.useSets.set(block.id, sets.use);
+      this.killSets.set(block.id, sets.kill);
     }
     // Step 2: compute predecessor lists from successors.
     for (const block of this.body.blocks) {
@@ -292,6 +436,166 @@ export class RegionGraph {
    * @param block - The block.
    * @returns The `{def, use, kill}` triple.
    */
+  /**
+   * Forward dataflow for cross-block reference aliases.
+   *
+   * `Copy`/`Assign(Use)` of a reference value makes the destination
+   * local a co-holder of every loan the source local holds (§9.7 NLL:
+   * the loan is live while ANY alias of the reference is used). The
+   * facts flow forward through the CFG to a fixed point; the per-block
+   * use/kill sets and the per-instruction liveness walk consult them so
+   * a §9.7.4 boundary loan (held by the call's destination temp) stays
+   * live across the copies that carry the returned reference into the
+   * caller's binding.
+   */
+  private analyzeAliases(): void {
+    this.aliasIn.clear();
+    this.aliasOut.clear();
+    for (const block of this.body.blocks) {
+      this.aliasIn.set(block.id, new Map());
+      this.aliasOut.set(block.id, new Map());
+    }
+    let changed: boolean = true;
+    let iterations: number = 0;
+    const maxIterations: number = this.body.blocks.length * 4 + 16;
+    while (changed && iterations < maxIterations) {
+      changed = false;
+      iterations += 1;
+      for (const block of this.body.blocks) {
+        // in[B] = union of out[pred] (per-local union).
+        const inMap: Map<number, Set<number>> = new Map();
+        const preds: number[] = [];
+        for (const [succId, succPreds] of this.successors) {
+          if (succPreds.includes(block.id)) {
+            preds.push(succId);
+          }
+        }
+        for (const pred of preds) {
+          const out: Map<number, Set<number>> | undefined = this.aliasOut.get(pred);
+          if (out === undefined) {
+            continue;
+          }
+          for (const [local, loans] of out) {
+            let cur: Set<number> | undefined = inMap.get(local);
+            if (cur === undefined) {
+              cur = new Set();
+              inMap.set(local, cur);
+            }
+            for (const loanId of loans) {
+              cur.add(loanId);
+            }
+          }
+        }
+        // Transfer: scan the block forward from the in-facts.
+        const cur: Map<number, Set<number>> = new Map();
+        for (const [local, loans] of inMap) {
+          cur.set(local, new Set(loans));
+        }
+        this.applyAliasTransfers(block, cur);
+        const oldOut: Map<number, Set<number>> | undefined = this.aliasOut.get(block.id);
+        if (!this.aliasMapsEqual(oldOut ?? new Map<number, Set<number>>(), cur)) {
+          this.aliasOut.set(block.id, cur);
+          changed = true;
+        }
+        this.aliasIn.set(block.id, inMap);
+      }
+    }
+  }
+
+  /**
+   * Apply one block's alias transfers to `cur` (mutated in place).
+   *
+   * @param block - The block to scan.
+   * @param cur   - The alias facts (local → held loan ids) at block
+   *                entry, updated in place through the block.
+   */
+  private applyAliasTransfers(block: BasicBlock, cur: Map<number, Set<number>>): void {
+    const holdingsOf = (local: number): Set<number> => {
+      const result: Set<number> = new Set();
+      for (const loanId of this.loanTracker.loansForHoldingLocal(local)) {
+        result.add(loanId);
+      }
+      const aliasLoans: Set<number> | undefined = cur.get(local);
+      if (aliasLoans !== undefined) {
+        for (const loanId of aliasLoans) {
+          result.add(loanId);
+        }
+      }
+      return result;
+    };
+    for (const instr of block.instructions) {
+      if (instr.kind === "Call") {
+        // §9.7.4 boundary origin links: the destination co-holds the
+        // depends arguments' loans on EVERY path through the call, so
+        // the facts flow out of the block with the destination.
+        const coHeld: readonly LoanId[] = this.loanTracker.boundaryCoHoldsFor(instr.dest.local);
+        if (coHeld.length > 0) {
+          let destAliases: Set<number> | undefined = cur.get(instr.dest.local);
+          if (destAliases === undefined) {
+            destAliases = new Set();
+            cur.set(instr.dest.local, destAliases);
+          }
+          for (const id of coHeld) {
+            destAliases.add(id);
+          }
+        }
+        continue;
+      }
+      if (instr.kind === "Copy") {
+        if (instr.src.projections.length === 0) {
+          const holdings: Set<number> = holdingsOf(instr.src.local);
+          if (holdings.size > 0) {
+            cur.set(instr.dest.local, new Set(holdings));
+          } else {
+            cur.delete(instr.dest.local);
+          }
+        }
+      } else if (instr.kind === "Assign" && instr.place.projections.length === 0) {
+        if (instr.rvalue.kind === "Use" && instr.rvalue.operand.kind === "Use") {
+          const srcLocal: number = instr.rvalue.operand.place.local;
+          const holdings: Set<number> = holdingsOf(srcLocal);
+          if (holdings.size > 0) {
+            cur.set(instr.place.local, new Set(holdings));
+          } else {
+            cur.delete(instr.place.local);
+          }
+        } else {
+          // Any other rvalue constructs a fresh value: the destination's
+          // previous alias holdings die with the redefinition.
+          cur.delete(instr.place.local);
+        }
+      }
+      // Call destinations hold their own loans directly (holdingLocal =
+      // dest), so no alias entry is needed; Borrow destinations
+      // likewise hold only their own issued loans.
+    }
+  }
+
+  /**
+   * Whether two alias maps contain identical facts.
+   *
+   * @param a - First map.
+   * @param b - Second map.
+   * @returns `true` when equal.
+   */
+  private aliasMapsEqual(a: Map<number, Set<number>>, b: Map<number, Set<number>>): boolean {
+    if (a.size !== b.size) {
+      return false;
+    }
+    for (const [local, loans] of a) {
+      const other: Set<number> | undefined = b.get(local);
+      if (other === undefined || other.size !== loans.size) {
+        return false;
+      }
+      for (const loanId of loans) {
+        if (!other.has(loanId)) {
+          return false;
+        }
+      }
+    }
+    return true;
+  }
+
   private computeDefUseKill(block: BasicBlock): {
     readonly def: Set<number>;
     readonly use: Set<number>;
@@ -317,6 +621,31 @@ export class RegionGraph {
     // does not exist at the block's entry. The fix is to exclude
     // already-defined loans from `use[B]`.
     const definedSoFar: Set<number> = new Set();
+    // Seed the alias map from the block's in-facts (§9.7.4): reads of
+    // locals that hold COPIES of a reference keep the copied loan live
+    // at the block level too. The map is extended in-block by
+    // Copy/Assign(Use) transfers as the scan proceeds.
+    const seededAliases: Map<number, Set<number>> = new Map();
+    const aliasInFacts: Map<number, Set<number>> | undefined = this.aliasIn.get(block.id);
+    if (aliasInFacts !== undefined) {
+      for (const [local, loans] of aliasInFacts) {
+        seededAliases.set(local, new Set(loans));
+      }
+    }
+    this.loanAliases = seededAliases;
+    const holdingsOf = (local: number): Set<number> => {
+      const result: Set<number> = new Set();
+      for (const loanId of this.loanTracker.loansForHoldingLocal(local)) {
+        result.add(loanId);
+      }
+      const aliasLoans: ReadonlySet<number> | undefined = seededAliases.get(local);
+      if (aliasLoans !== undefined) {
+        for (const loanId of aliasLoans) {
+          result.add(loanId);
+        }
+      }
+      return result;
+    };
     for (let i: number = 0; i < block.instructions.length; i++) {
       const instr: MirInstr = block.instructions[i]!;
       switch (instr.kind) {
@@ -329,31 +658,37 @@ export class RegionGraph {
             def.add(loanId);
             definedSoFar.add(loanId);
           }
-          // The borrowed place is read (we're taking a reference to it),
-          // but that's a read of the BORROWED local, not the holding
-          // local. So it doesn't add to this block's `use` set.
+          // Borrowing a place READS it: loans held by the borrowed
+          // local (the local is a reference whose loan must extend —
+          // e.g. formatting machinery borrowing the local that holds a
+          // §9.7.4 boundary-returned reference) belong in this block's
+          // `use` set. For plain-data borrows the place holds no loans
+          // and this is a no-op.
+          this.addUseFromPlace(instr.place, use, definedSoFar);
           break;
         }
         case "Drop": {
-          // A Drop instruction kills loans whose borrowed place's base
-          // local is the dropped local, AND loans whose holdingLocal is
-          // the dropped local (the reference carrying the loan is gone).
-          const droppedLocal: number = instr.place.local;
-          for (const loanId of this.loanTracker.loansForBorrowedLocal(droppedLocal)) {
-            kill.add(loanId);
-          }
-          for (const loanId of this.loanTracker.loansForHoldingLocal(droppedLocal)) {
-            kill.add(loanId);
-          }
+          // Spec §9.7.5: a Drop does NOT kill the loans rooted at the
+          // dropped local — loan regions are use-driven (§9.7.2), so a
+          // loan whose holder had its last use before the drop is
+          // already dead here, and a loan still live at the drop is a
+          // §9.7.5 conflict that the forward walk reports (the previous
+          // block-level kill silently erased that conflict, accepting
+          // dangling-after-finalize programs and destabilizing the
+          // §12.6 suspend-scan loan sets whenever drop placement is
+          // refined). Loans HELD by the dropped reference
+          // local are likewise not killed: co-held §9.7.4 aliases may
+          // outlive this drop, and a sole-held loan never reaches
+          // `liveOut` anyway.
           break;
         }
         case "Move": {
-          // The source local is moved: loans held by it are killed
-          // (the reference is no longer at this local).
-          const movedLocal: number = instr.src.local;
-          for (const loanId of this.loanTracker.loansForHoldingLocal(movedLocal)) {
-            kill.add(loanId);
-          }
+          // The source local's value MOVES to the destination: the loan
+          // holdings transfer with it (and any §9.7.4 alias co-holders
+          // keep the loan alive regardless), so a block-level kill of
+          // the held loans would be unsound for the same reason as the
+          // Drop case above. The per-instruction liveness walk keeps
+          // the loans live up to the move (the move reads the value).
           break;
         }
         case "Assign": {
@@ -363,20 +698,68 @@ export class RegionGraph {
           // issued earlier in this same block (use-before-def).
           this.addUseFromRvalue(instr.rvalue, use, definedSoFar);
           // Projected destinations (`*ref`, `ref.field`) also use the
-          // holding local (audit §2.17 / Spec §9.7 NLL).
+          // holding local (Spec §9.7 NLL).
           if (instr.place.projections.length > 0) {
             this.addUseFromPlace(instr.place, use, definedSoFar);
+          }
+          // Alias transfer for whole-local reference copies.
+          if (
+            instr.place.projections.length === 0 &&
+            instr.rvalue.kind === "Use" &&
+            instr.rvalue.operand.kind === "Use"
+          ) {
+            const srcLocal: number = instr.rvalue.operand.place.local;
+            const holdings: Set<number> = holdingsOf(srcLocal);
+            if (holdings.size > 0) {
+              seededAliases.set(instr.place.local, new Set(holdings));
+            } else {
+              seededAliases.delete(instr.place.local);
+            }
+          } else if (instr.place.projections.length === 0) {
+            // Other rvalues construct fresh values: the destination's
+            // previous alias holdings die with the redefinition.
+            seededAliases.delete(instr.place.local);
           }
           break;
         }
         case "Copy": {
           this.addUseFromPlace(instr.src, use, definedSoFar);
+          // Alias transfer: the destination co-holds the source's loans
+          // (§9.7.4 origin linking).
+          if (instr.src.projections.length === 0) {
+            const holdings: Set<number> = holdingsOf(instr.src.local);
+            if (holdings.size > 0) {
+              seededAliases.set(instr.dest.local, new Set(holdings));
+            } else {
+              seededAliases.delete(instr.dest.local);
+            }
+          }
           break;
         }
         case "Call": {
           this.addUseFromOperand(instr.func, use, definedSoFar);
           for (const arg of instr.args) {
             this.addUseFromOperand(arg, use, definedSoFar);
+          }
+          // §9.7.4 boundary loans are ISSUED at the call (held by the
+          // call's destination local). They do not exist at the block's
+          // entry and must be recorded in `def[B]` — exactly like the
+          // Borrow-issued loans above — otherwise they flow backward
+          // through `live_in[B]` into predecessor blocks (e.g. a loop
+          // header) and produce false conflicts on the depends
+          // arguments at points before the call ever executed.
+          const boundaryLoans: readonly number[] = this.loanTracker.loansIssuedAt(block.id, i);
+          for (const loanId of boundaryLoans) {
+            def.add(loanId);
+            definedSoFar.add(loanId);
+          }
+          // Boundary origin links: the destination co-holds the depends
+          // arguments' loans (§9.7.4 item 3) — subsequent reads of the
+          // destination in this block keep those loans live at the
+          // block level too.
+          const coHeld: readonly LoanId[] = this.loanTracker.boundaryCoHoldsFor(instr.dest.local);
+          if (coHeld.length > 0) {
+            seededAliases.set(instr.dest.local, new Set(coHeld));
           }
           break;
         }
@@ -394,6 +777,7 @@ export class RegionGraph {
           break;
       }
     }
+    this.loanAliases = null;
     return { def, use, kill };
   }
 
@@ -520,6 +904,17 @@ export class RegionGraph {
         .liveLoans as ReadonlySet<LoanId>;
       // Reset the loan-alias map for this block's backward walk.
       this.loanAliases = null;
+      // Seed the alias map from the block's cross-block in-facts
+      // (§9.7.4): locals that hold COPIES of a reference entering this
+      // block keep the copied loan live for uses within it.
+      const aliasInFacts: Map<number, Set<number>> | undefined = this.aliasIn.get(block.id);
+      if (aliasInFacts !== undefined && aliasInFacts.size > 0) {
+        const seeded: Map<number, Set<number>> = new Map();
+        for (const [local, loans] of aliasInFacts) {
+          seeded.set(local, new Set(loans));
+        }
+        this.loanAliases = seeded;
+      }
       // Pre-scan the block forward to build the loan-alias map. When
       // `Assign(dest, Use(src))` copies a reference value, `dest`
       // inherits `src`'s loan holdings. The backward walk needs to know
@@ -544,6 +939,413 @@ export class RegionGraph {
   }
 
   /**
+   * §5.2 Move Rules enforcement: forward move-state dataflow plus the
+   * per-instruction validation walk over the possibly-moved facts.
+   *
+   * Phase 1 computes `movedIn[B]` / `movedOut[B]` to a fixed point.
+   * The join is UNION ("possibly moved"): per §5.2 Static Drop
+   * Analysis, "the compiler natively rejects moves inside conditional
+   * branches if the object is dropped or accessed afterwards on a unified
+   * control-flow path, unless the move is perfectly symmetric across
+   * all branches". Facts are place-keyed (whole locals AND projected
+   * places, per §5.2 Partial Moves: moving a field invalidates the
+   * whole parent for full-object usage while independent fields remain
+   * usable). Re-initialization of an overlapping place clears the
+   * moved facts it covers.
+   *
+   * Phase 2 re-walks each block from its `movedIn` fact, validating
+   * every read / write / borrow / drop of a place that overlaps a
+   * moved fact (E0704, via {@link LoanTracker.reportUseOfMovedValue})
+   * and registering the moves the instruction performs:
+   *  - `Move{src}`: the §5.2 move (explicit `move x` syntax or the
+   *    implicit non-Copy transfer emitted by `emitCopyOrAssign`).
+   *  - `Call` / `Return`: a `Use` operand of non-Copy type is a
+   *    by-value ownership transfer (requires the type providers).
+   *
+   * Diagnostics are emitted only during Phase 2 (the fixpoint pass is
+   * pure) so no duplicate reports are produced.
+   */
+  public walkMoveState(): void {
+    if (this.successors.size === 0) {
+      // analyze() has not run; without CFG edges the dataflow is
+      // meaningless. The borrow checker always calls analyze() first.
+      return;
+    }
+    // ---- Phase 1: forward fixed point (pure transfer). ----
+    this.movedIn.clear();
+    this.movedOut.clear();
+    for (const block of this.body.blocks) {
+      this.movedIn.set(block.id, new Map());
+      this.movedOut.set(block.id, new Map());
+    }
+    let changed: boolean = true;
+    let iterations: number = 0;
+    const maxIterations: number = this.body.blocks.length * 4 + 16;
+    while (changed && iterations < maxIterations) {
+      changed = false;
+      iterations += 1;
+      for (const block of this.body.blocks) {
+        // in[B] = union of out[pred] over all predecessors.
+        const inFacts: Map<string, Place> = new Map();
+        const preds: readonly number[] | undefined = this.predecessors.get(block.id);
+        if (preds !== undefined) {
+          for (const pred of preds) {
+            const out: Map<string, Place> | undefined = this.movedOut.get(pred);
+            if (out === undefined) {
+              continue;
+            }
+            for (const [key, place] of out) {
+              inFacts.set(key, place);
+            }
+          }
+        }
+        const inPrev: Map<string, Place> | undefined = this.movedIn.get(block.id);
+        if (inPrev !== undefined && this.movedMapsEqual(inPrev, inFacts)) {
+          this.movedIn.set(block.id, inFacts);
+          const outFacts: Map<string, Place> = this.transferBlockMoves(block, inFacts);
+          const outPrev: Map<string, Place> | undefined = this.movedOut.get(block.id);
+          if (outPrev === undefined || !this.movedMapsEqual(outPrev, outFacts)) {
+            this.movedOut.set(block.id, outFacts);
+            changed = true;
+          }
+          continue;
+        }
+        this.movedIn.set(block.id, inFacts);
+        const outFacts: Map<string, Place> = this.transferBlockMoves(block, inFacts);
+        this.movedOut.set(block.id, outFacts);
+        changed = true;
+      }
+    }
+    // ---- Phase 2: validation walk with the solved in-facts. ----
+    for (const block of this.body.blocks) {
+      const inFacts: Map<string, Place> | undefined = this.movedIn.get(block.id);
+      const state: Map<string, Place> =
+        inFacts !== undefined ? new Map(inFacts) : new Map<string, Place>();
+      for (const instr of block.instructions) {
+        this.applyMoveStateInstr(instr, state);
+      }
+    }
+  }
+
+  /**
+   * Pure block transfer for the move-state fixpoint: apply each
+   * instruction's move gen/kill to a copy of the in-facts and return
+   * the out-facts. No validation, no diagnostics.
+   *
+   * @param block  - The block whose instructions to apply.
+   * @param inFacts - The moved facts entering the block.
+   * @returns The moved facts leaving the block.
+   */
+  private transferBlockMoves(block: BasicBlock, inFacts: Map<string, Place>): Map<string, Place> {
+    const state: Map<string, Place> = new Map(inFacts);
+    for (const instr of block.instructions) {
+      this.applyMoveStateInstr(instr, state, false);
+    }
+    return state;
+  }
+
+  /**
+   * Apply one instruction's §5.2 move semantics to the running state.
+   *
+   * @param instr    - The instruction.
+   * @param state    - The running moved-facts map (mutated).
+   * @param validate - When `true` (Phase 2), overlapping accesses are
+   *   reported via {@link LoanTracker.reportUseOfMovedValue}. The
+   *   fixpoint pass (Phase 1) runs with `false`.
+   */
+  /**
+   * The solved moved-in facts for a block (§5.2 union join — "possibly
+   * moved on some path reaching the block's entry").
+   *
+   * @param block - The block id.
+   * @returns The fact map (possibly empty; never `undefined` after
+   *          {@link walkMoveState}).
+   */
+  public movedInOf(block: BlockId): Map<string, Place> {
+    return this.movedIn.get(block) ?? new Map<string, Place>();
+  }
+
+  /**
+   * Advance a move-state map across one instruction WITHOUT validating
+   * (no E0704 diagnostics) — the §5.2 fact-transform semantics exactly
+   * as {@link walkMoveState}'s walks apply them.
+   *
+   * Exposed for the drop elaborator: the pass replays the
+   * per-instruction transforms over its own fixpoint facts so drop
+   * placement and the borrow check share ONE move-state model instead
+   * of two diverging implementations.
+   *
+   * @param instr - The instruction.
+   * @param state - The mutable move-state map (place keys → moved places).
+   */
+  public advanceMoveState(instr: MirInstr, state: Map<string, Place>): void {
+    this.applyMoveStateInstr(instr, state, false);
+  }
+
+  private applyMoveStateInstr(
+    instr: MirInstr,
+    state: Map<string, Place>,
+    validate: boolean = true,
+  ): void {
+    const span: SourceSpan = instr.span ?? SYNTHETIC_SPAN;
+    switch (instr.kind) {
+      case "Move": {
+        // §5.2: the move is itself a use of the source place.
+        // A place reached through a RAW-POINTER deref is unmanaged
+        // storage (Spec §5.2 governs BINDINGS; a `ptr T` pointee is
+        // re-created outside this body — e.g. the executor's result
+        // slot re-polled through `*val_ptr` — and the async state
+        // machine's resume edges would otherwise cycle the moved fact
+        // into the move's own site).
+        if (!this.placeIsUntracked(instr.src)) {
+          const moved: Place | undefined = this.findMovedCovering(state, instr.src);
+          if (validate && moved !== undefined) {
+            this.loanTracker.reportUseOfMovedValue(instr.src, moved, span);
+          }
+          state.set(placeKey(instr.src), instr.src);
+        }
+        // The destination binding is re-initialized by the move.
+        this.killMovedOverlapping(state, instr.dest);
+        break;
+      }
+      case "Copy": {
+        // The source is READ (a copy leaves it live); the destination
+        // is re-initialized.
+        const movedSrc: Place | undefined = this.findMovedCovering(state, instr.src);
+        if (validate && movedSrc !== undefined) {
+          this.loanTracker.reportUseOfMovedValue(instr.src, movedSrc, span);
+        }
+        this.killMovedOverlapping(state, instr.dest);
+        break;
+      }
+      case "Assign": {
+        this.applyMoveStateRvalueRead(instr.rvalue, state, validate, span);
+        // The destination is re-initialized (Assign rvalues are
+        // initializations: aggregates, call results, non-place
+        // operands — the §5.2 non-Copy transfers are `Move`
+        // instructions emitted by CfgBuilder.emitCopyOrAssign).
+        this.killMovedOverlapping(state, instr.place);
+        break;
+      }
+      case "Borrow": {
+        // Taking a reference reads the place.
+        const moved: Place | undefined = this.findMovedCovering(state, instr.place);
+        if (validate && moved !== undefined) {
+          this.loanTracker.reportUseOfMovedValue(instr.place, moved, span);
+        }
+        break;
+      }
+      case "Drop": {
+        // Dropping a moved-from binding would finalize storage whose
+        // ownership already transferred — the same §5.2 hard error.
+        // Raw-pointer-rooted places are unmanaged (see the Move case).
+        // Compiler-generated cleanup drops (synthetic span — the unwind
+        // / panic paths' lexical drop lists) are exempt: their stale
+        // dropped-after-move bookkeeping is the drop-machinery's
+        // defect class (liveness-derived drop state), not a
+        // user-level access the §5.2 validation targets; flagging them
+        // here would reject every panic-after-move program without
+        // fixing the underlying double-finalize hazard.
+        // An instruction with NO span is compiler-generated bookkeeping
+        // (the drop elaborator's drop-of-old-value inserts)
+        // and is exempt on the same grounds as an explicit synthetic
+        // span.
+        if (
+          !this.placeIsUntracked(instr.place) &&
+          !(instr.span === undefined || isSyntheticSpan(instr.span))
+        ) {
+          const moved: Place | undefined = this.findMovedCovering(state, instr.place);
+          if (validate && moved !== undefined) {
+            this.loanTracker.reportUseOfMovedValue(instr.place, moved, span);
+          }
+        }
+        break;
+      }
+      case "Call": {
+        if (instr.func.kind === "Use") {
+          const movedFunc: Place | undefined = this.findMovedCovering(state, instr.func.place);
+          if (validate && movedFunc !== undefined) {
+            this.loanTracker.reportUseOfMovedValue(instr.func.place, movedFunc, span);
+          }
+        }
+        for (const arg of instr.args) {
+          // The argument is READ here. The §5.2 move of a by-value
+          // non-Copy argument is recorded by the `Move` instruction the
+          // CfgBuilder emits when it materializes the argument
+          // (`materializeByValueArgMoves`) — the analysis never guesses
+          // moves from argument types, because borrow-like callees
+          // (`addr`) and `ref`/`mut` receivers take non-Copy operands
+          // WITHOUT consuming them.
+          if (arg.kind === "Use" && !this.placeIsUntracked(arg.place)) {
+            const moved: Place | undefined = this.findMovedCovering(state, arg.place);
+            if (validate && moved !== undefined) {
+              this.loanTracker.reportUseOfMovedValue(arg.place, moved, span);
+            }
+          }
+        }
+        // The call's destination is re-initialized.
+        this.killMovedOverlapping(state, instr.dest);
+        break;
+      }
+      case "Return": {
+        if (instr.value.kind === "Use" && !this.placeIsUntracked(instr.value.place)) {
+          const moved: Place | undefined = this.findMovedCovering(state, instr.value.place);
+          if (validate && moved !== undefined) {
+            this.loanTracker.reportUseOfMovedValue(instr.value.place, moved, span);
+          }
+          // No move GEN here: nothing executes after a Return in the
+          // block, and the CfgBuilder's return-path drop elision already
+          // expresses the ownership transfer.
+        }
+        break;
+      }
+      case "Branch": {
+        if (instr.cond.kind === "Use") {
+          const moved: Place | undefined = this.findMovedCovering(state, instr.cond.place);
+          if (validate && moved !== undefined) {
+            this.loanTracker.reportUseOfMovedValue(instr.cond.place, moved, span);
+          }
+        }
+        break;
+      }
+      case "Goto":
+      case "Suspend":
+        break;
+    }
+  }
+
+  /**
+   * Apply the §5.2 read checks for an rvalue's operands: every `Use`
+   * operand is a read of its place, and `Ref`/`Ptr` rvalues read the
+   * referenced place. Operator/cast operands of non-Copy places cannot
+   * occur in accepted programs (operators require primitives), but the
+   * read validation is type-agnostic and stays sound for every shape.
+   */
+  private applyMoveStateRvalueRead(
+    rvalue: import("../mir/MirNodes").Rvalue,
+    state: Map<string, Place>,
+    validate: boolean,
+    span: SourceSpan,
+  ): void {
+    const checkOperand: (operand: Operand) => void = (operand: Operand): void => {
+      if (operand.kind !== "Use") {
+        return;
+      }
+      const moved: Place | undefined = this.findMovedCovering(state, operand.place);
+      if (validate && moved !== undefined) {
+        this.loanTracker.reportUseOfMovedValue(operand.place, moved, span);
+      }
+    };
+    switch (rvalue.kind) {
+      case "Use":
+        checkOperand(rvalue.operand);
+        break;
+      case "BinOp":
+        checkOperand(rvalue.lhs);
+        checkOperand(rvalue.rhs);
+        break;
+      case "UnaryOp":
+        checkOperand(rvalue.operand);
+        break;
+      case "Cast":
+        checkOperand(rvalue.operand);
+        break;
+      case "Len":
+        checkOperand(rvalue.operand);
+        break;
+      case "Discriminant":
+        checkOperand(rvalue.operand);
+        break;
+      case "Aggregate":
+        for (const field of rvalue.fields) {
+          checkOperand(field);
+        }
+        break;
+      case "Repeat":
+        checkOperand(rvalue.operand);
+        break;
+      case "Ref": {
+        const moved: Place | undefined = this.findMovedCovering(state, rvalue.place);
+        if (validate && moved !== undefined) {
+          this.loanTracker.reportUseOfMovedValue(rvalue.place, moved, span);
+        }
+        break;
+      }
+      case "Ptr": {
+        const moved: Place | undefined = this.findMovedCovering(state, rvalue.place);
+        if (validate && moved !== undefined) {
+          this.loanTracker.reportUseOfMovedValue(rvalue.place, moved, span);
+        }
+        break;
+      }
+      case "Null":
+        break;
+    }
+  }
+
+  /**
+   * Whether a place is UNTRACKED for §5.2 move-state purposes.
+   * Classification is delegated to the
+   * {@link CfgBuilder.placeIsUnmanaged} provider, which owns the type
+   * projection machinery: unmanaged places are raw-pointer pointees
+   * and dynamic-index element storage rather than §5.2 bindings.
+   */
+  private placeIsUntracked(place: Place): boolean {
+    if (this.moveTypeProviders === null) {
+      return false;
+    }
+    return this.moveTypeProviders.placeIsUnmanaged(place);
+  }
+
+  /**
+   * Find a moved fact that overlaps the place (same local; one place's
+   * projection path is a prefix of the other's).
+   *
+   * @returns The moved place, or `undefined`.
+   */
+  private findMovedCovering(state: Map<string, Place>, place: Place): Place | undefined {
+    const key: string = placeKey(place);
+    let found: Place | undefined;
+    for (const [movedKey, movedPlace] of state) {
+      if (placeKeysOverlap(key, movedKey)) {
+        found = movedPlace;
+        break;
+      }
+    }
+    return found;
+  }
+
+  /**
+   * Re-initialization: remove every moved fact that overlaps the
+   * written place — writing a place revives it and every projection
+   * beneath it, and writing an ancestor revives the whole subtree.
+   */
+  private killMovedOverlapping(state: Map<string, Place>, place: Place): void {
+    const key: string = placeKey(place);
+    for (const movedKey of [...state.keys()]) {
+      if (placeKeysOverlap(key, movedKey)) {
+        state.delete(movedKey);
+      }
+    }
+  }
+
+  /**
+   * Whether two moved-fact maps contain the same entries.
+   */
+  private movedMapsEqual(a: Map<string, Place>, b: Map<string, Place>): boolean {
+    if (a.size !== b.size) {
+      return false;
+    }
+    for (const [k, v] of a) {
+      const other: Place | undefined = b.get(k);
+      if (other === undefined || other.local !== v.local) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /**
    * Compute per-instruction liveness within a block by walking backward
    * from `liveOut`. The result is an array `liveAtInstr[i]` where each
    * entry is the set of loans live JUST BEFORE instruction i.
@@ -553,13 +1355,13 @@ export class RegionGraph {
    *  - For each instruction in reverse:
    *    - If it's a `Borrow`: the issued loan is NOT live before this
    *      instruction (it didn't exist yet). Remove it from the live set.
-   *    - If it's a `Drop`: the killed loans (loans whose holdingLocal
-   *      or borrowed place's base local is the dropped local) are live
-   *      BEFORE this instruction (they're killed AT this instruction).
-   *      Add them back to the live set.
-   *    - If it's a `Move`: same as Drop for the source local.
+   *    - If it's a `Move`: loans held by the moved source local are live
+   *      BEFORE the move (the move reads the reference value).
    *    - If it uses a loan (reads the holding local): the loan is live
    *      BEFORE this instruction. Add it to the live set.
+   *    - `Drop` and the terminators generate nothing: a loan's region
+   *      is USE-driven (§9.7 NLL) — it ends at the holder's last use,
+   *      not at any lexical drop.
    *  - Record the live set as `liveAtInstr[i]`.
    *
    * @param block    - The block to analyze.
@@ -583,6 +1385,27 @@ export class RegionGraph {
    */
   private buildLoanAliases(block: BasicBlock): void {
     for (const instr of block.instructions) {
+      // §9.7.4 boundary origin links: at a `depends` call, the returned
+      // reference (the call's destination) co-holds the depends
+      // arguments' loans — uses of the destination keep those loans
+      // live (Spec §9.7.4 item 3).
+      if (instr.kind === "Call") {
+        const coHeld: readonly LoanId[] = this.loanTracker.boundaryCoHoldsFor(instr.dest.local);
+        if (coHeld.length > 0) {
+          if (this.loanAliases === null) {
+            this.loanAliases = new Map();
+          }
+          let destAliases: Set<number> | undefined = this.loanAliases.get(instr.dest.local);
+          if (destAliases === undefined) {
+            destAliases = new Set();
+            this.loanAliases.set(instr.dest.local, destAliases);
+          }
+          for (const id of coHeld) {
+            destAliases.add(id);
+          }
+        }
+        continue;
+      }
       // `Ref` is a Copy type, so `let r = ref x` lowers to `Copy`
       // rather than `Assign`. Both forms copy a reference value and
       // must propagate loan holdings to `dest` (otherwise
@@ -593,14 +1416,25 @@ export class RegionGraph {
       }
       const destLocal: number = instr.kind === "Copy" ? instr.dest.local : instr.place.local;
       // Collect source locals whose held loans should alias onto dest.
-      // Plain `Use(src)` / `Copy(src)` (let bindings of refs) and
-      // Aggregate fields (closure Unique-capture environments,
-      // audit §2.19) both propagate loan holdings to the destination.
+      // ONLY WHOLE-LOCAL copies of a reference value propagate loan
+      // holdings (`Copy _5 = _4`, `let a = r`). A PROJECTED copy —
+      // `Copy _3 = _5.field0`, i.e. reading a field through a ref
+      // temp — produces the REFERENT's value (plain data), which holds
+      // no loans: aliasing the destination onto the source's loans
+      // would make every subsequent read of the destination keep the
+      // loan live, extending the loan's region past its holder's last
+      // use and rejecting legal writes (NLL false positives). The
+      // block level alias transfers (computeDefUseKill /
+      // applyAliasTransfers) carry the same projections guard.
       const srcLocals: number[] = [];
       if (instr.kind === "Copy") {
-        srcLocals.push(instr.src.local);
+        if (instr.src.projections.length === 0) {
+          srcLocals.push(instr.src.local);
+        }
       } else if (instr.rvalue.kind === "Use" && instr.rvalue.operand.kind === "Use") {
-        srcLocals.push(instr.rvalue.operand.place.local);
+        if (instr.rvalue.operand.place.projections.length === 0) {
+          srcLocals.push(instr.rvalue.operand.place.local);
+        }
       } else if (instr.rvalue.kind === "Aggregate") {
         for (const field of instr.rvalue.fields) {
           if (field.kind === "Use") {
@@ -662,36 +1496,63 @@ export class RegionGraph {
           for (const loanId of loansHere) {
             live.delete(loanId);
           }
-          // The borrowed place is read here — but that's a read of
-          // the borrowed local, not the holding local. So it doesn't
-          // add to the live set (the loan being issued is for the
-          // holding local, not the borrowed local).
+          // Borrowing a place READS it: loans held by the borrowed
+          // local (the local itself is a reference whose loan must
+          // extend — e.g. `ref_to_ref(r)` keeps r's loan live) stay
+          // live before this instruction. For non-reference borrows
+          // (`ref x` on plain data) the place holds no loans and this
+          // is a no-op.
+          this.addUseFromPlace(instr.place, live);
+          break;
+        }
+        case "Call": {
+          // §9.7.4 boundary loans are issued AT a call (held by the
+          // call's destination local — the returned reference). They are
+          // NOT live before this instruction: the returned reference
+          // does not exist yet, so the depends arguments are not locked
+          // by this call site before it executes. (Loan holdings flow
+          // onward from the destination through the alias map.)
+          const loansHere: readonly LoanId[] = this.loanTracker.loansIssuedAt(
+            block.id,
+            i,
+          ) as readonly LoanId[];
+          for (const loanId of loansHere) {
+            live.delete(loanId);
+          }
+          // The callee reference and the argument operands are read by
+          // the call: loans they hold stay live before it (e.g. the
+          // ordinary borrow feeding a `mut x` argument temp, and the
+          // origin a re-exported reference argument already holds).
+          this.addUseFromOperand(instr.func, live);
+          for (const arg of instr.args) {
+            this.addUseFromOperand(arg, live);
+          }
           break;
         }
         case "Drop": {
-          // Loans killed by this Drop are live BEFORE the Drop.
-          const droppedLocal: number = instr.place.local;
-          for (const loanId of this.loanTracker.loansForBorrowedLocal(
-            droppedLocal,
-          ) as readonly LoanId[]) {
-            live.add(loanId);
-          }
-          for (const loanId of this.loanTracker.loansForHoldingLocal(droppedLocal)) {
-            live.add(loanId);
-          }
+          // NLL (§9.7): a loan's live region is USE-driven — it spans
+          // from its issuance to the last USE of the reference holding
+          // it. Dropping a local is not a use:
+          //  - dropping the reference VALUE (the loan's holder) cannot
+          //    observe the referent, so held loans are not gen'd here —
+          //    gen-ing them would extend every borrow's region to its
+          //    holder's LEXICAL scope exit, rejecting legal writes made
+          //    after the reference's last use;
+          //  - dropping the BORROWED storage is a §9.7.5 drop-liveness
+          //    event: conflicts between the drop and outstanding loans
+          //    belong to the implicit drop-loan mechanism (the drop
+          //    validates against the live loans at that program point
+          //    and then kills them), not to the borrow's region.
           break;
         }
         case "Move": {
-          // Loans killed by this Move (held by src.local) are live
-          // BEFORE the Move.
+          // The move READS the reference value (and transfers it to the
+          // destination): loans held by the source local are live
+          // before the move.
           const movedLocal: number = instr.src.local;
           for (const loanId of this.loanTracker.loansForHoldingLocal(movedLocal)) {
             live.add(loanId);
           }
-          // The src is read here — add loans held by src.local.
-          // (Already done above.) The dest is written — no effect on
-          // liveness of held loans (the dest local might hold a loan,
-          // but writing to it doesn't kill the loan in this model).
           break;
         }
         case "Assign": {
@@ -709,13 +1570,6 @@ export class RegionGraph {
         }
         case "Copy": {
           this.addUseFromPlace(instr.src, live);
-          break;
-        }
-        case "Call": {
-          this.addUseFromOperand(instr.func, live);
-          for (const arg of instr.args) {
-            this.addUseFromOperand(arg, live);
-          }
           break;
         }
         case "Branch": {
@@ -861,6 +1715,74 @@ export class RegionGraph {
    * @param blockId  - The containing block's ID.
    * @param instrIdx - The instruction's index in the block.
    */
+  /**
+   * Whether the instruction immediately AFTER index `instrIdx` in block
+   * `blockId` writes a place overlapping `place` (Move/Copy/Assign/
+   * Call destination). Used by the Drop validation to recognize the
+   * drop-elaborator's drop-of-old insert: the following
+   * overwrite's own §9.7.2 write check reports any loan conflict with
+   * the user-visible span, so the drop must not double-report.
+   *
+   * @param blockId  - The containing block's id.
+   * @param instrIdx - The drop's index within the block.
+   * @param place    - The dropped place.
+   * @returns `true` when the next instruction overwrites the place.
+   */
+  private nextInstrOverwritesPlace(blockId: number, instrIdx: number, place: Place): boolean {
+    const block: BasicBlock | undefined = this.body.blocks.find(
+      (b: BasicBlock) => b.id === blockId,
+    );
+    if (block === undefined) {
+      return false;
+    }
+    const next: MirInstr | undefined = block.instructions[instrIdx + 1];
+    if (next === undefined) {
+      return false;
+    }
+    switch (next.kind) {
+      case "Move":
+      case "Copy":
+        return placeKeysOverlap(placeKey(next.dest), placeKey(place));
+      case "Assign":
+        return placeKeysOverlap(placeKey(next.place), placeKey(place));
+      case "Call":
+        return placeKeysOverlap(placeKey(next.dest), placeKey(place));
+      case "Borrow":
+      case "Goto":
+      case "Branch":
+      case "Return":
+      case "Drop":
+      case "Suspend":
+        // Not a whole-place write.
+        return false;
+    }
+  }
+
+  /**
+   * Whether the dropped place's type owns drop glue (§9.7.5: the
+   * implicit drop-time loan exists only for finalizer types — a glue-
+   * free drop destroys no observed storage). Conservative fail-closed
+   * when the type is unknown or the provider is unwired: a missing
+   * type answer keeps the conflict check armed (a false positive is a
+   * loud diagnostic; a false negative is a silently dangling
+   * reference).
+   *
+   * @param place - The dropped place.
+   * @returns `true` when the place's type owns a finalizer.
+   */
+  private dropOwnsGlue(place: Place): boolean {
+    const providers = this.moveTypeProviders;
+    if (providers === null || providers.hasDropGlue === undefined) {
+      return true;
+    }
+    const typeId: TypeId | undefined =
+      providers.typeOfPlace !== undefined ? providers.typeOfPlace(place) : undefined;
+    if (typeId === undefined) {
+      return true;
+    }
+    return providers.hasDropGlue(typeId);
+  }
+
   private validateInstr(instr: MirInstr, blockId: number, instrIdx: number): void {
     const span = instr.span ?? NO_VALIDATE_SPAN;
     switch (instr.kind) {
@@ -873,16 +1795,38 @@ export class RegionGraph {
       case "Borrow": {
         // The borrowed place is read (we are taking a reference to it).
         // Then a new loan is issued over the borrowed place.
+        // Plan §20.1 diagnostic exactness: one conflicted borrow yields
+        // ONE diagnostic. `validateRead` and `validateBorrow` both walk
+        // the same live-loan set against the same place; when the ISSUE
+        // check fires, the read-check report for this same instruction
+        // is the same conflict (the place is only read in order to issue
+        // the loan) and is dropped. The issue report is kept: it names
+        // the loan mode being issued, which is the operative fact.
+        const diagMark: number = this.loanTracker.diagnosticsRef.length;
         this.loanTracker.validateRead(instr.place, span);
+        const readEnd: number = this.loanTracker.diagnosticsRef.length;
         const loansHere: readonly LoanId[] = this.loanTracker.loansIssuedAt(
           blockId,
           instrIdx,
         ) as readonly LoanId[];
+        let issueReported: boolean = false;
         for (const loanId of loansHere) {
           const loan = this.loanTracker.getLoan(loanId);
           if (loan !== undefined) {
-            this.loanTracker.validateBorrow(loan.place, loan.mode, loan.span);
+            // §9.7.3: a derived (reborrow) loan is exempt from the
+            // issue-conflict against its own parent chain — creating
+            // `mut *r` through the shared loan r holds is legal;
+            // subsequent uses still conflict through the ordinary rules.
+            const except: ReadonlySet<LoanId> = this.loanTracker.ancestorsOf(loanId);
+            const beforeIssue: number = this.loanTracker.diagnosticsRef.length;
+            this.loanTracker.validateBorrow(loan.place, loan.mode, loan.span, except);
+            if (this.loanTracker.diagnosticsRef.length > beforeIssue) {
+              issueReported = true;
+            }
           }
+        }
+        if (issueReported && readEnd > diagMark) {
+          this.loanTracker.dropDiagnosticRange(diagMark, readEnd);
         }
         break;
       }
@@ -907,9 +1851,29 @@ export class RegionGraph {
         break;
       }
       case "Drop": {
-        // Kill all loans whose borrowed place has the dropped local as
-        // its base.
-        this.loanTracker.killLoansForLocal(instr.place.local);
+        // Spec §12.2 lexical containment / §12.6 #3: dropping a whole
+        // local that a spawned task captured (a live spawn-pinned
+        // boundary loan rooted at it) would destroy storage the task
+        // still references — the task handle has not been consumed by
+        // await/cancel yet. Validated BEFORE the checks below.
+        this.loanTracker.validateSpawnPinnedDrop(instr.place, span);
+        // Spec §9.7.5 drop-time implicit loan: a drop while a loan
+        // covering the place is still live destroys observed storage —
+        // a hard E0701 conflict (the previous behavior silently erased
+        // live loans here via killLoansForLocal, accepting
+        // dangling-after-finalize programs). Scoped per spec to
+        // GLUE-OWNING types: a glue-free drop destroys nothing, so a
+        // live loan at such a drop is not a conflict. Skipped when the
+        // very next instruction in this block overwrites the same
+        // place — the drop-elaborator's drop-of-old insert
+        // — because the overwrite's own §9.7.2 write check reports
+        // that conflict with the user-visible assignment span.
+        if (
+          !this.nextInstrOverwritesPlace(blockId, instrIdx, instr.place) &&
+          this.dropOwnsGlue(instr.place)
+        ) {
+          this.loanTracker.validateDrop(instr.place);
+        }
         break;
       }
       case "Call": {
@@ -920,7 +1884,7 @@ export class RegionGraph {
           this.validateOperandRead(arg, span);
         }
         this.loanTracker.validateWrite(instr.dest, span);
-        // Spec §7.3.3 / audit §2.7: loop-iteration borrows must not
+        // Spec §7.3.3: loop-iteration borrows must not
         // escape into call arguments that can store them.
         const argLocals: LocalId[] = [];
         for (const arg of instr.args) {
@@ -943,7 +1907,7 @@ export class RegionGraph {
         }
         if (instr.kind === "Return") {
           this.validateOperandRead(instr.value, span);
-          // Spec §9.7.4 / audit §2.12: reject returning a ref to a
+          // Spec §9.7.4: reject returning a ref to a
           // frame-local place.
           if (instr.value.kind === "Use" && instr.value.place.projections.length === 0) {
             this.loanTracker.validateReturnLocalRef(instr.value.place.local, span);

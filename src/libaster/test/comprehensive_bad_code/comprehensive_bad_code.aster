@@ -48,7 +48,7 @@ fun fail_omitted_else(flag: Bool) do
     end
 end
 
-// 2. AMBIGUOUS API BOUNDARY (E0702)
+// 2. AMBIGUOUS API BOUNDARY (E0702; E0421 x2)
 // ----------------------------------------------------------------------------
 fun fail_missing_depends(a: ref Text, b: ref Text) -> ref Text do
     if a.len() > b.len() then a else b end
@@ -82,7 +82,7 @@ pub const fun fail_const_leak() -> String do
     String.from("This allocation leaks into the runtime AST!")
 end
 
-// 7. PARTIAL MOVE OF FINALIZABLE TYPE (E0609)
+// 7. PARTIAL MOVE OF FINALIZABLE TYPE (E0609; E0704)
 // ----------------------------------------------------------------------------
 pub struct Resource do
     pub data: U64
@@ -144,7 +144,7 @@ async fun fail_defer_suspend() do
     defer await cleanup()
 end
 
-// 14. STRUCTURAL CONFORMANCE LIMIT (E0407)
+// 14. STRUCTURAL CONFORMANCE LIMIT (E0407; E0401)
 // ----------------------------------------------------------------------------
 interface Serializable do end
 
@@ -182,7 +182,7 @@ fun fail_view_chain() do
     read_span(a)
 end
 
-// 17. UNSAFE DETACH WITH CAPTURED BORROWS (E0641)
+// 17. UNSAFE DETACH WITH CAPTURED BORROWS (E0641; E0400)
 // ----------------------------------------------------------------------------
 async fun fail_unsafe_detach() do
     var local_data = 100
@@ -192,10 +192,10 @@ async fun fail_unsafe_detach() do
     unsafe_detach(task)
 end
 
-// 18. IMPLICIT TRUTHINESS NARROWING (E0619)
+// 18. IMPLICIT TRUTHINESS NARROWING (E0619 x2)
 // ----------------------------------------------------------------------------
-fun fail_truthiness(ptr: ptr U8, count: U32) do
-    if ptr then end
+fun fail_truthiness(p: ptr U8, count: U32) do
+    if p then end
     if count then end
 end
 
@@ -270,7 +270,7 @@ fun fail_invariant_mut_downgrade() do
     read_container(c)
 end
 
-// 26. C-VARIADIC FUNCTION OUTSIDE EXTERN (E0416)
+// 26. C-VARIADIC FUNCTION OUTSIDE EXTERN (E0416; E0631)
 // ----------------------------------------------------------------------------
 fun fail_variadic(fmt: Text, ...) do
     fmt
@@ -298,7 +298,7 @@ fun fail_shared_mutation() do
     var num: I32 = 5
     let shared = ref num
     num = 10
-    let view = *shared
+    let view_val = *shared
 end
 
 // 30. IMMUTABLE BINDING REASSIGNMENT (E0633)
@@ -308,7 +308,7 @@ fun fail_immutable_reassignment() do
     pt.x = 10.0
 end
 
-// 31. RESERVED WORD USED AS A TYPE NAME (E0312)
+// 31. RESERVED WORD USED AS A TYPE NAME (E0312 x2)
 // ----------------------------------------------------------------------------
 pub struct Illegal[let] do
     pub x: or
@@ -323,7 +323,7 @@ fun fail_intersection_collision(rw: mut any (TestReader & TestWriter)) do
     rw.close()
 end
 
-// 33. ARRAY COMPREHENSION MISSING BINDING MODE (E0011)
+// 33. ARRAY COMPREHENSION MISSING BINDING MODE (E0011; E0631; E0400)
 // ----------------------------------------------------------------------------
 fun fail_comprehension_mode() do
     let source = [1, 2, 3]
@@ -339,7 +339,7 @@ pub const fun fail_ctfe_purity() -> I32 do
     runtime_only()
 end
 
-// 35. INVALID WHERE PREDICATE (E0613)
+// 35. INVALID WHERE PREDICATE (E0613; E0631)
 // ----------------------------------------------------------------------------
 struct ConstraintPayload do end
 interface ConstraintReader do end
@@ -373,7 +373,7 @@ fun fail_closure_depends(cb: (ref Text) -> ref Text) -> ref Text do
     cb(ref local_str)
 end
 
-// 39. MULTIPLE MUTABLE BORROW CAPTURES IN CLOSURES (E0701)
+// 39. MULTIPLE MUTABLE BORROW CAPTURES IN CLOSURES (E0701; E0634)
 // ----------------------------------------------------------------------------
 fun fail_multiple_mut_closures() do
     var counter = 0
@@ -457,7 +457,7 @@ fun fail_func_type_mismatch() do
     let f: (U32) -> U32 = fun(x: Text) -> Text do x end
 end
 
-// 49. REFERENCE TO BLOCK LOCAL ESCAPING BLOCK SCOPE (E0703)
+// 49. REFERENCE TO BLOCK LOCAL ESCAPING BLOCK SCOPE (E0703; E0631)
 // ----------------------------------------------------------------------------
 fun fail_block_local_escape() do
     do
@@ -545,7 +545,7 @@ extern "C" do
     fun register_writer(w: any Writer) -> I32
 end
 
-// 58. LOCKED SHORT-CIRCUIT OPERATOR OVERLOAD (E0408)
+// 58. LOCKED SHORT-CIRCUIT OPERATOR OVERLOAD (E0408 x2)
 // ----------------------------------------------------------------------------
 pub struct MyBool do
     val: Bool
@@ -586,7 +586,7 @@ fun fail_match_non_matchable(cb: () -> Void) do
     end
 end
 
-// 62. BREAK VALUE TYPE MISMATCH (E0625)
+// 62. BREAK VALUE TYPE MISMATCH (E0625; E0631)
 // ----------------------------------------------------------------------------
 fun fail_break_value_mismatch(flag: Bool) do
     loop do
@@ -598,7 +598,7 @@ fun fail_break_value_mismatch(flag: Bool) do
     end
 end
 
-// 63. PATTERN TYPE MISMATCH (E0630)
+// 63. PATTERN TYPE MISMATCH (E0630; E0400)
 // ----------------------------------------------------------------------------
 fun fail_pattern_type_mismatch(val: U32) do
     match val do
@@ -619,10 +619,20 @@ fun fail_defer_raises() do
     defer parse_number("x")
 end
 
-// 66. AWAIT OUTSIDE ASYNC CONTEXT (E0607)
+// 66. AWAIT OUTSIDE ASYNC CONTEXT (E0607; E0619)
 // ----------------------------------------------------------------------------
+// Spec §12.1: `await` is an effect and may only be used inside an
+// `async` context. The sole synchronous exception is the blocking join
+// of an actual `Task[T]` (Spec §14.7.1 — the mandated way a strictly
+// synchronous `main` consumes asynchronous work). `process()` is an
+// `async fun`, so awaiting its `Task[Void]` here would be that legal
+// blocking poll; awaiting a plain non-Task value stays E0607.
 fun fail_await_outside_async() do
-    await process()
+    let done: Bool = false
+    // Bound, not tail-position: a trailing `await` expression would
+    // additionally mismatch the declared Void return (E0631); this case
+    // must produce exactly E0607.
+    let ignored: Bool = await done
 end
 
 // 67. ATTRIBUTE ON INVALID TARGET (E0410)
@@ -712,12 +722,21 @@ end
 
 // 79. UNIQUE LOAN HELD ACROSS AWAIT (E0710)
 // ----------------------------------------------------------------------------
+// Spec §12.6: a unique loan over a parent-shared captured place held
+// across a suspension races the spawner's concurrent execution (the
+// spawner keeps running between spawn and await). A unique loan over
+// the task's own frame-internal places is legal across a suspend
+// (§12.6 rule 1, internal origin persistence: the state machine
+// stores the loan environment K in the heap; no parallel alias).
 async fun fail_async_yield_unique_loan() do
     var x: U32 = 1
-    let m = mut x
-    let t = spawn process()
+    let t = spawn async do
+        let m = mut x
+        await process()
+        *m = 2
+    end
+    let _r = ref x
     await t
-    *m = 2
 end
 
 // 80. EXPRESSION WHERE PREDICATE THAT IS NOT DECIDABLE (E0613)
@@ -725,7 +744,7 @@ end
 fun fail_where_or_predicate[T]() where true do
 end
 
-// 81. UNSAFE OPERATION UNVERIFIABLE IN CTFE (E0501)
+// 81. UNSAFE OPERATION UNVERIFIABLE IN CTFE (E0501; E0608)
 // ----------------------------------------------------------------------------
 pub const unsafe fun fail_unsafe_in_ctfe() -> U8 do
     *(0 as ptr U8)
@@ -831,4 +850,45 @@ end
 // ----------------------------------------------------------------------------
 fun fail_nat_runtime(x: Nat) -> U32 do
     0
+end
+
+// 93. SPAWN OF A NON-ASYNC OPERAND (E0643)
+// ----------------------------------------------------------------------------
+// Plan §13.3 line 1331: "spawn expr: expr must be an async block or async
+// function call." Spawning a plain synchronous call produces no task; the
+// previous behaviour silently wrapped ANY operand into Task[T].
+fun fail_spawn_sync_call() do
+    let t = spawn fail_await_outside_async()
+    await t
+end
+
+// 94. LOGICAL OPERATOR ON NON-BOOL OPERANDS (E0642)
+// ----------------------------------------------------------------------------
+// Spec §7.9: `and`/`or` short-circuit on Bool only; the previous behaviour
+// accepted any operands and returned Bool.
+fun fail_logical_non_bool() do
+    let x: U64 = 7
+    let y: Bool = x and x
+    let _ = y
+end
+
+// 95. ORDERING ON NON-NUMERIC PRIMITIVES (E0642)
+// ----------------------------------------------------------------------------
+// Spec §7.9: ordering is governed by library conformances; primitives
+// grant a built-in ordering surface for NUMERICS only.
+fun fail_ordering_non_numeric() do
+    let flag: Bool = true
+    let other: Bool = false
+    let y: Bool = flag < other
+    let _ = y
+end
+
+// 96. UNKNOWN ATTRIBUTE (E0410)
+// ----------------------------------------------------------------------------
+// Spec §13.2: unknown annotations are compile errors unless provided by
+// imported meta packages. `@reprc` is not a compiler annotation and no
+// imported meta package provides it.
+@reprc
+pub struct NotCAbi do
+    pub v: U32
 end

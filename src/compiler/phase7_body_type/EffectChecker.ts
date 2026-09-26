@@ -488,12 +488,17 @@ export class EffectChecker {
    * Per Spec §7.4: an `await` inside a `defer` body is forbidden;
    * emit `E0604`.
    *
-   * Master Plan §17.13 requires a blocking wait on `Task[T]` in
-   * synchronous functions (including `main`) so the process does not
-   * exit while a root task is PENDING. `await` of a `Task[T]` is
-   * therefore legal in ordinary function bodies (blocking poll).
-   * `await` of a non-Task value outside `async fun` / `async do` is
-   * still `E0607` (Spec §12.1 / comprehensive_bad_code case 66).
+   * Per Spec §12.1: "`await` is an effect and may only be used inside
+   * an `async` context." Spec §14.7.1 additionally mandates that `main`
+   * is strictly synchronous while executables must still drive
+   * asynchronous work through primitives that "explicitly block the
+   * main thread to poll tasks to completion". The blocking join of a
+   * real `Task[T]` (Spec §12.7.2 join hooks, lowered to the runtime's
+   * `_aster_await_task`) is that mandated synchronous consumption path,
+   * so `await` of a `Task[T]` in an ordinary synchronous function body
+   * is legal (blocking poll). `await` of a non-Task value outside
+   * `async fun` / `async do` remains `E0607` (Spec §12.1 /
+   * comprehensive_bad_code case 66).
    *
    * @param span          - The source span of the `await` expression.
    * @param operandIsTask - Whether the awaited operand's type is `Task[_]`.
@@ -591,8 +596,50 @@ export class EffectChecker {
           }
         }
       }
+      if (this.errorTypesCompatible(declared, raisedType)) {
+        return true;
+      }
     }
     return false;
+  }
+
+  /**
+   * Whether a raised error type is compatible with one declared entry,
+   * applying the Spec §6.6 variant-injection rule: raising an ISOLATED
+   * VARIANT (`raise IOError.FileNotFound`) is legal where the parent
+   * ENUM (`raises IOError`) is declared, and vice versa — the variant
+   * injects losslessly into its parent enum. The enum's type arguments
+   * must agree pairwise (Error-typed args stay the recovery wildcard),
+   * mirroring the ExprChecker injection-compatibility rule.
+   */
+  private errorTypesCompatible(a: TypeId, b: TypeId): boolean {
+    const aRepr: TypeRepr = this.interner.resolve(a);
+    const bRepr: TypeRepr = this.interner.resolve(b);
+    if (aRepr.kind === "EnumVariant" && bRepr.kind === "Enum") {
+      return aRepr.enumDefId === bRepr.defId && this.enumArgsCompatible(aRepr.args, bRepr.args);
+    }
+    if (aRepr.kind === "Enum" && bRepr.kind === "EnumVariant") {
+      return aRepr.defId === bRepr.enumDefId && this.enumArgsCompatible(aRepr.args, bRepr.args);
+    }
+    return false;
+  }
+
+  private enumArgsCompatible(aArgs: readonly TypeId[], bArgs: readonly TypeId[]): boolean {
+    if (aArgs.length !== bArgs.length) {
+      return false;
+    }
+    for (let i: number = 0; i < aArgs.length; i += 1) {
+      if (aArgs[i] === bArgs[i]) {
+        continue;
+      }
+      const aRepr: TypeRepr = this.interner.resolve(aArgs[i]!);
+      const bRepr: TypeRepr = this.interner.resolve(bArgs[i]!);
+      if (aRepr.kind === "Error" || bRepr.kind === "Error") {
+        continue;
+      }
+      return false;
+    }
+    return true;
   }
 
   /**
@@ -621,6 +668,9 @@ export class EffectChecker {
             return true;
           }
         }
+      }
+      if (this.errorTypesCompatible(handled, raisedType)) {
+        return true;
       }
     }
     return false;

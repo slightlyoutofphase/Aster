@@ -1,6 +1,6 @@
 module const_fun_quick_test
 
-use core.meta.ast.{TypeNode}
+use core.meta_ast.{TypeNode}
 use std.{println}
 
 pub const fun try_it(a: Usize) -> Usize do

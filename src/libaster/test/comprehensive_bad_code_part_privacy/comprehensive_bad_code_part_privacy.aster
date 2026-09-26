@@ -9,7 +9,7 @@ use test.comprehensive_bad_code_part_privacy.a_privacy_macro.{inject_secret_call
 fun hidden_secret() do
 end
 
-// 1. DECLARATION-SITE VISIBILITY (E0404)
+// 1. DECLARATION-SITE VISIBILITY (E0404; E0400)
 fun fail_decl_site_visibility() do
     #{inject_secret_call()}
 end

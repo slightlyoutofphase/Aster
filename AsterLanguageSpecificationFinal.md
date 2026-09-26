@@ -2269,19 +2269,19 @@ end
 
 ### 12.4 Actor Interoperability and State Isolation
 
-Aster does not require a complex, heavyweight `actor` keyword because its core type capabilities—`Send`, `Share`, and exclusive `mut`—mathematically encompass the actor model.
+Aster does not require a complex, heavyweight `actor` keyword because its core thread safety rulesets—specifically the compiler-enforced `Send` (thread transferability) and `Share` (concurrent reference sharing) concepts, along with exclusive `mut`—mathematically encompass the actor model. (Crucially, there is no library-level literal `Send` or `Share` interface in Aster; what `Send` and `Share` represent are wholly internal thread safety **CONCEPTS** / **RULESETS** enforced deterministically by the compiler itself.)
 
 An "Actor" is simply an encapsulation of mutable state accessed via an asynchronous message queue. Aster enforces thread safety entirely at compile time via structural isolation.
 
 ```aster
-// 1. Isolated State (not Send or Share)
+// 1. Isolated State (violates thread safety transfer/sharing rulesets; not thread-safe for transfer or concurrent sharing)
 struct CounterState do
     count: U64 = 0
 end
 
 // 2. The Actor Interface
 pub struct CounterActor do
-    // The channel sender is thread-safe (Send/Share)
+    // The channel sender satisfies internal thread safety transfer and sharing rulesets
     channel: Sender[U64]
 end
 
@@ -2316,7 +2316,7 @@ end
 
 ### Rules
 - **Thread Safety via Exclusivity:** By defining `CounterState` without interior mutability (`MutBypass`) and passing it by value into the `spawn move async` block, the compiler strictly verifies that the single background task has absolute, exclusive `mut` ownership of the state. Data races are mathematically impossible.
-- **`Send` and `Share` Capability Boundaries:** The resulting `CounterActor` contains only a `Sender` (which structurally derives `Send` and `Share` from the standard library). Thus, the `CounterActor` itself can be freely passed between OS threads.
+- **`Send` and `Share` Thread Safety Rulesets:** There is no library-level literal `Send` or `Share` interface in Aster. The equivalent of what those represent in other programming languages are rather intended to be literally thread safety **CONCEPTS** / **RULESETS** that are wholly and deterministically enforced by any Aster compiler/transpiler internally. The resulting `CounterActor` contains only a `Sender`, which structurally satisfies the compiler's internal `Send` and `Share` safety rulesets (due to the absence of unshared interior mutability like `MutBypass`). Thus, the `CounterActor` itself can be freely passed between OS threads.
 - **No Shared Mutability Hell:** Because Aster forbids implicit shared mutability, developers do not need to wrap everything in `Arc[Mutex[T]]`. The type system naturally drives developers toward message-passing (actors) for shared state, while retaining compile-time validation that no underlying memory bounds are violated.
 
 ### 12.5 The Detach Boundary and Schedulers

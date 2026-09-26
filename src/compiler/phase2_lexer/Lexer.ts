@@ -228,6 +228,17 @@ function scanTokens(s: LexState): void {
       continue;
     }
 
+    // --- Byte-string literals (§8.5, Spec §18 `ByteLiteral`) ---
+    // `b"` is a distinct token start. It MUST be tested before the identifier
+    // branch: `b` is a valid XID_Start character, so deferring to
+    // `scanIdentifier` would consume the `b` and leave a bare string literal,
+    // making every byte-string literal unreachable (Plan §8.5 mandates
+    // `b"..."` as a literal form).
+    if (ch === "b" && s.src.charAt(s.pos + 1) === '"') {
+      scanByteString(s);
+      continue;
+    }
+
     // --- Identifiers / keywords ---
     if (isXidStart(cp)) {
       scanIdentifier(s);
@@ -240,13 +251,9 @@ function scanTokens(s: LexState): void {
       continue;
     }
 
-    // --- String / byte-string / char literals ---
+    // --- String / char literals ---
     if (ch === '"') {
       scanString(s);
-      continue;
-    }
-    if (ch === "b" && s.src.charAt(s.pos + 1) === '"') {
-      scanByteString(s);
       continue;
     }
     if (ch === "'") {
@@ -517,14 +524,16 @@ function scanIdentifier(s: LexState): void {
  */
 function scanNumber(s: LexState): void {
   const startPos: number = s.pos;
-  // Detect hex / binary prefix.
+  // Detect hex / binary prefix. Per Spec §18 the base prefixes are the
+  // lowercase `0x` / `0b` only; `0X` / `0B` is not a literal form and lexes
+  // as the integer `0` followed by an identifier (loud parse error).
   if (s.src.charAt(s.pos) === "0") {
     const next: string = s.src.charAt(s.pos + 1);
-    if (next === "x" || next === "X") {
+    if (next === "x") {
       scanHexInt(s, startPos);
       return;
     }
-    if (next === "b" || next === "B") {
+    if (next === "b") {
       scanBinaryInt(s, startPos);
       return;
     }
@@ -540,7 +549,7 @@ function scanNumber(s: LexState): void {
  * @param startPos - The position of the leading `0`.
  */
 function scanHexInt(s: LexState, startPos: number): void {
-  // Caller confirmed `0x` / `0X` prefix.
+  // Caller confirmed the lowercase `0x` prefix.
   s.pos += 2;
   let digits: string = "";
   while (s.pos < s.src.length) {
@@ -876,11 +885,42 @@ function scanString(s: LexState): void {
 }
 
 /**
+ * Append the UTF-8 encoding of a Unicode scalar value to a byte buffer.
+ *
+ * Used by `scanByteString` to store raw (non-escape) characters under the
+ * strings' "store as raw UTF-8" rule (Plan §8.5). The scalar is assumed
+ * valid: the lexer entry rejects non-UTF-8 sources (E0001) and `decodeEscape`
+ * rejects surrogate/oversized escapes, so a lone surrogate cannot reach here.
+ *
+ * @param cp    - The Unicode scalar value.
+ * @param bytes - The buffer to append the 1–4 encoded bytes to.
+ */
+function encodeUtf8CodePoint(cp: number, bytes: number[]): void {
+  if (cp < 0x80) {
+    bytes.push(cp);
+  } else if (cp < 0x800) {
+    bytes.push(0xc0 | (cp >> 6), 0x80 | (cp & 0x3f));
+  } else if (cp < 0x10000) {
+    bytes.push(0xe0 | (cp >> 12), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
+  } else {
+    bytes.push(
+      0xf0 | (cp >> 18),
+      0x80 | ((cp >> 12) & 0x3f),
+      0x80 | ((cp >> 6) & 0x3f),
+      0x80 | (cp & 0x3f),
+    );
+  }
+}
+
+/**
  * Scan a byte-string literal `b"..."`.
  *
- * Per §8.5: same escapes as strings, but `\u{...}` sequences must be ≤ 255
- * (range-checking delegated to typechecking per the §18 note). Escapes are
- * resolved to a `Uint8Array`.
+ * Per Plan §8.5: same as strings but restricted — a `\u{...}` escape must
+ * resolve to a value ≤ 255 (the escape denotes a single byte); a larger value
+ * is a loud `E0002` lex error, never a silent truncation. Raw (non-escape)
+ * characters are stored as their UTF-8 bytes — the same storage rule strings
+ * use ("store as raw UTF-8"); the ≤ 255 gate is scoped to `\u{...}` escapes
+ * only. The result is a `Uint8Array`.
  *
  * @param s - The lexer state.
  */
@@ -898,11 +938,23 @@ function scanByteString(s: LexState): void {
       return;
     }
     if (ch === "\\") {
+      const escapeStart: number = s.pos;
       const decoded: string = decodeEscape(s);
       if (decoded.length !== 0) {
         for (const c of decoded) {
           const cp: number = c.codePointAt(0) ?? 0;
-          bytes.push(cp & 0xff);
+          // Plan §8.5: byte-string `\u{...}` escapes must resolve to ≤ 255.
+          // Fail loudly instead of silently truncating the value mod 256.
+          if (cp > 0xff) {
+            recordError(
+              s,
+              "E0002",
+              `Unicode escape in byte string resolves to U+${cp.toString(16).toUpperCase()}; byte-string escapes must be ≤ 0xFF`,
+              escapeStart,
+            );
+            continue;
+          }
+          bytes.push(cp);
         }
       }
       continue;
@@ -919,9 +971,12 @@ function scanByteString(s: LexState): void {
       emitLiteral(s, "ByteLit", text, lit, s.pos);
       return;
     }
-    const cp: number = ch.codePointAt(0) ?? 0;
-    bytes.push(cp & 0xff);
-    s.pos += 1;
+    // Raw character: derive the full code point from the source (combining
+    // surrogate pairs — `charAt(...).codePointAt(0)` would see only the lone
+    // high surrogate of an astral char) and store its UTF-8 bytes.
+    const cp: number = s.src.codePointAt(s.pos) ?? 0;
+    encodeUtf8CodePoint(cp, bytes);
+    s.pos += cp > 0xffff ? 2 : 1;
   }
   recordError(s, "E0006", "Unterminated byte string literal (end of file)", startPos);
   const text: string = s.src.slice(startPos, s.pos);
@@ -1187,7 +1242,15 @@ function scanPunctuation(s: LexState): void {
 const PUNCT_OPERATORS: readonly TokenKind[] = [
   // 4-char
   "..=",
-  // 3-char
+  // 3-char. Within the group, the `=`-suffixed forms MUST precede the wrap
+  // operators they extend: `+%=` starts with the 2-char `+%`, so a table that
+  // lists `+%` first would always prefix-match the shorter token and leave
+  // `+%=` / `-%=` / `*%=` unreachable (§3.6 / §18 wrap-assignment operators).
+  "+%=",
+  "-%=",
+  "*%=",
+  "<<=",
+  ">>=",
   "...",
   "::",
   "=>",
@@ -1195,11 +1258,6 @@ const PUNCT_OPERATORS: readonly TokenKind[] = [
   "+%",
   "-%",
   "*%",
-  "+%=",
-  "-%=",
-  "*%=",
-  "<<=",
-  ">>=",
   // 2-char
   "..",
   "==",

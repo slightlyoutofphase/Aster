@@ -12,7 +12,7 @@ use core.{
     BitAndAssign, BitOrAssign, BitXorAssign, ShlAssign, ShrAssign,
 	Equatable, Less, Greater, LessEq, GreaterEq
 }
-use core.meta.ast.{Decl, Ident, Expr}
+use core.meta_ast.{Decl, Ident, Expr}
 
 /*
  * ============================================================================

@@ -153,10 +153,15 @@ function resolveTypeReprInternal(
     }
     case "Array": {
       const elem: TypeId = resolveTypeNodeWithScope(node.elem, moduleScope, checker, interner);
-      let length: bigint = 0n;
-      if (node.length.kind === "IntLit") {
-        length = node.length.value;
-      }
+      // Resolve the length through the signature checker's const-length
+      // evaluator: literal and const-foldable length expressions fold
+      // immediately; const item / const-generic lengths are recorded for
+      // re-evaluation at layout time (deferral marker) instead of
+      // silently collapsing to an empty-array length that was never
+      // declared (Master Plan §3).
+      const placeholder: TypeRepr = { kind: "Array", elem, length: 0n };
+      const arrayTypeId: TypeId = interner.intern(placeholder);
+      const length: bigint = checker.resolveArrayLength(node.length, arrayTypeId);
       return { kind: "Array", elem, length };
     }
     case "Fn": {
@@ -211,9 +216,17 @@ function resolveTypeReprInternal(
       }
       return { kind: "StructRecord", fields, open: node.open };
     }
+    case "Where": {
+      // Spec §6.9: a where-qualified type in a
+      // local-annotation position (`let s: any Sequence where Element == U32 = x`)
+      // converts its clauses into the base existential's assocBounds via
+      // the shared Phase 5 producer. The previous handler returned the
+      // Error repr here, poisoning the entire body with F0014.
+      const baseRepr: TypeRepr = resolveTypeReprInternal(node.base, moduleScope, checker, interner);
+      return checker.applyExistentialAssocBounds(baseRepr, node.clauses);
+    }
     case "Infer":
     case "Unquote":
-    case "Where":
     case "ErrorType":
       return errorType();
   }

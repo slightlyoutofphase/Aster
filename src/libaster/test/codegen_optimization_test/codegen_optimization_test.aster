@@ -111,7 +111,7 @@ pub fun main() -> Void do
     // elided; the observable values are fixed by semantics.
     let data: [Usize; 4] = [5, 10, 15, 20]
     let pair: Usize = data[0] + data[3]
-    let window: Span[Usize] = data[1..3]
+    let window: ref Span[Usize] = data[1..3]
     println("{}", pair)
     println("{}", window.len)
     println("{}", window[0] + window[1])

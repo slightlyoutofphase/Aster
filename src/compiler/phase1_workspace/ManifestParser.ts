@@ -748,12 +748,46 @@ function tokenDescription(tok: ManifestToken): string {
 function validateManifestRecord(
   obj: JsonValue & { readonly kind: "object" },
 ): Result<PackageManifest, ManifestParseError> {
+  // Duplicate keys are LOUD E0307s, not first-write-wins
+  // silent dedup — a duplicated key means the author believes two
+  // different things about the package (e.g. two `hash` fields), and
+  // silently picking one is exactly the ambiguity a manifest exists
+  // to prevent.
   const fields: Map<string, JsonValue> = new Map();
   for (const f of obj.fields) {
-    // First-write-wins semantics (duplicate keys are silently deduped rather
-    // than raising an error, matching JSON5 convention).
-    if (!fields.has(f.key)) {
-      fields.set(f.key, f.value);
+    if (fields.has(f.key)) {
+      return err<ManifestParseError, PackageManifest>({
+        code: "E0307",
+        message: `manifest has a duplicate field \`${f.key}\``,
+        line: 1,
+        column: 1,
+      });
+    }
+    fields.set(f.key, f.value);
+  }
+  // Unknown fields are LOUD E0307s, never accepted silently. The
+  // manifest schema (Spec §14.6.1) is closed: a misspelled field name
+  // (e.g. `depedencies`) must produce a diagnostic naming the unknown key,
+  // because silently dropping it hides the author's intent behind a
+  // misleading required-field error, and silently accepting an unrecognized
+  // key hides configuration drift.
+  const KNOWN_MANIFEST_FIELDS: ReadonlySet<string> = new Set([
+    "name",
+    "hash",
+    "version",
+    "target",
+    "modules",
+    "dependencies",
+    "meta_capabilities",
+  ]);
+  for (const f of obj.fields) {
+    if (!KNOWN_MANIFEST_FIELDS.has(f.key)) {
+      return err<ManifestParseError, PackageManifest>({
+        code: "E0307",
+        message: `manifest has an unknown field \`${f.key}\` (known fields: ${Array.from(KNOWN_MANIFEST_FIELDS).join(", ")})`,
+        line: 1,
+        column: 1,
+      });
     }
   }
 
@@ -844,7 +878,16 @@ function validateManifestRecord(
     });
   }
   const dependencies: Map<string, { readonly version: string; readonly hash: string }> = new Map();
+  const KNOWN_DEPENDENCY_FIELDS: ReadonlySet<string> = new Set(["version", "hash"]);
   for (const depField of depsValue.fields) {
+    if (dependencies.has(depField.key)) {
+      return err<ManifestParseError, PackageManifest>({
+        code: "E0307",
+        message: `manifest has a duplicate dependency \`${depField.key}\``,
+        line: 1,
+        column: 1,
+      });
+    }
     if (depField.value.kind !== "object") {
       return err<ManifestParseError, PackageManifest>({
         code: "E0307",
@@ -880,6 +923,16 @@ function validateManifestRecord(
       version: versionField.value.value,
       hash: hashField.value.value,
     });
+    for (const depSubField of depObj) {
+      if (!KNOWN_DEPENDENCY_FIELDS.has(depSubField.key)) {
+        return err<ManifestParseError, PackageManifest>({
+          code: "E0307",
+          message: `dependency ${JSON.stringify(depField.key)} has an unknown field \`${depSubField.key}\` (known fields: version, hash)`,
+          line: 1,
+          column: 1,
+        });
+      }
+    }
   }
 
   const capsValue: JsonValue | undefined = fields.get("meta_capabilities");
@@ -930,6 +983,31 @@ function validateManifestRecord(
     filesystem: fsField.value.value,
     network: netField.value.value,
   };
+  const KNOWN_CAPABILITY_FIELDS: ReadonlySet<string> = new Set([
+    "read_env",
+    "filesystem",
+    "network",
+  ]);
+  const seenCapabilityFields: Set<string> = new Set();
+  for (const capField of capsObj) {
+    if (seenCapabilityFields.has(capField.key)) {
+      return err<ManifestParseError, PackageManifest>({
+        code: "E0307",
+        message: `manifest field \`meta_capabilities\` has a duplicate field \`${capField.key}\``,
+        line: 1,
+        column: 1,
+      });
+    }
+    seenCapabilityFields.add(capField.key);
+    if (!KNOWN_CAPABILITY_FIELDS.has(capField.key)) {
+      return err<ManifestParseError, PackageManifest>({
+        code: "E0307",
+        message: `manifest field \`meta_capabilities\` has an unknown field \`${capField.key}\` (known fields: read_env, filesystem, network)`,
+        line: 1,
+        column: 1,
+      });
+    }
+  }
 
   return ok<PackageManifest, ManifestParseError>({
     name,

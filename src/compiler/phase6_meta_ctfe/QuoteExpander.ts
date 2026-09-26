@@ -2,7 +2,7 @@
  * @file QuoteExpander.ts
  * @module asterc.phase6.quote
  *
- * Quote-to-MIR compiler (Master Plan §12.3, remediation Phase 4).
+ * Quote-to-MIR compiler (Master Plan §12.3).
  *
  * Sole owner of quote semantics: exhaustive structural traversal of quoted
  * AST from {@link AstNodes}, emission of self-contained constructor MIR that
@@ -62,7 +62,7 @@ import {
   makeSynthesizedProvenance,
 } from "./HygieneContext";
 import { type AstHandleId, type MetaValue, metaUnit } from "./MetaVm";
-import { notFound, type NotFound, type LookupResult, ok } from "../common/Result";
+import { notFound, type NotFound, type LookupResult, ok, err, type Result } from "../common/Result";
 
 // ---------------------------------------------------------------------------
 // Category / variant encoding for AST_ARENA_CONSTRUCT
@@ -106,7 +106,7 @@ export type QuoteCategoryCodeValue = (typeof QuoteCategoryCode)[keyof typeof Quo
 
 /**
  * Typed MIR-emission surface used by {@link QuoteExpander} while compiling
- * a quote into constructor MIR (remediation Phase 4 item 3).
+ * a quote into constructor MIR.
  *
  * Implemented by CfgBuilder (or a thin adapter). QuoteExpander never touches
  * CfgBuilder internals beyond this interface.
@@ -397,7 +397,7 @@ export class QuoteExpander {
 
   /**
    * Execute the single compiler-internal AST-arena construction primitive
-   * (remediation Phase 5 item 3 / Master Plan §12.3).
+   * Master Plan §12.3).
    *
    * MetaVm evaluates constructor MIR operands first, then delegates here with
    * only the evaluated field values and the active expansion context. This is
@@ -406,19 +406,20 @@ export class QuoteExpander {
    * @param category - Stable {@link QuoteCategoryCode} integer.
    * @param variant  - Discriminated-union `kind` string (or helper tag).
    * @param fields   - Deterministic ordered field MetaValues (children first).
-   * @returns Typed arena handle / AstList MetaValue, or Unit on error.
+   * @returns `ok` with the typed arena handle / AstList MetaValue, or
+   *          `err` with the fault message. Malformed quote synthesis is
+   *          an evaluator fault (E0505), never a silent Unit.
    */
   public executeArenaConstruct(
     category: number,
     variant: string,
     fields: readonly MetaValue[],
-  ): MetaValue {
+  ): Result<MetaValue, string> {
     try {
-      return this.materializeConstruct(category, variant, fields);
+      return ok<MetaValue, string>(this.materializeConstruct(category, variant, fields));
     } catch (e: unknown) {
       const msg: string = e instanceof Error ? e.message : String(e);
-      void msg;
-      return metaUnit();
+      return err<string, MetaValue>(msg);
     }
   }
 
@@ -2107,14 +2108,18 @@ export class QuoteExpander {
         }
         return { kind: "ErrorType", span };
       }
-      case "Where":
+      case "Where": {
         return {
           kind: "Where",
           base: this.asTypeNode(this.payloadOf(fields[0])),
-          // Where clause details live on the enclosing declaration.
-          clauses: [],
+          // Decode the clause list (field 1). Absent
+          // for payloads recorded before the clauses were encoded.
+          clauses: this.isAbsent(fields[1])
+            ? []
+            : this.listPayloads(fields[1]).map((p) => this.asWhereClause(p)),
           span,
         };
+      }
       case "ErrorType":
         return { kind: "ErrorType", span };
       default:
@@ -2609,7 +2614,7 @@ export class QuoteExpander {
 
   /**
    * Compile `quote do … end` into constructor MIR via `emitter`
-   * (remediation Phase 4 items 4–12).
+   *.
    *
    * @param expr     - The Quote expression.
    * @param category - Result category from TypedBody.
@@ -3794,7 +3799,13 @@ export class QuoteExpander {
           emitter,
           QuoteCategoryCode.TypeNode,
           "Where",
-          [this.compileTypeNode(ty.base, emitter)],
+          [
+            this.compileTypeNode(ty.base, emitter),
+            // Encode the clauses so a quoted
+            // `any I where ...` round-trips with its bounds (previously
+            // only the base was compiled, silently dropping the bounds).
+            this.compileWhereClauseList(ty.clauses, emitter, ty.span),
+          ],
           ty.span,
         );
       case "ErrorType":

@@ -1,14 +1,14 @@
 {
     name: "test_comprehensive_bad_part_lexer",
-    hash: "0x4f7e3d6252f4d998ddd5631da6fc678c38d898a6e3e349675bd519ae03954bcd",
+    hash: "0x30be178a6a4f6b1bcb7dd33e734d5c21eadb132d5f679a1edeaebae76739651d",
     version: "1.0.0",
     target: "executable",
     modules: [
         "test.comprehensive_bad_code_part_lexer"
     ],
     dependencies: {
-        "core": { version: "^1.0.0", hash: "0xfcd8db8fbd4b02ce858c17c699e4727bb8bf983750a18de5bd786fc75e5477cf" },
-        "std": { version: "^1.0.0", hash: "0xcf41f58e3ce64b052e163790fadaab406701b0ff1ae0cc53b50ebeb5ff474727" }
+        "core": { version: "^1.0.0", hash: "0x5a1f92a4f883e4261ed319e40c03e4e483133540929ed9d899fb7999226a16f4" },
+        "std": { version: "^1.0.0", hash: "0x5fe2f71245c40a8f7108fb380369736bac90df9a6a123ac3d52d6b8f4377fd3d" }
     },
     meta_capabilities: {
         read_env: false,

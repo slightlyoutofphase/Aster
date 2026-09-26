@@ -196,9 +196,11 @@ export class SriValidator {
     files: ReadonlyMap<string, Uint8Array>,
   ): Result<string, string> {
     const computed: string = this.computeIdentityHash(manifestBytes, files);
-    if (manifest.hash === null) {
-      // No stored self-hash; return the computed value so the caller can stamp
-      // it via `aster pkg lock`.
+    if (manifest.hash === null || manifest.hash === "") {
+      // No stored self-hash (or an empty placeholder, the convention the
+      // `aster pkg lock`-first workflow uses for a not-yet-stamped
+      // manifest); return the computed value so the caller can stamp it
+      // via `aster pkg lock`.
       return ok<string, string>(computed);
     }
     if (computed === manifest.hash) {

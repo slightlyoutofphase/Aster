@@ -1,13 +1,13 @@
 {
     name: "test_comprehensive_bad_part_hash_mismatch",
-    hash: "0x881b836d2d312ce89ce09fc57adc2b9d8af620dca111096a237207fab313eceb",
+    hash: "0x964e568e0ee0cd671061b09072501646d5c9f29e35692cd6e7c7f4c34964c21b",
     version: "1.0.0",
     target: "executable",
     modules: [
         "test.comprehensive_bad_code_part_hash_mismatch"
     ],
     dependencies: {
-        "core": { version: "^1.0.0", hash: "0xfcd8db8fbd4b02ce858c17c699e4727bb8bf983750a18de5bd786fc75e5477c0" }
+        "core": { version: "^1.0.0", hash: "0xb3fb7e9a03729ce89e07220a8d605e6b60b9a88e41d1c8ce47044be64d87ad23" }
     },
     meta_capabilities: {
         read_env: false,

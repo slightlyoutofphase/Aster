@@ -3,7 +3,7 @@
  * @module asterc.amu.dumper
  *
  * Human-readable dump of a `.amu` binary via {@link AmuReader} only
- * (remediation Phase 10 items 3–5).
+ *.
  *
  * The dump path never parses an Aster AST, never reconstructs a source
  * module, and never imports the parser. All data is read through the
@@ -143,8 +143,12 @@ export function dumpAmuBytes(bytes: Uint8Array, sourceLabel: string): AmuDumpRes
   lines.push(`--- Section 3: Exports (${exports.length} entries) ---`);
   for (const ex of exports) {
     const name: string = reader.readStringAt(ex.nameStringIndex);
+    // readStringAt returns a raw string; a bad offset yields an empty or
+    // garbled read, so flag the row when the namespace cannot be decoded.
+    const modNs: string = reader.readStringAt(ex.moduleNamespaceStringIndex);
+    const modNsShown: string = modNs.length > 0 ? modNs : `<bad:${ex.moduleNamespaceStringIndex}>`;
     lines.push(
-      `  canonicalId=0x${(ex.canonicalId >>> 0).toString(16).padStart(8, "0")} (${formatCanonicalId(ex.canonicalId)}) kind=${ex.itemKind} name=${JSON.stringify(name)}`,
+      `  canonicalId=0x${(ex.canonicalId >>> 0).toString(16).padStart(8, "0")} (${formatCanonicalId(ex.canonicalId)}) kind=${ex.itemKind} name=${JSON.stringify(name)} module=${JSON.stringify(modNsShown)}`,
     );
     lines.push(
       `    signatureHash=0x${ex.signatureHash.toString(16).padStart(16, "0")} signatureOffset=${ex.signatureOffset} irBlockOffset=${ex.irBlockOffset === AMU_IR_BLOCK_SENTINEL ? "SENTINEL" : String(ex.irBlockOffset)}`,
@@ -340,7 +344,7 @@ function formatAmuTypeNode(t: AmuTypeNode): string {
     case "Span":
       return `Span[${formatAmuTypeNode(t.elem)}]`;
     case "Fn":
-      return `fn(${t.params.map(formatAmuTypeNode).join(", ")}) -> ${formatAmuTypeNode(t.ret)}`;
+      return `fn${t.genericParams.length > 0 ? `[${t.genericParams.map((g) => g.name).join(", ")}]` : ""}(${t.params.map(formatAmuTypeNode).join(", ")}) -> ${formatAmuTypeNode(t.ret)}`;
     case "Sum":
       return t.arms.map(formatAmuTypeNode).join(" | ");
     case "Never":

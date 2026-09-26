@@ -43,8 +43,9 @@ import { SYNTHETIC_SPAN } from "../common/Span";
 import type { MirBody, MirInstr, Place, Operand } from "../mir/MirNodes";
 import type { LoanTracker, LoanDiagnostic, LoanId } from "./LoanTracker";
 import type { RegionGraph } from "./RegionGraph";
-import type { TypeInterner, TypeRepr } from "../common/Types";
+import type { TypeInterner, TypeRepr, TypeId } from "../common/Types";
 import type { DefId } from "../common/Symbol";
+import type { SpawnCaptureSiteMetadata } from "./CfgBuilder";
 import { E0611_TASK_INTO_MUTBYPASS, E0701_BORROW_CONFLICT } from "./LoanTracker";
 
 /**
@@ -65,6 +66,45 @@ export { E0611_TASK_INTO_MUTBYPASS };
  * the captured region is already invalidated (§12.6).
  */
 export const E0711_SPAWN_INVALIDATED_CAPTURE: string = "E0711";
+
+/**
+ * The diagnostic code emitted when a value moved across the spawn
+ * task/thread boundary violates the Send thread safety ruleset
+ * (Master Plan §13.5.1.1 item 1 / §14.8 item 4).
+ *
+ * Canonical definition lives here (the module Plan §14.8 assigns the
+ * thread-safety rulesets to); Phase 7's ExprChecker imports and
+ * re-exports it — the same canonical-in-phase-8 pattern as
+ * {@link E0611_TASK_INTO_MUTBYPASS} (canonical in LoanTracker).
+ */
+export const E0616_SPAWN_CAPTURE_NOT_SEND: string = "E0616";
+
+/**
+ * The diagnostic code emitted when a reference shared across the spawn
+ * task/thread boundary points at a type with exposed interior
+ * mutability — a violation of the Share thread safety ruleset
+ * (Master Plan §13.5.1.1 item 2 / §14.8 item 4). Canonical definition
+ * lives here; Phase 7's ExprChecker imports and re-exports it.
+ */
+export const E0617_SPAWN_SHARED_NOT_THREAD_SAFE: string = "E0617";
+
+/**
+ One resolved field of a nominal type, as consumed by the structural
+ * thread-safety walk (Master Plan §14.8 item 4 / §13.5.1 Structural
+ * Exclusivity).
+ *
+ * `isPublic` is the seal flag: module-private fields seal the walk —
+ * the declaring module mediates all access to them — while public
+ * fields (and matchable payloads, which are recorded public) continue
+ * it. `ty` is the field's type with the type's generic arguments
+ * already substituted.
+ */
+export interface NominalFieldInfo {
+  /** Whether the field is visible outside the declaring module. */
+  readonly isPublic: boolean;
+  /** The field's type with the nominal's type arguments substituted. */
+  readonly ty: TypeId;
+}
 
 /**
  * Per-async-function context: the set of parent-local places captured
@@ -139,6 +179,25 @@ export class AsyncBorrowCheck {
   private readonly resolveDefIdName: (defId: DefId) => string | undefined;
   /** The async context. */
   private readonly asyncContext: AsyncContext;
+  /** Spawn sites with their §12.2 capture records (thread-safety gates). */
+  private readonly spawnCaptureSites: readonly SpawnCaptureSiteMetadata[];
+  /**
+   * Resolves a nominal type's PUBLIC-visible fields with generic type
+   * arguments substituted (for the structural thread-safety walk). Each
+   * field carries its `isPublic` seal flag and substituted field type.
+   */
+  private readonly resolveNominalFields: (
+    defId: DefId,
+    args: readonly TypeId[],
+  ) => readonly NominalFieldInfo[];
+  /**
+   * Plan §20.1 diagnostic exactness: spawn thread-safety violations
+   * already reported by Phase 7 (`${code}:${spanKey}:${typeId}`). The
+   * authoritative MIR-layer scan suppresses re-reports of the SAME fact
+   * (one violation, one diagnostic) while still reporting any capture
+   * Phase 7 did not see.
+   */
+  private readonly phase7SpawnViolationKeys: ReadonlySet<string>;
   /** Per-block live-Unique-loan sets at each Suspend instruction. */
   private readonly suspendLiveUnique: Map<number, LoanId[]>[] = [];
   /** The accumulated diagnostics. */
@@ -153,6 +212,12 @@ export class AsyncBorrowCheck {
    * @param interner        - The type interner (for MutBypass dest-type gating).
    * @param resolveDefIdName - Resolves a callee DefId to its source name.
    * @param asyncContext    - The async context (captured parent locals).
+   * @param spawnCaptureSites - The lowering's spawn sites with their
+   *        §12.2 capture records and owned-transfer types (Master Plan
+   *        §14.8 item 4 thread-safety gates).
+   * @param resolveNominalFields - Resolves a nominal type's fields
+   *        (public-seal flag + substituted type) for the structural
+   *        thread-safety walk.
    */
   public constructor(
     body: MirBody,
@@ -161,6 +226,12 @@ export class AsyncBorrowCheck {
     interner: TypeInterner,
     resolveDefIdName: (defId: DefId) => string | undefined,
     asyncContext: AsyncContext,
+    spawnCaptureSites: readonly SpawnCaptureSiteMetadata[] = [],
+    resolveNominalFields: (
+      defId: DefId,
+      args: readonly TypeId[],
+    ) => readonly NominalFieldInfo[] = () => [],
+    phase7SpawnViolationKeys: ReadonlySet<string> = new Set<string>(),
   ) {
     this.body = body;
     this.loanTracker = loanTracker;
@@ -168,6 +239,12 @@ export class AsyncBorrowCheck {
     this.interner = interner;
     this.resolveDefIdName = resolveDefIdName;
     this.asyncContext = asyncContext;
+    this.spawnCaptureSites = spawnCaptureSites;
+    this.resolveNominalFields = resolveNominalFields;
+    // Plan §20.1 diagnostic exactness: violations Phase 7 already
+    // reported (same code, span, and captured TypeId) are suppressed
+    // here — one violation, one diagnostic.
+    this.phase7SpawnViolationKeys = phase7SpawnViolationKeys;
   }
 
   /**
@@ -186,6 +263,11 @@ export class AsyncBorrowCheck {
   public check(): void {
     this.scanTaskIntoMutBypassCalls();
     this.scanSpawnCaptures();
+    // Master Plan §14.8 item 4: the compiler-enforced thread-safety
+    // verification for values transferred (`move`) or references shared
+    // (`ref`) across async task and thread boundaries. Spawn boundaries
+    // exist in sync functions too, so this scan runs for every body.
+    this.scanSpawnThreadSafety();
     if (!this.asyncContext.isAsync) {
       return;
     }
@@ -214,43 +296,118 @@ export class AsyncBorrowCheck {
   }
 
   /**
-   * Scan MIR `Call` sites for moves of Task-typed places that still carry
-   * live borrowed regions into MutBypass construction (§12.2.1 / E0611).
+   * Scan Call sites and aggregate constructions for moves of Task-typed
+   * places that still carry live borrowed regions into MutBypass
+   * construction (§12.2.1 / E0611).
    *
-   * Gated on the destination local's type being `MutBypass[T]` so that
-   * ordinary calls passing borrowed values are not falsely flagged. When
-   * the first argument is a `Use` of a place that still has live loans
-   * rooted at that place, {@link verifyLinearAntiLeak} emits E0611.
+   * Two consumption shapes are covered:
+   *  - a `Call` whose destination local's type is `MutBypass[T]` with a
+   *    `Use` first argument (the constructor-call shape);
+   *  - an `Assign` whose destination local's type is `MutBypass[T]` with
+   *    an `Aggregate` rvalue (the direct struct-construction shape — a
+   *    MutBypass IS its wrapped value's record).
+   *
+   * Liveness at the consumption point comes from the RegionGraph's
+   * per-instruction loan facts (`liveLoansBeforeInstr`), never the stale
+   * post-walk `loanTracker.liveLoanIds` (the old read saw the
+   * same leftover set at every site and the check could not fire). A
+   * Task-typed place whose base local carries a live loan at the
+   * consumption instruction routes to {@link verifyLinearAntiLeak}.
    */
   private scanTaskIntoMutBypassCalls(): void {
     for (const block of this.body.blocks) {
-      for (const instr of block.instructions) {
-        if (instr.kind !== "Call" || instr.args.length === 0) {
+      for (let i: number = 0; i < block.instructions.length; i++) {
+        const instr: MirInstr = block.instructions[i]!;
+        if (instr.kind === "Call" && instr.args.length > 0) {
+          // Gate on the destination local's type being MutBypass[T].
+          if (!this.isMutBypassDest(instr.dest)) {
+            continue;
+          }
+          const arg0 = instr.args[0]!;
+          if (arg0.kind !== "Use") {
+            continue;
+          }
+          if (this.taskPlaceCarriesLiveLoan(arg0.place, block.id, i)) {
+            this.verifyLinearAntiLeakAt(
+              arg0.place,
+              instr.dest,
+              block.id,
+              i,
+              instr.span ?? this.asyncContext.span,
+            );
+          }
           continue;
         }
-        // Gate on the destination local's type being MutBypass[T].
-        if (!this.isMutBypassDest(instr.dest)) {
-          continue;
-        }
-        const arg0 = instr.args[0]!;
-        if (arg0.kind !== "Use") {
-          continue;
-        }
-        const taskPlace: Place = arg0.place;
-        let hasLiveLoanOnTask: boolean = false;
-        for (const loanId of this.loanTracker.liveLoanIds) {
-          const loan = this.loanTracker.lookup(loanId);
-          if (loan !== undefined && loan.place.local === taskPlace.local) {
-            hasLiveLoanOnTask = true;
-            break;
+        if (instr.kind === "Assign" && instr.rvalue.kind === "Aggregate") {
+          if (!this.isMutBypassDest(instr.place)) {
+            continue;
+          }
+          for (const field of instr.rvalue.fields) {
+            if (field.kind !== "Use") {
+              continue;
+            }
+            if (this.taskPlaceCarriesLiveLoan(field.place, block.id, i)) {
+              this.verifyLinearAntiLeakAt(
+                field.place,
+                instr.place,
+                block.id,
+                i,
+                instr.span ?? this.asyncContext.span,
+              );
+              break;
+            }
           }
         }
-        if (!hasLiveLoanOnTask) {
-          continue;
-        }
-        this.verifyLinearAntiLeak(taskPlace, instr.dest, instr.span ?? this.asyncContext.span);
       }
     }
+  }
+
+  /**
+   * Whether the place's base local is Task-typed AND carries a live
+   * borrowed region at the given instruction (per-instruction
+   * RegionGraph liveness).
+   *
+   * Two loan shapes count (Spec §12.2 "Intrinsic Borrow Capture" /
+   * §12.2.1):
+   *  - loans ROOTED at the task local (a Task-typed borrow of the
+   *    handle itself), and
+   *  - loans HELD BY the task local — the §12.2 spawn-pinned boundary
+   *    loans, whose `holdingLocal` IS the `Task[T]` join-handle local
+   *    the CfgBuilder recorded. The previous test matched
+   *    only the rooted shape, so a task whose spawn captured a
+   *    receiver by reference (`spawn db.method()` — the boundary loan
+   *    roots at `db`, is held by the task local) carried NO visible
+   *    depends at the E0611 scan and silently entered `MutBypass`.
+   *
+   * @param place    - The consumed place.
+   * @param blockId  - The consuming instruction's block.
+   * @param instrIdx - The consuming instruction's index.
+   * @returns `true` when a live borrowed region is rooted at or held
+   *          by the task local.
+   */
+  private taskPlaceCarriesLiveLoan(place: Place, blockId: number, instrIdx: number): boolean {
+    const decl = this.body.locals[place.local];
+    if (decl === undefined) {
+      return false;
+    }
+    const repr: TypeRepr = this.interner.resolve(decl.type);
+    if (repr.kind !== "Task") {
+      return false;
+    }
+    const liveAtInstr: ReadonlySet<LoanId> = this.regionGraph.liveLoansBeforeInstr(
+      blockId,
+      instrIdx,
+    );
+    for (const loanId of liveAtInstr) {
+      const loan = this.loanTracker.lookup(loanId);
+      if (loan === undefined) {
+        continue;
+      }
+      if (loan.place.local === place.local || loan.holdingLocal === place.local) {
+        return true;
+      }
+    }
+    return false;
   }
 
   /**
@@ -295,6 +452,265 @@ export class AsyncBorrowCheck {
         this.recordSpawnCapture(arg0.place, instr.span ?? this.asyncContext.span);
       }
     }
+  }
+
+  // -------------------------------------------------------------------
+  // Master Plan §14.8 item 4 — Compiler-Enforced Thread Safety
+  // Verification.
+  //
+  // "Evaluates structural type invariants for values transferred (`move`)
+  // or references shared (`ref`) across async task and thread boundaries.
+  // Asserts that references shared across task boundaries contain no
+  // unshared interior mutability (`MutBypass`), enforcing the compiler's
+  // internal `Share` thread safety ruleset deterministically without
+  // relying on any literal library interfaces."
+  //
+  // Phase 7 (the primary mandated spawn-enforcement point, §13.5.1.2)
+  // applies the same structural rulesets at the AST level; this MIR-level
+  // re-verification runs over the lowering's concrete crossing records —
+  // the same defense-in-depth rationale as the E0611 anti-leak scan
+  // ("the type system was bypassed" cases).
+  //
+  // Every spawn operand is Task-shaped (Plan §13.3's form gate, E0643,
+  // fail-closed in Phase 7 and re-gated E0400 in CfgBuilder), so the
+  // boundary-crossing surface the lowering materializes is exactly:
+  //
+  //  1. by-reference captures — Borrow emissions recorded by the §12.2
+  //     collector, mode-tagged: a `Shared` borrow's pointee crosses as a
+  //     reference shared with the task (Share gate, E0617); a `Unique`
+  //     borrow is serialized by exclusivity + the task's `depends`
+  //     constraint (§13.5.1.2, exempt — Phase 7 parity);
+  //  2. owned captures of move-spawned async blocks / closures — the
+  //     linked site's `byReference: false` captures, which cross by
+  //     value (Send gate, E0616).
+  // -------------------------------------------------------------------
+
+  /**
+   * Apply the §14.8 item 4 thread-safety rulesets to every spawn site's
+   * boundary-crossing records (see the block comment above).
+   */
+  private scanSpawnThreadSafety(): void {
+    for (const site of this.spawnCaptureSites) {
+      // Gate 1 — Share ruleset for references shared across the boundary:
+      // each `Shared`-mode capture borrow's pointee must contain no
+      // exposed interior mutability.
+      for (const cap of site.captures) {
+        if (cap.mode !== "Shared") {
+          continue;
+        }
+        const pointee: TypeId | null = this.pointeeOfReferenceType(cap.refTypeId);
+        if (pointee === null) {
+          continue;
+        }
+        if (!this.typeIsShare(pointee, new Set<DefId>())) {
+          const pointeeRepr: TypeRepr = this.interner.resolve(pointee);
+          const trace: string = [
+            `  spawn thread-safety trace (Share ruleset, Master Plan §14.8 item 4):`,
+            `    shared capture: ${this.formatPlace(cap.place)}`,
+            `    reference type: ${this.formatTypeRepr(this.interner.resolve(cap.refTypeId))}`,
+            `    pointee type: ${this.formatTypeRepr(pointeeRepr)}`,
+            `    the spawned task shares this reference with the parent frame while`,
+            `    the parent may concurrently access it (Spec §12.2)`,
+          ].join("\n");
+          this.diagnostics.push({
+            code: E0617_SPAWN_SHARED_NOT_THREAD_SAFE,
+            message: `Shared reference to thread-unsafe type ${this.formatTypeRepr(pointeeRepr)} violates Share thread safety ruleset`,
+            span: site.span,
+            trace,
+          });
+        }
+      }
+      // Gate 2 — Send ruleset for values transferred across the boundary:
+      // owned (by-value) captures of move-spawned async blocks/closures.
+      for (const movedTy of site.transferredOwnedTypeIds) {
+        if (!this.typeIsSend(movedTy, new Set<DefId>())) {
+          const phase7Key: string = `${E0616_SPAWN_CAPTURE_NOT_SEND}:${site.span.file}:${site.span.line}:${site.span.column}:${site.span.length}:${movedTy}`;
+          if (this.phase7SpawnViolationKeys.has(phase7Key)) {
+            continue;
+          }
+          const movedRepr: TypeRepr = this.interner.resolve(movedTy);
+          const trace: string = [
+            `  spawn thread-safety trace (Send ruleset, Master Plan §14.8 item 4):`,
+            `    moved capture type: ${this.formatTypeRepr(movedRepr)}`,
+            `    the spawned task's frame receives this value by move (Spec §12.2)`,
+          ].join("\n");
+          this.diagnostics.push({
+            code: E0616_SPAWN_CAPTURE_NOT_SEND,
+            message: `Captured type ${this.formatTypeRepr(movedRepr)} inside spawn block violates Send thread safety ruleset`,
+            span: site.span,
+            trace,
+          });
+        }
+      }
+    }
+  }
+
+  /**
+   * Unwrap a borrow temp's type to the shared pointee.
+   *
+   * @param refTypeId - The borrow destination local's type.
+   * @returns The pointee TypeId for `Ref`/`Ptr` borrows, or `null` when
+   *          the type is not a reference (defensive; capture records
+   *          originate in Borrow emissions whose destinations are
+   *          reference-typed).
+   */
+  private pointeeOfReferenceType(refTypeId: TypeId): TypeId | null {
+    const repr: TypeRepr = this.interner.resolve(refTypeId);
+    if (repr.kind === "Ref" || repr.kind === "Ptr") {
+      return repr.inner;
+    }
+    const none: TypeId | null = null;
+    return none;
+  }
+
+  /**
+   * Structural Share ruleset (Master Plan §13.5.1.1 item 2 / §14.8
+   * item 4): a reference shared across concurrent execution contexts is
+   * safe only when the pointee contains no exposed interior mutability
+   * — a structural compiler-internal ruleset with no library-level
+   * interface, no name list, and no literal wrapper exemption.
+   *
+   * @param tid      - Pointee type under inspection.
+   * @param visiting - Nominal DefIds under inspection (cycle guard).
+   * @returns True when Share-safe.
+   */
+  private typeIsShare(tid: TypeId, visiting: Set<DefId>): boolean {
+    return !this.containsExposedMutBypass(tid, visiting);
+  }
+
+  /**
+   * Structural Send ruleset (Master Plan §13.5.1.1 item 1 / §14.8
+   * item 4): a value moved across workers must carry no exposed
+   * interior mutability; a reference moved across workers must
+   * additionally satisfy Share.
+   *
+   * @param tid      - Moved capture type.
+   * @param visiting - Nominal DefIds under inspection (cycle guard).
+   * @returns True when Send-safe.
+   */
+  private typeIsSend(tid: TypeId, visiting: Set<DefId>): boolean {
+    const repr: TypeRepr = this.interner.resolve(tid);
+    if (repr.kind === "Ref" || repr.kind === "Ptr") {
+      return this.typeIsShare(repr.inner, visiting);
+    }
+    return !this.containsExposedMutBypass(tid, visiting);
+  }
+
+  /**
+   * True when `tid` is, or transitively exposes, thread-unsafe interior
+   * mutability (`MutBypass`) — the language's only interior-mutability
+   * construct (Master Plan §13.5.1.1, Spec §9.6 / §14.9).
+   *
+   * Exposure is STRUCTURAL ENCAPSULATION (Master Plan §13.5.1
+   * "Structural Exclusivity"), decided without any name list or library
+   * interface — the exact ruleset Phase 7 applies at the AST level:
+   *
+   * - A bare `MutBypass[T]` value is exposed (its contents are the safe
+   *   surface).
+   * - A nominal type whose MutBypass state is reachable only through
+   *   module-private fields is an encapsulated abstraction over
+   *   synchronized state: private fields SEAL the walk.
+   * - A `pub` field whose type reaches a MutBypass leaks thread-unsafe
+   *   interior mutability through the type's safe surface: the walk
+   *   continues through public fields and matchable payloads.
+   *
+   * @param tid      - Type under inspection.
+   * @param visiting - Nominal DefIds under inspection (cycle guard).
+   * @returns True when exposed MutBypass is reachable.
+   */
+  private containsExposedMutBypass(tid: TypeId, visiting: Set<DefId>): boolean {
+    const repr: TypeRepr = this.interner.resolve(tid);
+    switch (repr.kind) {
+      case "MutBypass":
+        return true;
+      case "Ref":
+      case "Ptr":
+        return this.containsExposedMutBypass(repr.inner, visiting);
+      case "Struct":
+      case "Enum":
+      case "Union":
+      case "Opaque": {
+        if (visiting.has(repr.defId)) {
+          return false;
+        }
+        visiting.add(repr.defId);
+        return this.nominalFieldsContainExposedMutBypass(repr.defId, repr.args, visiting);
+      }
+      case "Tuple":
+        for (const elem of repr.elems) {
+          if (this.containsExposedMutBypass(elem, visiting)) {
+            return true;
+          }
+        }
+        return false;
+      case "Array":
+      case "Span":
+        return this.containsExposedMutBypass(repr.elem, visiting);
+      case "Maybe":
+        return this.containsExposedMutBypass(repr.inner, visiting);
+      case "Task":
+        return this.containsExposedMutBypass(repr.result, visiting);
+      case "StructRecord":
+        for (const fieldTy of repr.fields.values()) {
+          if (this.containsExposedMutBypass(fieldTy, visiting)) {
+            return true;
+          }
+        }
+        return false;
+      case "Sum":
+        for (const arm of repr.arms) {
+          if (this.containsExposedMutBypass(arm, visiting)) {
+            return true;
+          }
+        }
+        return false;
+      case "EnumVariant": {
+        if (visiting.has(repr.enumDefId)) {
+          return false;
+        }
+        visiting.add(repr.enumDefId);
+        return this.nominalFieldsContainExposedMutBypass(repr.enumDefId, repr.args, visiting);
+      }
+      case "Primitive":
+      case "Fn":
+      case "Any":
+      case "Never":
+      case "Void":
+      case "TypeVar":
+      case "Error":
+        return false;
+    }
+  }
+
+  /**
+   * Walk a nominal type's substituted fields for exposed MutBypass:
+   * PUBLIC fields (and matchable variant payloads, which are recorded
+   * public) continue the walk; module-private fields are sealed — the
+   * declaring module mediates all access to them (Master Plan §13.5.1
+   * Structural Exclusivity).
+   *
+   * @param defId    - Struct, enum, union, or opaque DefId.
+   * @param args     - Instantiation type arguments.
+   * @param visiting - Cycle guard.
+   * @returns True when any exposed field/payload reaches MutBypass.
+   */
+  private nominalFieldsContainExposedMutBypass(
+    defId: DefId,
+    args: readonly TypeId[],
+    visiting: Set<DefId>,
+  ): boolean {
+    const fields: readonly NominalFieldInfo[] = this.resolveNominalFields(defId, args);
+    for (const field of fields) {
+      if (!field.isPublic) {
+        // Module-private field: the interior is sealed behind the type's
+        // interface (Master Plan §13.5.1 Structural Exclusivity).
+        continue;
+      }
+      if (this.containsExposedMutBypass(field.ty, visiting)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   /**
@@ -350,9 +766,21 @@ export class AsyncBorrowCheck {
 
   /**
    * Check a single live `Unique` loan at a suspension point against
-   * the captured parent locals. If the loaned place's base local is
-   * in the captured set, emit `E0710` (Yield Invalidation Theorem
+   * the captured parent locals. If the loaned place's base local is in
+   * the captured set, emit `E0710` (Yield Invalidation Theorem
    * violation).
+   *
+   * Scope (Spec §12.6 / Master Plan §14.8 item 1): only
+   * loans over places the parent context can concurrently access are
+   * violations — the by-reference `Shared`-mode captures' env-mapped
+   * locals. A unique loan over a frame-internal place (including the
+   * task's own locals and parameters) is captured in the continuation
+   * environment K and is safe across the suspension (§12.6 rule 1,
+   * "Internal Origin Persistence": the task maintains singular linear
+   * execution, so no parallel alias can invalidate the loan while
+   * suspended); `Unique`-captured places are exclusively locked away
+   * from the parent for the task's lifetime, and move captures are
+   * owned copies.
    *
    * @param loanId   - The live Unique loan's ID.
    * @param blockId  - The block containing the Suspend.
@@ -371,11 +799,9 @@ export class AsyncBorrowCheck {
       return;
     }
     const baseLocal: number = loan.place.local;
-    // Master Plan §14.8: any Unique loan live at an `await` suspension
-    // is held across the yield. The loaned place remains accessible in
-    // this function's CFG after resume, which is a Yield Invalidation
-    // Theorem violation regardless of whether the place originated as a
-    // captured parent local or as a local of this async frame.
+    if (!this.asyncContext.capturedParentLocals.has(baseLocal)) {
+      return;
+    }
     const suspendSpan: SourceSpan =
       suspend.kind === "Suspend" && suspend.span !== undefined
         ? suspend.span
@@ -385,10 +811,11 @@ export class AsyncBorrowCheck {
       `    suspend point: block ${blockId} (resumes at block ${suspend.kind === "Suspend" ? (suspend.resumeBlock as number) : -1})`,
       `    live unique loan: id=L${loanId as number} origin=O${loan.origin as number}`,
       `    loaned place: ${this.formatPlace(loan.place)} (base local _${baseLocal})`,
+      `    parent-shared capture: local _${baseLocal} is a by-reference capture of the spawner's frame (Spec §12.6)`,
     ].join("\n");
     this.diagnostics.push({
       code: E0710_ASYNC_YIELD_UNIQUE_LOAN,
-      message: `unique loan held across await suspension point (Yield Invalidation Theorem violation)`,
+      message: `unique loan over a parent-shared captured place held across await suspension point (Yield Invalidation Theorem violation, Spec §12.6)`,
       span: suspendSpan,
       trace,
     });
@@ -458,6 +885,59 @@ export class AsyncBorrowCheck {
   }
 
   /**
+   * Format a {@link TypeRepr} for diagnostic messages (compact
+   * structural form; nominal types render as their kind + DefId since
+   * the checker's only name-resolution surface is the DefId-name
+   * callback used for intrinsic recognition).
+   *
+   * @param repr - The type representation.
+   * @returns A human-readable representation.
+   */
+  private formatTypeRepr(repr: TypeRepr): string {
+    switch (repr.kind) {
+      case "MutBypass":
+        return `MutBypass[${this.formatTypeRepr(this.interner.resolve(repr.inner))}]`;
+      case "Ref":
+        return `${repr.mutable ? "mut " : ""}${this.formatTypeRepr(this.interner.resolve(repr.inner))}`;
+      case "Ptr":
+        return `*${this.formatTypeRepr(this.interner.resolve(repr.inner))}`;
+      case "Primitive":
+        return repr.prim;
+      case "Struct":
+      case "Enum":
+      case "Union":
+      case "Opaque":
+        return `${repr.kind}<D${repr.defId as number}${repr.args.length > 0 ? `, ${repr.args.length} args` : ""}>`;
+      case "Tuple":
+        return `(${repr.elems
+          .map((e: TypeId): string => this.formatTypeRepr(this.interner.resolve(e)))
+          .join(", ")})`;
+      case "Array":
+        return `[${this.formatTypeRepr(this.interner.resolve(repr.elem))}]`;
+      case "Span":
+        return `Span[${this.formatTypeRepr(this.interner.resolve(repr.elem))}]`;
+      case "Maybe":
+        return `Maybe[${this.formatTypeRepr(this.interner.resolve(repr.inner))}]`;
+      case "Task":
+        return `Task[${this.formatTypeRepr(this.interner.resolve(repr.result))}]`;
+      case "StructRecord":
+        return `record{${repr.fields.size} fields}`;
+      case "Sum":
+        return `Sum(${repr.arms.length} arms)`;
+      case "EnumVariant":
+        return `EnumVariant<D${repr.enumDefId as number}>.${repr.variantName}`;
+      case "Fn":
+        return `Fn`;
+      case "Any":
+      case "Never":
+      case "Void":
+      case "TypeVar":
+      case "Error":
+        return repr.kind;
+    }
+  }
+
+  /**
    * Verify the linear anti-leak boundary (§12.2.1): a `Task[T]`
    * carrying a borrowed region cannot be moved into `MutBypass[_]`.
    *
@@ -472,12 +952,62 @@ export class AsyncBorrowCheck {
   public verifyLinearAntiLeak(taskPlace: Place, mutBypassPlace: Place, span: SourceSpan): void {
     // Walk the live-loan set; if any live loan's place is rooted at
     // the task's place, emit E0611.
-    for (const loanId of this.loanTracker.liveLoanIds) {
+    this.reportLinearAntiLeak(
+      taskPlace,
+      mutBypassPlace,
+      span,
+      new Set<LoanId>(this.loanTracker.liveLoanIds),
+    );
+  }
+
+  /**
+   * The per-instruction form of the linear anti-leak check:
+   * liveness comes from the RegionGraph's solved facts at the exact
+   * consuming instruction, not the stale post-walk set.
+   *
+   * @param taskPlace      - The Task-typed place being consumed.
+   * @param mutBypassPlace - The MutBypass destination place.
+   * @param blockId        - The consuming instruction's block.
+   * @param instrIdx       - The consuming instruction's index.
+   * @param span           - Source span for the diagnostic.
+   */
+  private verifyLinearAntiLeakAt(
+    taskPlace: Place,
+    mutBypassPlace: Place,
+    blockId: number,
+    instrIdx: number,
+    span: SourceSpan,
+  ): void {
+    this.reportLinearAntiLeak(
+      taskPlace,
+      mutBypassPlace,
+      span,
+      this.regionGraph.liveLoansBeforeInstr(blockId, instrIdx),
+    );
+  }
+
+  /**
+   * The shared E0611 reporter: emit when any loan in `liveLoans` is
+   * rooted at OR held by the task place's base local (the held shape
+   * covers the §12.2 spawn-pinned boundary loans).
+   *
+   * @param taskPlace      - The Task-typed place being consumed.
+   * @param mutBypassPlace - The MutBypass destination place.
+   * @param span           - Source span for the diagnostic.
+   * @param liveLoans      - The live-loan set at the consumption point.
+   */
+  private reportLinearAntiLeak(
+    taskPlace: Place,
+    mutBypassPlace: Place,
+    span: SourceSpan,
+    liveLoans: ReadonlySet<LoanId>,
+  ): void {
+    for (const loanId of liveLoans) {
       const loan = this.loanTracker.lookup(loanId);
       if (loan === undefined) {
         continue;
       }
-      if (loan.place.local !== taskPlace.local) {
+      if (loan.place.local !== taskPlace.local && loan.holdingLocal !== taskPlace.local) {
         continue;
       }
       const trace: string = [

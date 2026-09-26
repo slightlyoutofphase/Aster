@@ -1,11 +1,11 @@
 {
     name: "core",
-    hash: "0xfcd8db8fbd4b02ce858c17c699e4727bb8bf983750a18de5bd786fc75e5477cf",
+    hash: "0x5a1f92a4f883e4261ed319e40c03e4e483133540929ed9d899fb7999226a16f4",
     version: "1.0.0",
     target: "library",
     modules: [
         "core",
-        "core.meta.ast",
+        "core.meta_ast",
         "core.ops.impls"
     ],
     dependencies: {},

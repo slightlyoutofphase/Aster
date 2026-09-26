@@ -194,6 +194,50 @@ export function sanitizeSegment(segment: string): string {
 }
 
 /**
+ * Escape underscore-runs of length >= 2 inside a single name component.
+ *
+ * Per §19 the `__` sequence is the module/item separator, and §19's header
+ * mandates "deterministic mangling scheme to avoid collisions" with
+ * "ASCII-safe, unique C labels". A component that itself contains a run of
+ * `k >= 2` underscores is therefore ambiguous with separator boundaries
+ * (module `a__b` + item `c` and module `a` + item `b__c` both mangle to
+ * `_aster_a__b__c`), so such runs are escaped as `__k__` (e.g. `a__b` →
+ * `a__2__b`). The mapping is injective over the C-identifier alphabet:
+ * the encoded text contains `__` only inside `__<digits>__` escapes, and a
+ * left-to-right decode of that grammar reconstructs the original component
+ * exactly. Single underscores stay literal (§19's own `Maybe_some`
+ * spelling demonstrates this). Composed names built from ALREADY-MANGLED
+ * inputs (e.g. the result-struct name, which embeds sanitized C type
+ * names) must NOT pass through this escape — they bypass it via
+ * {@link mangleNameRawItem}.
+ *
+ * @param segment - One raw module-path segment or item name.
+ * @returns The component with every underscore-run of length >= 2 escaped.
+ */
+export function escapeUnderscoreRuns(segment: string): string {
+  if (!segment.includes("__")) {
+    return segment;
+  }
+  let out: string = "";
+  let run: number = 0;
+  for (let i: number = 0; i < segment.length; i += 1) {
+    if (segment.charAt(i) === "_") {
+      run += 1;
+      continue;
+    }
+    if (run > 0) {
+      out += run === 1 ? "_" : `__${run}__`;
+      run = 0;
+    }
+    out += segment.charAt(i);
+  }
+  if (run > 0) {
+    out += run === 1 ? "_" : `__${run}__`;
+  }
+  return out;
+}
+
+/**
  * Mangle a single module-path string into the `_aster_<module_path>`
  * prefix-portrait portion of a full mangled name.
  *
@@ -211,7 +255,7 @@ export function mangleModulePath(modulePath: string): string {
   // Split on either `.` or `::`. The `::` separator must be matched first
   // to avoid double-splitting on a single `.`.
   const segments: string[] = modulePath.split(/::|\./);
-  const sanitized: string[] = segments.map((s: string) => sanitizeSegment(s));
+  const sanitized: string[] = segments.map((s: string) => escapeUnderscoreRuns(sanitizeSegment(s)));
   return sanitized.join(MODULE_SEPARATOR);
 }
 
@@ -228,12 +272,50 @@ export function mangleModulePath(modulePath: string): string {
  * collectively by `__` (double underscore) to distinguish them from the
  * item name. The witness suffix is appended verbatim.
  *
+ * The module-path segments and the item name are RAW source identifiers,
+ * so underscore-runs of length >= 2 inside them are escaped (§19's
+ * uniqueness mandate — see {@link escapeUnderscoreRuns}). Type-argument
+ * fingerprints are already-mangled C type names and are passed through
+ * unsanitized of this escape.
+ *
  * @param name - The name to mangle.
  * @returns The mangled C identifier.
  */
 export function mangleName(name: ManglableName): string {
   const modulePart: string = mangleModulePath(name.modulePath);
+  const itemPart: string = escapeUnderscoreRuns(sanitizeSegment(name.itemName));
+  return mangleNameFromParts(modulePart, itemPart, name);
+}
+
+/**
+ * Mangle a {@link ManglableName} whose `itemName` embeds ALREADY-MANGLED
+ * C type names (e.g. the §17.10 result-struct name composing sanitized Ok
+ * / Err C type names). Such composed item text must not have its embedded
+ * separator runs escaped — the embedded names' `__` runs ARE the real
+ * component boundaries of the embedded types — so only the module path is
+ * component-escaped here. Callers must only pass compiler-composed item
+ * names built from mangled inputs, never raw user identifiers.
+ *
+ * @param name - The name to mangle.
+ * @returns The mangled C identifier.
+ */
+export function mangleNameRawItem(name: ManglableName): string {
+  const modulePart: string = mangleModulePath(name.modulePath);
   const itemPart: string = sanitizeSegment(name.itemName);
+  return mangleNameFromParts(modulePart, itemPart, name);
+}
+
+/**
+ * Join the mangled module path, item part, type-argument fingerprints and
+ * witness suffix into the final §19 symbol (shared by the escaping and
+ * raw-item variants).
+ *
+ * @param modulePart - The escaped, sanitized module-path portion.
+ * @param itemPart   - The sanitized item-name portion.
+ * @param name       - The original name (for fingerprints + witness).
+ * @returns The mangled C identifier.
+ */
+function mangleNameFromParts(modulePart: string, itemPart: string, name: ManglableName): string {
   let result: string = `${ASTER_SYMBOL_PREFIX}${modulePart}${MODULE_SEPARATOR}${itemPart}`;
   if (name.typeArgFingerprints.length > 0) {
     const args: string = name.typeArgFingerprints
@@ -267,7 +349,7 @@ export function mangleTypeName(modulePath: string, typeName: string): string {
  * Mangle a struct/enum/union typedef name WITH generic instantiation
  * fingerprints.
  *
- * Per Master Plan remediation Phase 4, distinct generic instantiations
+ * Per Master Plan §19, distinct generic instantiations
  * of the same aggregate type must produce distinct C typedefs so the
  * C linker never conflates them (e.g. `Matrix[F32,4,4]` ≠
  * `Matrix[F32,2,2]`, `OptimizedHeader[8]` ≠ `OptimizedHeader[16]`).
@@ -360,7 +442,17 @@ export function mangleStaticName(modulePath: string, staticName: string): string
  * @returns The mangled TypeInfo accessor function symbol.
  */
 export function mangleTypeInfoAccessorName(modulePath: string, typeName: string): string {
-  return `${mangleName({ modulePath, itemName: typeName, typeArgFingerprints: [], witnessShort: null })}__type_info`;
+  // The type name is composed as an additional MODULE-PATH segment (not a
+  // pre-joined item suffix) so a raw user identifier containing the
+  // `__type_info` text cannot collide with a real accessor symbol (§19's
+  // uniqueness mandate). For identifiers without multi-underscore runs the
+  // emitted text is identical to the previous `...__type_info` suffix form.
+  return `${mangleName({
+    modulePath: `${modulePath}.${typeName}`,
+    itemName: "type_info",
+    typeArgFingerprints: [],
+    witnessShort: null,
+  })}`;
 }
 
 /**
@@ -519,7 +611,7 @@ export function mangleAsyncPollName(asyncIndex: number): string {
  * Per §17.4, the enum's tag enum is emitted as a separate typedef so
  * variant types can reference it.
  *
- * Per Master Plan §19 and remediation Phase 4, distinct generic
+ * Per Master Plan §19, distinct generic
  * instantiations of the same enum must produce distinct C tag-typedef
  * names so the C linker never conflates them (e.g.
  * `PollResult[TaskA]` ≠ `PollResult[TaskB]`,
@@ -540,43 +632,6 @@ export function mangleEnumTagName(
   typeArgFingerprints?: readonly string[],
 ): string {
   return `${mangleName({ modulePath, itemName: enumName, typeArgFingerprints: typeArgFingerprints ?? [], witnessShort: null })}_tag_t`;
-}
-
-/**
- * Mangle a single enum variant's tag constant name.
- *
- * @param modulePath - The enum's defining module path.
- * @param enumName   - The enum's source name.
- * @param variantName - The variant's source name.
- * @returns The mangled variant tag constant name.
- */
-export function mangleEnumVariantTag(
-  modulePath: string,
-  enumName: string,
-  variantName: string,
-): string {
-  // Must match CTypeLayout.layoutEnum tag constants:
-  // `${mangleTypeName(modulePath, enumName)}_tag_${variantName}`.
-  return `${mangleTypeName(modulePath, enumName)}_tag_${variantName}`;
-}
-
-/**
- * Mangle a single enum variant's isolated struct typedef name.
- *
- * Per §17.4, each enum variant gets its own untagged struct typedef so
- * the variant type can be referenced independently.
- *
- * @param modulePath - The enum's defining module path.
- * @param enumName   - The enum's source name.
- * @param variantName - The variant's source name.
- * @returns The mangled variant-struct typedef name.
- */
-export function mangleEnumVariantStructName(
-  modulePath: string,
-  enumName: string,
-  variantName: string,
-): string {
-  return `${mangleName({ modulePath, itemName: enumName, typeArgFingerprints: [], witnessShort: null })}_${variantName}_t`;
 }
 
 /**
@@ -614,6 +669,14 @@ export function mangleExistentialTypeName(modulePath: string, interfaceName: str
  * under Master Plan §19:
  * `_aster_<module_path>__<item_name>[__<type_args>][__W<witness_uuid_short>]`.
  *
+ * The Concrete / Interface / method components are composed as additional
+ * MODULE-PATH segments (not as a pre-joined item name) so each raw source
+ * identifier is component-escaped individually — a user function literally
+ * named `<Concrete>__<Interface>__<method>__trampoline` can no longer
+ * collide with the trampoline of that (Concrete, Interface, method) triple
+ * (§19's uniqueness mandate). For identifiers without multi-underscore
+ * runs the emitted text is identical to the pre-escape composed form.
+ *
  * @param modulePath    - Defining module path for the conformance.
  * @param concreteName  - The concrete type's source name.
  * @param interfaceName - The interface's source name.
@@ -631,8 +694,8 @@ export function mangleTrampolineName(
   witnessShort: string | null = null,
 ): string {
   return mangleName({
-    modulePath,
-    itemName: `${concreteName}__${interfaceName}__${methodName}__trampoline`,
+    modulePath: `${modulePath}.${concreteName}.${interfaceName}.${methodName}`,
+    itemName: "trampoline",
     typeArgFingerprints,
     witnessShort,
   });
@@ -645,6 +708,14 @@ export function mangleTrampolineName(
  * Format: `_aster_<module_path>__<Concrete>__<Interface>__vtable`
  * under Master Plan §19:
  * `_aster_<module_path>__<item_name>[__<type_args>][__W<witness_uuid_short>]`.
+ *
+ * The Concrete / Interface components are composed as additional
+ * MODULE-PATH segments (not as a pre-joined item name) so each raw source
+ * identifier is component-escaped individually — a user identifier
+ * reproducing the composed form can no longer collide with the vtable
+ * instance of that (Concrete, Interface) pair (§19's uniqueness mandate).
+ * For identifiers without multi-underscore runs the emitted text is
+ * identical to the pre-escape composed form.
  *
  * @param modulePath    - Interface (or conformance) module path.
  * @param concreteName  - The concrete type's source name.
@@ -661,8 +732,8 @@ export function mangleVtableInstanceName(
   witnessShort: string | null = null,
 ): string {
   return mangleName({
-    modulePath,
-    itemName: `${concreteName}__${interfaceName}__vtable`,
+    modulePath: `${modulePath}.${concreteName}.${interfaceName}`,
+    itemName: "vtable",
     typeArgFingerprints,
     witnessShort,
   });
@@ -692,7 +763,10 @@ export function mangleCleanupLabel(cleanupIndex: number): string {
 export function mangleResultTypeName(okTypeName: string, errTypeName: string): string {
   const okSan: string = sanitizeSegment(okTypeName);
   const errSan: string = sanitizeSegment(errTypeName);
-  return `${mangleName({
+  // The composed item name embeds ALREADY-MANGLED C type names, so the
+  // raw-item path is mandatory here (escaping would corrupt the embedded
+  // `__` component boundaries of the payload types).
+  return `${mangleNameRawItem({
     modulePath: "_",
     itemName: `result_${okSan}_${errSan}`,
     typeArgFingerprints: [],

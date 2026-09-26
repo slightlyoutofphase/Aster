@@ -120,7 +120,15 @@ export interface LswrResolveKey {
  */
 export type LswrResolution =
   | { readonly kind: "Unique"; readonly witness: WitnessEntry }
-  | { readonly kind: "Ambiguous"; readonly candidates: readonly WitnessEntry[] }
+  | {
+      readonly kind: "Ambiguous";
+      readonly candidates: readonly WitnessEntry[];
+      /** The fail-closed sentinel bound on ambiguity (§11.4.2 #5) — a
+       * consumer that reads a witness out of an ambiguous resolution
+       * without inspecting `kind` can never stamp a coincidental real
+       * witness; the sentinel is distinct from every real witness UUID. */
+      readonly witnessId: typeof ERROR_WITNESS_ID;
+    }
   | { readonly kind: "None" }
   | { readonly kind: "Error" };
 
@@ -154,6 +162,16 @@ export interface LswrDiagnostic {
  * witness from a stamped instance `m` and pushes a mask binding that
  * witness to the local scope. The `extractedFromInstance` field records
  * this provenance for diagnostic traceability.
+ *
+ * Instance-extraction masks additionally carry the directive's TEXTUAL
+ * lexical range (`range*` fields): monomorphization is demand-driven,
+ * so a mask pushed while stamping one function must not silently govern
+ * witness queries originating from unrelated source positions. A mask
+ * with a range applies only to queries whose span lies within the range
+ * in the same file; a mask without a range applies file-wide (the
+ * declaration-site module-directive masks, whose lexical scope is the
+ * remainder of the file from the declaration onward — position-checked
+ * by the binder).
  */
 interface UsingMask {
   /** The target type's DefId. */
@@ -164,6 +182,14 @@ interface UsingMask {
   readonly witnessId: WitnessId;
   /** Whether this mask was extracted from a stamped instance (`using conform from m`). */
   readonly extractedFromInstance: boolean;
+  /** The lexical range's file (absent = applies file-wide). */
+  readonly rangeFile?: import("../common/Span").FileId;
+  /** The lexical range's inclusive start (the directive's own position). */
+  readonly rangeStartLine?: number;
+  readonly rangeStartColumn?: number;
+  /** The lexical range's inclusive end (the enclosing statement list's end). */
+  readonly rangeEndLine?: number;
+  readonly rangeEndColumn?: number;
 }
 
 /**
@@ -178,9 +204,12 @@ interface UsingMask {
  * This is because the `using conform` directive's lexical scope is
  * determined by the source structure, but the resolver's queries are
  * demand-driven (a query is only issued when a generic call site is
- * monomorphized). The mask stack is therefore managed by the
- * monomorphizer, which pushes a mask when entering a `using` block
- * during MIR traversal and pops it when exiting.
+ * monomorphized). The mask stack is managed by two production paths:
+ * the Monomorphizer pushes the module-level directives lexically
+ * active at the generic function's declaration (from
+ * `ResolvedModule.usingConformMasksByDef`) around `stampInstantiation`,
+ * and the Phase 7 body checker replays body-level directives in source
+ * order while it walks each function body.
  */
 export class LswrResolver {
   /** The module's conformance environment Σ. */
@@ -223,8 +252,14 @@ export class LswrResolver {
    */
   public resolve(query: LswrQuery): LswrResolution {
     const matches: readonly WitnessEntry[] = this.sigma.query(query.target, query.iface);
-    // Apply any active `using conform` mask for this (target, iface) pair.
-    const mask: UsingMask | undefined = this.findActiveMask(query.target, query.iface);
+    // Apply the innermost COVERING `using conform` mask for this
+    // (target, iface) pair. §11.4.6 #4 lexical duration: an
+    // instance-extraction mask only governs queries whose span is
+    // textually inside the directive's block; queries from other files
+    // / outside positions resolve under the next enclosing mask (or
+    // unmasked) — never silently governed by a directive they precede
+    // or escape.
+    const mask: UsingMask | undefined = this.findActiveMask(query.target, query.iface, query.span);
     let filtered: readonly WitnessEntry[] =
       mask !== undefined ? matches.filter((w) => w.id === mask.witnessId) : matches;
 
@@ -236,21 +271,16 @@ export class LswrResolver {
         }
         return canonicalizeType(w.decl.ifaceType) === queryIfaceCanon;
       });
-    } else if (filtered.length > 1) {
-      // If no specific interface type node was requested, group candidates by canonical interface type node.
-      const groups = new Map<string, WitnessEntry[]>();
-      for (const w of filtered) {
-        const key = w.decl && w.decl.ifaceType ? canonicalizeType(w.decl.ifaceType) : "";
-        const g = groups.get(key) ?? [];
-        g.push(w);
-        groups.set(key, g);
-      }
-      // If candidates conform to distinct generic instantiations and each instantiation has a unique witness,
-      // then each generic interface instantiation is unambiguous.
-      if (groups.size > 1 && Array.from(groups.values()).every((g) => g.length === 1)) {
-        filtered = [filtered[0]!];
-      }
     }
+    // NOTE (Spec §11.4.2 #3 — Strict Unambiguous Priority): there is NO
+    // “distinct instantiations are individually unambiguous” carve-out.
+    // A query without an `ifaceTypeNode` that matches several witnesses
+    // of the same interface (e.g. `Subscript[Range]` and
+    // `Subscript[RangeInclusive]`) is AMBIGUOUS — the resolver binds
+    // `ErrorWitnessId` and emits `E0801`; it never guesses by
+    // registration/import order. Callers that know which instantiation
+    // they need must pass `ifaceTypeNode`; call sites that cannot,
+    // disambiguate lexically with `using conform`.
 
     if (filtered.length === 1) {
       const witness: WitnessEntry = filtered[0]!;
@@ -285,7 +315,7 @@ export class LswrResolver {
           related: candidates,
         });
       }
-      return { kind: "Ambiguous", candidates };
+      return { kind: "Ambiguous", candidates, witnessId: ERROR_WITNESS_ID };
     }
     // filtered.length === 0
     this.noneCount += 1;
@@ -304,18 +334,45 @@ export class LswrResolver {
 
   /**
    * Find the innermost active `using conform` mask for a given
-   * `(target, iface)` pair, if any.
+   * `(target, iface)` pair THAT COVERS the query's position.
+   *
+   * Range-restricted masks (instance extractions, §11.4.6 #4) apply
+   * only to queries textually inside their directive's block; when the
+   * innermost directive for the pair does not cover the query position
+   * the search continues outward — an outer module-level directive (or
+   * an enclosing extraction) still governs. A no-range mask (module
+   * declaration-site directive) covers every position.
    *
    * @param target - The target type's DefId.
    * @param iface  - The interface's DefId.
-   * @returns The innermost matching mask, or `undefined`.
+   * @param span   - The query's span (position filtering).
+   * @returns The innermost covering mask, or `undefined`.
    */
-  private findActiveMask(target: DefId, iface: DefId): UsingMask | undefined {
+  private findActiveMask(target: DefId, iface: DefId, span: SourceSpan): UsingMask | undefined {
     for (let i: number = this.maskStack.length - 1; i >= 0; i -= 1) {
       const mask: UsingMask = this.maskStack[i]!;
-      if (mask.target === target && mask.iface === iface) {
+      if (mask.target !== target || mask.iface !== iface) {
+        continue;
+      }
+      if (mask.rangeFile === undefined) {
         return mask;
       }
+      if (
+        span.file === mask.rangeFile &&
+        spanPositionAtOrAfter(span, mask.rangeStartLine ?? 0, mask.rangeStartColumn ?? 0) &&
+        spanPositionAtOrBefore(
+          span,
+          mask.rangeEndLine ?? Number.MAX_SAFE_INTEGER,
+          mask.rangeEndColumn ?? Number.MAX_SAFE_INTEGER,
+        )
+      ) {
+        return mask;
+      }
+      // A range-restricted mask that does not cover the query position
+      // is skipped — but the search does NOT fall through to an OUTER
+      // directive for the SAME pair pushed by an inner enclosing scope:
+      // innermost-covering-wins. (The loop continues outward, which is
+      // exactly the required semantics.)
     }
     const absent: UsingMask | undefined = undefined;
     return absent;
@@ -329,13 +386,37 @@ export class LswrResolver {
    * @param iface        - The interface's DefId.
    * @param witnessId    - The witness to bind.
    * @param fromInstance - `true` if extracted via `using conform from m` (§11.4.6 #4).
+   * @param range        - Optional textual lexical range (`[start, end]` in
+   *        one file) restricting the mask to queries originating inside
+   *        the directive's block (§11.4.6 #4 block duration).
    */
-  public pushMask(target: DefId, iface: DefId, witnessId: WitnessId, fromInstance: boolean): void {
+  public pushMask(
+    target: DefId,
+    iface: DefId,
+    witnessId: WitnessId,
+    fromInstance: boolean,
+    range?: {
+      readonly file: import("../common/Span").FileId;
+      readonly startLine: number;
+      readonly startColumn: number;
+      readonly endLine: number;
+      readonly endColumn: number;
+    },
+  ): void {
     this.maskStack.push({
       target,
       iface,
       witnessId,
       extractedFromInstance: fromInstance,
+      ...(range !== undefined
+        ? {
+            rangeFile: range.file,
+            rangeStartLine: range.startLine,
+            rangeStartColumn: range.startColumn,
+            rangeEndLine: range.endLine,
+            rangeEndColumn: range.endColumn,
+          }
+        : {}),
     });
   }
 
@@ -434,3 +515,36 @@ export function makeProactiveLswrQuery(
  * @deprecated Alias for {@link makeProactiveLswrQuery}. Use {@link makeProactiveLswrQuery} instead.
  */
 export const makeSyntheticLswrQuery = makeProactiveLswrQuery;
+
+/**
+ * Whether a span's start position is at or after a `(line, column)`
+ * position in textual order (§11.4.6 #4 lexical-range filtering).
+ *
+ * Spans on the same line compare by column; higher line numbers are
+ * strictly after. The span's own file identity is checked by the caller.
+ *
+ * @param span   - The query's span.
+ * @param line   - The range boundary line.
+ * @param column - The range boundary column.
+ */
+function spanPositionAtOrAfter(span: SourceSpan, line: number, column: number): boolean {
+  if (span.line !== line) {
+    return span.line > line;
+  }
+  return span.column >= column;
+}
+
+/**
+ * Whether a span's start position is at or before a `(line, column)`
+ * position in textual order — the mirror of {@link spanPositionAtOrAfter}.
+ *
+ * @param span   - The query's span.
+ * @param line   - The range boundary line.
+ * @param column - The range boundary column.
+ */
+function spanPositionAtOrBefore(span: SourceSpan, line: number, column: number): boolean {
+  if (span.line !== line) {
+    return span.line < line;
+  }
+  return span.column <= column;
+}

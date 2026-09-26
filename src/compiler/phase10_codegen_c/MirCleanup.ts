@@ -72,22 +72,21 @@ export function cleanupMirBody(
 ): MirBody {
   let cleaned: MirBody = cloneMirBody(body);
   cleaned = dedupeConsecutiveDrops(cleaned);
-  cleaned = propagateCopies(cleaned, interner, layout, checker);
+  cleaned = propagateCopies(cleaned, interner, layout, checker, closureCaptureLocalIds);
   cleaned = sinkSingleUseRvalues(cleaned, interner, layout, checker, closureCaptureLocalIds);
   cleaned = eliminateDeadAndZstLocals(cleaned, interner, layout, checker, closureCaptureLocalIds);
   return cleaned;
 }
 
 /**
- * Pass 0 — Consecutive duplicate-Drop elimination (codegen improvement
- * review Finding 9 item 3).
+ * Pass 0 — Consecutive duplicate-Drop elimination.
  *
  * Scope-exit emission can register the same local in nested scopes, so
  * the CfgBuilder emits the same bare-local `Drop` twice in a row on the
  * shared cleanup path. For trivially-dropped types this is just a
  * duplicated `// drop` comment; for a `Finalizer`-conforming type it
- * would be a **double finalization** — the exact hazard the review
- * flagged for verification.
+ * would be a **double finalization** — a correctness hazard that
+ * demands verification.
  *
  * Deduplication is restricted to *adjacent* duplicate drops of the same
  * bare local. With no intervening instruction there can be no
@@ -130,7 +129,7 @@ function dedupeConsecutiveDrops(body: MirBody): MirBody {
 }
 
 /**
- * Pass 1.5 — Single-use rvalue sink (codegen improvement review Finding 5).
+ * Pass 1.5 — Single-use rvalue sink.
  *
  * Rewrites the ubiquitous loop-increment / temp-forwarding shapes
  *
@@ -542,6 +541,7 @@ function propagateCopies(
   interner: TypeInterner,
   layout: CTypeLayout,
   checker: SignatureChecker,
+  closureCaptureLocalIds: ReadonlySet<number> = new Set<number>(),
 ): MirBody {
   const typeOf: (id: number) => TypeId | undefined = (id: number): TypeId | undefined => {
     const decl: LocalDecl | undefined = body.locals.find((l: LocalDecl) => (l.id as number) === id);
@@ -557,6 +557,20 @@ function propagateCopies(
     const defs: Map<number, InstrLoc[]> = collectDefs(body);
     const uses: Map<number, InstrLoc[]> = collectUses(body);
 
+    // A global-alias local's storage IS the file-scope global
+    // (Spec §17.18) — a Copy/Use transfer INTO an alias is a store with
+    // runtime side effects, never a coalescable value transfer. The
+    // dead-writer pass already protects alias dests; propagation must
+    // too, or `S.field = value` / `COUNTER = COUNTER + 1` stores into
+    // the global are silently deleted here (the alias has no MIR reads
+    // to remap — its "use" is the store itself).
+    const aliasDestLocals: Set<number> = new Set<number>();
+    for (const local of body.locals) {
+      if (local.globalDefId !== undefined) {
+        aliasDestLocals.add(local.id);
+      }
+    }
+
     const candidates: Array<{ loc: InstrLoc; dest: number; src: number }> = [];
     for (let bi: number = 0; bi < body.blocks.length; bi += 1) {
       const block: BasicBlock = body.blocks[bi]!;
@@ -564,6 +578,9 @@ function propagateCopies(
         const instr: MirInstr = block.instructions[ii]!;
         const pair: Result<{ dest: number; src: number }, "NotTransfer"> = copyTransferOf(instr);
         if (!pair.ok) {
+          continue;
+        }
+        if (aliasDestLocals.has(pair.value.dest)) {
           continue;
         }
         candidates.push({
@@ -575,6 +592,17 @@ function propagateCopies(
     }
 
     for (const cand of candidates) {
+      // Closure / async-block capture temps are referenced by codegen
+      // site METADATA (the env-population and async-constructor argument
+      // emission render `cap.captureLocalId` directly — no MIR
+      // instruction names it). Remapping a capture temp's uses onto its
+      // source would silently desynchronize that metadata and emit C
+      // that reads an undeclared variable (Spec §12.1 `move async do`
+      // move-captures hit exactly this). The capture temp's own
+      // copy-assign must survive verbatim.
+      if (closureCaptureLocalIds.has(cand.dest)) {
+        continue;
+      }
       if (
         !isPropagatable(
           body,
@@ -655,6 +683,37 @@ function eliminateDeadAndZstLocals(
       globalAliasLocals.add(local.id);
     }
   }
+  // Synchronous-defer completion-flag locals (Master Plan §17.9) are
+  // write-only in the MIR — their only READ lives in the CStmtLowering
+  // cleanup-block guard, which is emitted from the DeferSite registry,
+  // not from any MIR instruction. Dead-local elimination must never
+  // prune them (or their Assign instructions): the §17.9 cleanup block
+  // would then reference an undeclared C variable.
+  const deferFlagLocals: Set<number> = new Set<number>();
+  for (const site of body.deferSites ?? []) {
+    if (site.flagLocal !== undefined) {
+      deferFlagLocals.add(site.flagLocal);
+    }
+  }
+  // Drop-elaboration guard flags: the guarded `Drop`'s C
+  // lowering reads them (`if (!_moved) finalize(...)`) but no MIR-level
+  // read-tracking sees that reference — their raise/reset stores are
+  // load-bearing and must survive the dead-writer pass exactly like the
+  // §17.9 defer completion flags (probe p66c: the per-iteration guard
+  // stayed permanently false after DSE ate the Move-site raise).
+  const dropGuardFlagLocals: Set<number> = new Set<number>();
+  for (const block of body.blocks) {
+    for (const instr of block.instructions) {
+      if (instr.kind === "Drop") {
+        if (instr.guard !== undefined) {
+          dropGuardFlagLocals.add(instr.guard);
+        }
+        if (instr.guardInitialized !== undefined) {
+          dropGuardFlagLocals.add(instr.guardInitialized);
+        }
+      }
+    }
+  }
   const keep: Set<number> = new Set<number>();
   // Return slot + params always survive.
   keep.add(0);
@@ -668,6 +727,12 @@ function eliminateDeadAndZstLocals(
     keep.add(id);
   }
   for (const id of globalAliasLocals) {
+    keep.add(id);
+  }
+  for (const id of deferFlagLocals) {
+    keep.add(id);
+  }
+  for (const id of dropGuardFlagLocals) {
     keep.add(id);
   }
   // Closure capture temps (Master Plan §17.7) are read by the C
@@ -701,6 +766,8 @@ function eliminateDeadAndZstLocals(
             body.argCount,
             globalAliasLocals,
             closureCaptureLocalIds,
+            deferFlagLocals,
+            dropGuardFlagLocals,
           )
         ) {
           changed = true;
@@ -715,6 +782,23 @@ function eliminateDeadAndZstLocals(
   // Recompute keep from the final instruction stream.
   const finalReads: Set<number> = collectReadLocals(body, interner, layout, checker);
   const finalCalls: Set<number> = collectCallDests(body);
+  // Drop-elaboration guard flags: the guarded `Drop`'s C
+  // lowering reads them (`if (_init && !_moved) finalize(...)`) but no
+  // MIR-level read-tracking sees that reference — keep them exactly like
+  // the §17.9 defer completion flags.
+  const dropGuardLocals: Set<number> = new Set<number>();
+  for (const block of body.blocks) {
+    for (const instr of block.instructions) {
+      if (instr.kind === "Drop") {
+        if (instr.guard !== undefined) {
+          dropGuardLocals.add(instr.guard);
+        }
+        if (instr.guardInitialized !== undefined) {
+          dropGuardLocals.add(instr.guardInitialized);
+        }
+      }
+    }
+  }
   const finalKeep: Set<number> = new Set<number>([0]);
   for (let p: number = 1; p <= body.argCount; p += 1) {
     finalKeep.add(p);
@@ -729,6 +813,24 @@ function eliminateDeadAndZstLocals(
     finalKeep.add(id);
   }
   for (const id of globalAliasLocals) {
+    finalKeep.add(id);
+  }
+  for (const id of deferFlagLocals) {
+    finalKeep.add(id);
+  }
+  for (const id of dropGuardLocals) {
+    finalKeep.add(id);
+  }
+  // Closure / async-block capture temps are read by the C codegen's
+  // env-population and async-site emission (the async-block constructor
+  // call's arguments are rendered from the site's `captures` metadata —
+  // `cap.captureLocalId` — which no MIR instruction references), so
+  // their DECLARATIONS must survive the locals-array filter exactly as
+  // the dead-writer loop above preserves their definitions. Borrow-form
+  // captures were already covered via `collectBorrowDests`; move-form
+  // captures (`Assign(Use)` copies, Spec §12.1 `move async do`) were
+  // not, and their frames then referenced undeclared C variables.
+  for (const id of closureCaptureLocalIds) {
     finalKeep.add(id);
   }
 
@@ -1463,6 +1565,8 @@ function isDeadWriter(
   argCount: number,
   globalAliasLocals: Set<number>,
   closureCaptureLocalIds: ReadonlySet<number>,
+  deferFlagLocals: ReadonlySet<number>,
+  dropGuardFlagLocals: ReadonlySet<number>,
 ): boolean {
   const isUnreadNonEssential: (id: number) => boolean = (id: number): boolean => {
     if (id === 0 || (id >= 1 && id <= argCount)) {
@@ -1488,6 +1592,18 @@ function isDeadWriter(
     // codegen's env-population statements. MirCleanup must not delete
     // their Borrow instructions or the captured variables they borrow.
     if (closureCaptureLocalIds.has(id)) {
+      return false;
+    }
+    // §17.9 defer completion-flag locals are read by the CStmtLowering
+    // cleanup-block guard (emitted from the DeferSite registry, not from
+    // MIR). Their arm/set writes are load-bearing and must survive.
+    if (deferFlagLocals.has(id)) {
+      return false;
+    }
+    // Drop-elaboration guard flags are read by the guarded
+    // `Drop`'s C conditional — same codegen-visible registry shape as
+    // the defer flags; their raise/reset stores must survive.
+    if (dropGuardFlagLocals.has(id)) {
       return false;
     }
     return true;
@@ -1656,7 +1772,17 @@ function remapInstrLocal(instr: MirInstr, from: LocalId, to: LocalId): MirInstr 
       return instr.span === undefined ? base : { ...base, span: instr.span };
     }
     case "Drop": {
-      const base = { kind: "Drop" as const, place: rp(instr.place) };
+      // Preserve the drop-elaboration guards: the C
+      // lowering skips the finalizer when the moved guard holds; a
+      // rebuild that dropped them would finalize moved-from storage.
+      const base = {
+        kind: "Drop" as const,
+        place: rp(instr.place),
+        ...(instr.guard !== undefined ? { guard: instr.guard } : {}),
+        ...(instr.guardInitialized !== undefined
+          ? { guardInitialized: instr.guardInitialized }
+          : {}),
+      };
       return instr.span === undefined ? base : { ...base, span: instr.span };
     }
     case "Suspend": {

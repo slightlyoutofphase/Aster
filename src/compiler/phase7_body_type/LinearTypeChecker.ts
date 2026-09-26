@@ -23,14 +23,14 @@
  * interior-mutability cells. Violations emit
  * `E0611: Task with borrowed regions cannot be moved into MutBypass`.
  *
- * ## Detach with captured borrows (Spec §12.5, audit §2.11)
+ * ## Detach with captured borrows (Spec §12.5)
  *
  * `unsafe_detach` is only legal when the task has **zero captured
  * borrows**. Spawn bodies that mutate outer `var` locals are treated as
  * capturing Unique loans; calling `unsafe_detach` on such a task emits
  * `E0612`.
  *
- * ## DefId-based consumption sites (audit §10.7)
+ * ## DefId-based consumption sites
  *
  * `unsafe_detach` is identified by its canonical `DefId` from `core`,
  * never by comparing the path's last segment to the string
@@ -50,12 +50,13 @@
  * At the function's scope exit, any unconsumed Task-typed binding emits
  * E0610.
  *
- * Async functions additionally get a Yield Invalidation scan (Master
- * Plan §14.8 / Spec §12.6): a Unique (`mut`) loan whose holding
- * binding is used after an `await` emits `E0710`. Phase 8
- * `AsyncBorrowCheck` repeats the same check on MIR `Suspend` points;
- * this AST pass fires during `typecheck_body` so the diagnostic is
- * not lost when MIR lowering is skipped for a tainted function.
+ * The Yield Invalidation Theorem check (E0710, Master Plan §14.8 /
+ * Spec §12.6) is owned by Phase 8's `AsyncBorrowCheck` alone: it needs
+ * the RegionGraph's per-suspension loan liveness and the capture-mode
+ * facts to distinguish the legal "task's own loan across its own
+ * suspension" (§12.6 rule 1, internal origin persistence) from the
+ * violation (a unique loan over a parent-shared captured place).
+ * This checker does not emit E0710.
  *
  * The checker is intentionally conservative: if it cannot prove a binding
  * is consumed, it emits E0610. This matches the spec's requirement that
@@ -73,7 +74,7 @@ import {
 import type { SourceSpan } from "../common/Span";
 import { notFound, type NotFound, type LookupResult, ok } from "../common/Result";
 import type { DefId } from "../common/Symbol";
-import type { TypeInterner } from "../common/Types";
+import type { TypeId, TypeInterner } from "../common/Types";
 import { type BodyTypeError, E0641_UNSAFE_DETACH_CAPTURES } from "./ExprChecker";
 import { E0611_TASK_INTO_MUTBYPASS } from "../phase8_borrow/LoanTracker";
 
@@ -84,13 +85,6 @@ import { E0611_TASK_INTO_MUTBYPASS } from "../phase8_borrow/LoanTracker";
  * consumed by `await`, `cancel`, or `unsafe_detach`.
  */
 export const E0610_TASK_NOT_CONSUMED: string = "E0610";
-
-/**
- * E0710: a Unique (`mut`) loan is still live at an `await` and the
- * holding reference is used after resume (Master Plan §14.8 / Yield
- * Invalidation Theorem).
- */
-export const E0710_ASYNC_YIELD_UNIQUE_LOAN: string = "E0710";
 
 /**
  * E0611: Task with borrowed regions cannot be moved into MutBypass.
@@ -116,6 +110,31 @@ export interface LinearTypeCheckerOptions {
    * `unsafe_detach` recognition). Returns `null` when unresolved.
    */
   readonly resolveValuePathDefId: (path: Path) => DefId | null;
+  /**
+   * The typechecked type of an expression, or `null` when the expression
+   * was not typed (or no typed body is available). Spec §12.1 makes
+   * `Task[T]` linear regardless of HOW it was produced — `spawn expr`,
+   * an `async fun` call, an `async do` block, or a rebinding — so the
+   * checker consults the expression's TYPE rather than recognizing
+   * only the syntactic `spawn` shape.
+   */
+  readonly typeOfExpr: (expr: Expr) => TypeId | null;
+  /**
+   * Whether an interned type is a `Task[_]` wrapper (the builtin TypeRepr
+   * or the core `struct Task[T]` shadow). Supplied by the host (the body
+   * checker) so this pass needs no DefTable of its own.
+   */
+  readonly isTaskTypeId: (typeId: TypeId) => boolean;
+  /**
+   * Whether the expression captures a local borrow region (Spec §12.2.1):
+   * explicit `ref`/`mut` of an outer place, a by-reference method-call
+   * receiver (`spawn db.method()`), or a reference-typed
+   * call argument. Supplied by the host (the body checker) so the linear
+   * pass reuses the SAME receiver-aware capture scan the ExprChecker
+   * runs for the §12.2/§14.8 thread-safety gates, instead of the
+   * write/ref AST approximation this pass can compute alone.
+   */
+  readonly exprCapturesLocalBorrowRegions: (expr: Expr) => boolean;
 }
 
 /**
@@ -178,6 +197,14 @@ export class LinearTypeChecker {
   private readonly unsafeDetachDefId: DefId | null;
   /** Resolves value paths to DefIds. */
   private readonly resolveValuePathDefId: (path: Path) => DefId | null;
+  /** The typechecked type of an expression (null when untyped). */
+  private readonly typeOfExpr: (expr: Expr) => TypeId | null;
+  /** Host-provided Task-wrapper type test. */
+  private readonly isTaskTypeIdHost: (typeId: TypeId) => boolean;
+  /** Host-provided rich borrow-capture scan (Spec §12.2.1). */
+  private readonly exprCapturesLocalBorrowRegionsHost: (expr: Expr) => boolean;
+  /** TypeIds naming a `Task[_]` wrapper, memoized across queries. */
+  private readonly taskTypeCache: Set<number> = new Set();
   /**
    * Names of mutable (`var`) locals currently in scope. Used to detect
    * spawn-body Unique captures of outer variables (Spec §12.5).
@@ -195,6 +222,9 @@ export class LinearTypeChecker {
     void _interner;
     this.unsafeDetachDefId = options.unsafeDetachDefId;
     this.resolveValuePathDefId = options.resolveValuePathDefId;
+    this.typeOfExpr = options.typeOfExpr;
+    this.isTaskTypeIdHost = options.isTaskTypeId;
+    this.exprCapturesLocalBorrowRegionsHost = options.exprCapturesLocalBorrowRegions;
   }
 
   /**
@@ -211,10 +241,16 @@ export class LinearTypeChecker {
    * consumption. At the function's scope exit, emits E0610 for any
    * unconsumed Task[T] bindings.
    *
+   * `isAsync` no longer gates a Phase-7 pass — the E0710 yield check is
+   * Phase 8 `AsyncBorrowCheck`'s (Master Plan §14.8) — but the
+   * parameter is retained for call-site compatibility and may gate
+   * future async-only scoping rules.
+   *
    * @param decl - The function declaration (with body).
-   * @param isAsync - Whether the function is `async` (affects Task scoping).
+   * @param isAsync - Whether the function is `async`.
    */
   public checkFunction(decl: FunDecl, isAsync: boolean): void {
+    void isAsync;
     this.bindings.clear();
     this.nameToBindingId.clear();
     this.nextBindingId = 0;
@@ -257,297 +293,6 @@ export class LinearTypeChecker {
           message: `Task binding "${binding.name}" goes out of scope without being awaited, cancelled, or detached`,
           span: binding.span,
         });
-      }
-    }
-    if (isAsync) {
-      if (body.kind === "Expr") {
-        this.checkUniqueLoansAcrossAwaitFromExpr(body.expr);
-      } else {
-        this.checkUniqueLoansAcrossAwait(body.stmts);
-      }
-    }
-  }
-
-  /**
-   * Yield Invalidation Theorem (Master Plan §14.8): a Unique (`mut`)
-   * loan that remains live across an `await` and is used after resume
-   * is E0710.
-   *
-   * @param stmts - Function body statements.
-   */
-  private checkUniqueLoansAcrossAwait(stmts: readonly Stmt[]): void {
-    const uniqueLoans: Map<string, SourceSpan | null> = new Map();
-    const emitted: Set<string> = new Set();
-    const noteAwait = (span: SourceSpan): void => {
-      for (const [name, awaitSpan] of uniqueLoans) {
-        if (awaitSpan === null) {
-          uniqueLoans.set(name, span);
-        }
-      }
-    };
-    const noteUse = (name: string): void => {
-      const awaitSpan: SourceSpan | null | undefined = uniqueLoans.get(name);
-      if (awaitSpan === undefined || awaitSpan === null) {
-        return;
-      }
-      if (emitted.has(name)) {
-        return;
-      }
-      emitted.add(name);
-      this.diagnostics.push({
-        code: E0710_ASYNC_YIELD_UNIQUE_LOAN,
-        message:
-          "unique loan held across await suspension point (Yield Invalidation Theorem violation)",
-        span: awaitSpan,
-      });
-    };
-    const walkExpr = (e: Expr): void => {
-      if (e.kind === "Await") {
-        noteAwait(e.span);
-        walkExpr(e.expr);
-        return;
-      }
-      if (e.kind === "UnaryOp") {
-        if (e.op === "await") {
-          noteAwait(e.span);
-        }
-        walkExpr(e.operand);
-        return;
-      }
-      if (e.kind === "Path") {
-        if (e.path.segments.length === 1) {
-          noteUse(e.path.segments[0]!.name);
-        }
-        return;
-      }
-      if (e.kind === "Assign") {
-        walkExpr(e.target);
-        walkExpr(e.value);
-        return;
-      }
-      if (e.kind === "Deref") {
-        walkExpr(e.expr);
-        return;
-      }
-      if (e.kind === "Call") {
-        walkExpr(e.callee);
-        for (const arg of e.args) {
-          walkExpr(arg.expr);
-        }
-        return;
-      }
-      if (e.kind === "Spawn") {
-        walkExpr(e.expr);
-        return;
-      }
-      if (e.kind === "If") {
-        this.walkUniqueAwaitCondition(e.condition, walkExpr);
-        for (const s of e.thenBody) {
-          walkStmt(s);
-        }
-        for (const ei of e.elseIfs) {
-          this.walkUniqueAwaitCondition(ei.condition, walkExpr);
-          for (const s of ei.thenBody) {
-            walkStmt(s);
-          }
-        }
-        if (e.elseBody !== null) {
-          for (const s of e.elseBody) {
-            walkStmt(s);
-          }
-        }
-        return;
-      }
-      if (e.kind === "While") {
-        this.walkUniqueAwaitCondition(e.condition, walkExpr);
-        for (const s of e.body) {
-          walkStmt(s);
-        }
-        if (e.elseBody !== null) {
-          for (const s of e.elseBody) {
-            walkStmt(s);
-          }
-        }
-        return;
-      }
-      if (e.kind === "For") {
-        walkExpr(e.iterable);
-        for (const s of e.body) {
-          walkStmt(s);
-        }
-        if (e.elseBody !== null) {
-          for (const s of e.elseBody) {
-            walkStmt(s);
-          }
-        }
-        return;
-      }
-      if (
-        e.kind === "Loop" ||
-        e.kind === "Unsafe" ||
-        e.kind === "AsyncBlock" ||
-        e.kind === "Quote"
-      ) {
-        for (const s of e.body) {
-          walkStmt(s);
-        }
-        return;
-      }
-      if (e.kind === "Block") {
-        for (const s of e.stmts) {
-          walkStmt(s);
-        }
-        return;
-      }
-      if (e.kind === "Match" || e.kind === "Handle") {
-        if (e.kind === "Match") {
-          walkExpr(e.scrutinee);
-        } else {
-          walkExpr(e.expr);
-        }
-        for (const c of e.cases) {
-          if (c.guard !== null) {
-            walkExpr(c.guard);
-          }
-          for (const s of c.body) {
-            walkStmt(s);
-          }
-        }
-        if (e.kind === "Match" && e.elseBody !== null) {
-          for (const s of e.elseBody) {
-            walkStmt(s);
-          }
-        }
-        return;
-      }
-      if (e.kind === "With") {
-        for (const inner of e.exprs) {
-          walkExpr(inner);
-        }
-        for (const s of e.body) {
-          walkStmt(s);
-        }
-        return;
-      }
-      this.walkUniqueAwaitChildren(e, walkExpr, walkStmt);
-    };
-    const walkStmt = (s: Stmt): void => {
-      switch (s.kind) {
-        case "Let":
-        case "Var": {
-          walkExpr(s.init);
-          if (s.pattern.kind === "Ident" && this.exprIsUniqueBorrow(s.init)) {
-            uniqueLoans.set(s.pattern.name, null);
-          }
-          return;
-        }
-        case "Expr":
-        case "Defer":
-          walkExpr(s.expr);
-          return;
-        case "Decl":
-        case "ErrorStmt":
-          return;
-      }
-    };
-    for (const stmt of stmts) {
-      walkStmt(stmt);
-    }
-  }
-
-  /**
-   * Expression-bodied async function entry for {@link checkUniqueLoansAcrossAwait}.
-   *
-   * @param expr - The function body expression.
-   */
-  private checkUniqueLoansAcrossAwaitFromExpr(expr: Expr): void {
-    this.checkUniqueLoansAcrossAwait([{ kind: "Expr", expr, attributes: [], span: expr.span }]);
-  }
-
-  /**
-   * Whether an initializer is a Unique (`mut`) borrow of a place.
-   *
-   * @param init - Binding initializer.
-   * @returns `true` iff the initializer is `mut <place>`.
-   */
-  private exprIsUniqueBorrow(init: Expr): boolean {
-    return init.kind === "UnaryOp" && init.op === "mut";
-  }
-
-  /**
-   * Walk an `if`/`while` condition for the E0710 scan.
-   *
-   * @param cond     - The condition node.
-   * @param walkExpr - Expression visitor.
-   */
-  private walkUniqueAwaitCondition(cond: Condition, walkExpr: (inner: Expr) => void): void {
-    if (cond.kind === "Expr") {
-      walkExpr(cond.expr);
-      return;
-    }
-    walkExpr(cond.init);
-  }
-
-  /**
-   * Recurse into remaining expression kinds for the E0710 scan.
-   *
-   * @param e        - Expression whose children to visit.
-   * @param walkExpr - Child visitor.
-   * @param walkStmt - Statement visitor for nested statement lists.
-   */
-  private walkUniqueAwaitChildren(
-    e: Expr,
-    walkExpr: (inner: Expr) => void,
-    walkStmt: (s: Stmt) => void,
-  ): void {
-    const exprField: unknown = (e as { expr?: unknown }).expr;
-    if (isExpr(exprField)) {
-      walkExpr(exprField);
-    }
-    const lhsField: unknown = (e as { lhs?: unknown }).lhs;
-    if (isExpr(lhsField)) {
-      walkExpr(lhsField);
-    }
-    const rhsField: unknown = (e as { rhs?: unknown }).rhs;
-    if (isExpr(rhsField)) {
-      walkExpr(rhsField);
-    }
-    const operandField: unknown = (e as { operand?: unknown }).operand;
-    if (isExpr(operandField)) {
-      walkExpr(operandField);
-    }
-    const receiverField: unknown = (e as { receiver?: unknown }).receiver;
-    if (isExpr(receiverField)) {
-      walkExpr(receiverField);
-    }
-    const valueField: unknown = (e as { value?: unknown }).value;
-    if (isExpr(valueField)) {
-      walkExpr(valueField);
-    }
-    const baseField: unknown = (e as { base?: unknown }).base;
-    if (isExpr(baseField)) {
-      walkExpr(baseField);
-    }
-    const indexField: unknown = (e as { index?: unknown }).index;
-    if (isExpr(indexField)) {
-      walkExpr(indexField);
-    }
-    const stmtsField: unknown = (e as { stmts?: unknown }).stmts;
-    if (Array.isArray(stmtsField)) {
-      for (const s of stmtsField) {
-        if (isStmt(s)) {
-          walkStmt(s);
-        }
-      }
-    }
-    const bodyField: unknown = (e as { body?: unknown }).body;
-    if (isExpr(bodyField)) {
-      walkExpr(bodyField);
-    } else if (Array.isArray(bodyField)) {
-      for (const s of bodyField) {
-        if (isStmt(s)) {
-          walkStmt(s);
-        }
       }
     }
   }
@@ -602,6 +347,26 @@ export class LinearTypeChecker {
   }
 
   /**
+   * Whether an interned type is a `Task[_]` wrapper, memoized per TypeId
+   * (binding detection runs once per let/var statement, so the cache
+   * keeps repeated `typeOfExpr` walks linear). Delegates to the
+   * host-provided predicate.
+   *
+   * @param typeId - The interned type to test.
+   * @returns `true` when the type is a Task wrapper.
+   */
+  private isTaskType(typeId: TypeId): boolean {
+    if (this.taskTypeCache.has(typeId)) {
+      return true;
+    }
+    const isTask: boolean = this.isTaskTypeIdHost(typeId);
+    if (isTask) {
+      this.taskTypeCache.add(typeId);
+    }
+    return isTask;
+  }
+
+  /**
    * Walk an expression, detecting Task consumption sites.
    *
    * Consumption sites:
@@ -622,7 +387,7 @@ export class LinearTypeChecker {
         break;
       }
       case "Call": {
-        // DefId-based `unsafe_detach(task)` recognition (audit §10.7).
+        // DefId-based `unsafe_detach(task)` recognition.
         if (expr.callee.kind === "Path" && expr.args.length >= 1) {
           const calleeDefId: DefId | null = this.resolveValuePathDefId(expr.callee.path);
           if (
@@ -649,7 +414,7 @@ export class LinearTypeChecker {
       }
       case "MethodCall": {
         // `task.cancel()` consumes a tracked Task binding only
-        // (audit §10.7 — do not treat arbitrary `.cancel()` as
+        // (do not treat arbitrary `.cancel()` as
         // consumption). `markConsumed` already no-ops when the
         // receiver is not a tracked Task binding.
         const methodName: string = expr.method.kind === "Name" ? expr.method.name : "";
@@ -929,15 +694,66 @@ export class LinearTypeChecker {
   }
 
   /**
-   * Determine whether a spawn initializer captures local `ref`/`mut`
-   * regions or mutates outer `var` locals (Spec §12.2.1 / §12.5).
+   * Determine whether a spawn initializer captures local borrow regions
+   * (Spec §12.2.1 / §12.5).
+   *
+   * Two capture classes count:
+   *  - Unique captures: assignments to outer `var` locals (Spec §12.5).
+   *  - Shared borrow captures: explicit `ref`/`mut` of an outer place, a
+   *    by-reference method-call receiver (`spawn db.method()`),
+   *    and reference-typed call arguments — detected by the
+   *    host's receiver-aware scan, the same predicate the §12.2/§14.8
+   *    thread-safety gates consume.
+   *
+   * Spec §12.2.1 rule 3: a purely by-value spawn (`spawn move async do`)
+   * captures no local references — its Task[T] has an empty `depends`
+   * list and is immune to the anti-leak boundary. Both predicates would
+   * otherwise flag writes/borrows of the task's OWN moved copies as
+   * captured parent regions, so the move shape short-circuits to false.
    *
    * @param init - The spawn (or spawn-wrapped) initializer expression.
-   * @returns `true` if the spawn body uniquely captures outer locals.
+   * @returns `true` if the spawn body captures parent borrow regions.
    */
   private spawnBodyCapturesLocalBorrows(init: Expr): boolean {
+    if (this.isMoveSpawnOperand(init)) {
+      return false;
+    }
     const bodyExpr: Expr = this.spawnBodyExpr(init);
-    return this.exprMutatesOuterMutLocals(bodyExpr, new Set());
+    if (this.exprMutatesOuterMutLocals(bodyExpr, new Set())) {
+      return true;
+    }
+    return this.exprCapturesLocalBorrowRegionsHost(init);
+  }
+
+  /**
+   * Whether the spawn operand is a purely by-value (move) spawn —
+   * `move`-wrapped `async do` blocks or move closures (Spec §12.2.1
+   * rule 3). Every capture of such a spawn crosses by value, so the
+   * resulting Task[T] carries an empty `depends` list.
+   *
+   * @param expr - The spawn initializer expression.
+   * @returns `true` when every capture crosses by value.
+   */
+  private isMoveSpawnOperand(expr: Expr): boolean {
+    let cur: Expr = expr;
+    for (;;) {
+      if (cur.kind === "UnaryOp" && cur.op === "move") {
+        cur = cur.operand;
+        continue;
+      }
+      if (cur.kind === "Move") {
+        cur = cur.expr;
+        continue;
+      }
+      break;
+    }
+    if (cur.kind === "AsyncBlock") {
+      return cur.moveCapture === true;
+    }
+    if (cur.kind === "Closure") {
+      return cur.moveCapture === true;
+    }
+    return false;
   }
 
   /**
@@ -1511,6 +1327,15 @@ export class LinearTypeChecker {
       return true;
     }
     if (expr.kind === "Spawn") {
+      return true;
+    }
+    // Spec §12.1: Task[T] is linear regardless of HOW it was produced —
+    // an `async fun` call, an `async do` block, or any other
+    // Task-typed expression creates a binding that must be explicitly
+    // consumed. Consult the expression's TYPECHECKED type rather than
+    // recognizing only the syntactic spawn shape.
+    const typeId: TypeId | null = this.typeOfExpr(expr);
+    if (typeId !== null && this.isTaskType(typeId)) {
       return true;
     }
     const absent: boolean = false;

@@ -19,10 +19,12 @@
  *  3. Reports a PASS/FAIL summary to stdout.
  *  4. Executes `const_fun_quick_test`, `task_smoke_test`, and
  *     `codegen_semantics_smoke` after linking (with semantic output
- *     assertion). `guessing_game` is intentionally link-only: it is an
- *     interactive game that requires direct stdin input from a human
- *     player and must never be executed with the expectation that it
- *     would finish on its own.
+ *     assertion), plus the two non-interactive comprehensive packages
+ *     (`comprehensive_good_code`, `comprehensive_good_code_part_two`)
+ *     under an exit-0 gate. `guessing_game` is intentionally link-only:
+ *     it is an interactive game that requires direct stdin input from a
+ *     human player and must never be executed with the expectation that
+ *     it would finish on its own.
  *
  * ## Milestone Gates
  *
@@ -51,6 +53,7 @@ import { AmuReader } from "./amu/AmuReader";
 import {
   AMU_CURRENT_VERSION,
   AMU_EXPORT_ENTRY_SIZE,
+  AMU_EXPORT_SIG_HASH_OFFSET,
   AMU_HEADER_SIZE,
   AMU_IR_BLOCK_SENTINEL,
   AMU_MAGIC,
@@ -75,11 +78,17 @@ import {
   registerIntrinsics,
   makeNullCrossModuleResolver,
   type CrossModuleResolver,
+  type CrossModuleResolution,
   type BindingError,
   type ResolvedModule,
   W0039_CONFUSABLE_IDENTIFIER,
 } from "./phase4_resolve/NameBinder";
-import { DefTable, type Scope, type Namespace } from "./phase4_resolve/DefTable";
+import {
+  DefTable,
+  type Scope,
+  type Namespace,
+  lookupInScopeChain,
+} from "./phase4_resolve/DefTable";
 import { SignatureChecker, type SignatureError } from "./phase5_signature_type/SignatureCheck";
 import { CTypeLayout } from "./phase10_codegen_c/CTypeLayout";
 import { CExprLowering } from "./phase10_codegen_c/CExprLowering";
@@ -1129,7 +1138,7 @@ const UPSTREAM_PACKAGES: readonly {
     dir: "core",
     modules: [
       { file: "core.aster", namespace: "core" },
-      { file: "core.meta.ast.aster", namespace: "core.meta.ast" },
+      { file: "core.meta_ast.aster", namespace: "core.meta_ast" },
       { file: "core.ops.impls.aster", namespace: "core.ops.impls" },
     ],
   },
@@ -1176,24 +1185,30 @@ function runNameBindingTests(): TestResult[] {
   // first so the test packages can resolve cross-module imports.
   const defTable: DefTable = new DefTable();
   registerIntrinsics(defTable);
-  const packageScopes: Map<string, Scope[]> = new Map();
+  const packageScopes: Map<string, { scope: Scope; namespace: string }[]> = new Map();
   const crossResolver: CrossModuleResolver = (
     packageName: string,
     itemName: string,
     namespace: Namespace,
-  ): DefId | null => {
-    const scopes: readonly Scope[] | undefined = packageScopes.get(packageName);
-    if (scopes === undefined) {
-      const value: DefId | null = null;
+  ): CrossModuleResolution | null => {
+    const entries: readonly { scope: Scope; namespace: string }[] | undefined =
+      packageScopes.get(packageName);
+    if (entries === undefined) {
+      const value: CrossModuleResolution | null = null;
       return value;
     }
-    for (const scope of scopes) {
-      const binding = scope.lookupLocal(namespace, itemName);
+    for (const entry of entries) {
+      const binding = entry.scope.lookupLocal(namespace, itemName);
       if (binding !== null) {
-        return binding.defId;
+        return {
+          defId: binding.defId,
+          // Fail closed when the tier is unrecorded.
+          visibility: binding.visibility ?? "private",
+          definingNamespace: entry.namespace,
+        };
       }
     }
-    const value: DefId | null = null;
+    const value: CrossModuleResolution | null = null;
     return value;
   };
 
@@ -1258,11 +1273,14 @@ function runNameBindingTests(): TestResult[] {
       }
       // Register the bound module's scope under its first namespace segment.
       const firstSeg: string = mod.namespace.split(".", 1)[0] ?? mod.namespace;
-      const existing: Scope[] | undefined = packageScopes.get(firstSeg);
+      const existing: { scope: Scope; namespace: string }[] | undefined =
+        packageScopes.get(firstSeg);
       if (existing === undefined) {
-        packageScopes.set(firstSeg, [bindResult.value.moduleScope]);
+        packageScopes.set(firstSeg, [
+          { scope: bindResult.value.moduleScope, namespace: mod.namespace },
+        ]);
       } else {
-        existing.push(bindResult.value.moduleScope);
+        existing.push({ scope: bindResult.value.moduleScope, namespace: mod.namespace });
       }
     }
   }
@@ -1378,24 +1396,30 @@ function runSignatureTypecheckTests(): TestResult[] {
   // test packages can resolve cross-module imports.
   const defTable: DefTable = new DefTable();
   registerIntrinsics(defTable);
-  const packageScopes: Map<string, Scope[]> = new Map();
+  const packageScopes: Map<string, { scope: Scope; namespace: string }[]> = new Map();
   const crossResolver: CrossModuleResolver = (
     packageName: string,
     itemName: string,
     namespace: Namespace,
-  ): DefId | null => {
-    const scopes: readonly Scope[] | undefined = packageScopes.get(packageName);
-    if (scopes === undefined) {
-      const value: DefId | null = null;
+  ): CrossModuleResolution | null => {
+    const entries: readonly { scope: Scope; namespace: string }[] | undefined =
+      packageScopes.get(packageName);
+    if (entries === undefined) {
+      const value: CrossModuleResolution | null = null;
       return value;
     }
-    for (const scope of scopes) {
-      const binding = scope.lookupLocal(namespace, itemName);
+    for (const entry of entries) {
+      const binding = entry.scope.lookupLocal(namespace, itemName);
       if (binding !== null) {
-        return binding.defId;
+        return {
+          defId: binding.defId,
+          // Fail closed when the tier is unrecorded.
+          visibility: binding.visibility ?? "private",
+          definingNamespace: entry.namespace,
+        };
       }
     }
-    const value: DefId | null = null;
+    const value: CrossModuleResolution | null = null;
     return value;
   };
   // Bind all upstream packages.
@@ -1459,11 +1483,14 @@ function runSignatureTypecheckTests(): TestResult[] {
       }
       // Register the bound module's scope under its first namespace segment.
       const firstSeg: string = mod.namespace.split(".", 1)[0] ?? mod.namespace;
-      const existing: Scope[] | undefined = packageScopes.get(firstSeg);
+      const existing: { scope: Scope; namespace: string }[] | undefined =
+        packageScopes.get(firstSeg);
       if (existing === undefined) {
-        packageScopes.set(firstSeg, [bindResult.value.moduleScope]);
+        packageScopes.set(firstSeg, [
+          { scope: bindResult.value.moduleScope, namespace: mod.namespace },
+        ]);
       } else {
-        existing.push(bindResult.value.moduleScope);
+        existing.push({ scope: bindResult.value.moduleScope, namespace: mod.namespace });
       }
     }
   }
@@ -1498,9 +1525,10 @@ function runSignatureTypecheckTests(): TestResult[] {
         continue;
       }
       const firstSeg: string = mod.namespace.split(".", 1)[0] ?? mod.namespace;
-      const scopes: readonly Scope[] | undefined = packageScopes.get(firstSeg);
-      if (scopes !== undefined && scopes.length > 0) {
-        checker.registerModule(parseResult.value, scopes[0]!);
+      const entries: readonly { scope: Scope; namespace: string }[] | undefined =
+        packageScopes.get(firstSeg);
+      if (entries !== undefined && entries.length > 0) {
+        checker.registerModule(parseResult.value, entries[0]!.scope);
       }
     }
   }
@@ -1575,9 +1603,14 @@ function runSignatureTypecheckTests(): TestResult[] {
           defId,
         );
         if (declAst !== null) {
+          const macroScope: Scope | undefined = bindResult.value.moduleScope;
           const attrEval: AttributeEval = new AttributeEval(
             checker.errorsRef as unknown as SignatureError[],
             defId as unknown as bigint,
+            macroScope === undefined
+              ? undefined
+              : (attrName: string): boolean =>
+                  lookupInScopeChain(macroScope, "macro", attrName) !== null,
           );
           attrEval.validate(declAst);
         }
@@ -1591,7 +1624,14 @@ function runSignatureTypecheckTests(): TestResult[] {
           }
         }
       }
-      passed = pkg.expect === "compile" ? errorCount === 0 : errorCount > 0 || parseResult.ok;
+      // Master Plan §20.1: the bad-code branch must verify the milestone
+      // actually REJECTED the package. `parseResult.ok` was vacuously true
+      // here (parse failures `continue` earlier in this function), so the
+      // old `errorCount > 0 || parseResult.ok` accepted any parseable file
+      // regardless of diagnostics. A parseable bad-code package with zero
+      // signature-level errors is an accepts-invalid defect at this
+      // milestone and must fail the gate.
+      passed = pkg.expect === "compile" ? errorCount === 0 : errorCount > 0;
       if (pkg.expect === "compile") {
         detail = passed
           ? `signature-check OK: ${bindResult.value.topLevelDefIds.length} top-level DefId(s); ${checker.cachedCount} Signature(s); ${interner.size} TypeRepr(s)`
@@ -2005,7 +2045,7 @@ function runLinkTests(): TestResult[] {
         continue;
       }
       // Step 3: compile each .c with gcc -c.
-      // Per P5.2: compile with -Wall -Wextra to surface more codegen
+      // Compile with -Wall -Wextra to surface more codegen
       // defects at test time (sign-compare, uninitialized reads, missing
       // returns, shadowing). Real-bug warning categories are made fatal
       // via -Werror=<category>; warning classes that are legitimate
@@ -2018,10 +2058,10 @@ function runLinkTests(): TestResult[] {
       //  - incompatible-pointer-types: type-erasure errors at vtable
       //    trampolines and existential dispatch sites.
       //  - uninitialized: reading uninitialized memory (UB) — caught
-      //    the trampoline `*((void**)&_res)` UB in P5.2.
+      //    the trampoline `*((void**)&_res)` UB (union-conversion fix).
       //  - return-type: missing return value in a non-void function.
       //
-      // The codegen fixes in P5.2 (trampoline union conversion, ZST
+      // The codegen fixes (trampoline union conversion, ZST
       // local elision, finalizer-aware Drop read tracking) eliminated
       // the bulk of the -Wall -Wextra warnings. The remaining warnings
       // are from MIR-level reads that don't translate to C reads (e.g.
@@ -2140,7 +2180,7 @@ function runLinkTests(): TestResult[] {
         // is semantically checked. Each entry maps the package dir
         // to the exact expected stdout string.
         const runGates: ReadonlyMap<string, string> = new Map([
-          ["const_fun_quick_test", "42\n42\n24\n24\n4\n"],
+          ["const_fun_quick_test", "42\n42\n24\n24\n4\n1\n2\n3\n4\n5\n"],
           ["task_smoke_test", "105\n"],
           ["codegen_semantics_smoke", "10331142550104\n"],
           // Codegen-optimization semantics gate (CTFE folding, bounds-check
@@ -2162,23 +2202,32 @@ function runLinkTests(): TestResult[] {
           passed = true;
           detail = `compile+link OK: ${cFiles.length} .c file(s) → ${elfSize} bytes ELF`;
         } else if (expectedStdout === undefined) {
-          try {
-            execSync(`"${elfPath}"`, {
-              encoding: "utf8",
-              timeout: 15_000,
-              stdio: ["ignore", "pipe", "pipe"],
-            });
+          // Execute the binary DIRECTLY (no shell). execSync routes the
+          // command through cmd.exe on Windows, so a timeout kill
+          // terminates the shell while the actual test exe survives as an
+          // orphan still holding its own image file locked — which turns
+          // the rmSync cleanup below into a fatal EPERM and crashes the
+          // whole suite before the summary prints. A shell-less spawn
+          // makes the timeout kill the exe itself on every platform.
+          const runRes = spawnSync(elfPath, [], {
+            encoding: "utf8",
+            timeout: 15_000,
+            stdio: ["ignore", "pipe", "pipe"],
+          });
+          const status: number | null = runRes.status;
+          const stderr: string = formatgccStderr(String(runRes.stderr ?? ""));
+          if (status === 0) {
             passed = true;
             detail = `compile+link+run OK: exit 0 (${elfSize} bytes ELF)`;
-          } catch (e: unknown) {
-            const errObj = e as { status?: number | null; stderr?: string; stdout?: string };
-            const status: number | null | undefined = errObj.status;
-            const stderr: string = formatgccStderr(String(errObj.stderr ?? ""));
+          } else if (status === null) {
             passed = false;
             detail =
-              status === null
-                ? `execution timed out after 15000 ms: ${stderr}`
-                : `execution failed with exit ${String(status ?? "unknown")}: ${stderr}`;
+              runRes.signal === null && runRes.error !== undefined
+                ? `execution failed: ${String(runRes.error?.message ?? "spawn error")}`
+                : `execution timed out after 15000 ms: ${stderr}`;
+          } else {
+            passed = false;
+            detail = `execution failed with exit ${String(status)}: ${stderr}`;
           }
         } else {
           // Deterministic link/run gate with semantic output assertion
@@ -2187,13 +2236,19 @@ function runLinkTests(): TestResult[] {
           // Windows, /dev/null on Unix) to avoid the Aster executor
           // worker-thread shutdown hang that occurs with pipe stdin
           // on Windows (Task ID 26 fix).
-          try {
-            const runStdout: string = execSync(`"${elfPath}"`, {
-              encoding: "utf8",
-              timeout: 5_000,
-              stdio: ["ignore", "pipe", "pipe"],
-            });
-            const actualTrimmed: string = runStdout.replace(/\r\n/g, "\n");
+          // Same shell-less execution contract as the exit-0 gate above:
+          // the timeout must kill the test exe itself, not a cmd.exe
+          // wrapper that leaves the exe running and its image locked.
+          const runRes = spawnSync(elfPath, [], {
+            encoding: "utf8",
+            timeout: 5_000,
+            stdio: ["ignore", "pipe", "pipe"],
+          });
+          const runStatus: number | null = runRes.status;
+          const runStderr: string = formatgccStderr(String(runRes.stderr ?? ""));
+          const partialStdout: string = String(runRes.stdout ?? "");
+          if (runStatus === 0) {
+            const actualTrimmed: string = partialStdout.replace(/\r\n/g, "\n");
             if (actualTrimmed === expectedStdout) {
               passed = true;
               detail = `compile+link+run OK: stdout=${JSON.stringify(actualTrimmed)}`;
@@ -2201,16 +2256,14 @@ function runLinkTests(): TestResult[] {
               passed = false;
               detail = `run exit 0 but stdout mismatch: expected ${JSON.stringify(expectedStdout)} got ${JSON.stringify(actualTrimmed)}`;
             }
-          } catch (e: unknown) {
-            const errObj = e as { status?: number | null; stderr?: string; stdout?: string };
-            const status: number | null | undefined = errObj.status;
-            const stderr: string = formatgccStderr(String(errObj.stderr ?? ""));
-            const partialStdout: string = String(errObj.stdout ?? "");
+          } else {
             passed = false;
             detail =
-              status === null
-                ? `execution timed out after 5000 ms: ${stderr}`
-                : `execution failed with exit ${String(status ?? "unknown")}: ${stderr} (partial stdout: ${JSON.stringify(partialStdout)})`;
+              runStatus === null
+                ? runRes.signal === null && runRes.error !== undefined
+                  ? `execution failed: ${String(runRes.error?.message ?? "spawn error")}`
+                  : `execution timed out after 5000 ms: ${runStderr}`
+                : `execution failed with exit ${String(runStatus)}: ${runStderr} (partial stdout: ${JSON.stringify(partialStdout)})`;
           }
         }
       }
@@ -2222,8 +2275,8 @@ function runLinkTests(): TestResult[] {
       // compiler emits valid, linkable C for the interactive program.
       // Runtime correctness of the generated C (short-circuit behavior,
       // error handling, RNG_SEEDED assignment) is verified by the
-      // short-circuit lowering fix (§4.2) and codegen audits, not by
-      // executing the interactive binary in the test harness.
+      // short-circuit lowering fix (§4.2) and the codegen milestone
+      // gates, not by executing the interactive binary in the test harness.
     } catch (e: unknown) {
       passed = false;
       detail = `link test harness failed: ${e instanceof Error ? e.message : String(e)}`;
@@ -2231,16 +2284,27 @@ function runLinkTests(): TestResult[] {
     } finally {
       // Preserve temp dir for debugging when env var is set.
       // Use maxRetries + retryDelay on Windows because the OS briefly
-      // holds the .exe file handle mapped after the process exits,
+      // holds the .exe file handle mapped after the process exits, and
+      // antivirus scanners can hold a freshly-linked exe even longer,
       // causing EPERM on immediate rmSync. The retries give the kernel
       // time to release the image section before the cleanup retries.
+      // Cleanup is infrastructure, not a test verdict: if the dir still
+      // cannot be removed, report it on stderr and keep the already-
+      // computed result — a locked temp dir must never crash the whole
+      // suite before the summary prints.
       if (process.env["DEBUG_KEEP_TMP"] !== "1") {
-        rmSync(tmpDir, {
-          recursive: true,
-          force: true,
-          maxRetries: 5,
-          retryDelay: 200,
-        });
+        try {
+          rmSync(tmpDir, {
+            recursive: true,
+            force: true,
+            maxRetries: 10,
+            retryDelay: 250,
+          });
+        } catch (cleanupErr: unknown) {
+          process.stderr.write(
+            `[link] warning: could not remove temp dir ${tmpDir}: ${cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr)}\n`,
+          );
+        }
       }
     }
   }
@@ -3142,7 +3206,7 @@ export function runCliArgsValidationTest(): TestResult {
 
 /**
  * A numbered mandated-failure case extracted from
- * `comprehensive_bad_code.aster` (Master Plan §6.4 / audit §2.30).
+ * `comprehensive_bad_code.aster` (Master Plan §6.4).
  */
 interface BadCodeCase {
   /** Case number from the `// N. TITLE` header. */
@@ -3233,26 +3297,74 @@ function asJsonDiagnostic(value: unknown): Result<JsonDiagnostic, string> {
 }
 
 /**
- * Extract a required diagnostic code from a numbered-case title such as
- * `IF WITHOUT ELSE UNIFICATION (E0602)` or
- * `VISUALLY CONFUSABLE IDENTIFIER (W0039)`.
+ * The exact diagnostic expectation parsed from a numbered-case title.
  *
- * @param title - The case title after `// N. `.
- * @returns The `E0xxx`/`F0xxx`/`W0xxx` code, or `null` when the title has none.
+ * Grammar (Plan §20.1 "the same number of diagnostics as actual
+ * individual errors present in the code"):
+ *   `(E0602)`             — exactly one E0602
+ *   `(E0312 x2)`          — exactly two E0312 diagnostics
+ *   `(E0609; E0704)`      — exactly one of each code
+ *   `(E0421 x2, E0702)`   — multiplicities join with `;` or `,`
+ *
+ * The legacy single-code form `(E0602)` is the count-1 special case.
  */
-function expectedCodeFromBadCodeTitle(title: string): string | null {
-  const m: RegExpMatchArray | null = title.match(/\(((?:E|F|W)\d{4})\)\s*$/);
-  return m !== null && m[1] !== undefined ? m[1] : null;
+interface BadCodeTitleSpec {
+  /** Expected code -> exact count. */
+  readonly counts: ReadonlyMap<string, number>;
+  /** First code (the legacy notion of "the" expected code). */
+  readonly primary: string | null;
+  /** Whether the expectation is warning-severity (all codes W-prefixed). */
+  readonly warningCase: boolean;
 }
 
 /**
- * Whether a numbered-case expected code is a warning (`Wxxxx`).
+ * Parse one `CODE [xN]` element list into an exact-count expectation.
  *
- * @param code - Diagnostic code from the case title, or `null`.
- * @returns `true` when the case is proven by a warning-severity diagnostic.
+ * @param raw - The comma/semicolon-joined code list without parentheses.
+ * @returns The parsed spec, or `null` when any element is malformed.
  */
-function isWarningDiagnosticCode(code: string | null): boolean {
-  return code !== null && code.startsWith("W");
+function parseBadCodeSpecParts(raw: string): BadCodeTitleSpec | null {
+  const counts: Map<string, number> = new Map();
+  let primary: string | null = null;
+  let allWarnings: boolean = true;
+  let valid: boolean = true;
+  for (const part of raw.split(/\s*[;,]\s*/)) {
+    const pm: RegExpMatchArray | null = part.match(/^((?:E|F|W)\d{4})(?:\s*[xX]\s*(\d+))?$/);
+    if (pm === null || pm[1] === undefined) {
+      valid = false;
+      continue;
+    }
+    const code: string = pm[1];
+    const count: number = pm[2] !== undefined ? Number.parseInt(pm[2], 10) : 1;
+    if (primary === null) {
+      primary = code;
+    }
+    counts.set(code, (counts.get(code) ?? 0) + count);
+    if (!code.startsWith("W")) {
+      allWarnings = false;
+    }
+  }
+  const spec: BadCodeTitleSpec | null = valid
+    ? { counts, primary, warningCase: allWarnings }
+    : null;
+  return spec;
+}
+
+/**
+ * Parse the required diagnostic expectation from a numbered-case title
+ * such as `IF WITHOUT ELSE UNIFICATION (E0602)`,
+ * `RESERVED WORDS AS NAMES (E0312 x2)`, or
+ * `PARTIAL MOVE OF FINALIZABLE TYPE (E0609; E0704)`.
+ *
+ * @param title - The case title after `// N. `.
+ * @returns The parsed exact-count spec, or `null` when the title has none.
+ */
+function parseBadCodeTitleSpec(title: string): BadCodeTitleSpec | null {
+  const m: RegExpMatchArray | null = title.match(
+    /\(((?:E|F|W)\d{4}(?:\s*[xX]\s*\d+)?(?:\s*[;,]\s*(?:E|F|W)\d{4}(?:\s*[xX]\s*\d+)?)*)\)\s*$/,
+  );
+  const raw: string | null = m !== null && m[1] !== undefined ? m[1] : null;
+  return raw !== null ? parseBadCodeSpecParts(raw) : null;
 }
 
 /**
@@ -3318,59 +3430,143 @@ function runOneNumberedBadCodeSuite(dir: string, extraFlags: string): TestResult
     // (UTF-8 load rejection) is a code-only match accepted.
     const fileHasLineMappedErrors: boolean = badFileErrors.length > 0;
     const fileHasLineMappedWarnings: boolean = badFileWarnings.length > 0;
+    // Plan §20.1 exactness: every line-mapped diagnostic must be
+    // attributable to exactly one numbered region, and each region's
+    // diagnostic multiset must EQUAL its title's expectation. Diagnostics
+    // outside every documented region are unexplained compiler output
+    // (cascades or over-reporting) and fail the suite.
+    const assignedErrorIdx: Set<number> = new Set();
+    const assignedWarningIdx: Set<number> = new Set();
     const uncovered: string[] = [];
+    const regionMismatches: string[] = [];
     let coveredCount: number = 0;
     let errorCaseCount: number = 0;
     for (const c of cases) {
-      const want: string | null = expectedCodeFromBadCodeTitle(c.title);
-      const warningCase: boolean = isWarningDiagnosticCode(want);
+      const spec: BadCodeTitleSpec | null = parseBadCodeTitleSpec(c.title);
+      const warningCase: boolean = spec?.warningCase ?? false;
       if (!warningCase) {
         errorCaseCount += 1;
       }
-      const inRegion = (d: JsonDiagnostic): boolean =>
-        d.line !== undefined && d.line >= c.startLine && d.line < c.endLine;
-      const regionPool: JsonDiagnostic[] = warningCase ? badFileWarnings : badFileErrors;
+      const regionErrors: JsonDiagnostic[] = badFileErrors.filter(
+        (d: JsonDiagnostic): boolean =>
+          d.line !== undefined && d.line >= c.startLine && d.line < c.endLine,
+      );
+      const regionWarnings: JsonDiagnostic[] = badFileWarnings.filter(
+        (d: JsonDiagnostic): boolean =>
+          d.line !== undefined && d.line >= c.startLine && d.line < c.endLine,
+      );
+      for (const d of regionErrors) {
+        assignedErrorIdx.add(badFileErrors.indexOf(d));
+      }
+      for (const d of regionWarnings) {
+        assignedWarningIdx.add(badFileWarnings.indexOf(d));
+      }
+      const regionPool: JsonDiagnostic[] = warningCase ? regionWarnings : regionErrors;
       const fallbackPool: JsonDiagnostic[] = warningCase ? warningDiags : errorDiags;
       const fileHasLineMapped: boolean = warningCase
         ? fileHasLineMappedWarnings
         : fileHasLineMappedErrors;
-      const regionDiags: JsonDiagnostic[] = regionPool.filter(inRegion);
+      // Coverage: the primary code (or any diagnostic for spec-less
+      // regions) must hit the region — the legacy at-least-one rule.
       let hit: boolean;
-      if (want !== null) {
-        hit = regionDiags.some((d: JsonDiagnostic): boolean => d.code === want);
-        if (!hit && !fileHasLineMapped) {
-          hit = fallbackPool.some((d: JsonDiagnostic): boolean => d.code === want);
+      if (spec !== null) {
+        hit =
+          spec.primary !== null &&
+          regionPool.some((d: JsonDiagnostic): boolean => d.code === spec.primary);
+        if (!hit && !fileHasLineMapped && spec.primary !== null) {
+          hit = fallbackPool.some((d: JsonDiagnostic): boolean => d.code === spec.primary);
         }
       } else {
-        hit = regionDiags.length > 0;
+        hit = regionPool.length > 0;
+      }
+      // Exact multiset accounting (Plan §20.1): the region's diagnostic
+      // counts per code must EQUAL the title's spec.
+      if (spec !== null) {
+        const actual: Map<string, number> = new Map();
+        for (const d of regionPool) {
+          const code: string = d.code ?? "?";
+          actual.set(code, (actual.get(code) ?? 0) + 1);
+        }
+        const expectedTotal: number = [...spec.counts.values()].reduce((a, b) => a + b, 0);
+        const actualTotal: number = regionPool.length;
+        const problems: string[] = [];
+        for (const [code, want] of spec.counts) {
+          const got: number = actual.get(code) ?? 0;
+          if (got !== want) {
+            problems.push(`${code}: want ${want}, got ${got}`);
+          }
+        }
+        for (const [code, got] of actual) {
+          if (!spec.counts.has(code)) {
+            problems.push(`${code}: unexpected diagnostic (x${got})`);
+          }
+        }
+        if (actualTotal !== expectedTotal) {
+          problems.unshift(`total: want ${expectedTotal}, got ${actualTotal}`);
+        }
+        if (problems.length > 0) {
+          regionMismatches.push(`case ${c.number}: ${problems.join("; ")}`);
+        }
       }
       if (hit) {
         coveredCount += 1;
       } else {
-        const seen: string = regionDiags.map((d) => d.code ?? "?").join(",");
+        const seen: string = regionPool.map((d) => d.code ?? "?").join(",");
         uncovered.push(`${c.number} (${c.title}${seen.length > 0 ? `; got ${seen}` : ""})`);
+      }
+    }
+    // Unattributed in-file diagnostics: errors/warnings that land in the
+    // suite's own file but outside every documented case region.
+    const unattributed: string[] = [];
+    for (let i: number = 0; i < badFileErrors.length; i++) {
+      if (!assignedErrorIdx.has(i)) {
+        const d = badFileErrors[i]!;
+        unattributed.push(`error ${d.code}@${d.line}: ${(d.message ?? "").slice(0, 70)}`);
+      }
+    }
+    for (let i: number = 0; i < badFileWarnings.length; i++) {
+      if (!assignedWarningIdx.has(i)) {
+        const d = badFileWarnings[i]!;
+        unattributed.push(`warning ${d.code}@${d.line}: ${(d.message ?? "").slice(0, 70)}`);
       }
     }
 
     const caseCount: number = cases.length;
     const totalErrors: number = errorDiags.length;
     const passed: boolean =
-      uncovered.length === 0 && (errorCaseCount === 0 || totalErrors >= errorCaseCount);
+      uncovered.length === 0 &&
+      regionMismatches.length === 0 &&
+      unattributed.length === 0 &&
+      (errorCaseCount === 0 || badFileErrors.length >= errorCaseCount);
     let detail: string;
     if (passed) {
       detail =
-        `${coveredCount}/${caseCount} cases covered; ${totalErrors} error/fatal, ` +
+        `${coveredCount}/${caseCount} cases covered (exact diagnostic accounting); ${totalErrors} error/fatal, ` +
         `${warningDiags.length} warning diagnostic(s) (${badFileErrors.length} errors / ` +
         `${badFileWarnings.length} warnings in ${dir}.aster)`;
-    } else if (uncovered.length > 0) {
-      const preview: string = uncovered.slice(0, 12).join("; ");
-      const rest: string = uncovered.length > 12 ? ` … +${uncovered.length - 12}` : "";
-      detail =
-        `${coveredCount}/${caseCount} cases covered; uncovered: ${preview}${rest}; ` +
-        `${totalErrors} error/fatal, ${warningDiags.length} warning diagnostic(s) ` +
-        `(${badFileErrors.length} errors / ${badFileWarnings.length} warnings in ${dir}.aster)`;
     } else {
-      detail = `total errors ${totalErrors} < error-case count ${errorCaseCount}`;
+      const parts: string[] = [];
+      if (uncovered.length > 0) {
+        const preview: string = uncovered.slice(0, 12).join("; ");
+        const rest: string = uncovered.length > 12 ? ` … +${uncovered.length - 12}` : "";
+        parts.push(`uncovered: ${preview}${rest}`);
+      }
+      if (regionMismatches.length > 0) {
+        const preview: string = regionMismatches.slice(0, 12).join("; ");
+        const rest: string =
+          regionMismatches.length > 12 ? ` … +${regionMismatches.length - 12}` : "";
+        parts.push(`exact-count mismatches: ${preview}${rest}`);
+      }
+      if (unattributed.length > 0) {
+        const preview: string = unattributed.slice(0, 8).join("; ");
+        const rest: string = unattributed.length > 8 ? ` … +${unattributed.length - 8}` : "";
+        parts.push(`unattributed diagnostics outside documented regions: ${preview}${rest}`);
+      }
+      detail =
+        `${coveredCount}/${caseCount} cases covered; ${totalErrors} error/fatal, ` +
+        `${warningDiags.length} warning diagnostic(s) (${badFileErrors.length} errors / ` +
+        `${badFileWarnings.length} warnings in ${dir}.aster); ` +
+        parts.join(" | ");
     }
     return { name: testName, passed, detail };
   } catch (err: unknown) {
@@ -3458,7 +3654,7 @@ function runCircularBadCodeSuite(): TestResult {
 }
 
 /**
- * Run the `bad_code_full` stage (Master Plan §6.4 / §20.2 / audit §2.30).
+ * Run the `bad_code_full` stage (Master Plan §6.4 / §20.2).
  *
  * Compiles every numbered mandated-failure suite through the full pipeline
  * with `--format json` and asserts that **every** numbered case region has
@@ -3581,8 +3777,8 @@ async function inProcessBuild(
  * its AMU cache, then rebuilds the same workspace (dependency source
  * still present) and asserts that dependency resolve_module /
  * signature_of / mir_of are served from the warm AMU cache rather
- * than re-executed from source. This is the missing test case
- * from the audit report's Issue 3.6.
+ * than re-executed from source. This is the warm-cache test case
+ * mandated by Master Plan §18.5 Issue 3.6.
  *
  * Unlike the source-free matrix (which uses `denyDependencySource: true`),
  * these tests run with `denyDependencySource: false` to verify the
@@ -4435,12 +4631,11 @@ function runSection6InvalidationAssertion(cacheRoot: string, amuFiles: readonly 
       return `FAIL: could not find Sec3 index for canonical ID 0x${demandedCanonFinal.toString(16)}`;
     }
     // Copy the AMU bytes and flip the signatureHash byte of that export.
-    // Per AmuFormat.ts: signatureHash is at offset +9 (8 bytes, BigUint64LE)
-    // within each 25-byte Sec3 entry.
+    // Offset per AmuFormat.ts (v7: 29-byte Sec3 rows, hash at +13).
     const origBytes: Buffer = readFileSync(amuPath);
     const modifiedBytes: Uint8Array = new Uint8Array(origBytes);
     const entryOffset: number = nextReader.header.sec3Offset + sec3Index * AMU_EXPORT_ENTRY_SIZE;
-    const sigHashByteOffset: number = entryOffset + 9;
+    const sigHashByteOffset: number = entryOffset + AMU_EXPORT_SIG_HASH_OFFSET;
     const origByte: number = modifiedBytes[sigHashByteOffset] ?? 0;
     modifiedBytes[sigHashByteOffset] = origByte ^ 0xff;
     const previousReader: AmuReader = new AmuReader(modifiedBytes);
@@ -5191,7 +5386,7 @@ async function runTranspilerRemediationTests(): Promise<TestResult[]> {
   results.push(...(await runAmuCanonicalIdSpaceConsistencyTest()));
   results.push(...runCodegenNoResidualIfaceStubsTest());
   results.push(...runCodegenNoForeignDeadClosuresTest());
-  // AMU Audit remediation tests (Master Plan §18):
+  // Master Plan §18 remediation tests:
   results.push(...(await runTaintBarrierCohesionTest()));
   results.push(...(await runWitnessUuidDerivationTest()));
   results.push(...runSizeOfIntrinsicTest());
@@ -5290,7 +5485,7 @@ export async function runTests(): Promise<number> {
   results.push(...runStudioJsonEmitTests());
   progress("milestone-10-studio");
 
-  // Master Plan §6.4 / §20.2 / audit §2.30: full-pipeline semantic
+  // Master Plan §6.4 / §20.2: full-pipeline semantic
   // validation of `comprehensive_bad_code` (not just parse errors).
   results.push(...runBadCodeFullTests());
   progress("bad-code-full");

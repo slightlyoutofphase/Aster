@@ -8,7 +8,8 @@
  * binary format is the persistent, disk-backed cache of the Query Database
  * itself. The `CacheManager` owns:
  *  - The on-disk `.aster-cache/<package_hash>/` directory containing `.amu`
- *    files for each compiled package.
+ *    files for each compiled package, plus the compiler build stamp sidecar
+ *    that records which compiler generation produced them.
  *  - The in-memory record of query demand edges (§18.5.1), which the
  *    `AmuWriter` serializes into AMU Section 6 for fine-grained incremental
  *    invalidation across cold CLI boots.
@@ -51,6 +52,7 @@ import {
   type AmuQueryEdge,
 } from "../amu/AmuFormat";
 import type { ModuleId } from "../common/Symbol";
+import { COMPILER_STAMP_SIDECAR_FILENAME, compilerBuildStamp } from "../common/CompilerBuildStamp";
 import { ok, err, notFound, type Result, type NotFound, type LookupResult } from "../common/Result";
 
 /**
@@ -72,8 +74,8 @@ export interface DemandEdge {
   readonly demanded: number;
   /**
    * The query kind that created this edge (e.g. "signature_of",
-   * "mir_of", "ctfe_eval", "monomorphize"). Used by Issue 3.5
-   * to distinguish signature-only dependents from IR-body dependents
+   * "mir_of", "ctfe_eval", "monomorphize"). Used to
+   * distinguish signature-only dependents from IR-body dependents
    * during incremental invalidation (Master Plan §18.5).
    */
   readonly queryKind: string;
@@ -131,6 +133,11 @@ export class CacheManager {
   private readonly diagnostics: DiagnosticEngine;
   /** In-memory recorded demand edges (§18.5.1). */
   private readonly edges: DemandEdge[] = [];
+  /**
+   * Dedupe set for the forward Section 6 edge list, keyed
+   * `caller|demanded|queryKind` (the reverse dep map dedupes internally).
+   */
+  private readonly seenForwardEdges: Set<string> = new Set();
   /** In-memory AMU readers keyed by module ID, for hot access. */
   private readonly hotReaders: Map<number, AmuReader> = new Map();
   /**
@@ -141,7 +148,7 @@ export class CacheManager {
   /**
    * Reverse-dependency DAG reconstructed from AMU Section 6 (§18.5.1):
    * `demandedCanonicalId -> Array<{ caller, queryKind }>`.
-   * Per Issue 3.5, edges include the query kind so that
+   * Edges include the query kind so that
    * `invalidateByIrChange` can skip signature-only edges.
    */
   private readonly reverseDepMap: Map<
@@ -197,7 +204,15 @@ export class CacheManager {
    *                    "mir_of", "ctfe_eval", "monomorphize").
    */
   public recordDemandEdge(caller: number, demanded: number, queryKind: string = ""): void {
-    this.edges.push({ caller, demanded, queryKind });
+    // Dedupe the forward edge: `evaluate` records on every demand, and a
+    // memo hit re-demands the same (caller, demanded, kind) triple many
+    // times. Section 6 wants each edge once — the reverse map below was
+    // already deduped, the serialized forward list was not.
+    const edgeKey: string = `${caller}|${demanded}|${queryKind}`;
+    if (!this.seenForwardEdges.has(edgeKey)) {
+      this.seenForwardEdges.add(edgeKey);
+      this.edges.push({ caller, demanded, queryKind });
+    }
     // Also populate the reverse dep map so invalidateByIrChange
     // can query both in-session and cold-boot edges uniformly.
     this.addReverseEdge(demanded, caller, queryKind);
@@ -273,6 +288,37 @@ export class CacheManager {
   }
 
   /**
+   * Locate the on-disk `module.amu` a lookup for this package hash would
+   * consume (canonical low-64 directory first, then same-low-64 siblings),
+   * generation-stamped like every other disk lookup.
+   *
+   * Exposed for the §18.5 item 5 artifact manifest: the reuse validation
+   * hashes the exact bytes the interceptor would serve, so the manifest's
+   * recorded AMU hash proves content identity of the resolve output.
+   *
+   * @param packageHash - The package identity hash.
+   * @returns `ok(path)` when a current-generation `module.amu` exists;
+   *          `notFound` otherwise.
+   */
+  public amuFileForHash(packageHash: bigint): LookupResult<string> {
+    return this.findAmuFileForHash(packageHash);
+  }
+
+  /**
+   * The canonical cache-directory key for a package hash (the low-64-bit
+   * `0x…` form used for `.aster-cache` directories).
+   *
+   * Exposed so the §18.5 item 5 artifact manifest keys its package
+   * entries with the exact same identity the AMU cache uses.
+   *
+   * @param packageHash - The package identity hash.
+   * @returns The cache key string.
+   */
+  public cacheKeyFor(packageHash: bigint): string {
+    return this.hashKey(packageHash);
+  }
+
+  /**
    * Write a compiled module's {@link MirModule} to the on-disk AMU cache,
    * subject to the Taint Barrier (§14.10).
    *
@@ -280,20 +326,27 @@ export class CacheManager {
    * explicitly query the DiagnosticEngine's Taint Registry. If the target
    * ModuleId is flagged as Tainted... the serialization is strictly aborted."
    *
-   * The Taint Barrier is a **single cohesive system** (§14.2 / §14.10).
-   * The primary gate is the file-level check: a package is "clean" iff
-   * none of its own modules' source files produced error diagnostics.
-   * This method checks both the file-level taint (via `anyFileDirty`)
-   * and the module-level taint (via `isTainted`) as defense-in-depth.
-   * The file-level check is the authoritative gate; the module-level
-   * check catches cases where the caller didn't pre-check.
+   * The Taint Barrier is a **single cohesive system** (§14.2 / §14.10)
+   * with TWO conjunctive gates, both of which ALWAYS run:
+   *
+   *  1. File-level check (`anyFileDirty`): the package's own source
+   *     files produced no error diagnostics. Robust to cross-module
+   *     diagnostic attribution drift in the `Diagnostic.module` field.
+   *  2. Module-level check (`isTainted`): the module itself is not
+   *     tainted, including DEPENDENCY taint — `propagateTaint()`
+   *     marks every module of a package whose dependency failed
+   *     (§14.10 item 3: "because it, or one of its dependencies,
+   *     generated an error-level diagnostic"). A module whose own
+   *     files are clean can still be structurally poisoned by a
+   *     failed dependency, so this gate is NOT skipped when file IDs
+   *     are present: skipping it let dependency-tainted modules
+   *     serialize AMUs that "look valid" on the next run.
    *
    * @param moduleId   - The module being written.
    * @param module     - The compiled MIR module.
    * @param packageHash - The package identity hash (determines the cache path).
    * @param sourceFileIds - The FileIds of the package's modules' source files,
-   *                        used for the file-level taint check. If empty,
-   *                        falls back to the module-level check only.
+   *                        used for the file-level taint check.
    * @returns `true` iff the `.amu` was written; `false` if the Taint Barrier
    *          blocked the write or the content was unchanged.
    */
@@ -303,14 +356,15 @@ export class CacheManager {
     packageHash: bigint,
     sourceFileIds: readonly number[] = [],
   ): boolean {
-    // Single cohesive Taint Barrier (§14.2 / §14.10):
-    // Primary gate: file-level check (robust to attribution drift).
+    // Single cohesive Taint Barrier (§14.2 / §14.10) — both gates are
+    // conjunctive and unconditional:
+    // Gate 1: file-level check (robust to attribution drift).
     if (sourceFileIds.length > 0 && this.diagnostics.taintRegistry.anyFileDirty(sourceFileIds)) {
       return false;
     }
-    // Secondary gate: module-level check (defense-in-depth for callers
-    // that didn't pass sourceFileIds).
-    if (sourceFileIds.length === 0 && this.diagnostics.taintRegistry.isTainted(moduleId)) {
+    // Gate 2: module-level check, including dependency taint propagated
+    // by `propagateTaint()` (§14.10 item 3). Never skipped.
+    if (this.diagnostics.taintRegistry.isTainted(moduleId)) {
       return false;
     }
     const key: string = this.hashKey(packageHash);
@@ -318,7 +372,7 @@ export class CacheManager {
     mkdirSync(dir, { recursive: true });
     const path: string = join(dir, "module.amu");
     const bytes: Buffer = writeAmuBuffer(module);
-    // Issue 3.4: do not rewrite identical bytes. Compare the newly
+    // Do not rewrite identical bytes. Compare the newly
     // assembled content with the existing on-disk AMU. If the bytes
     // are identical, the AMU is a stable cache artifact and there is
     // no need to perform temp-write + rename. This avoids unnecessary
@@ -332,6 +386,10 @@ export class CacheManager {
           const reader: AmuReader = new AmuReader(new Uint8Array(bytes));
           this.hotReaders.set(moduleId, reader);
           this.hotReadersByHash.set(key, reader);
+          // Refresh the generation stamp even on the skip path: the bytes
+          // were just produced by the running compiler, so the on-disk
+          // artifact is current regardless of which generation left it.
+          this.writeGenerationStamp(dir);
           return false;
         }
       } catch (readErr: unknown) {
@@ -353,8 +411,25 @@ export class CacheManager {
         // Destination may already be absent; proceed to retry rename.
         void unlinkErr;
       }
-      renameSync(tmpPath, path);
+      try {
+        renameSync(tmpPath, path);
+      } catch (retryErr: unknown) {
+        // The retry is best-effort: a persistent host failure (permissions,
+        // AV lock, full disk) must not escape writeAmu as an exception —
+        // the method reports failure through its boolean contract. Clean
+        // up the temp file and return false.
+        void retryErr;
+        try {
+          unlinkSync(tmpPath);
+        } catch (cleanupErr: unknown) {
+          void cleanupErr;
+        }
+        return false;
+      }
     }
+    // Mark the directory with the running compiler's generation stamp now
+    // that the AMU content is durably in place.
+    this.writeGenerationStamp(dir);
     const reader: AmuReader = new AmuReader(new Uint8Array(bytes));
     this.hotReaders.set(moduleId, reader);
     this.hotReadersByHash.set(key, reader);
@@ -375,7 +450,10 @@ export class CacheManager {
 
   /**
    * Load the previous AMU for a package key (if any) from the last remembered
-   * hash directory or by scanning the cache for a matching moduleHash.
+   * hash directory or by scanning the cache for a matching moduleHash. The
+   * remembered directory is accepted only when it carries the running
+   * compiler's build stamp; a foreign-generation artifact is reported as
+   * `notFound` so downstream diffing treats the package as freshly built.
    *
    * @param packageKey - Stable package name/path.
    * @returns A `LookupResult` of the previous reader; `notFound` if no prior
@@ -388,8 +466,9 @@ export class CacheManager {
       if (hot !== undefined) {
         return ok<AmuReader, NotFound>(hot);
       }
-      const path: string = join(this.cacheRoot, prevKey, "module.amu");
-      if (existsSync(path)) {
+      const dir: string = join(this.cacheRoot, prevKey);
+      const path: string = join(dir, "module.amu");
+      if (existsSync(path) && this.isCurrentGenerationDir(dir)) {
         return ok<AmuReader, NotFound>(new AmuReader(new Uint8Array(readFileSync(path))));
       }
     }
@@ -521,7 +600,7 @@ export class CacheManager {
    * @returns Invalidated Canonical IDs (roots + IR-body reverse dependents).
    */
   public invalidateByIrChange(changedIrCanonicalIds: readonly number[]): number[] {
-    // Issue 3.5: IR-only changes must not force downstream modules
+    // IR-only changes must not force downstream modules
     // that only depend on signatures to re-run AST/MIR (§18.5).
     // Only follow reverse edges whose queryKind is an IR-body query
     // (mir_of, ctfe_eval, monomorphize, typecheck_body), NOT
@@ -633,8 +712,10 @@ export class CacheManager {
    *  3. Disk at {@link amuPathFor}
    *
    * Every candidate is validated: magic `AMU\0`, `version === AMU_CURRENT_VERSION`,
-   * and `moduleHash` matches `packageHash` (low 64 bits). On mismatch returns
-   * `{ reader: null, hit: false }`.
+   * and `moduleHash` matches `packageHash` (low 64 bits). On-disk candidates
+   * must additionally carry the running compiler's build stamp sidecar — an
+   * AMU produced by a different compiler generation is a miss and gets
+   * rebuilt. On mismatch returns `{ reader: null, hit: false }`.
    *
    * @param moduleId    - The module being read.
    * @param packageHash - The package identity hash (determines the cache path).
@@ -678,7 +759,8 @@ export class CacheManager {
 
   /**
    * Obtain an {@link AmuReader} for a package hash from hot cache or disk,
-   * with full header validation.
+   * with full header validation. Disk lookups accept only current-generation
+   * directories (see {@link findAmuFileForHash}).
    *
    * Returns {@link Result} rather than a null sentinel, per §1.3 / §3.3.
    * Callers that want the optional-reader shape can use
@@ -716,6 +798,10 @@ export class CacheManager {
    * and rebuild {@link reverseDepMap} (demanded → callers) for cold-boot
    * invalidation (§18.5.1).
    *
+   * Only directories carrying the running compiler's build stamp participate:
+   * reverse edges recorded by a different compiler generation do not describe
+   * this generation's query behavior.
+   *
    * Valid readers are also registered in {@link hotReadersByHash}.
    */
   public loadQueryDagFromCache(): void {
@@ -745,6 +831,9 @@ export class CacheManager {
       }
       const amuPath: string = join(dirPath, "module.amu");
       if (!existsSync(amuPath)) {
+        continue;
+      }
+      if (!this.isCurrentGenerationDir(dirPath)) {
         continue;
       }
       let packageHash: bigint;
@@ -914,12 +1003,19 @@ export class CacheManager {
    * match the same low 64 bits (full 256-bit manifest hashes used as
    * directory names still identify the AMU required by Section 2).
    *
+   * Both the canonical directory and every scanned sibling must carry the
+   * running compiler's build stamp: an identity-hash match from a different
+   * compiler generation is a stale artifact by definition and is skipped,
+   * so the caller rebuilds instead of linking pre-generation code.
+   *
    * @param packageHash - Package identity hash (64-bit or 256-bit).
-   * @returns `ok(path)` when `module.amu` exists; `notFound` otherwise.
+   * @returns `ok(path)` when a current-generation `module.amu` exists;
+   *          `notFound` otherwise.
    */
   private findAmuFileForHash(packageHash: bigint): LookupResult<string> {
-    const canonical: string = this.amuPathFor(packageHash);
-    if (existsSync(canonical)) {
+    const canonicalDir: string = join(this.cacheRoot, this.hashKey(packageHash));
+    const canonical: string = join(canonicalDir, "module.amu");
+    if (existsSync(canonical) && this.isCurrentGenerationDir(canonicalDir)) {
       return ok<string, NotFound>(canonical);
     }
     if (!existsSync(this.cacheRoot)) {
@@ -945,12 +1041,52 @@ export class CacheManager {
       if ((dirHash & HASH_LOW64_MASK) !== want) {
         continue;
       }
-      const candidate: string = join(this.cacheRoot, entry, "module.amu");
-      if (existsSync(candidate)) {
+      const candidateDir: string = join(this.cacheRoot, entry);
+      const candidate: string = join(candidateDir, "module.amu");
+      if (existsSync(candidate) && this.isCurrentGenerationDir(candidateDir)) {
         return ok<string, NotFound>(candidate);
       }
     }
     return notFound<string>();
+  }
+
+  /**
+   * Record the running compiler's build stamp in `dir` as the generation
+   * marker of the `module.amu` it contains.
+   *
+   * Called after every successful AMU materialization. A failed stamp write
+   * is deliberately swallowed: the generation gate is fail-closed, so a
+   * missing marker can only cost one rebuild on a subsequent lookup — it
+   * can never cause a stale hit.
+   *
+   * @param dir - Cache directory that owns the freshly written `module.amu`.
+   */
+  private writeGenerationStamp(dir: string): void {
+    try {
+      writeFileSync(join(dir, COMPILER_STAMP_SIDECAR_FILENAME), compilerBuildStamp(), "utf8");
+    } catch (writeErr: unknown) {
+      void writeErr;
+    }
+  }
+
+  /**
+   * Whether `dir` carries the running compiler's build stamp, i.e. whether
+   * its `module.amu` was produced by this compiler generation. Any read
+   * failure counts as a mismatch (fail-closed): unmarked directories are
+   * artifacts of an earlier compiler generation and must be rebuilt.
+   *
+   * @param dir - Cache directory to check.
+   * @returns `true` iff the stamp sidecar exists and equals the current
+   *          compiler build stamp.
+   */
+  private isCurrentGenerationDir(dir: string): boolean {
+    let bytes: Buffer;
+    try {
+      bytes = readFileSync(join(dir, COMPILER_STAMP_SIDECAR_FILENAME));
+    } catch {
+      return false;
+    }
+    return bytes.toString("utf8") === compilerBuildStamp();
   }
 
   /**

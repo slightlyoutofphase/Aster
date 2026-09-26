@@ -47,6 +47,7 @@ import {
   type HashValueRange,
 } from "./phase1_workspace/ManifestParser";
 import { type Result, ok, err, type LookupResult } from "./common/Result";
+import type { PanicStrategy } from "./common/PanicStrategy";
 import { readFileSync, writeFileSync, existsSync, readdirSync, statSync } from "node:fs";
 import { resolve, dirname, basename, join, relative, sep } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -65,9 +66,11 @@ export type EmitMode = "c" | "amu" | "obj" | "bin" | "ast-json" | "ir-json";
 export type OutputFormat = "human" | "json";
 
 /**
- * The selected panic strategy (§6.2).
+ * The selected panic strategy (§6.2) — defined in
+ * {@link ./common/PanicStrategy} so the C codegen can consume it without
+ * depending on the CLI entry module; re-exported here for the public API.
  */
-export type PanicStrategy = "abort" | "unwind";
+export type { PanicStrategy } from "./common/PanicStrategy";
 
 /**
  * The host C compiler optimization level (`--c-opt`).
@@ -85,8 +88,8 @@ export type COptLevel = "0" | "1" | "2" | "3" | "s" | "z";
  *
  * `--emit bin` binaries are end products, so they default to `-O2` (which
  * enables the prelude's `static inline` checked-arithmetic helpers to
- * actually inline, per the codegen improvement review Finding 3). Every
- * every other emit mode preserves the unoptimized invocation.
+ * actually inline). Every
+ * other emit mode preserves the unoptimized invocation.
  */
 export const DEFAULT_BIN_C_OPT_LEVEL: COptLevel = "2";
 
@@ -299,7 +302,11 @@ export function parseArgs(
         if (v === undefined || Number.isNaN(Number(v))) {
           return { ok: false, error: `--max-errors requires a numeric argument`, code: "F0012" };
         }
-        cfg.maxErrors = parseNumber(v, DEFAULT_MAX_ERRORS);
+        const maxRes: Result<number, string> = parseNumber(v);
+        if (!maxRes.ok) {
+          return { ok: false, error: `--max-errors: ${maxRes.error}`, code: "F0012" };
+        }
+        cfg.maxErrors = maxRes.value;
         i += 1;
       } else if (a === "--recursive") {
         cfg.recursive = true;
@@ -402,14 +409,26 @@ export function parseArgs(
             code: "F0012",
           };
         }
-        cfg.ctfeStepLimit = parseNumber(next, DEFAULT_CTFE_STEP_LIMIT);
+        {
+          const stepRes: Result<number, string> = parseNumber(next);
+          if (!stepRes.ok) {
+            return { ok: false, error: `--ctfe-step-limit: ${stepRes.error}`, code: "F0012" };
+          }
+          cfg.ctfeStepLimit = stepRes.value;
+        }
         i += 1;
         break;
       case "--max-errors":
         if (next === undefined || Number.isNaN(Number(next))) {
           return { ok: false, error: `--max-errors requires a numeric argument`, code: "F0012" };
         }
-        cfg.maxErrors = parseNumber(next, DEFAULT_MAX_ERRORS);
+        {
+          const maxRes: Result<number, string> = parseNumber(next);
+          if (!maxRes.ok) {
+            return { ok: false, error: `--max-errors: ${maxRes.error}`, code: "F0012" };
+          }
+          cfg.maxErrors = maxRes.value;
+        }
         i += 1;
         break;
       case "-Werror":
@@ -500,24 +519,25 @@ function parseFormat(v: string | undefined): Result<OutputFormat, string> {
 }
 
 /**
- * Parse a positive-integer CLI argument, falling back to `fallback` on
- * invalid input. Rejects `0`, negative numbers, and `Infinity`/`NaN` for
- * `--max-errors` / `--ctfe-step-limit` per §3.4 (CLI args must be positive
- * finite integers).
+ * Parse a positive-integer CLI argument. Rejects `0`, negative numbers,
+ * and `Infinity`/`NaN` for `--max-errors` / `--ctfe-step-limit` per §3.4
+ * (CLI args must be positive finite integers). Invalid values
+ * FAIL LOUD with F0012 — the previous behavior silently reverted to the
+ * default, hiding the operator's typo (e.g. `--max-errors 5o` ran with
+ * the default cap and the operator never knew).
  *
- * @param v        - The raw string.
- * @param fallback - The fallback value.
- * @returns The parsed positive integer, or `fallback` on invalid input.
+ * @param v - The raw string.
+ * @returns The parsed positive integer, or an F0012 error message.
  */
-function parseNumber(v: string | undefined, fallback: number): number {
+function parseNumber(v: string | undefined): Result<number, string> {
   if (v === undefined) {
-    return fallback;
+    return err(`--max-errors / --ctfe-step-limit require a value`);
   }
   const n: number = Number(v);
   if (!Number.isFinite(n) || !Number.isInteger(n) || n <= 0) {
-    return fallback;
+    return err(`invalid numeric value "${v ?? ""}" (must be a positive finite integer)`);
   }
-  return n;
+  return ok(n);
 }
 
 /**
@@ -637,7 +657,19 @@ async function runBuild(
   const driver: Driver = new Driver(cache, engine);
   const orchestrator: QueryOrchestrator = new QueryOrchestrator(driver, workspace, engine, config);
   orchestrator.registerProviders();
-  const result: BuildResult = await orchestrator.run();
+  // Unrecoverable I/O failures from
+  // the emission layer (and any other provider-level throw) surface here as
+  // a fatal diagnostic instead of a raw stack trace — the exit code stays
+  // governed by real diagnostics (§6.3).
+  let result: BuildResult;
+  try {
+    result = await orchestrator.run();
+  } catch (e: unknown) {
+    const msg: string = e instanceof Error ? e.message : String(e);
+    engine.emit(makeDiagnostic("fatal", "E0306", `build failed: ${msg}`, SYNTHETIC_SPAN, null));
+    flushDiagnostics(config, engine);
+    return 1;
+  }
   // For ast-json / ir-json modes, write ONLY the JSON payload to stdout
   // so the output is valid JSON (the Studio UI parses it directly). The
   // summary is not written to stdout for these modes.
@@ -1128,8 +1160,14 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
   const config: CompilerConfig = parsed.config;
 
   const workspace: Workspace = new Workspace();
-  const engine: DiagnosticEngine = new DiagnosticEngine(config.maxErrors, (fid: number) =>
-    workspace.resolveFilePath(fid),
+  // §6.2: `-Werror` escalates every warning to an error at the single
+  // emission choke point; `-Wno-<code>` drops matching warnings. Both are
+  // consumed here so the exit code and every producer are covered.
+  const engine: DiagnosticEngine = new DiagnosticEngine(
+    config.maxErrors,
+    (fid: number) => workspace.resolveFilePath(fid),
+    config.werror,
+    config.wno,
   );
 
   switch (config.command) {
@@ -1238,14 +1276,32 @@ if (isCliEntryPoint()) {
   // mark) are fully flushed before the process terminates. Calling
   // `process.exit()` directly can truncate pending stdout writes when
   // the output exceeds the buffer size.
-  void main().then((exitCode: number) => {
-    process.exitCode = exitCode;
-    if (process.stdout.writableEnded) {
-      process.exit(exitCode);
-    } else {
-      process.stdout.end(() => {
+  void main()
+    .then((exitCode: number) => {
+      process.exitCode = exitCode;
+      if (process.stdout.writableEnded) {
         process.exit(exitCode);
-      });
-    }
-  });
+      } else {
+        process.stdout.end(() => {
+          process.exit(exitCode);
+        });
+      }
+    })
+    .catch((reason: unknown): void => {
+      // The CLI promise previously had no rejection handler — an
+      // escaping exception surfaced as a raw unhandled rejection (or, worse,
+      // exit 0 with truncated output when the drain raced the rejection).
+      // Fail loud in the CLI's own format with a guaranteed non-zero exit.
+      const message: string =
+        reason instanceof Error ? (reason.stack ?? reason.message) : String(reason);
+      process.stderr.write(`asterc: fatal: unhandled exception: ${message}\n`);
+      process.exitCode = 101;
+      if (process.stdout.writableEnded) {
+        process.exit(101);
+      } else {
+        process.stdout.end(() => {
+          process.exit(101);
+        });
+      }
+    });
 }

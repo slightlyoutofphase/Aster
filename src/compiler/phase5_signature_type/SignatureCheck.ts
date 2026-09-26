@@ -77,7 +77,8 @@ import type {
   Stmt,
   FunBody,
 } from "../phase3_parser/AstNodes";
-import type { SourceSpan } from "../common/Span";
+import { SYNTHETIC_SPAN, type SourceSpan } from "../common/Span";
+import { lengthExceedsExactRange } from "../common/LengthGuard";
 import type { DefId, SymbolEntry } from "../common/Symbol";
 import {
   BUILTINS,
@@ -85,20 +86,25 @@ import {
   BUILTINS_BY_DEFID,
   PRIMITIVE_BUILTINS,
   isBuiltinDefId,
+  builtinDefIdForPrim,
 } from "../common/Builtins";
-import type { PrimitiveType, TypeId, TypeRepr } from "../common/Types";
+import type { AssocBound, PrimitiveType, TypeId, TypeRepr } from "../common/Types";
+import type { WitnessEntry } from "../phase4_resolve/ConformanceEnv";
 import { keywordKindFromText } from "../phase2_lexer/Token";
 import { TypeInterner, primType, errorType, voidType, neverType } from "../common/Types";
 import type { DefTable, Namespace } from "../phase4_resolve/DefTable";
 import { Scope, lookupInScopeChain } from "../phase4_resolve/DefTable";
 import type { Scope as ScopeType } from "../phase4_resolve/DefTable";
+import type { CrossModuleResolution } from "../phase4_resolve/NameBinder";
 import { type Result, ok, err, notFound, type NotFound, type LookupResult } from "../common/Result";
 import {
   DelegationExpander,
+  E0306_DELEGATE_COLLISION,
   E0420_DELEGATE_UNKNOWN_FIELD,
   E0421_DELEGATE_UNKNOWN_METHOD,
   E0422_DELEGATE_PRIVACY_VIOLATION,
   type DelegationExpansionHost,
+  type ForwardingTarget,
   type SynthesizedForwardingMethod,
 } from "./DelegationExpand";
 
@@ -106,7 +112,45 @@ type CrossModuleResolver = (
   packageName: string,
   itemName: string,
   namespace: Namespace,
-) => DefId | null;
+) => CrossModuleResolution | null;
+
+/**
+ * A delegation-synthesized forwarding method awaiting module-environment
+ * integration (Master Plan §11.4.1 item 3). Produced by
+ * {@link SignatureChecker.registerDelegatedMethod} during lazy delegation
+ * expansion; drained by the query orchestrator, which merges each record
+ * into its owning module's `ResolvedModule` maps so Phase 7 method
+ * dispatch, Phase 8 borrow checking, and Phase 10 codegen discover the
+ * synthesized method exactly like a handwritten extend/conform method.
+ */
+export interface DelegatedMethodRegistration {
+  /** The canonical DefId allocated for the synthesized function. */
+  readonly defId: DefId;
+  /** The source-level method name. */
+  readonly name: string;
+  /** The synthesized function AST. */
+  readonly decl: FunDecl;
+  /** The receiver type's DefId (the delegation target). */
+  readonly targetDefId: DefId;
+  /** The containing module's lexical scope (env-merge ownership key). */
+  readonly moduleScope: ScopeType;
+  /** The delegation form: conform-block or extend-block. */
+  readonly kind: "conform" | "extend";
+  /**
+   * The receiver field the forwarder delegates through. Part of the
+   * forwarding identity: two delegations of the SAME method name on the
+   * SAME type through DIFFERENT fields are a genuine conflict (the second
+   * would silently forward to the wrong receiver), not an idempotent
+   * re-registration.
+   */
+  readonly fieldName: string;
+  /**
+   * The interface mangling qualifier for conform-form methods (interface
+   * name + type args, e.g. `"Reader"` / `"Subscript_Range"`); `null` for
+   * the extend form.
+   */
+  readonly interfaceQualifier: string | null;
+}
 
 /**
  * A resolved signature: the canonical `TypeRepr` for a top-level item,
@@ -115,6 +159,22 @@ type CrossModuleResolver = (
  *
  * The `Signature` value is what the `signatureOf(DefId)` query yields.
  */
+/**
+ * A `where` clause with its type positions resolved to canonical
+ * {@link TypeId}s in the **declaring declaration's scope** (generic
+ * parameters bound), captured when the signature is built.
+ *
+ * AMU serialization encodes from this resolved form: the raw AST type
+ * nodes outside the declaration's scope cannot recover the declaration's
+ * generic-parameter identity, so encoding from them would degrade to
+ * name-based matching — ambiguous and silently incorrect (Master Plan
+ * §14.3.1 identity rules).
+ */
+export type ResolvedWhereClause =
+  | { readonly kind: "Bound"; readonly lhs: TypeId; readonly rhs: TypeId }
+  | { readonly kind: "Equality"; readonly lhs: TypeId; readonly rhs: TypeId }
+  | { readonly kind: "ReturnDepends"; readonly names: readonly string[] };
+
 export interface Signature {
   /** The DefId this signature describes. */
   readonly defId: DefId;
@@ -141,6 +201,13 @@ export interface Signature {
   readonly layout: LayoutInfo | null;
   /** All `where` clauses attached to the declaration. */
   readonly whereClauses: readonly WhereClause[];
+  /**
+   * The `where` clauses with type positions resolved in the declaring
+   * scope, captured at signature resolution time. Present for every
+   * signature resolved from source AST; `undefined` for synthetic or
+   * AMU-primed signatures whose clauses were not re-resolved.
+   */
+  readonly resolvedWhereClauses?: readonly ResolvedWhereClause[];
   /** All attributes attached to the declaration. */
   readonly attributes: readonly Attribute[];
 }
@@ -177,9 +244,19 @@ export interface FieldInfo {
   /**
    * Whether the field has an inline default initializer in the
    * declaration (Spec §6.5). Fields without defaults must appear in
-   * every struct literal (audit §2.21).
+   * every struct literal.
    */
   readonly hasDefault: boolean;
+  /**
+   * Whether the field carries a visibility modifier (`pub` / `pub(scope)`).
+   * A field without one is module-private. This is part of the
+   * compiler-internal thread-safety rulesets (Master Plan §13.5.1.1):
+   * a nominal type whose `MutBypass` state is reachable only through
+   * module-private fields is an encapsulated abstraction over
+   * synchronized state; a `pub`-exposed `MutBypass` field leaks
+   * thread-unsafe interior mutability through the type's safe surface.
+   */
+  readonly isPublic: boolean;
 }
 
 /**
@@ -197,7 +274,7 @@ export interface ParamInfo {
   /**
    * Whether this is a `type T` parameter (meta / compile-time type
    * argument). Type parameters are positional MetaValue TypeHandles at
-   * meta call sites (remediation Phase 3 / Spec §11).
+   * meta call sites / Spec §11).
    */
   readonly isTypeParam: boolean;
   /**
@@ -300,6 +377,17 @@ export interface SignatureError {
   readonly span: SourceSpan;
   /** The DefId of the item being checked when the error was detected. */
   readonly defId: DefId | null;
+  /**
+   * `true` ONLY for type-unquote deferral artifacts: errors recorded
+   * because an unquote could not be evaluated AT THAT POINT (no
+   * evaluator wired, or the evaluator deferred on abstract const
+   * generics). The orchestrator retries the same unquote when concrete
+   * arguments become available, and `clearE0402Deferrals` retracts
+   * exactly these on success. Genuine unquote failures are emitted by
+   * the orchestrator through the DiagnosticEngine and are never marked
+   * — they can never be erased by a deferral clear.
+   */
+  readonly retractableDeferral?: boolean;
 }
 
 /**
@@ -398,20 +486,20 @@ export const E0612_NOT_OBJECT_SAFE: string = "E0612";
 /**
  * The diagnostic code emitted when a required interface method or
  * associated type is missing from a `conform` block (Spec §6.10 /
- * audit §2.23).
+ * see the conformance validation rules).
  */
 export const E0406_MISSING_CONFORMANCE_ITEM: string = "E0406";
 
 /**
  * The diagnostic code emitted when a `conform` targets a non-nominal
- * type such as an anonymous structural record (Spec §6.10 / audit §2.9).
+ * type such as an anonymous structural record (Spec §6.10).
  */
 export const E0407_NON_NOMINAL_CONFORM_TARGET: string = "E0407";
 
 /**
  * The diagnostic code emitted when an interface or method attempts to
  * overload a locked primitive operator (`and`, `or`, `not`) via a
- * method of that name (Spec §7.7 / audit §2.26).
+ * method of that name (Spec §7.7).
  */
 export const E0408_LOCKED_OPERATOR_OVERLOAD: string = "E0408";
 
@@ -428,7 +516,7 @@ export const E0425_CONFORM_METHOD_MISMATCH: string = "E0425";
 /**
  * The diagnostic code emitted when a `given` context parameter uses a
  * non-nominal type such as a primitive or structural record
- * (Spec §8.6 / audit §2.28).
+ * (Spec §8.6).
  *
  * Numeric code is `E0423` so it does not collide with plan `E0409`
  * (generic arity mismatch).
@@ -436,16 +524,51 @@ export const E0425_CONFORM_METHOD_MISMATCH: string = "E0425";
 export const E0409_NON_NOMINAL_GIVEN_CONTEXT: string = "E0423";
 
 /**
+ * The diagnostic code emitted when an array length (or a const-generic
+ * substitution producing one) cannot convert to the JS `number` domain
+ * exactly — it is negative, or above `Number.MAX_SAFE_INTEGER`
+ * (2^53 - 1). Such a length would silently round in layout math and
+ * element-expansion loops, so the signature checker rejects it before
+ * the type reaches layout or codegen (Spec §7.7: the length is not a
+ * representable element count).
+ *
+ * Numeric code is `E0427` (unused in the E04xx band).
+ */
+export const E0427_ARRAY_LENGTH_OUT_OF_RANGE: string = "E0427";
+
+/**
  * The diagnostic code emitted when an `any Interface` existential
- * appears in an `extern "C"` signature (Spec §13.3 / audit §2.29).
+ * appears in an `extern "C"` signature (Spec §13.3).
  */
 export const E0415_FFI_EXISTENTIAL_BAN: string = "E0415";
 
 /**
  * The diagnostic code emitted when a `...` variadic parameter appears
- * outside an `extern "C"` function (Spec §13.2 / audit §2.15).
+ * outside an `extern "C"` function (Spec §13.2).
  */
 export const E0416_VARIADIC_OUTSIDE_EXTERN: string = "E0416";
+
+/**
+ * The diagnostic code emitted when the interface position of a `conform`
+ * block resolves to a nominal declaration that is NOT an interface
+ * (Spec §6.10: the conform target must conform TO an interface).
+ *
+ * Numeric code is `E0432` — an unused number in the E04xx band that
+ * does not collide with any plan-mandated code.
+ */
+export const E0432_CONFORM_INTERFACE_NOT_INTERFACE: string = "E0432";
+
+/**
+ * The diagnostic code emitted when a generic parameter name is declared
+ * twice in the same declaration's parameter list, or a declaration's own
+ * generic parameter shadows a generic parameter it already inherits
+ * (an `extend` method redeclaring the extended type's parameter, or an
+ * interface method redeclaring the interface's parameter).
+ *
+ * Numeric code is `E0433` — an unused number in the E04xx band that
+ * does not collide with any plan-mandated code.
+ */
+export const E0433_GENERIC_PARAM_DUPLICATE: string = "E0433";
 
 /**
  * Method names that must never appear on interfaces or as overloads of
@@ -472,10 +595,33 @@ export class SignatureChecker {
   private readonly cache: Map<number, Signature> = new Map();
   /** Associated-type DefIds declared by each interface. */
   private readonly associatedTypesByInterface: Map<number, readonly DefId[]> = new Map();
+  /**
+   * Witness associated-type bindings resolved in the CONFORM
+   * BLOCK's own scope at Phase 5 conformance validation.
+   *
+   * A `conform Text to Subscript[Range] do type Output = Span[Byte]`
+   * binding is resolved ONCE here — with the declaring module's scope
+   * (and the conform header's HKT binders) active — so downstream
+   * witness-aware associated-type projection never re-resolves a
+   * foreign AST node in a consumer's name context (the previous lazy
+   * re-resolution silently mis-resolved or failed for cross-module
+   * bindings naming the declaring module's own types).
+   *
+   * Outer map key: `${targetDefId}:${interfaceDefId}`. Each value lists
+   * one entry per `conform` block for that pair, keyed by the block's
+   * span (`line:column:length`) so the projection helper can match the
+   * binding set to the WITNESS Σ selected at the use site (LSWR may
+   * legitimately hold several same-pair witnesses; ambiguity is the
+   * use site's E0801, not this memo's concern).
+   */
+  private readonly conformanceAssocBindings: Map<
+    string,
+    ReadonlyArray<{ readonly spanKey: string; readonly bindings: ReadonlyMap<string, TypeId> }>
+  > = new Map();
   /** The error accumulator. */
   private readonly errors: SignatureError[] = [];
   /**
-   * The type-level unquote evaluator hook (§11.1, Issue 6).
+   * The type-level unquote evaluator hook (§11.1).
    *
    * When set by the query orchestrator, {@link resolveTypeNode} calls this
    * hook for every type-position `#{...}` unquote. The hook evaluates the
@@ -544,7 +690,7 @@ export class SignatureChecker {
    * Conform declarations registered during {@link registerModule}.
    * Conform decls have no DefId / value-namespace binding, so they never
    * enter {@link modulesByDefId}; this list is the sole iteration source
-   * for {@link validateConformances} (audit §2.23). Each entry carries the
+   * for {@link validateConformances}. Each entry carries the
    * module scope needed to resolve the conformance's target/iface paths.
    */
   private readonly conformDecls: {
@@ -578,7 +724,8 @@ export class SignatureChecker {
   /** Whether all currently registered delegation blocks have been expanded. */
   private delegatesExpanded: boolean = false;
   /** Synthesized forwarding functions, keyed by their fresh DefId. */
-  private readonly delegatedMethods: Map<DefId, SynthesizedForwardingMethod> = new Map();
+  private readonly delegatedMethods: Map<DefId, DelegatedMethodRegistration> = new Map();
+
   /**
    * The lookup from extend-block static method DefId → extended type's
    * DefId. Used by {@link resolveFunSignature} to implement Implicit
@@ -588,6 +735,14 @@ export class SignatureChecker {
    * the method itself doesn't declare `[T]` explicitly.
    */
   private readonly extendMethodToType: Map<number, DefId> = new Map();
+  /**
+   * DefId of an extend-block method → the parent extend block's where
+   * clauses (Spec §6.10 / §8.4). Appended to the method's resolved
+   * `whereClauses` so Tier 3 interface-bounds dispatch and the
+   * declaration-site where-solve see bounds written on the extend
+   * block itself (`extend HashMap where K: Hash`).
+   */
+  private readonly extendMethodParentClauses: Map<DefId, readonly WhereClause[]> = new Map();
 
   /**
    * Public read-only access to the `extendMethodToType` map. Used by
@@ -634,7 +789,7 @@ export class SignatureChecker {
   /**
    * DefIds of functions declared with the `unsafe` modifier
    * (Spec §13.1). Used by Phase 7 to require an `unsafe do` block
-   * at call sites (audit §2.18).
+   * at call sites.
    */
   private readonly unsafeFunctionDefIds: Set<number> = new Set();
   /**
@@ -755,9 +910,13 @@ export class SignatureChecker {
   public registerExtendStaticMethods(
     extendStaticMethodDecls: ReadonlyMap<number, FunDecl>,
     moduleScope: ScopeType,
+    fileImportScopes?: ReadonlyMap<number, ScopeType>,
   ): void {
     for (const [defId, decl] of extendStaticMethodDecls) {
-      this.modulesByDefId.set(defId, { decl, moduleScope });
+      // Spec §6.2 file-scoped imports: root each method's name resolution
+      // at the import scope of the file that declared it.
+      const root: ScopeType = fileImportScopes?.get(decl.span.file) ?? moduleScope;
+      this.modulesByDefId.set(defId, { decl, moduleScope: root });
       this.noteFunModifiers(defId as DefId, decl);
     }
   }
@@ -776,6 +935,25 @@ export class SignatureChecker {
    * @param extendMethodToType - The DefId → typeDefId map from the
    *        resolved module.
    */
+  /**
+   * Register the DefId → parent-extend-where-clauses mapping for each
+   * extend-block method in a resolved module (populated by Phase 4's
+   * extend collection). Appending these clauses to each method's
+   * signature is what makes `extend HashMap where K: Hash do
+   * pub fun insert(...) { key.hash() }` resolve `hash` through Tier 3:
+   * without them the bound lives only on the extend block and the
+   * method's body sees no `K: Hash` clause at all.
+   *
+   * @param clauses - The DefId → whereClauses map from the resolved module.
+   */
+  public registerExtendMethodWhereClauses(
+    clauses: ReadonlyMap<DefId, readonly WhereClause[]>,
+  ): void {
+    for (const [methodDefId, parentClauses] of clauses) {
+      this.extendMethodParentClauses.set(methodDefId, parentClauses);
+    }
+  }
+
   public registerExtendMethodToType(extendMethodToType: ReadonlyMap<number, DefId>): void {
     for (const [methodDefId, typeDefId] of extendMethodToType) {
       this.extendMethodToType.set(methodDefId, typeDefId);
@@ -801,9 +979,13 @@ export class SignatureChecker {
   public registerExtendInstanceMethods(
     extendInstanceMethodDecls: ReadonlyMap<number, FunDecl>,
     moduleScope: ScopeType,
+    fileImportScopes?: ReadonlyMap<number, ScopeType>,
   ): void {
     for (const [defId, decl] of extendInstanceMethodDecls) {
-      this.modulesByDefId.set(defId, { decl, moduleScope });
+      // Spec §6.2 file-scoped imports: root each method's name resolution
+      // at the import scope of the file that declared it.
+      const root: ScopeType = fileImportScopes?.get(decl.span.file) ?? moduleScope;
+      this.modulesByDefId.set(defId, { decl, moduleScope: root });
       this.noteFunModifiers(defId as DefId, decl);
     }
   }
@@ -851,7 +1033,7 @@ export class SignatureChecker {
    */
   private registerDecl(decl: Decl, moduleScope: ScopeType): void {
     // Conform decls have no DefId; record them with their module scope for
-    // validateConformances (audit §2.23 — associated-type / method completeness).
+    // validateConformances (associated-type / method completeness).
     if (decl.kind === "Conform") {
       this.conformDecls.push({ decl, moduleScope });
     }
@@ -861,7 +1043,7 @@ export class SignatureChecker {
     ) {
       this.delegationBlocks.push({ decl, moduleScope });
     }
-    const declDefId: DefId | undefined = (decl as { defId?: DefId }).defId;
+    const declDefId: DefId | undefined = this.defTable.declDefIdOf(decl);
     if (declDefId !== undefined) {
       this.modulesByDefId.set(declDefId, { decl, moduleScope });
       if (decl.kind === "Fun") {
@@ -1205,13 +1387,28 @@ export class SignatureChecker {
         const r: LookupResult<InterfaceDecl> = this.findInterfaceDecl(signature);
         return r.ok ? r.value : null;
       },
-      registerForwardingMethod: (name: string, funDecl: FunDecl): DefId =>
-        this.registerDelegatedMethod(name, funDecl, moduleScope, targetDefIdValue),
-      validateForwardingTarget: (
+      registerForwardingMethod: (
+        name: string,
+        funDecl: FunDecl,
+        kind: "conform" | "extend",
+        interfaceQualifier: string | null,
+        fieldName: string,
+      ): DefId =>
+        this.registerDelegatedMethod(
+          name,
+          funDecl,
+          moduleScope,
+          targetDefIdValue,
+          kind,
+          interfaceQualifier,
+          fieldName,
+        ),
+      resolveForwardingTarget: (
         fieldName: string,
         methodName: string,
         span: SourceSpan,
-      ): boolean => this.validateForwardingTarget(targetDefIdValue, fieldName, methodName, span),
+      ): LookupResult<ForwardingTarget> =>
+        this.resolveForwardingTarget(targetDefIdValue, fieldName, methodName, span),
       validateDelegationField: (fieldName: string, span: SourceSpan): boolean =>
         this.validateDelegationField(targetDefIdValue, fieldName, span),
     };
@@ -1226,10 +1423,12 @@ export class SignatureChecker {
       if (!interfaceDecl.ok) {
         return;
       }
+      const interfaceQualifier: string = this.interfaceManglingQualifier(decl.ifaceType);
       const expander: DelegationExpander = new DelegationExpander(
         this.errors,
         host,
         targetDefIdValue,
+        interfaceQualifier,
       );
       const methods: readonly SynthesizedForwardingMethod[] = expander.expandConformDelegates(
         decl,
@@ -1264,46 +1463,172 @@ export class SignatureChecker {
   }
 
   /**
-   * Allocate a canonical DefId and make a synthesized forwarding function
-   * available through `signature_of`.
+   * Extract an interface's C mangling qualifier from its `conform ... to I`
+   * TypeNode: the interface name plus its generic type arguments (e.g.
+   * `"Reader"`, `"Subscript_Range"`). Mirrors NameBinder's qualifier rule
+   * so synthesized conform methods mangle exactly like handwritten ones
+   * (`_aster_<module>__<Type>__<method>__<Iface>`).
    *
-   * @param name         - The source-level forwarding method name.
-   * @param decl         - The synthesized AST declaration.
-   * @param moduleScope  - The containing module's lexical scope.
-   * @param targetDefId  - The receiver type's DefId.
-   * @returns The fresh canonical DefId assigned to the function.
+   * @param ifaceType - The conform declaration's interface TypeNode.
+   * @returns The qualifier string.
+   */
+  private interfaceManglingQualifier(ifaceType: TypeNode): string {
+    if (ifaceType.kind !== "Path") {
+      return "Iface";
+    }
+    const segments: readonly PathSegment[] = ifaceType.path.segments;
+    if (segments.length === 0) {
+      return "Iface";
+    }
+    const lastSeg: PathSegment = segments[segments.length - 1]!;
+    const ifaceName: string = lastSeg.name;
+    if (lastSeg.generics.length === 0) {
+      return ifaceName;
+    }
+    const genericNames: string[] = lastSeg.generics.map((g) => {
+      if (g.kind === "Type" && g.ty.kind === "Path") {
+        const genSegs: readonly PathSegment[] = g.ty.path.segments;
+        if (genSegs.length > 0) {
+          return genSegs[genSegs.length - 1]!.name;
+        }
+      }
+      return "T";
+    });
+    return `${ifaceName}_${genericNames.join("_")}`;
+  }
+
+  /**
+   * Allocate a canonical DefId and make a synthesized forwarding function
+   * available through `signature_of`, queuing it for module-environment
+   * integration (Master Plan §11.4.1 item 3: the synthesized function is
+   * "allocated a unique `DefId`, registered in the module's local
+   * `DefTable`, and subjected to standard lexical visibility checks" —
+   * the module environment merge performed by the query orchestrator
+   * completes that registration so Phase 7 dispatch, Phase 8 borrow
+   * checking, and Phase 10 codegen discover the method exactly like a
+   * handwritten one).
+   *
+   * Registration is idempotent per (target type, method name, module
+   * scope): a re-resolution of the same module (macro rebind, epoch
+   * re-registration) returns the ORIGINAL DefId instead of synthesizing a
+   * duplicate, so environment merges never double-register.
+   *
+   * @param name               - The source-level forwarding method name.
+   * @param decl               - The synthesized AST declaration.
+   * @param moduleScope        - The containing module's lexical scope.
+   * @param targetDefId        - The receiver type's DefId.
+   * @param kind               - The delegation form (`"conform"`/`"extend"`).
+   * @param interfaceQualifier - Conform-form interface mangling qualifier.
+   * @param fieldName          - The receiver field forwarding through.
+   * @returns The canonical DefId assigned to the function.
    */
   private registerDelegatedMethod(
     name: string,
     decl: FunDecl,
     moduleScope: ScopeType,
     targetDefId: DefId,
+    kind: "conform" | "extend",
+    interfaceQualifier: string | null,
+    fieldName: string,
   ): DefId {
+    for (const existing of this.delegatedMethods.values()) {
+      if (
+        existing.name === name &&
+        existing.targetDefId === targetDefId &&
+        existing.moduleScope === moduleScope
+      ) {
+        if (existing.fieldName !== fieldName) {
+          // Same method name, same receiver type, DIFFERENT receiver field:
+          // a genuine delegation conflict (Master Plan §11.4.2). The
+          // dispatch table is keyed `${type}::${method}`, so only one
+          // forwarder can win — failing loudly beats silently forwarding
+          // to whichever field registered second.
+          this.errors.push({
+            code: E0306_DELEGATE_COLLISION,
+            message: `Redundant or conflicting delegated method signature "${name}" (delegated through both "${existing.fieldName}" and "${fieldName}")`,
+            span: decl.name.span,
+            defId: targetDefId,
+          });
+          return existing.defId;
+        }
+        // Identical delegation re-registered (module re-resolution):
+        // return the original DefId so environment merges stay idempotent.
+        return existing.defId;
+      }
+    }
     const defId: DefId = this.defTable.allocDefId("function", name, decl.name.span, null);
     this.modulesByDefId.set(defId, { decl, moduleScope });
     this.extendMethodToType.set(defId, targetDefId);
-    this.delegatedMethods.set(defId, { name, decl, defId });
+    const record: DelegatedMethodRegistration = {
+      defId,
+      name,
+      decl,
+      targetDefId,
+      moduleScope,
+      kind,
+      interfaceQualifier,
+      fieldName,
+    };
+    this.delegatedMethods.set(defId, record);
     return defId;
   }
 
   /**
-   * Check source-level field existence and visibility for methods synthesized
-   * by a delegation block.
+   * All delegation-synthesized registrations, in allocation order.
+   *
+   * The query orchestrator re-applies this registry to every
+   * `ResolvedModule` environment whose module scope matches a record's
+   * scope. Re-application is idempotent (same DefId, same maps), which is
+   * required because module environments are built in stages: the surface
+   * pass and the final resolve pass each snapshot `topLevelDefIds`, so a
+   * merge performed against the surface environment must be re-applied to
+   * the final environment when it appears.
+   *
+   * @returns Every synthesized forwarding method registered so far.
+   */
+  public delegatedMethodRegistrations(): readonly DelegatedMethodRegistration[] {
+    return [...this.delegatedMethods.values()];
+  }
+
+  /**
+   * Determine whether a DefId was allocated for a delegation-synthesized
+   * forwarding method. Used by the orchestrator's environment merge to
+   * distinguish an idempotent re-registration of the same delegation from
+   * a genuine name collision against a handwritten method (E0306).
+   *
+   * @param defId - The DefId to classify.
+   * @returns `true` when the DefId belongs to a synthesized forwarder.
+   */
+  public isDelegatedMethodDefId(defId: DefId): boolean {
+    return this.delegatedMethods.has(defId);
+  }
+
+  /**
+   * Resolve the forwarding target for a delegation method synthesis.
+   *
+   * Checks source-level field existence and visibility on the receiver
+   * type, then locates the named method on the field's canonical type.
+   * All failures are reported with the mandated diagnostics (E0420 unknown
+   * field, E0421 unknown method, E0422 privacy violation); success yields
+   * the field-type method whose signature the synthesized forwarder
+   * inherits (Master Plan §11.4.1) plus the field's declared type node
+   * (the `Self` replacement for the inherited signature).
    *
    * @param targetDefId    - The receiver type's DefId.
-   * @param fieldName      - The receiver field receiving the forwarding call.
+   * @param fieldName      - The receiver field receiving the forwarded call.
    * @param methodName     - The method requested by the delegate declaration.
    * @param span           - The source location of the requested method.
+   * @returns The forwarding target, or `NotFound` with diagnostics recorded.
    */
-  private validateForwardingTarget(
+  private resolveForwardingTarget(
     targetDefId: DefId,
     fieldName: string,
     methodName: string,
     span: SourceSpan,
-  ): boolean {
+  ): LookupResult<ForwardingTarget> {
     const targetEntry = this.modulesByDefId.get(targetDefId);
     if (targetEntry === undefined || targetEntry.decl.kind !== "Struct") {
-      return false;
+      return notFound<ForwardingTarget>();
     }
     const target: StructDecl = targetEntry.decl;
     const field: StructField | undefined = target.fields?.find(
@@ -1316,10 +1641,9 @@ export class SignatureChecker {
         span,
         defId: targetDefId,
       });
-      return false;
+      return notFound<ForwardingTarget>();
     }
-    const fieldRepr: TypeRepr = this.resolveTypeNode(field.ty);
-    const fieldTypeDefId: LookupResult<DefId> = this.nominalDefId(fieldRepr);
+    const fieldTypeDefId: LookupResult<DefId> = this.nominalDefId(this.resolveTypeNode(field.ty));
     const delegatedMethod: LookupResult<FunDecl> = !fieldTypeDefId.ok
       ? notFound<FunDecl>()
       : this.findMethodOnType(fieldTypeDefId.value, methodName);
@@ -1330,7 +1654,7 @@ export class SignatureChecker {
         span,
         defId: targetDefId,
       });
-      return false;
+      return notFound<ForwardingTarget>();
     }
     const fieldIsPrivate: boolean =
       field.visibility === null || field.visibility.kind === "Private";
@@ -1345,9 +1669,12 @@ export class SignatureChecker {
         span,
         defId: targetDefId,
       });
-      return false;
+      return notFound<ForwardingTarget>();
     }
-    return true;
+    return ok<ForwardingTarget, NotFound>({
+      method: delegatedMethod.value,
+      fieldTypeNode: field.ty,
+    });
   }
 
   /**
@@ -1589,8 +1916,8 @@ export class SignatureChecker {
       const u8Type: TypeId = this.interner.intern(primType("U8"));
       return { kind: "Span", elem: u8Type };
     }
-    // `Nat` is a compile-time-only const-generic type (Spec §4.1 /
-    // audit §10.8). Represented as Opaque so it has no C layout; runtime
+    // `Nat` is a compile-time-only const-generic type (Spec §4.1).
+    // Represented as Opaque so it has no C layout; runtime
     // positions are rejected by the body/signature checkers.
     if (name === "Nat") {
       const natBuiltin = BUILTINS_BY_NAME.get("Nat");
@@ -1599,7 +1926,17 @@ export class SignatureChecker {
       }
       return errorType();
     }
-    // `Type`, `Bytes`, `Self`: opaque to the type system.
+    // Per Spec §4.1, `Bytes` is structurally a `Span[Byte]` view and
+    // `Byte` is `U8`, so the builtin's self type is `Span[U8]` — the
+    // same repr `builtinTypeRepr` (type/annotation position) already
+    // yields for the name. Returning the error marker here instead made
+    // every byte-string literal Error-typed (`.len` → E0621, argument
+    // unification against `Bytes` params failed, F0901 at codegen).
+    if (name === "Bytes") {
+      const u8Type: TypeId = this.interner.intern(primType("U8"));
+      return { kind: "Span", elem: u8Type };
+    }
+    // `Type`, `Self`: opaque to the type system.
     return errorType();
   }
 
@@ -1678,12 +2015,28 @@ export class SignatureChecker {
       if (name === null) {
         continue;
       }
+      const ns: Namespace = p.kind === "Type" ? "type" : "value";
+      // Duplicate generic parameter names in one
+      // declaration previously resolved silently to the FIRST param's
+      // DefId (`Scope.insert` is first-wins), so `struct Pair[T, T]`
+      // passed the arity check and then mapped BOTH type positions to
+      // `args[0]`, silently ignoring the second type argument. Reject
+      // loudly; the duplicate param gets no DefId (no dead allocation,
+      // so valid programs keep their exact DefId numbering).
+      if (child.lookupLocal(ns, name) !== null) {
+        this.errors.push({
+          code: E0433_GENERIC_PARAM_DUPLICATE,
+          message: `duplicate generic parameter "${name}" in declaration; generic parameter names must be unique`,
+          span: p.name.span,
+          defId: null,
+        });
+        continue;
+      }
       // Allocate a fresh DefId for the generic param. Phase 4 also
       // allocated DefIds for these, but those were scoped to child
       // scopes that have since been discarded. The signature checker
       // allocates its own DefIds here so that `T` references in
       // type-annotation positions resolve to a stable TypeVar.
-      const ns: Namespace = p.kind === "Type" ? "type" : "value";
       const id: DefId = this.defTable.allocDefId("genericParam", name, p.name.span, null);
       child.insert(ns, name, id, p.name.span);
     }
@@ -1772,11 +2125,21 @@ export class SignatureChecker {
     const fields: FieldInfo[] = [];
     let offset: number = 0;
     let maxAlign: number = 1;
+    // §13.2 repr context for field layout: under `@repr(C)`,
+    // function-typed fields are C function pointers (8 bytes), matching
+    // CTypeLayout.cAbiFunctionPointerField.
+    const isReprCDecl: boolean = layoutReprFromAttributes(decl.attributes).kind === "C";
+    const fieldLayoutOf = (ty: TypeRepr): LayoutInfo | null => {
+      if (isReprCDecl && ty.kind === "Fn") {
+        return { size: 8, align: 8, repr: { kind: "Default" } };
+      }
+      return this.layoutOfTypeRepr(ty);
+    };
     if (decl.tupleFields !== null) {
       for (let i: number = 0; i < decl.tupleFields.length; i++) {
         const ft: TypeNode = decl.tupleFields[i]!;
         const fr: TypeRepr = this.resolveTypeNode(ft);
-        const layout: LayoutInfo | null = this.layoutOfTypeRepr(fr);
+        const layout: LayoutInfo | null = fieldLayoutOf(fr);
         const size: number = layout === null ? 0 : layout.size;
         const align: number = layout === null ? 1 : layout.align;
         if (align > maxAlign) {
@@ -1790,6 +2153,9 @@ export class SignatureChecker {
           offset,
           span: ft.span,
           hasDefault: false,
+          // Tuple-struct elements are positional and constructible — the
+          // type's safe surface exposes them.
+          isPublic: true,
         });
         offset += size;
       }
@@ -1797,7 +2163,7 @@ export class SignatureChecker {
       for (const f of decl.fields) {
         this.collectStructField(f, moduleScope, fields);
         const lastField: FieldInfo = fields[fields.length - 1]!;
-        const layout: LayoutInfo | null = this.layoutOfTypeRepr(lastField.ty);
+        const layout: LayoutInfo | null = fieldLayoutOf(lastField.ty);
         const size: number = layout === null ? 0 : layout.size;
         const align: number = layout === null ? 1 : layout.align;
         if (align > maxAlign) {
@@ -1812,16 +2178,47 @@ export class SignatureChecker {
           offset,
           span: lastField.span,
           hasDefault: lastField.hasDefault,
+          isPublic: lastField.isPublic,
         };
         offset += size;
       }
     }
     // Round up the total size to the struct's alignment.
-    const totalSize: number = this.alignUp(offset, maxAlign);
+    const repr: LayoutRepr = layoutReprFromAttributes(decl.attributes);
+    let totalSize: number = this.alignUp(offset, maxAlign);
+    let structAlign: number = maxAlign;
+    // The recorded layout must be what the C compiler computes
+    // for the EMITTED typedef, which carries the repr's attributes
+    // (ASTER_PACKED_STRUCT_ATTR / ASTER_ALIGNED_STRUCT(N) — see
+    // CTypeLayout.layoutAttributes):
+    //  - `@packed`: pack(1) semantics — no padding anywhere, alignment 1;
+    //    field offsets are cumulative byte sums and the total is the raw
+    //    sum (the padded model above is wrong for packed declarations).
+    //  - `@align(N)`: the struct's alignment is max(N, natural) (both the
+    //    GCC `aligned` attribute and MSVC `declspec(align)` are
+    //    minimum-alignment), and the total rounds up to that.
+    //  - default / `@repr(C)`: the padded model above, unchanged.
+    if (repr.kind === "Packed") {
+      let packedOffset: number = 0;
+      for (let i: number = 0; i < fields.length; i += 1) {
+        const f: FieldInfo = fields[i]!;
+        const fl: LayoutInfo | null = this.layoutOfTypeRepr(f.ty);
+        const fieldSize: number = fl === null ? 0 : fl.size;
+        fields[i] = { ...f, offset: packedOffset };
+        packedOffset += fieldSize;
+      }
+      totalSize = packedOffset;
+      structAlign = 1;
+    } else if (repr.kind === "Align") {
+      if (repr.n > structAlign) {
+        structAlign = repr.n;
+      }
+      totalSize = this.alignUp(totalSize, structAlign);
+    }
     const layout: LayoutInfo = {
       size: totalSize,
-      align: maxAlign,
-      repr: layoutReprFromAttributes(decl.attributes),
+      align: structAlign,
+      repr,
     };
     const selfType: TypeRepr = {
       kind: "Struct",
@@ -1862,6 +2259,9 @@ export class SignatureChecker {
       offset: 0,
       span: f.name.span,
       hasDefault: f.default !== null,
+      // A visibility modifier (`pub` / `pub(scope)`) exposes the field
+      // beyond the declaring module; absence means module-private.
+      isPublic: f.visibility !== null,
     });
   }
 
@@ -1889,6 +2289,7 @@ export class SignatureChecker {
     /** All by-value payload TypeReprs (tuple + named) for finite-size checks. */
     const payloadTypes: { readonly ty: TypeRepr; readonly span: SourceSpan }[] = [];
     let maxPayload: number = 0;
+    let maxPayloadAlign: number = 1;
     for (const v of decl.variants) {
       const variantName: string = this.declIdentName(v.name) ?? "_";
       let payloadTy: TypeRepr = voidType();
@@ -1919,8 +2320,12 @@ export class SignatureChecker {
       }
       const payloadLayout: LayoutInfo | null = this.layoutOfTypeRepr(payloadTy);
       const payloadSize: number = payloadLayout === null ? 0 : payloadLayout.size;
+      const payloadAlign: number = payloadLayout === null ? 1 : payloadLayout.align;
       if (payloadSize > maxPayload) {
         maxPayload = payloadSize;
+      }
+      if (payloadAlign > maxPayloadAlign) {
+        maxPayloadAlign = payloadAlign;
       }
       fields.push({
         name: variantName,
@@ -1928,16 +2333,27 @@ export class SignatureChecker {
         offset: 0,
         span: v.span,
         hasDefault: false,
+        // Variant payloads are pattern-matchable — the enum's safe surface
+        // exposes them.
+        isPublic: true,
       });
     }
-    // The tag width is the smallest power-of-2 bytes that can hold the
-    // variant count. We use `Usize` for the tag by default (8 bytes on
-    // 64-bit); niche optimization is deferred to MIR lowering.
+    // The tag is an Usize-sized discriminant (8 bytes on the 64-bit
+    // targets). The recorded layout must be the C model of the
+    // emitted typedef — the `_data` union sits at the next offset aligned
+    // to max(8, payload alignment) after the 8-byte tag, and the total
+    // rounds up to that alignment. The previous `tagSize + maxPayload`
+    // sum took no account of the payload alignment (CTypeLayout.taggedC
+    // ompositeSize is the codegen-side twin of this model; the two must
+    // agree — each reports what the C compiler computes for the same
+    // typedef).
     const tagSize: number = 8;
-    const totalSize: number = tagSize + maxPayload;
+    const structAlign: number = Math.max(tagSize, maxPayloadAlign);
+    const dataOffset: number = this.alignUp(tagSize, structAlign);
+    const totalSize: number = this.alignUp(dataOffset + maxPayload, structAlign);
     const layout: LayoutInfo = {
       size: totalSize,
-      align: 8,
+      align: structAlign,
       repr: layoutReprFromAttributes(decl.attributes),
     };
     const selfType: TypeRepr = {
@@ -1997,6 +2413,9 @@ export class SignatureChecker {
         offset: 0,
         span: f.name.span,
         hasDefault: false,
+        // Union members are matchable — the union's safe surface exposes
+        // them.
+        isPublic: true,
       });
     }
     const totalSize: number = this.alignUp(maxSize, maxAlign);
@@ -2067,7 +2486,7 @@ export class SignatureChecker {
     const fields: FieldInfo[] = [];
     const params: ParamInfo[] = [];
     for (const m of decl.members) {
-      this.collectInterfaceMember(m, childScope, fields, params);
+      this.collectInterfaceMember(m, childScope, fields, params, defId);
     }
     const selfType: TypeRepr = {
       kind: "Opaque",
@@ -2100,18 +2519,719 @@ export class SignatureChecker {
   }
 
   /**
+   * Spec §6.9: convert the where clauses attached
+   * to an existential type node into the base repr's `assocBounds`.
+   *
+   * Spec §6.9: "`any Sequence where Element == U8` allows existentializing
+   * an interface with associated types", and object safety (§6.9 /
+   * Master Plan §13.6) requires associated types "strictly bound at the
+   * existential boundary". Before this producer existed, every
+   * `Any`-repr constructor hardcoded `assocBounds: []`, so no source
+   * spelling could ever satisfy the E0612 bound gate and the clauses were
+   * silently dropped at every `Where`-type-node consumer.
+   *
+   * Clause LHS resolution: a single segment matches an associated type of
+   * one of the base's interfaces BY NAME (the §6.9 spelling); a qualified
+   * path must root at one of the base's interfaces by interface name.
+   * Zero matches or an ambiguous name are loud — never a silent drop.
+   *
+   * @param base    - The already-resolved base repr (must be `Any`).
+   * @param clauses - The where clauses attached to the type node.
+   * @param span    - The type node's span (for diagnostics).
+   * @returns The interned `Any` repr carrying the bounds, the base repr
+   *          unchanged when there is nothing to apply, or the Error repr
+   *          after a loud diagnostic.
+   */
+  public applyExistentialAssocBounds(base: TypeRepr, clauses: readonly WhereClause[]): TypeRepr {
+    if (base.kind === "Error") {
+      return base;
+    }
+    if (base.kind !== "Any") {
+      // The parser wraps ANY type followed by `where` into a Where node
+      // (Parser.parseType), so a Where node is also the TRANSPORT for
+      // declaration-level clauses (`-> Maybe[Element] where return
+      // depends(self)`, generic constraints). Those clauses belong to the
+      // enclosing declaration and are consumed by the declaration-side
+      // machinery (the return-type hoist, §6.10 boundary
+      // resolution) — resolving the base alone is the intended behavior
+      // for them, exactly as before this producer existed.
+      return base;
+    }
+    if (clauses.length === 0) {
+      return base;
+    }
+    const bounds: AssocBound[] = [];
+    for (const clause of clauses) {
+      if (clause.kind !== "Equality") {
+        // Bound / ReturnDepends / Expr clauses in a type-node position are
+        // declaration-transport clauses (see above), not §6.9 existential
+        // bounds; the declaration machinery owns them.
+        continue;
+      }
+      const assocDefIdRes: LookupResult<DefId> = this.resolveAssocBoundTarget(base, clause.lhs);
+      if (!assocDefIdRes.ok) {
+        const lhsText: string = this.whereClauseLhsText(clause.lhs);
+        this.errors.push({
+          code: E0612_NOT_OBJECT_SAFE,
+          message: `existential bound "${lhsText}" does not name exactly one associated type of the existential's interfaces (Spec §6.9)`,
+          span: clause.span,
+          defId: null,
+        });
+        return errorType();
+      }
+      const assocDefId: DefId = assocDefIdRes.value;
+      const rhsRepr: TypeRepr = this.resolveTypeNode(clause.rhs);
+      if (rhsRepr.kind === "Error") {
+        return errorType();
+      }
+      // A repeated target keeps the last bound (idempotent, and the
+      // interner's canonical sort keeps the stored repr deterministic).
+      const bound: AssocBound = { assocDefId, args: [], type: this.interner.intern(rhsRepr) };
+      const existing: number = bounds.findIndex((b) => b.assocDefId === assocDefId);
+      if (existing >= 0) {
+        bounds[existing] = bound;
+      } else {
+        bounds.push(bound);
+      }
+    }
+    // Canonicalize per §3.5 (assocBounds sorted by assocDefId) — the other
+    // Any producers rely on the interner's canonicalization; this repr is
+    // returned un-interned like its siblings, so it sorts here.
+    bounds.sort((a, b) => a.assocDefId - b.assocDefId);
+    return { kind: "Any", interfaces: base.interfaces, assocBounds: bounds };
+  }
+
+  /**
+   * Resolve an existential-bound clause LHS to the associated-type DefId
+   * it names among the base's interfaces (see
+   * {@link applyExistentialAssocBounds}).
+   *
+   * @param base - The resolved `Any` base repr.
+   * @param lhs  - The clause's left-hand type node.
+   * @returns The associated-type DefId, or a `NotFound` failure when the
+   *          LHS names zero or multiple associated types (the caller
+   *          diagnoses the failure).
+   */
+  private resolveAssocBoundTarget(
+    base: Extract<TypeRepr, { kind: "Any" }>,
+    lhs: TypeNode,
+  ): LookupResult<DefId> {
+    if (lhs.kind !== "Path") {
+      return notFound<DefId>();
+    }
+    const segments: readonly PathSegment[] = lhs.path.segments;
+    if (segments.length === 1) {
+      const name: string = segments[0]!.name;
+      const matches: DefId[] = [];
+      for (const iface of base.interfaces) {
+        for (const assocDefId of this.associatedTypeDefIds(iface.defId)) {
+          const sym: SymbolEntry | undefined = this.defTable.lookup(assocDefId);
+          if (sym !== undefined && sym.name === name) {
+            matches.push(assocDefId);
+          }
+        }
+      }
+      return matches.length === 1 ? ok<DefId, NotFound>(matches[0]!) : notFound<DefId>();
+    }
+    // Qualified form `Sequence.Element`: the root must name one of the
+    // base's interfaces, the last segment its associated type.
+    const rootName: string = segments[0]!.name;
+    const lastName: string = segments[segments.length - 1]!.name;
+    const rooted: DefId[] = base.interfaces
+      .map((iface) => iface.defId)
+      .filter((defId) => this.defTable.lookup(defId)?.name === rootName);
+    if (rooted.length !== 1) {
+      return notFound<DefId>();
+    }
+    const matches: DefId[] = [];
+    for (const assocDefId of this.associatedTypeDefIds(rooted[0]!)) {
+      const sym: SymbolEntry | undefined = this.defTable.lookup(assocDefId);
+      if (sym !== undefined && sym.name === lastName) {
+        matches.push(assocDefId);
+      }
+    }
+    return matches.length === 1 ? ok<DefId, NotFound>(matches[0]!) : notFound<DefId>();
+  }
+
+  /** Render a clause LHS type node as diagnostic text. */
+  private whereClauseLhsText(lhs: TypeNode): string {
+    if (lhs.kind === "Path") {
+      return lhs.path.segments.map((s) => s.name).join(".");
+    }
+    return lhs.kind;
+  }
+
+  /**
+   * Witness-aware associated-type projection.
+   *
+   * Walks {@link repr} and replaces every associated-type position — a
+   * `TypeRepr` `Opaque` whose DefId is a `SymbolKind == "associatedType"`
+   * entry (e.g. the interface's `Output` in `fun add(...) -> Output`) —
+   * with the concrete type the receiver's WITNESS binds for it.
+   *
+   * For `conform U64 to Add[U64] do type Output = U64`, the interface
+   * method `Add::add(...) -> Output` applied to a `U64` receiver projects
+   * its result to `U64`. Before this helper existed, the raw
+   * `Opaque(Output, [])` repr leaked into MIR call destination locals and
+   * async state-machine frames, reaching C layout as F0907 whenever the
+   * retType-attached `T: Add[T]` bounds were visible to the callee
+   * pipeline.
+   *
+   * Resolution discipline (no shortcuts, fail-closed):
+   *  - The receiver is generic (TypeVar/Error) → the position is left
+   *    ABSTRACT (counted in `unresolved`): a template body legitimately
+   *    cannot name the projection. Monomorphization re-projects with the
+   *    substituted receiver and treats any survivor as a loud error.
+   *  - The receiver is concrete but Σ holds no witness → the caller's
+   *    `report` fires (E0613 family) and the position becomes `Error`.
+   *  - Σ holds several witnesses → E0801 ambiguity via `report`, `Error`.
+   *  - The selected witness has no memoized binding for the associated
+   *    type (e.g. an AMU-replay synthetic witness) → loud report, `Error`.
+   *  - The binding itself still mentions TypeVars (generic-conform HKT
+   *    binders) → loud report, `Error` — substituting them requires the
+   *    witness's own generic-argument mapping, which no caller context
+   *    can reconstruct soundly today; guessing would be a silent wrong
+   *    type. Documented boundary, fails closed.
+   *
+   * @param repr            - The repr to project (typically an interface
+   *                          method's declared return type after Self /
+   *                          generic-argument substitution).
+   * @param receiver        - The receiver's repr (Ref/MutBypass stripped
+   *                          internally; NOT mutated).
+   * @param conformanceEnv  - Σ of the module performing the projection.
+   * @param span            - Use-site span for diagnostics.
+   * @param contextLabel    - Human-readable context for diagnostics.
+   * @param report          - Diagnostic sink of the calling phase.
+   * @returns The projected repr plus how many associated-type positions
+   *          remain abstract (generic receiver).
+   */
+  public projectAssociatedTypeOpaques(
+    repr: TypeRepr,
+    receiver: TypeRepr,
+    conformanceEnv: WitnessQueryHost,
+    span: SourceSpan,
+    contextLabel: string,
+    report: (code: string, message: string) => void,
+  ): { repr: TypeRepr; unresolved: number } {
+    return this.projectAssocWalk(
+      repr,
+      receiver,
+      conformanceEnv,
+      span,
+      contextLabel,
+      report,
+      new Set(),
+    );
+  }
+
+  /**
+   * Recursive walker for {@link projectAssociatedTypeOpaques}.
+   *
+   * @returns The (possibly rewritten) repr and the running count of
+   *          abstract associated-type positions.
+   */
+  private projectAssocWalk(
+    repr: TypeRepr,
+    receiver: TypeRepr,
+    conformanceEnv: WitnessQueryHost,
+    span: SourceSpan,
+    contextLabel: string,
+    report: (code: string, message: string) => void,
+    visited: Set<string>,
+  ): { repr: TypeRepr; unresolved: number } {
+    switch (repr.kind) {
+      case "Opaque": {
+        const entry: SymbolEntry | undefined = this.defTable.lookup(repr.defId);
+        if (entry === undefined || entry.kind !== "associatedType") {
+          // An ordinary opaque/interface type constructor — not an
+          // associated type. Still project its generic arguments.
+          return this.projectAssocContainer(
+            repr,
+            receiver,
+            conformanceEnv,
+            span,
+            contextLabel,
+            report,
+            visited,
+            (args) => ({
+              kind: "Opaque",
+              defId: repr.defId,
+              args,
+            }),
+          );
+        }
+        return this.projectOneAssoc(
+          repr,
+          receiver,
+          conformanceEnv,
+          span,
+          contextLabel,
+          report,
+          visited,
+        );
+      }
+      case "Struct":
+      case "Enum":
+      case "Union": {
+        return this.projectAssocContainer(
+          repr,
+          receiver,
+          conformanceEnv,
+          span,
+          contextLabel,
+          report,
+          visited,
+          (args) => ({
+            kind: repr.kind,
+            defId: repr.defId,
+            args,
+          }),
+        );
+      }
+      case "Ref":
+      case "Ptr":
+      case "MutBypass":
+      case "Maybe": {
+        const innerKey = "inner" in repr ? repr.inner : undefined;
+        if (innerKey === undefined) {
+          return { repr, unresolved: 0 };
+        }
+        const inner = this.projectAssocWalk(
+          this.interner.resolve(innerKey),
+          receiver,
+          conformanceEnv,
+          span,
+          contextLabel,
+          report,
+          visited,
+        );
+        const innerId: TypeId = this.interner.intern(inner.repr);
+        if (repr.kind === "Ref") {
+          return {
+            repr: { kind: "Ref", inner: innerId, mutable: repr.mutable },
+            unresolved: inner.unresolved,
+          };
+        }
+        if (repr.kind === "Ptr") {
+          return { repr: { kind: "Ptr", inner: innerId }, unresolved: inner.unresolved };
+        }
+        if (repr.kind === "MutBypass") {
+          return { repr: { kind: "MutBypass", inner: innerId }, unresolved: inner.unresolved };
+        }
+        return { repr: { kind: "Maybe", inner: innerId }, unresolved: inner.unresolved };
+      }
+      case "Span": {
+        const elem = this.projectAssocWalk(
+          this.interner.resolve(repr.elem),
+          receiver,
+          conformanceEnv,
+          span,
+          contextLabel,
+          report,
+          visited,
+        );
+        return {
+          repr: { kind: "Span", elem: this.interner.intern(elem.repr) },
+          unresolved: elem.unresolved,
+        };
+      }
+      case "Task": {
+        const result = this.projectAssocWalk(
+          this.interner.resolve(repr.result),
+          receiver,
+          conformanceEnv,
+          span,
+          contextLabel,
+          report,
+          visited,
+        );
+        return {
+          repr: { kind: "Task", result: this.interner.intern(result.repr) },
+          unresolved: result.unresolved,
+        };
+      }
+      case "Array": {
+        const elem = this.projectAssocWalk(
+          this.interner.resolve(repr.elem),
+          receiver,
+          conformanceEnv,
+          span,
+          contextLabel,
+          report,
+          visited,
+        );
+        return {
+          repr: { kind: "Array", elem: this.interner.intern(elem.repr), length: repr.length },
+          unresolved: elem.unresolved,
+        };
+      }
+      case "Tuple": {
+        let unresolved: number = 0;
+        const elems: TypeId[] = repr.elems.map((t: TypeId) => {
+          const r = this.projectAssocWalk(
+            this.interner.resolve(t),
+            receiver,
+            conformanceEnv,
+            span,
+            contextLabel,
+            report,
+            visited,
+          );
+          unresolved += r.unresolved;
+          return this.interner.intern(r.repr);
+        });
+        return { repr: { kind: "Tuple", elems }, unresolved };
+      }
+      case "Fn": {
+        let unresolved: number = 0;
+        const params: TypeId[] = repr.params.map((t: TypeId) => {
+          const r = this.projectAssocWalk(
+            this.interner.resolve(t),
+            receiver,
+            conformanceEnv,
+            span,
+            contextLabel,
+            report,
+            visited,
+          );
+          unresolved += r.unresolved;
+          return this.interner.intern(r.repr);
+        });
+        const ret = this.projectAssocWalk(
+          this.interner.resolve(repr.ret),
+          receiver,
+          conformanceEnv,
+          span,
+          contextLabel,
+          report,
+          visited,
+        );
+        unresolved += ret.unresolved;
+        const raises: TypeId[] = repr.raises.map((t: TypeId) => {
+          const r = this.projectAssocWalk(
+            this.interner.resolve(t),
+            receiver,
+            conformanceEnv,
+            span,
+            contextLabel,
+            report,
+            visited,
+          );
+          unresolved += r.unresolved;
+          return this.interner.intern(r.repr);
+        });
+        return {
+          repr: { kind: "Fn", params, ret: this.interner.intern(ret.repr), raises },
+          unresolved,
+        };
+      }
+      case "Sum": {
+        let unresolved: number = 0;
+        const arms: TypeId[] = repr.arms.map((t: TypeId) => {
+          const r = this.projectAssocWalk(
+            this.interner.resolve(t),
+            receiver,
+            conformanceEnv,
+            span,
+            contextLabel,
+            report,
+            visited,
+          );
+          unresolved += r.unresolved;
+          return this.interner.intern(r.repr);
+        });
+        return { repr: { kind: "Sum", arms }, unresolved };
+      }
+      case "EnumVariant": {
+        let unresolved: number = 0;
+        const args: TypeId[] = repr.args.map((t: TypeId) => {
+          const r = this.projectAssocWalk(
+            this.interner.resolve(t),
+            receiver,
+            conformanceEnv,
+            span,
+            contextLabel,
+            report,
+            visited,
+          );
+          unresolved += r.unresolved;
+          return this.interner.intern(r.repr);
+        });
+        return {
+          repr: {
+            kind: "EnumVariant",
+            enumDefId: repr.enumDefId,
+            variantName: repr.variantName,
+            args,
+          },
+          unresolved,
+        };
+      }
+      case "Any": {
+        // An existential's assocBounds carry the concrete binding types —
+        // project them too (they may mention further associated types).
+        let unresolved: number = 0;
+        const assocBounds = repr.assocBounds.map((b: AssocBound) => {
+          const rArgs: TypeId[] = [];
+          for (const t of b.args) {
+            const r = this.projectAssocWalk(
+              this.interner.resolve(t),
+              receiver,
+              conformanceEnv,
+              span,
+              contextLabel,
+              report,
+              visited,
+            );
+            unresolved += r.unresolved;
+            rArgs.push(this.interner.intern(r.repr));
+          }
+          const rType = this.projectAssocWalk(
+            this.interner.resolve(b.type),
+            receiver,
+            conformanceEnv,
+            span,
+            contextLabel,
+            report,
+            visited,
+          );
+          unresolved += rType.unresolved;
+          return { assocDefId: b.assocDefId, args: rArgs, type: this.interner.intern(rType.repr) };
+        });
+        return {
+          repr: { kind: "Any", interfaces: repr.interfaces, assocBounds },
+          unresolved,
+        };
+      }
+      case "Primitive":
+      case "Never":
+      case "Void":
+      case "TypeVar":
+      case "Error":
+      case "StructRecord":
+        // None of these can carry an interface's associated-type position.
+        return { repr, unresolved: 0 };
+    }
+  }
+
+  /**
+   * Project the generic-argument positions of a nominal type constructor
+   * and rebuild it with the caller's shape function.
+   */
+  private projectAssocContainer(
+    repr: TypeRepr & { readonly args: readonly TypeId[] },
+    receiver: TypeRepr,
+    conformanceEnv: WitnessQueryHost,
+    span: SourceSpan,
+    contextLabel: string,
+    report: (code: string, message: string) => void,
+    visited: Set<string>,
+    rebuild: (args: TypeId[]) => TypeRepr,
+  ): { repr: TypeRepr; unresolved: number } {
+    let unresolved: number = 0;
+    const args: TypeId[] = repr.args.map((t: TypeId) => {
+      const r = this.projectAssocWalk(
+        this.interner.resolve(t),
+        receiver,
+        conformanceEnv,
+        span,
+        contextLabel,
+        report,
+        visited,
+      );
+      unresolved += r.unresolved;
+      return this.interner.intern(r.repr);
+    });
+    return { repr: rebuild(args), unresolved };
+  }
+
+  /**
+   * Project ONE associated-type position (`Opaque` over an
+   * `associatedType` DefId) against the receiver's witness.
+   */
+  private projectOneAssoc(
+    assocRepr: TypeRepr & { readonly kind: "Opaque" },
+    receiver: TypeRepr,
+    conformanceEnv: WitnessQueryHost,
+    span: SourceSpan,
+    contextLabel: string,
+    report: (code: string, message: string) => void,
+    visited: Set<string>,
+  ): { repr: TypeRepr; unresolved: number } {
+    const assocEntry: SymbolEntry | undefined = this.defTable.lookup(assocRepr.defId);
+    if (assocEntry === undefined) {
+      report(
+        "E0902",
+        `${contextLabel}: associated-type position (DefId ${assocRepr.defId as number}) has no symbol entry`,
+      );
+      return { repr: errorType(), unresolved: 0 };
+    }
+    const ownerIface: DefId | null = assocEntry.parentModule;
+    if (ownerIface === null) {
+      report(
+        "E0902",
+        `${contextLabel}: associated type "${assocEntry.name}" has no owning interface recorded`,
+      );
+      return { repr: errorType(), unresolved: 0 };
+    }
+    // The receiver must be concrete to name the projection.
+    let recvRepr: TypeRepr = receiver;
+    while (recvRepr.kind === "Ref" || recvRepr.kind === "MutBypass") {
+      recvRepr = this.interner.resolve(recvRepr.inner);
+    }
+    if (recvRepr.kind === "TypeVar" || recvRepr.kind === "Error") {
+      // Template context: the projection stays abstract; monomorphization
+      // re-projects with the substituted receiver.
+      return { repr: assocRepr, unresolved: 1 };
+    }
+    let recvDefId: DefId | null = null;
+    if (
+      recvRepr.kind === "Struct" ||
+      recvRepr.kind === "Enum" ||
+      recvRepr.kind === "Union" ||
+      recvRepr.kind === "Opaque"
+    ) {
+      recvDefId = recvRepr.defId;
+    } else if (recvRepr.kind === "Primitive") {
+      // Primitive receivers resolve through their reserved builtin
+      // DefIds (the same rule WhereSolver.checkConformance applies).
+      // An unregistered primitive stays `null` (fail closed —
+      // the report below fires) instead of Bool's DefId.
+      recvDefId = builtinDefIdForPrim(recvRepr.prim);
+    }
+    if (recvDefId === null) {
+      report(
+        "E0902",
+        `${contextLabel}: cannot project associated type "${assocEntry.name}" for receiver type ${this.formatReprForDiag(recvRepr)} (no nominal identity)`,
+      );
+      return { repr: errorType(), unresolved: 0 };
+    }
+    const cycleKey: string = `${assocRepr.defId as number}:${recvDefId as number}`;
+    if (visited.has(cycleKey)) {
+      report("E0902", `${contextLabel}: cyclic associated-type projection of "${assocEntry.name}"`);
+      return { repr: errorType(), unresolved: 0 };
+    }
+    visited.add(cycleKey);
+    const witnesses: readonly WitnessEntry[] = conformanceEnv.query(recvDefId, ownerIface);
+    if (witnesses.length === 0) {
+      report(
+        "E0613",
+        `${contextLabel}: cannot project associated type "${assocEntry.name}" — no conformance of ${this.formatReprForDiag(recvRepr)} to the owning interface is registered in Σ`,
+      );
+      return { repr: errorType(), unresolved: 0 };
+    }
+    if (witnesses.length > 1) {
+      report(
+        "E0801",
+        `${contextLabel}: associated type "${assocEntry.name}" is ambiguous — ${witnesses.length} conformance witnesses for ${this.formatReprForDiag(recvRepr)} (Strict Unambiguous Priority, Spec §11.4.2)`,
+      );
+      return { repr: errorType(), unresolved: 0 };
+    }
+    const witness: WitnessEntry = witnesses[0]!;
+    const bindingSet = this.conformanceAssocBindings.get(
+      `${witness.targetType as number}:${witness.interfaceType as number}`,
+    );
+    const spanKey: string = conformSpanKey(witness.decl.span);
+    const selected = bindingSet?.find((e) => e.spanKey === spanKey);
+    if (selected === undefined) {
+      report(
+        "E0902",
+        `${contextLabel}: the selected witness for ${this.formatReprForDiag(recvRepr)} carries no resolved associated-type bindings (AMU-replay synthetic witnesses do not carry source-level bindings)`,
+      );
+      return { repr: errorType(), unresolved: 0 };
+    }
+    const boundType: TypeId | undefined = selected.bindings.get(assocEntry.name);
+    if (boundType === undefined) {
+      report(
+        "E0406",
+        `${contextLabel}: the witness binding for ${this.formatReprForDiag(recvRepr)} does not bind the associated type "${assocEntry.name}"`,
+      );
+      return { repr: errorType(), unresolved: 0 };
+    }
+    const boundRepr: TypeRepr = this.interner.resolve(boundType);
+    // A binding that still mentions TypeVars (the conform header's HKT
+    // binders) cannot be instantiated without the witness's own generic
+    // argument mapping — refusing loudly here is the only sound choice.
+    if (reprMentionsTypeVar(this.interner, boundRepr)) {
+      report(
+        "E0902",
+        `${contextLabel}: associated type "${assocEntry.name}" binding ${this.formatReprForDiag(boundRepr)} still mentions generic binders; instantiating a generic conformance's associated-type binding requires witness generic-argument substitution (fail-closed)`,
+      );
+      return { repr: errorType(), unresolved: 0 };
+    }
+    // The binding may itself mention further associated types — project
+    // it recursively with the same receiver.
+    const nested = this.projectAssocWalk(
+      boundRepr,
+      receiver,
+      conformanceEnv,
+      span,
+      contextLabel,
+      report,
+      visited,
+    );
+    return nested;
+  }
+
+  /**
+   * Format a TypeRepr for projection diagnostics (small local helper —
+   * the checker's own formatType lives on the body checker).
+   */
+  private formatReprForDiag(repr: TypeRepr): string {
+    return formatTypeRepr(repr);
+  }
+
+  /**
+   * The associated-type binding a witness carries for
+   * `assocName` (e.g. `"Output"`), resolved in the CONFORMING module's
+   * scope at conformance validation. Returns `NotFound` when the
+   * witness has no memoized bindings (AMU-replay synthetic witnesses)
+   * or does not bind the name.
+   *
+   * Consumers that already hold a SELECTED witness (e.g. the operator
+   * desugar's conformance lookup) use this instead of re-resolving the
+   * witness's AST `type Output = ...` node in the CONSUMER's name
+   * context — the previous lazy re-resolution silently mis-resolved
+   * cross-module bindings naming the declaring module's own types.
+   *
+   * @param witness   - The Σ-selected witness.
+   * @param assocName - The associated type's source name.
+   */
+  public witnessAssocBindingFor(witness: WitnessEntry, assocName: string): LookupResult<TypeId> {
+    const bindingSet = this.conformanceAssocBindings.get(
+      `${witness.targetType as number}:${witness.interfaceType as number}`,
+    );
+    if (bindingSet === undefined) {
+      return notFound<TypeId>();
+    }
+    const spanKey: string = conformSpanKey(witness.decl.span);
+    const selected = bindingSet.find((e) => e.spanKey === spanKey);
+    if (selected === undefined) {
+      return notFound<TypeId>();
+    }
+    const bound: TypeId | undefined = selected.bindings.get(assocName);
+    if (bound === undefined) {
+      return notFound<TypeId>();
+    }
+    return ok<TypeId, NotFound>(bound);
+  }
+
+  /**
    * Collect a single interface member's metadata.
    *
-   * @param m           - The interface member AST node.
-   * @param moduleScope - The module's top-level scope.
-   * @param fields      - The accumulator for associated type / const fields.
-   * @param params      - The accumulator for function parameters.
+   * @param m              - The interface member AST node.
+   * @param moduleScope    - The module's top-level scope.
+   * @param fields         - The accumulator for associated type / const fields.
+   * @param params         - The accumulator for function parameters.
+   * @param interfaceDefId - The enclosing interface's DefId (method
+   *                         generic-parameter registration key).
    */
   private collectInterfaceMember(
     m: InterfaceMember,
     moduleScope: ScopeType,
     fields: FieldInfo[],
     params: ParamInfo[],
+    interfaceDefId: DefId,
   ): void {
     void params;
     if (m.kind === "AssociatedType" || m.kind === "TypeAlias") {
@@ -2124,6 +3244,8 @@ export class SignatureChecker {
         offset: 0,
         span: m.name.span,
         hasDefault: false,
+        // Interface members are the interface's public surface.
+        isPublic: true,
       });
       return;
     }
@@ -2136,12 +3258,13 @@ export class SignatureChecker {
         offset: 0,
         span: m.name.span,
         hasDefault: false,
+        isPublic: true,
       });
       return;
     }
     if (m.kind === "Fun") {
       const name: string | null = this.declIdentName(m.name);
-      // Spec §7.7 / audit §2.26: locked operators cannot be overloaded
+      // Spec §7.7: locked operators cannot be overloaded
       // via interface methods.
       if (name !== null && LOCKED_OPERATOR_METHOD_NAMES.has(name)) {
         this.errors.push({
@@ -2153,8 +3276,31 @@ export class SignatureChecker {
       }
       // Push a function-level child scope binding the function's own
       // generic params (so `fun alloc[T](... value: T) -> Ptr[T]` can
-      // reference `T`).
-      const funcScope: ScopeType = this.makeDeclScope(moduleScope, m.generics);
+      // reference `T`). The allocated DefIds are recorded under the
+      // interface+method key so {@link lookupInterfaceMethod} reuses the
+      // SAME parameter identity when it re-resolves the method — a fresh
+      // allocation here would split the parameter's identity between the
+      // Fn-typed field and the call-site signature.
+      const funcScope: ScopeType = new Scope(moduleScope);
+      const memberGenericIds: DefId[] = [];
+      if (m.generics !== null) {
+        for (const p of m.generics.params) {
+          const gpName: string | null = this.declIdentName(p.name);
+          if (gpName === null) {
+            continue;
+          }
+          const ns: Namespace = p.kind === "Type" ? "type" : "value";
+          const id: DefId = this.defTable.allocDefId("genericParam", gpName, p.name.span, null);
+          funcScope.insert(ns, gpName, id, p.name.span);
+          memberGenericIds.push(id);
+        }
+      }
+      if (name !== null) {
+        this.interfaceMethodGenericParams.set(
+          `${interfaceDefId as number}::${name}`,
+          memberGenericIds,
+        );
+      }
       const prevScope: ScopeType | null = this.currentScope;
       this.currentScope = funcScope;
       try {
@@ -2182,6 +3328,8 @@ export class SignatureChecker {
           offset: 0,
           span: m.name.span,
           hasDefault: false,
+          // Interface methods are the interface's public surface.
+          isPublic: true,
         });
       } finally {
         this.currentScope = prevScope;
@@ -2260,7 +3408,7 @@ export class SignatureChecker {
    * @returns The function's signature.
    */
   private resolveFunSignature(defId: DefId, decl: FunDecl, moduleScope: ScopeType): Signature {
-    // Spec §7.7 / audit §2.26: inherent and extend methods also cannot
+    // Spec §7.7: inherent and extend methods also cannot
     // overload locked short-circuit operators by name.
     const funName: string | null = this.declIdentName(decl.name);
     if (funName !== null && LOCKED_OPERATOR_METHOD_NAMES.has(funName)) {
@@ -2370,6 +3518,22 @@ export class SignatureChecker {
       if (builtinEntry !== undefined && builtinEntry.genericParamNames.length > 0) {
         // Builtin intrinsic generic type case.
         for (const paramName of builtinEntry.genericParamNames) {
+          // An extend method that redeclares the
+          // extended type's generic parameter name previously kept its
+          // OWN DefId in scope (first-wins) while the type's freshly
+          // allocated DefId was still pushed into `genericParams` — a
+          // phantom identity that desynchronized the positional type-
+          // argument bindings in Phase 7 inference. Reject loudly and
+          // bind nothing.
+          if (this.currentScope.lookupLocal("type", paramName) !== null) {
+            this.errors.push({
+              code: E0433_GENERIC_PARAM_DUPLICATE,
+              message: `generic parameter "${paramName}" of this extend method shadows the extended type's generic parameter; rename the method's parameter`,
+              span: decl.name.span,
+              defId,
+            });
+            continue;
+          }
           const inheritedParamDefId: DefId = this.defTable.allocDefId(
             "genericParam",
             paramName,
@@ -2389,6 +3553,19 @@ export class SignatureChecker {
           const sym: SymbolEntry | undefined = this.defTable.lookup(inheritedParamDefId);
           if (sym !== undefined && sym.kind === "genericParam") {
             const paramName: string = sym.name;
+            // Same shadowing discipline as the
+            // builtin case above — a redeclared name must be loud, and
+            // the shadowed type param must not join `genericParams` as
+            // a phantom identity.
+            if (this.currentScope.lookupLocal("type", paramName) !== null) {
+              this.errors.push({
+                code: E0433_GENERIC_PARAM_DUPLICATE,
+                message: `generic parameter "${paramName}" of this extend method shadows the extended type's generic parameter; rename the method's parameter`,
+                span: decl.name.span,
+                defId,
+              });
+              continue;
+            }
             this.currentScope.insert("type", paramName, inheritedParamDefId, decl.name.span);
           }
           if (!genericParams.includes(inheritedParamDefId)) {
@@ -2399,7 +3576,7 @@ export class SignatureChecker {
     }
     const params: ParamInfo[] = [];
     for (const p of decl.params.params) {
-      // Spec §13.2 / audit §2.15: `...` is only legal in extern "C".
+      // Spec §13.2: `...` is only legal in extern "C".
       if (p.kind === "Variadic") {
         if (!this.externFunctionDefIds.has(defId)) {
           this.errors.push({
@@ -2415,7 +3592,7 @@ export class SignatureChecker {
       }
       this.collectParam(p, moduleScope, params);
     }
-    // Spec §8.6 / audit §2.28: `given` context parameters must be
+    // Spec §8.6: `given` context parameters must be
     // nominal types (struct / enum / union / opaque / interface).
     if (decl.givenParams !== null) {
       for (const gp of decl.givenParams.params) {
@@ -2428,7 +3605,7 @@ export class SignatureChecker {
     for (const r of decl.raises) {
       raises.push(this.resolveTypeNode(r));
     }
-    // Spec §13.3 / audit §2.29: reject `any Interface` fat pointers in
+    // Spec §13.3: reject `any Interface` fat pointers in
     // extern "C" signatures (parameters and return type).
     if (this.externFunctionDefIds.has(defId)) {
       for (const p of params) {
@@ -2485,14 +3662,54 @@ export class SignatureChecker {
         }
       }
     }
-    const whereClauses: readonly WhereClause[] =
-      synthesizedSelfBound !== null
-        ? [...decl.whereClauses, synthesizedSelfBound]
-        : decl.whereClauses;
+    // The function's where-clause set has TWO placements: the
+    // declaration-level clauses (decl.whereClauses) and the clauses the
+    // parser attaches to the RETURN TYPE node (`-> T where ...` parses
+    // as a Where-wrapped TypeNode — Parser.parseType). For a function
+    // WITH a return type, the retType-attached placement is the ONLY
+    // grammatical spelling of its bounds (the `where` keyword after the
+    // parameters has no parse), so the placements must be equivalent.
+    //
+    // PLACEMENT-INDEPENDENT: the
+    // retType-attached clauses join BOTH lists. The gaps that forced the
+    // earlier declaration-level-only split are closed:
+    //  - Witness-aware associated-type projection
+    //    (projectAssociatedTypeOpaques + the mono destination pass)
+    //    resolves the `Opaque(Output, [])` positions a `T: Add[T]`
+    //    desugar produces; generic-conform bindings fail closed.
+    //  - AMU signature-contract harvesting of the clauses'
+    //    type positions resolves through emission-context dependency
+    //    readers (openDependentAmuReadersForHarvest).
+    // `ReturnDepends` clauses ride the same list as before (the §9.7.4
+    // borrow-boundary contract, skipped by bound-solving consumers).
+    const retTypeAttachedClauses: readonly WhereClause[] =
+      decl.retType !== null && decl.retType.kind === "Where" ? decl.retType.clauses : [];
+    // Bounds written on the PARENT extend block constrain every method
+    // inside it (Spec §6.10 / §8.4): append them after the method's own
+    // clauses and before the synthesized `Self: Iface` bound. Without
+    // this, `extend HashMap where K: Hash do pub fun insert(...) {
+    // key.hash() }` fails Tier 3 — the `K: Hash` clause exists only on
+    // the extend block, never on the method's signature.
+    const parentExtendClauses: readonly WhereClause[] =
+      this.extendMethodParentClauses.get(defId) ?? [];
+    const whereClauses: readonly WhereClause[] = [
+      ...decl.whereClauses,
+      ...retTypeAttachedClauses,
+      ...parentExtendClauses,
+      ...(synthesizedSelfBound !== null ? [synthesizedSelfBound] : []),
+    ];
     // Spec §11.2: declaration-site `where` expression predicates that
     // are not decidable compile-time propositions (bare `true` / `false`)
     // are E0613 even when no call site typechecks the body.
     this.diagnoseUndecidableWhereExprs(whereClauses, defId);
+    // Capture the where clauses with their type positions resolved in
+    // the declaring scope (the function's declaration scope is still
+    // `this.currentScope` here — generic parameters bound). AMU
+    // serialization encodes from this resolved form; the raw AST type
+    // nodes resolved outside this scope cannot recover the generic
+    // parameter identity and would degrade to ambiguous name matching.
+    const resolvedWhereClauses: readonly ResolvedWhereClause[] =
+      this.resolveWhereClausesInCurrentScope(whereClauses);
     return {
       defId,
       kind: "function",
@@ -2504,8 +3721,48 @@ export class SignatureChecker {
       genericParams,
       layout: null,
       whereClauses,
+      resolvedWhereClauses,
       attributes: decl.attributes,
     };
+  }
+
+  /**
+   * Resolve the type positions of `where` clauses against
+   * {@link currentScope} (the declaring declaration's scope, with its
+   * generic parameters bound). `ReturnDepends` clauses carry no types —
+   * passed through by name. `Expr` clauses carry no type positions.
+   *
+   * @param clauses - The clauses attached to the declaration.
+   * @returns The resolved clauses (same order).
+   */
+  private resolveWhereClausesInCurrentScope(
+    clauses: readonly WhereClause[],
+  ): readonly ResolvedWhereClause[] {
+    const resolved: ResolvedWhereClause[] = [];
+    for (const clause of clauses) {
+      if (clause.kind === "Bound") {
+        resolved.push({
+          kind: "Bound",
+          lhs: this.interner.intern(this.resolveTypeNode(clause.lhs)),
+          rhs: this.interner.intern(this.resolveTypeNode(clause.rhs)),
+        });
+      } else if (clause.kind === "Equality") {
+        resolved.push({
+          kind: "Equality",
+          lhs: this.interner.intern(this.resolveTypeNode(clause.lhs)),
+          rhs: this.interner.intern(this.resolveTypeNode(clause.rhs)),
+        });
+      } else if (clause.kind === "ReturnDepends") {
+        resolved.push({
+          kind: "ReturnDepends",
+          names: clause.names
+            .filter((n): n is Extract<DeclIdent, { kind: "Name" }> => n.kind === "Name")
+            .map((n) => n.name),
+        });
+      }
+      // `Expr` clauses have no type positions.
+    }
+    return resolved;
   }
 
   /**
@@ -2709,7 +3966,7 @@ export class SignatureChecker {
   }
 
   /**
-   * Validate a `given` context parameter (Spec §8.6 / audit §2.28).
+   * Validate a `given` context parameter (Spec §8.6).
    *
    * Context parameters must resolve to nominal types. Primitives,
    * tuples, structural records, arrays, function types, and similar
@@ -2759,7 +4016,7 @@ export class SignatureChecker {
 
   /**
    * Reject `any Interface` existentials in FFI signatures
-   * (Spec §13.3 / audit §2.29).
+   * (Spec §13.3).
    *
    * @param ty   - The resolved parameter or return type.
    * @param span - Diagnostic span.
@@ -2953,7 +4210,7 @@ export class SignatureChecker {
       // generic struct) are recorded in `arrayLengthExprs` keyed by
       // this array's TypeId so the Phase 10 C codegen can re-evaluate
       // them with the instantiation's concrete const substitutions
-      // (Master Plan remediation Phase 4).
+      // (Master Plan §3.5).
       const arrayTypeRepr: TypeRepr = {
         kind: "Array",
         elem: this.interner.intern(elem),
@@ -2961,6 +4218,23 @@ export class SignatureChecker {
       };
       const arrayTypeId: TypeId = this.interner.intern(arrayTypeRepr);
       const length: bigint = this.resolveArrayLength(ty.length, arrayTypeId);
+      if (lengthExceedsExactRange(length)) {
+        // The folded length cannot convert into the JS `number` domain
+        // exactly (negative, above 2^53 - 1, or `Infinity`-overflowing).
+        // Layout arithmetic and element-expansion loops run in that
+        // domain, so the array type is rejected here instead of silently
+        // rounding to a different element count (Spec §7.7).
+        const lengthSpan: SourceSpan =
+          typeof ty.length === "object" && ty.length !== null && "span" in ty.length
+            ? (ty.length as { readonly span: SourceSpan }).span
+            : SYNTHETIC_SPAN;
+        this.errors.push({
+          code: E0427_ARRAY_LENGTH_OUT_OF_RANGE,
+          message: `Array length ${length} is outside the representable range 0..(2^53 - 1)`,
+          span: lengthSpan,
+          defId: null,
+        });
+      }
       const resolved: TypeRepr = { kind: "Array", elem: this.interner.intern(elem), length };
       if (typeof ty.length === "object" && ty.length !== null) {
         const e = ty.length as { readonly kind: string };
@@ -3027,11 +4301,16 @@ export class SignatureChecker {
       return { kind: "StructRecord", fields, open: ty.open };
     }
     if (ty.kind === "Where") {
-      // A `where`-qualified type: resolve the base type.
-      return this.resolveTypeNode(ty.base);
+      // Spec §6.9: `any Sequence where Element == U8`
+      // — resolve the base and convert the clauses into assocBounds. The
+      // previous handler dropped the clauses entirely (the base repr's
+      // assocBounds were always `[]`), making §6.9's bound form
+      // unimplementable and the object-safety gate unsatisfiable.
+      const base: TypeRepr = this.resolveTypeNode(ty.base);
+      return this.applyExistentialAssocBounds(base, ty.clauses);
     }
     if (ty.kind === "Unquote") {
-      // Type-level unquote (§11.1, Issue 6). When the orchestrator has wired
+      // Type-level unquote (§11.1). When the orchestrator has wired
       // the `unquoteEvaluator` hook, demand `ctfe_eval` on the unquote's
       // inner expression and resolve the synthesized `TypeNode` recursively.
       // On deferral (hook returns `null`) or evaluation failure, emit the
@@ -3051,7 +4330,7 @@ export class SignatureChecker {
           }
           this.errors.push({
             code: E0418_TYPE_LEVEL_UNQUOTE,
-            message: `Type-level unquote #{...} evaluation deferred: ${evaluated.error}`,
+            message: `Type-level unquote #{...} evaluation failed: ${evaluated.error}`,
             span: ty.span,
             defId: null,
           });
@@ -3067,6 +4346,7 @@ export class SignatureChecker {
         message: `Type-level unquote #{...} requires Phase 6 (MetaVM) evaluation; signature resolution deferred`,
         span: ty.span,
         defId: null,
+        retractableDeferral: true,
       });
       return errorType();
     }
@@ -3214,13 +4494,21 @@ export class SignatureChecker {
       }
       return this.typeReprFromSignature(targetSig, args, span);
     }
-    // 5) Cross-module reference.
+    // 5) Cross-module reference. The §6.1 Namespace Firewall
+    // gate is applied by the resolver wrapper (the consumer context — the
+    // module whose type path this is — lives at the wiring site); a
+    // refused target resolves as unresolved here and the wrapper reports
+    // the precise E0313.
     if (path.segments.length >= 2) {
       const secondName: string = path.segments[1]!.name;
-      const crossId: DefId | null = this.crossModuleResolver(first.name, secondName, "type");
-      if (crossId !== null) {
+      const crossRes: CrossModuleResolution | null = this.crossModuleResolver(
+        first.name,
+        secondName,
+        "type",
+      );
+      if (crossRes !== null) {
         const args: TypeId[] = path.segments[1]!.generics.map((g) => this.resolveGenericArg(g));
-        const targetSig: Signature = this.signatureOf(crossId);
+        const targetSig: Signature = this.signatureOf(crossRes.defId);
         return this.typeReprFromSignature(targetSig, args, span);
       }
     }
@@ -3241,7 +4529,7 @@ export class SignatureChecker {
   /**
    * Resolve a single generic argument to a `TypeId`.
    *
-   * Per Master Plan remediation Phase 4, `Expr`-kind generic arguments
+   * Per Master Plan §3.5, `Expr`-kind generic arguments
    * (const-generic arguments such as the `4` and `4` in `Matrix[F32,
    * 4, 4]`) must be preserved as concrete values so that:
    *
@@ -3345,7 +4633,7 @@ export class SignatureChecker {
       return { kind: "Span", elem: this.interner.intern(u8Type) };
     }
     if (name === "Nat") {
-      // Compile-time-only const-generic type (Spec §4.1 / audit §10.8).
+      // Compile-time-only const-generic type (Spec §4.1).
       const defId: DefId = BUILTINS_BY_NAME.get("Nat")!.defId;
       return { kind: "Opaque", defId, args: [] };
     }
@@ -3514,6 +4802,26 @@ export class SignatureChecker {
               const evaluated: bigint | null = this.evalArrayLengthExpr(lengthExpr, nameToValue);
               if (evaluated !== null) {
                 length = evaluated;
+                if (lengthExceedsExactRange(length)) {
+                  // The substitution produced a length that cannot
+                  // convert into the JS `number` domain exactly (the
+                  // same representability rule the direct array-formation
+                  // path enforces). The instantiation is rejected here;
+                  // there is no source span at substitution time, so the
+                  // diagnostic anchors to the synthetic span and names
+                  // the concrete length. Only freshly evaluated lengths
+                  // are diagnosed: pass-through reprs (including the
+                  // `Array { elem: Void, length }` const-argument
+                  // encoding, whose `length` carries a value rather than
+                  // an element count) were diagnosed at formation if
+                  // invalid.
+                  this.errors.push({
+                    code: E0427_ARRAY_LENGTH_OUT_OF_RANGE,
+                    message: `Instantiated array length ${length} is outside the representable range 0..(2^53 - 1)`,
+                    span: SYNTHETIC_SPAN,
+                    defId: null,
+                  });
+                }
               }
             }
           }
@@ -3598,11 +4906,24 @@ export class SignatureChecker {
         }
         return { kind: "Opaque", defId: repr.defId, args: newArgs };
       }
+      case "StructRecord": {
+        // A named variant payload (`circle(radius: T)`) is a
+        // StructRecord whose field types may mention the enum's generic
+        // parameters. Substitution MUST recurse into the fields —
+        // returning the repr unchanged left every named payload of a
+        // generic enum unsubstituted (an F0907 at codegen, and
+        // Error-typed pattern bindings at Phase 7).
+        const newFields: [string, TypeId][] = [];
+        for (const [fname, ftid] of repr.fields) {
+          const fr: TypeRepr = this.substRepr(this.interner.resolve(ftid), paramIds, args);
+          newFields.push([fname, this.interner.intern(fr)]);
+        }
+        return { kind: "StructRecord", fields: new Map(newFields), open: repr.open };
+      }
       case "Primitive":
       case "Never":
       case "Void":
       case "Error":
-      case "StructRecord":
       case "Any":
         return repr;
     }
@@ -3627,6 +4948,63 @@ export class SignatureChecker {
   }
 
   /**
+   * Compute the layout of a field-type sequence under C struct layout
+   * rules: each field's offset is aligned up to the field's required
+   * alignment, and the total size is rounded up to the maximum field
+   * alignment (mirrors {@link resolveStructSignature}'s offset walk).
+   *
+   * Used by {@link layoutOfTypeRepr} to recompute a struct's layout from
+   * post-type-unquote specialized field types (Spec §11.9).
+   *
+   * @param fields - Field TypeReprs in declaration order.
+   * @returns The aggregate layout (never `null`).
+   */
+  private layoutOfFieldTypes(
+    fields: readonly TypeRepr[],
+    repr: LayoutRepr = { kind: "Default" },
+  ): LayoutInfo {
+    let offset: number = 0;
+    let maxAlign: number = 1;
+    const fieldLayoutOf = (fr: TypeRepr): LayoutInfo | null => {
+      // §13.2: under `@repr(C)`, function-typed fields are C function
+      // pointers (8 bytes) — matching CTypeLayout.cAbiFunctionPointerField.
+      if (repr.kind === "C" && fr.kind === "Fn") {
+        return { size: 8, align: 8, repr: { kind: "Default" } };
+      }
+      return this.layoutOfTypeRepr(fr);
+    };
+    for (const fr of fields) {
+      const layout: LayoutInfo | null = fieldLayoutOf(fr);
+      const size: number = layout === null ? 0 : layout.size;
+      const align: number = layout === null ? 1 : layout.align;
+      if (align > maxAlign) {
+        maxAlign = align;
+      }
+      offset = this.alignUp(offset, align);
+      offset += size;
+    }
+    let size: number = this.alignUp(offset, maxAlign);
+    let align: number = maxAlign;
+    // Mirror resolveStructSignature's repr-aware totals — the
+    // specialized (instantiation) layout must match the emitted typedef's
+    // attributes too.
+    if (repr.kind === "Packed") {
+      size = 0;
+      for (const fr of fields) {
+        const fl: LayoutInfo | null = fieldLayoutOf(fr);
+        size += fl === null ? 0 : fl.size;
+      }
+      align = 1;
+    } else if (repr.kind === "Align") {
+      if (repr.n > align) {
+        align = repr.n;
+      }
+      size = this.alignUp(size, align);
+    }
+    return { size, align, repr: { kind: "Default" } };
+  }
+
+  /**
    * Compute the static layout (size + alignment) for a `TypeRepr`.
    *
    * @param repr - The type representation.
@@ -3638,6 +5016,25 @@ export class SignatureChecker {
     }
     if (repr.kind === "Struct" || repr.kind === "Enum" || repr.kind === "Union") {
       const sig: Signature = this.signatureOf(repr.defId);
+      // Spec §11.9 (type-level unquotes in field type position): the base
+      // signature's cached layout is computed from the pre-unquote
+      // placeholder field types and is stale once the type unquotes have
+      // been evaluated. When the driver has materialized the specialized
+      // field types ({@link materializeSpecializedStructFields} →
+      // `recordSpecializedStructFields`), recompute the layout from them
+      // so layout consumers (Phase 8's layout-intrinsic fold, the CTFE
+      // layout provider) agree with the C codegen's CTypeLayout.
+      if (repr.kind === "Struct") {
+        const spec: LookupResult<readonly TypeRepr[]> = this.specializedStructFieldsOf(
+          repr.defId,
+          repr.args,
+        );
+        if (spec.ok) {
+          // The instantiation's layout must carry the same
+          // repr attributes as the emitted typedef (packed / align(N)).
+          return this.layoutOfFieldTypes(spec.value, sig.layout?.repr ?? { kind: "Default" });
+        }
+      }
       return sig.layout;
     }
     if (repr.kind === "EnumVariant") {
@@ -3660,17 +5057,109 @@ export class SignatureChecker {
       const length: number = Number(repr.length);
       return { size: elemSize * length, align: elemAlign, repr: { kind: "Default" } };
     }
-    if (repr.kind === "Span" || repr.kind === "Maybe") {
-      // Spans and Maybes are fat pointers (16 bytes on 64-bit).
+    if (repr.kind === "Span") {
+      // Spans are fat pointers (data_ptr + len, 16 bytes on 64-bit).
       return { size: 16, align: 8, repr: { kind: "Default" } };
     }
+    if (repr.kind === "Maybe") {
+      // Mirror CTypeLayout.layoutMaybe — pointer-typed
+      // payloads use the niche form (a single pointer member, 8 bytes);
+      // everything else is the tagged `{ uint64_t _tag; T _data; }`
+      // struct, padded exactly as the C compiler lays out the emitted
+      // typedef (the model computes each payload's extent exactly —
+      // Maybe[U32] is 16, Maybe[U8] is 16, Maybe[struct{U64;U32}] is 24).
+      const inner: TypeRepr = this.interner.resolve(repr.inner);
+      if (inner.kind === "Ptr" || inner.kind === "Ref") {
+        return { size: 8, align: 8, repr: { kind: "Default" } };
+      }
+      const innerLayout: LayoutInfo | null = this.layoutOfTypeRepr(inner);
+      if (innerLayout === null) {
+        return absentLayout();
+      }
+      const structAlign: number = Math.max(8, innerLayout.align);
+      const dataOffset: number = this.alignUp(8, structAlign);
+      return {
+        size: this.alignUp(dataOffset + innerLayout.size, structAlign),
+        align: structAlign,
+        repr: { kind: "Default" },
+      };
+    }
     if (repr.kind === "Task") {
-      // Tasks are linear handles (pointer-sized).
-      return { size: 8, align: 8, repr: { kind: "Default" } };
+      // Mirror CTypeLayout.layoutTask — the emitted task frame
+      // struct is `void* coro_ptr; const aster_task_vtable_t* vtable;
+      // aster_Bool_t consumed; aster_Bool_t is_spawned;` = 8+8+1+1,
+      // padded to 24 with alignment 8. The old "pointer-sized" guess
+      // under-reported every Task layout query.
+      return { size: 24, align: 8, repr: { kind: "Default" } };
     }
     if (repr.kind === "MutBypass") {
-      // MutBypass is opaque (pointer-sized).
-      return { size: 8, align: 8, repr: { kind: "Default" } };
+      // Mirror CTypeLayout.layoutMutBypass — the emitted
+      // `MutBypass[T]` is a struct wrapping one `T _inner` member, so its
+      // layout is the inner type's, not a pointer's.
+      const innerLayout: LayoutInfo | null = this.layoutOfTypeRepr(
+        this.interner.resolve(repr.inner),
+      );
+      if (innerLayout === null) {
+        return absentLayout();
+      }
+      return { size: innerLayout.size, align: innerLayout.align, repr: { kind: "Default" } };
+    }
+    if (repr.kind === "Sum") {
+      // Mirror CTypeLayout.taggedCompositeSize for the emitted
+      // anonymous-sum typedef — a uint64_t tag followed by a union of the
+      // arms, with C's padding rules (union rounded up to its alignment;
+      // total offset-aligned after the tag and rounded up to
+      // max(8, union alignment)). The old "absent" answer reported size 0
+      // for any struct field / reflection query over a sum type.
+      let maxSize: number = 0;
+      let maxArmAlign: number = 1;
+      for (const arm of repr.arms) {
+        const armLayout: LayoutInfo | null = this.layoutOfTypeRepr(this.interner.resolve(arm));
+        if (armLayout === null) {
+          return absentLayout();
+        }
+        if (armLayout.size > maxSize) {
+          maxSize = armLayout.size;
+        }
+        if (armLayout.align > maxArmAlign) {
+          maxArmAlign = armLayout.align;
+        }
+      }
+      const unionSize: number = this.alignUp(maxSize, maxArmAlign);
+      const structAlign: number = Math.max(8, maxArmAlign);
+      const dataOffset: number = this.alignUp(8, structAlign);
+      return {
+        size: this.alignUp(dataOffset + unionSize, structAlign),
+        align: structAlign,
+        repr: { kind: "Default" },
+      };
+    }
+    if (repr.kind === "StructRecord") {
+      // The emitted anonymous record struct places its members
+      // in ALPHABETICAL field-name order (CTypeLayout.layoutStructRecord
+      // and variantPayloadMembers both sort) — the padded model must run
+      // over that same order. The old "absent" answer reported size 0
+      // for any struct field / enum-variant payload of record shape.
+      let offset: number = 0;
+      let align: number = 1;
+      for (const fname of Array.from(repr.fields.keys()).sort()) {
+        const fl: LayoutInfo | null = this.layoutOfTypeRepr(
+          this.interner.resolve(repr.fields.get(fname)!),
+        );
+        if (fl === null) {
+          return absentLayout();
+        }
+        if (fl.align > align) {
+          align = fl.align;
+        }
+        offset = this.alignUp(offset, fl.align) + fl.size;
+      }
+      return { size: this.alignUp(offset, align), align, repr: { kind: "Default" } };
+    }
+    if (repr.kind === "Any") {
+      // Mirror the existential layout — `{ data_ptr, vtable }`
+      // (CTypeLayout's interface branch reports 16/8 for the same shape).
+      return { size: 16, align: 8, repr: { kind: "Default" } };
     }
     if (repr.kind === "Void") {
       return { size: 0, align: 1, repr: { kind: "Default" } };
@@ -3690,15 +5179,36 @@ export class SignatureChecker {
       return { size: this.alignUp(size, align), align, repr: { kind: "Default" } };
     }
     if (repr.kind === "Fn") {
-      // Function pointers are pointer-sized.
-      return { size: 8, align: 8, repr: { kind: "Default" } };
+      // Mirror CTypeLayout.layoutFn — a function type compiles
+      // to a CLOSURE STRUCT (`{ ret (*_fn)(void*, …); void* _env; }`,
+      // 16 bytes, alignment 8), not a bare function pointer. (Under
+      // `@repr(C)`, function-typed struct fields are laid out as bare
+      // function pointers — the struct paths below special-case that.)
+      return { size: 16, align: 8, repr: { kind: "Default" } };
     }
-    // Opaque, Sum, StructRecord, Any, Never, TypeVar, Error: unknown layout.
+    if (repr.kind === "Opaque") {
+      // Mirror CTypeLayout's emitted opaque shell — a struct
+      // whose only member is `uint8_t[max(1, size)]`, i.e. C size
+      // max(1, underlying size) and C alignment 1 (the byte-array member
+      // forces it). The old "absent" answer reported size 0 for any
+      // struct field of opaque type.
+      const sig: Signature = this.signatureOf(repr.defId);
+      const underlying: number = sig.layout === null ? 1 : Math.max(1, sig.layout.size);
+      return { size: underlying, align: 1, repr: { kind: "Default" } };
+    }
+    // Never, TypeVar, Error: unknown layout.
     return absentLayout();
   }
 
   /**
    * Round `n` up to the next multiple of `align`.
+   *
+   * The computation is purely arithmetic (no bitwise operators) on
+   * purpose: JavaScript bitwise operators truncate their operands to
+   * int32, so a bitwise `(n + align - 1) & ~(align - 1)` formulation
+   * would silently corrupt layout sizes of 2 GiB and beyond. Layout
+   * sizes are plain numbers here and can legitimately exceed int32
+   * for large arrays, so the round-up must stay in number space.
    *
    * @param n     - The value to round.
    * @param align - The alignment (must be a power of 2).
@@ -3708,13 +5218,13 @@ export class SignatureChecker {
     if (align <= 1) {
       return n;
     }
-    return (n + align - 1) & ~(align - 1);
+    return Math.floor((n + align - 1) / align) * align;
   }
 
   /**
    * Resolve a `const` expression used as an array length to a `bigint`.
    *
-   * Per Master Plan remediation Phase 4, const-generic-dependent array
+   * Per Master Plan §3.5, const-generic-dependent array
    * lengths (e.g. `data: [T; Rows * Cols]` inside `struct Matrix[T,
    * const Rows, const Cols]`) must resolve to concrete values at every
    * instantiation. At signature-resolution time the const-generic
@@ -3739,7 +5249,7 @@ export class SignatureChecker {
    *                      cannot be folded. Pass `0` to skip recording.
    * @returns The array length as a `bigint` (`0n` when deferred).
    */
-  private resolveArrayLength(expr: unknown, arrayTypeId: number = 0): bigint {
+  public resolveArrayLength(expr: unknown, arrayTypeId: number = 0): bigint {
     const folded: bigint | null = this.foldConstIntExpr(expr as Expr);
     if (folded !== null) {
       return folded;
@@ -3750,6 +5260,20 @@ export class SignatureChecker {
       this.arrayLengthExprs.set(arrayTypeId, expr as Expr);
     }
     return 0n;
+  }
+
+  /**
+   * Whether the array type's zero length is a DEFERRAL marker — the
+   * declared length expression could not be folded at signature time and
+   * is recorded for re-evaluation with concrete const substitutions at
+   * layout time (Master Plan §3.5). A deferred `0n` is not
+   * a genuine empty-array length and must not be length-compared.
+   *
+   * @param arrayTypeId - The array type's TypeId.
+   * @returns True when the length is deferred.
+   */
+  public isDeferredArrayLength(arrayTypeId: TypeId): boolean {
+    return this.arrayLengthExprs.has(arrayTypeId) || this.arrayLengthConsts.has(arrayTypeId);
   }
 
   /**
@@ -4050,7 +5574,7 @@ export class SignatureChecker {
 
   /**
    * Evaluate a stored array-length expression with concrete const-generic
-   * substitutions, as required by Master Plan remediation Phase 4.
+   * substitutions, as required by Master Plan §3.5.
    *
    * @param expr        - The stored length expression (from
    *                      {@link getArrayLengthExpr}).
@@ -4179,6 +5703,7 @@ export class SignatureChecker {
             offset: fi.offset,
             span: fi.span,
             hasDefault: fi.hasDefault,
+            isPublic: fi.isPublic,
           };
         }
         return fi;
@@ -4587,9 +6112,19 @@ export class SignatureChecker {
    * @returns The number of E0402 errors removed.
    */
   public clearE0402Deferrals(): number {
+    // Retract ONLY deferral artifacts (marked
+    // `retractableDeferral`). The previous behaviour deleted EVERY
+    // E0418 whenever any unquote succeeded, erasing genuine
+    // type-unquote failures recorded in this list. Genuine failures
+    // carry no marker and survive the clear.
     const before: number = this.errors.length;
     for (let i: number = this.errors.length - 1; i >= 0; i -= 1) {
-      if (this.errors[i]!.code === E0418_TYPE_LEVEL_UNQUOTE) {
+      const err: SignatureError | undefined = this.errors[i];
+      if (
+        err !== undefined &&
+        err.code === E0418_TYPE_LEVEL_UNQUOTE &&
+        err.retractableDeferral === true
+      ) {
         this.errors.splice(i, 1);
       }
     }
@@ -4598,7 +6133,7 @@ export class SignatureChecker {
 
   /**
    * Drop a cached signature so `signature_of` recomputes after
-   * {@link Driver.invalidateKeysForCanonicalIds} (Issue 1).
+   * {@link Driver.invalidateKeysForCanonicalIds}.
    *
    * @param defId - The DefId whose signature must be recomputed.
    */
@@ -4651,6 +6186,22 @@ export class SignatureChecker {
   private readonly interfaceMethodCache: Map<string, Result<Signature, string>> = new Map();
 
   /**
+   * Method-level generic parameter DefIds allocated when the interface
+   * signature was resolved: maps `${interfaceDefId}::${methodName}` to
+   * the DefIds {@link collectInterfaceMember}'s member scope created for
+   * the method's own generic parameters (e.g. the `T` of
+   * `fun alloc[T](self: mut Self, value: T) -> Ptr[T]`).
+   *
+   * {@link lookupInterfaceMethod} must reuse **these** DefIds — not
+   * re-allocate fresh ones — so the method signature's TypeVar identity
+   * matches the Fn-typed field recorded on the interface signature.
+   * Two DefIds for one parameter would split the identity across the
+   * field type and the call-site signature and desynchronize
+   * conformance/monomorphization substitution.
+   */
+  private readonly interfaceMethodGenericParams: Map<string, readonly DefId[]> = new Map();
+
+  /**
    * Record an AMU-primed interface method so {@link lookupInterfaceMethod}
    * can resolve `Interface::method` without an {@link InterfaceDecl} AST.
    *
@@ -4698,6 +6249,79 @@ export class SignatureChecker {
         methodDefId = this.defTable.allocDefId("function", methodName, field.span, interfaceDefId);
         this.interfaceMethodDefIds.set(cacheKey, methodDefId);
       }
+      // Method-level generic parameters (AMU format v3): the decoded Fn
+      // type's TypeVar references resolve to fresh parameter DefIds
+      // seeded by the contract decoder. Everything reachable from the
+      // method's parameter/return/raises types that is not an interface
+      // parameter is one of the method's own parameters (Spec §6.10:
+      // interface methods may declare additional generic params). They
+      // are collected in first-appearance order so the reconstructed
+      // signature matches the source-mode AST walk.
+      const ifaceParamIds: ReadonlySet<number> = new Set<number>(
+        ifaceSig.genericParams.map((g) => g as number),
+      );
+      const methodLevelParams: DefId[] = [];
+      const seenParams: Set<number> = new Set<number>();
+      const collectTypeVars = (tid: TypeId): void => {
+        const repr: TypeRepr = this.interner.resolve(tid);
+        switch (repr.kind) {
+          case "TypeVar":
+            if (!seenParams.has(repr.id)) {
+              seenParams.add(repr.id);
+              if (!ifaceParamIds.has(repr.id)) {
+                methodLevelParams.push(repr.id as DefId);
+              }
+            }
+            break;
+          case "Struct":
+          case "Enum":
+          case "Union":
+          case "Opaque":
+          case "EnumVariant":
+            for (const a of repr.args) collectTypeVars(a);
+            break;
+          case "Ref":
+          case "Ptr":
+          case "MutBypass":
+          case "Maybe":
+            collectTypeVars(repr.inner);
+            break;
+          case "Tuple":
+            for (const e of repr.elems) collectTypeVars(e);
+            break;
+          case "Array":
+          case "Span":
+            collectTypeVars(repr.elem);
+            break;
+          case "Fn":
+            for (const p of repr.params) collectTypeVars(p);
+            collectTypeVars(repr.ret);
+            for (const r of repr.raises) collectTypeVars(r);
+            break;
+          case "Sum":
+            for (const a of repr.arms) collectTypeVars(a);
+            break;
+          case "Task":
+            collectTypeVars(repr.result);
+            break;
+          case "Any":
+            for (const i of repr.interfaces) {
+              for (const a of i.args) collectTypeVars(a);
+            }
+            break;
+          case "StructRecord":
+            for (const [, fty] of repr.fields) collectTypeVars(fty);
+            break;
+          case "Primitive":
+          case "Never":
+          case "Void":
+          case "Error":
+            break;
+        }
+      };
+      for (const p of fnTy.params) collectTypeVars(p);
+      collectTypeVars(fnTy.ret);
+      for (const r of fnTy.raises) collectTypeVars(r);
       const params: ParamInfo[] = fnTy.params.map((tid: TypeId, i: number): ParamInfo => ({
         name: i === 0 ? "self" : `p${i}`,
         ty: this.interner.resolve(tid),
@@ -4714,7 +6338,7 @@ export class SignatureChecker {
         params,
         returnType: this.interner.resolve(fnTy.ret),
         raises: fnTy.raises.map((r: TypeId) => this.interner.resolve(r)),
-        genericParams: ifaceSig.genericParams,
+        genericParams: [...ifaceSig.genericParams, ...methodLevelParams],
         layout: null,
         whereClauses: [],
         attributes: [],
@@ -4805,12 +6429,14 @@ export class SignatureChecker {
       return miss;
     }
     // Build a fresh declaration scope for the method that inherits the
-    // interface's generic param DefIds by name and binds `Self` to the
-    // interface's DefId (mirroring `resolveInterfaceSignature`'s setup).
-    // The interface's `genericParams` DefIds were allocated by the
-    // signature checker's `makeDeclScope` during interface resolution;
-    // we bind them by name here so the method's parameter and return
-    // type positions can reference them.
+    // interface's generic param DefIds by name, the interface's
+    // associated types by name (so `type Ptr[T]` members are referenceable
+    // from method signature positions, mirroring
+    // `resolveInterfaceSignature`'s first pass), and binds `Self` to the
+    // interface's DefId. The interface's `genericParams` DefIds were
+    // allocated by the signature checker's `makeDeclScope` during
+    // interface resolution; we bind them by name here so the method's
+    // parameter and return type positions can reference them.
     const methodScope: ScopeType = new Scope(entry.moduleScope);
     for (const genericParamDefId of ifaceSig.genericParams) {
       const sym: SymbolEntry | undefined = this.defTable.lookup(genericParamDefId);
@@ -4818,18 +6444,56 @@ export class SignatureChecker {
         methodScope.insert("type", sym.name, genericParamDefId, sym.span);
       }
     }
+    for (const assocDefId of this.associatedTypesByInterface.get(interfaceDefId) ?? []) {
+      const assocSym: SymbolEntry | undefined = this.defTable.lookup(assocDefId);
+      if (assocSym !== undefined) {
+        methodScope.insert("type", assocSym.name, assocDefId, assocSym.span);
+      }
+    }
     methodScope.insert("type", "Self", interfaceDefId, iface.span);
     methodScope.insert("value", "Self", interfaceDefId, iface.span);
     // Resolve the method's own generic params (rare but spec-permitted:
     // an interface method can declare additional generic params beyond
-    // those of its enclosing interface).
+    // those of its enclosing interface). The canonical DefIds are the
+    // ones allocated when the interface signature was resolved
+    // (`collectInterfaceMember`'s member scope) — they are already
+    // referenced by the Fn-typed field on the interface signature, so
+    // they MUST be reused here. Re-allocating would split the
+    // parameter's identity across the field type and this signature.
+    const recordedMemberGenerics: readonly DefId[] =
+      this.interfaceMethodGenericParams.get(cacheKey) ?? [];
+    // A member generic that redeclares an
+    // INTERFACE-level generic parameter name previously lost the
+    // first-wins insert race — the interface's DefId stayed in scope
+    // while the member's own DefId still entered `allGenericParams`, so
+    // the same textual parameter carried two identities across the
+    // interface's Fn field type and the call-site signature. Reject the
+    // redeclaration loudly and exclude the member id from the generic
+    // parameter list (the interface's id remains authoritative).
+    const shadowedMemberGenerics: Set<DefId> = new Set();
+    for (const memberGpDefId of recordedMemberGenerics) {
+      const sym: SymbolEntry | undefined = this.defTable.lookup(memberGpDefId);
+      if (sym !== undefined && sym.kind === "genericParam") {
+        if (methodScope.lookupLocal("type", sym.name) !== null) {
+          this.errors.push({
+            code: E0433_GENERIC_PARAM_DUPLICATE,
+            message: `generic parameter "${sym.name}" of interface method "${methodName}" shadows the interface's generic parameter; rename the method's parameter`,
+            span: sym.span,
+            defId: null,
+          });
+          shadowedMemberGenerics.add(memberGpDefId);
+          continue;
+        }
+        methodScope.insert("type", sym.name, memberGpDefId, sym.span);
+      }
+    }
     const prevScope: ScopeType | null = this.currentScope;
     this.currentScope = methodScope;
     try {
-      const methodGenericParams: DefId[] = this.collectGenericParams(
-        targetMember.generics,
-        methodScope,
-      );
+      const methodGenericParams: DefId[] =
+        recordedMemberGenerics.length > 0
+          ? recordedMemberGenerics.filter((g) => !shadowedMemberGenerics.has(g))
+          : this.collectGenericParams(targetMember.generics, methodScope);
       const allGenericParams: DefId[] = [...ifaceSig.genericParams, ...methodGenericParams];
       const params: ParamInfo[] = [];
       for (const p of targetMember.params.params) {
@@ -5171,7 +6835,7 @@ export class SignatureChecker {
   }
 
   /**
-   * Spec §6.5 / audit §2.16: reject aggregates that embed themselves
+   * Spec §6.5: reject aggregates that embed themselves
    * (or a mutual cycle) by value without pointer-like indirection.
    *
    * @param defId  - The aggregate being checked.
@@ -5412,7 +7076,39 @@ export class SignatureChecker {
         return;
       }
       const entry = this.modulesByDefId.get(ifaceRepr.defId);
-      if (entry === undefined || !entry.decl || entry.decl.kind !== "Interface") {
+      if (entry === undefined || !entry.decl) {
+        // The interface position resolved to
+        // a nominal defId but no AST decl is registered for it in this
+        // build. The DefTable's allocated symbol kind is the independent
+        // authority here: a nominal non-interface symbol in the interface
+        // position is an invalid conformance and must be LOUD — a silent
+        // skip would leave the block inert while `--emit c` reports
+        // success. When neither source knows the decl (e.g. an AMU-primed
+        // replay entry), validation stays impossible and the skip remains
+        // (Σ-dispatch on an unknown interface fails loudly downstream).
+        const symEntry = this.defTable.lookup(ifaceRepr.defId);
+        if (symEntry !== undefined && symEntry.kind !== "interface") {
+          this.errors.push({
+            code: E0432_CONFORM_INTERFACE_NOT_INTERFACE,
+            message: `conform interface "${symEntry.name}" names a ${symEntry.kind} declaration, not an interface; the conform block has no effect`,
+            span: decl.ifaceType.span,
+            defId: null,
+          });
+        }
+        return;
+      }
+      if (entry.decl.kind !== "Interface") {
+        // Same defect with the decl available: `conform X to SomeStruct`
+        // previously compiled clean with the block silently inert.
+        const declNameIdent: DeclIdent | null = this.declNameIdent(entry.decl);
+        const wrongName: string =
+          (declNameIdent !== null ? this.declIdentName(declNameIdent) : null) ?? "value";
+        this.errors.push({
+          code: E0432_CONFORM_INTERFACE_NOT_INTERFACE,
+          message: `conform interface "${wrongName}" names a ${entry.decl.kind.toLowerCase()} declaration, not an interface; the conform block has no effect`,
+          span: decl.ifaceType.span,
+          defId: null,
+        });
         return;
       }
       const iface: InterfaceDecl = entry.decl;
@@ -5431,7 +7127,7 @@ export class SignatureChecker {
           if (requiredMethodName === null) {
             continue;
           }
-          // Spec §7.7 / audit §2.26: reject conformances that implement
+          // Spec §7.7: reject conformances that implement
           // locked operator methods via an interface named method.
           if (LOCKED_OPERATOR_METHOD_NAMES.has(requiredMethodName)) {
             this.errors.push({
@@ -5508,6 +7204,99 @@ export class SignatureChecker {
               defId: null,
             });
           }
+        }
+      }
+
+      // Resolve every `type Output = ...` binding of this
+      // conform block NOW, with the conform's declaring scope and HKT
+      // binders active, and memoize the result for the witness-aware
+      // associated-type projection (see
+      // {@link projectAssociatedTypeOpaques}). A binding that fails to
+      // resolve is a loud E0401 here — never a lazy cross-module
+      // re-resolution in a consumer's name context.
+      //
+      // PARAMETRIZED aliases (generic associated types,
+      // `type Ptr[T] = ArenaPtr[T]`) are type CONSTRUCTORS, not plain
+      // bindings: their parameters bind inside the alias itself, they
+      // are instantiated at projection SITES (`Allocator::Ptr[U]`), and
+      // this memo — keyed by name alone — cannot represent them. They
+      // are skipped here; any code path that projects such an
+      // associated type hits the loud "witness does not bind the
+      // associated type" failure instead of a silent mis-projection.
+      const bindings: Map<string, TypeId> = new Map();
+      for (const m of decl.members) {
+        if (m === undefined || m === null || m.kind !== "TypeAlias") {
+          continue;
+        }
+        const aliasName: string | null = this.declIdentName(m.name);
+        if (aliasName === null || m.aliased === null) {
+          continue;
+        }
+        if (m.generics !== null && m.generics.params.length > 0) {
+          // Generic associated type: a type constructor, not a plain
+          // associated-type binding (see note above).
+          continue;
+        }
+        const resolved: TypeRepr = this.resolveTypeNode(m.aliased);
+        if (resolved.kind === "Error") {
+          this.errors.push({
+            code: "E0401",
+            message: `associated type "${aliasName}" binding in conformance to "${ifaceName}" does not resolve in the conforming module's scope`,
+            span: m.name.span,
+            defId: null,
+          });
+          continue;
+        }
+        bindings.set(aliasName, this.interner.intern(resolved));
+      }
+      if (bindings.size > 0) {
+        // The pair key must use the SAME DefId convention
+        // NameBinder.resolveTypeToDefId used at witness registration:
+        // nominal DefIds for aggregates, reserved builtin DefIds for
+        // primitives (`conform U64 to Add[U64]`), and Ref/Ptr/Where
+        // stripped to the underlying type (`conform ref Matrix to
+        // Add[ref Matrix]` registers under Matrix's DefId).
+        const stripForPairKey = (repr: TypeRepr): TypeRepr => {
+          let cur: TypeRepr = repr;
+          while (cur.kind === "Ref" || cur.kind === "Ptr") {
+            cur = this.interner.resolve(cur.inner);
+          }
+          return cur;
+        };
+        const targetPair: TypeRepr = stripForPairKey(targetRepr);
+        const ifacePair: TypeRepr = stripForPairKey(ifaceRepr);
+        let targetPairDefId: DefId | null = null;
+        if (
+          targetPair.kind === "Struct" ||
+          targetPair.kind === "Enum" ||
+          targetPair.kind === "Union" ||
+          targetPair.kind === "Opaque"
+        ) {
+          targetPairDefId = targetPair.defId;
+        } else if (targetPair.kind === "Primitive") {
+          // Unregistered primitive → stays `null` (fail closed).
+          targetPairDefId = builtinDefIdForPrim(targetPair.prim);
+        }
+        let ifacePairDefId: DefId | null = null;
+        if (
+          ifacePair.kind === "Struct" ||
+          ifacePair.kind === "Enum" ||
+          ifacePair.kind === "Union" ||
+          ifacePair.kind === "Opaque"
+        ) {
+          ifacePairDefId = ifacePair.defId;
+        }
+        if (targetPairDefId !== null && ifacePairDefId !== null) {
+          const pairKey: string = `${targetPairDefId as number}:${ifacePairDefId as number}`;
+          const spanKey: string = conformSpanKey(decl.span);
+          const existing: ReadonlyArray<{
+            readonly spanKey: string;
+            readonly bindings: ReadonlyMap<string, TypeId>;
+          }> = this.conformanceAssocBindings.get(pairKey) ?? [];
+          this.conformanceAssocBindings.set(pairKey, [
+            ...existing.filter((e) => e.spanKey !== spanKey),
+            { spanKey, bindings },
+          ]);
         }
       }
     } finally {
@@ -5727,4 +7516,135 @@ function absentLayout(): LayoutInfo | null {
 function absentIface(): { readonly defId: DefId; readonly args: TypeId[] } | null {
   const value: { readonly defId: DefId; readonly args: TypeId[] } | null = null;
   return value;
+}
+
+/**
+ * The minimal Σ-query surface the witness-aware
+ * associated-type projection needs. `ConformanceEnv` satisfies this
+ * structurally; Phase 8's CfgBuilder (which holds a flattened witness
+ * list, not an env) is adapted via {@link witnessQueryHost}.
+ */
+export interface WitnessQueryHost {
+  query(target: DefId, interfaceId: DefId): readonly WitnessEntry[];
+}
+
+/**
+ * Adapt a flattened witness list into a
+ * {@link WitnessQueryHost} (CfgBuilder holds
+ * `conformanceWitnesses: readonly WitnessEntry[]`, not a
+ * `ConformanceEnv`).
+ */
+export function witnessQueryHost(witnesses: readonly WitnessEntry[]): WitnessQueryHost {
+  return {
+    query: (target: DefId, interfaceId: DefId): readonly WitnessEntry[] =>
+      witnesses.filter((w) => w.targetType === target && w.interfaceType === interfaceId),
+  };
+}
+
+/**
+ * The span key that matches a `conform` block's resolved
+ * associated-type bindings (see
+ * {@link SignatureChecker.conformanceAssocBindings}) to the WITNESS Σ
+ * selected at a use site. Both sides derive the key from the SAME
+ * `ConformDecl` AST object, so line/column/length agree exactly.
+ */
+function conformSpanKey(span: SourceSpan): string {
+  return `${span.line}:${span.column}:${span.length}`;
+}
+
+/**
+ * Whether a (resolved) associated-type binding still mentions
+ * generic binders. Such a binding belongs to a generic conformance
+ * (`conform Wrapper[T] to Add[Wrapper[T]] do type Output = T`);
+ * instantiating it requires the witness's own generic-argument mapping,
+ * which callers cannot reconstruct soundly — the projection fails
+ * closed instead of guessing.
+ */
+function reprMentionsTypeVar(interner: TypeInterner, repr: TypeRepr): boolean {
+  const mentions = (tid: TypeId): boolean => reprMentionsTypeVar(interner, interner.resolve(tid));
+  switch (repr.kind) {
+    case "TypeVar":
+      return true;
+    case "Ref":
+    case "Ptr":
+    case "MutBypass":
+    case "Maybe":
+      return mentions(repr.inner);
+    case "Span":
+      return mentions(repr.elem);
+    case "Task":
+      return mentions(repr.result);
+    case "Array":
+      return mentions(repr.elem);
+    case "Tuple":
+      return repr.elems.some(mentions);
+    case "Fn":
+      return repr.params.some(mentions) || mentions(repr.ret) || repr.raises.some(mentions);
+    case "Sum":
+      return repr.arms.some(mentions);
+    case "Struct":
+    case "Enum":
+    case "Union":
+    case "Opaque":
+      return repr.args.some(mentions);
+    case "EnumVariant":
+      return repr.args.some(mentions);
+    case "Primitive":
+    case "Never":
+    case "Void":
+    case "Error":
+    case "Any":
+    case "StructRecord":
+      return false;
+  }
+}
+
+/**
+ * Format a TypeRepr compactly for projection diagnostics.
+ */
+function formatTypeRepr(repr: TypeRepr): string {
+  switch (repr.kind) {
+    case "Struct":
+    case "Enum":
+    case "Union":
+    case "Opaque":
+      return repr.args.length > 0
+        ? `${repr.kind}#${repr.defId as number}[${repr.args.map((a) => `#${a as number}`).join(", ")}]`
+        : `${repr.kind}#${repr.defId as number}`;
+    case "Ref":
+      return `ref#${repr.inner as number}`;
+    case "Ptr":
+      return `ptr#${repr.inner as number}`;
+    case "MutBypass":
+    case "Maybe":
+      return `${repr.kind}#${repr.inner as number}`;
+    case "Span":
+      return `Span#${repr.elem as number}`;
+    case "Task":
+      return `Task#${repr.result as number}`;
+    case "Array":
+      return `Array#${repr.elem as number}x${repr.length}`;
+    case "Tuple":
+      return `Tuple[${repr.elems.map((t) => `#${t as number}`).join(", ")}]`;
+    case "Fn":
+      return "Fn";
+    case "Sum":
+      return `Sum[${repr.arms.map((t) => `#${t as number}`).join(", ")}]`;
+    case "StructRecord":
+      return "StructRecord";
+    case "Any":
+      return "Any";
+    case "EnumVariant":
+      return `EnumVariant#${repr.enumDefId as number}.${repr.variantName}`;
+    case "Primitive":
+      return repr.prim;
+    case "Never":
+      return "Never";
+    case "Void":
+      return "Void";
+    case "TypeVar":
+      return `T#${repr.id}`;
+    case "Error":
+      return "Error";
+  }
 }

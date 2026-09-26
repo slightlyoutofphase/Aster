@@ -31,7 +31,7 @@
  * The orchestrator delegates to:
  *
  *  - {@link CTypeLayout} for type → C type name mapping.
- *  - {@link CDeclLowering} for top-level decl → C forward decl.
+ *  - {@link CTypeLayout} + the typedef passes for top-level decl → C forward decl.
  *  - {@link CStmtLowering} + {@link CExprLowering} for MIR → C body.
  *  - {@link CVtableBuilder} for vtable emission.
  *  - {@link CPanicUnwind} for cleanup-frame boilerplate.
@@ -44,10 +44,10 @@
 import { unlinkSync, existsSync } from "node:fs";
 import type { TypeId, TypeInterner, TypeRepr } from "../common/Types";
 import type { DefId, SymbolEntry, ModuleId } from "../common/Symbol";
-import type { DefTable } from "../phase4_resolve/DefTable";
+import type { DefTable, Scope, ScopeBinding } from "../phase4_resolve/DefTable";
 import type { SignatureChecker, Signature } from "../phase5_signature_type/SignatureCheck";
 import { signatureHasDeriveRuntimeInfo } from "../phase5_signature_type/SignatureCheck";
-import type { BorrowChecker } from "../phase8_borrow/BorrowChecker";
+import type { BorrowChecker, MirOfResult } from "../phase8_borrow/BorrowChecker";
 import type { ClosureSiteMetadata, AsyncBlockSiteMetadata } from "../phase8_borrow/CfgBuilder";
 import { Monomorphizer, type MonoResult, type Substs } from "../phase9_mono/Monomorphizer";
 import { fingerprintConstant } from "../driver/MonomorphizeKey";
@@ -84,21 +84,33 @@ import {
   standardPreamble,
   outputFilePath,
   type CCodegenOutput,
+  type CFileWriteError,
+  type CodegenPackageArtifact,
 } from "./CEmitter";
 import { CTypeLayout, sanitizeCIdent } from "./CTypeLayout";
-import { CExprLowering } from "./CExprLowering";
+import {
+  CExprLowering,
+  WorkspaceLiteralPool,
+  escapeCStringLiteral,
+  escapeCStringBytes,
+  utf8ByteLength,
+  type ConcreteMethodImpl,
+} from "./CExprLowering";
 import { codegenIceMessage, type CodegenIceCode, type CodegenIceReporter } from "./CodegenIce";
 import { CStmtLowering, type FinalizerMethodEntry, type FinalizerMethodMap } from "./CStmtLowering";
 import { cleanupMirBody, cloneMirBody } from "./MirCleanup";
 import {
   applyConstFunFolds,
-  constFunFoldKey,
-  isFoldableConstArg,
+  constFunCallFoldKey,
+  computeBlockInEnvs,
+  isFoldableGlobalRefConst,
+  BlockConstEnv,
   type ConstFunFoldCandidate,
+  type FoldedCallValue,
 } from "./CtfeFold";
 import { applyInlineExpansion, bodyHasInlineCallSite } from "./CInline";
-import { WorkspaceLiteralPool } from "./CExprLowering";
 import { CPanicUnwind } from "./CPanicUnwind";
+import type { PanicStrategy } from "../common/PanicStrategy";
 import { CVtableBuilder } from "./CVtableBuilder";
 import { CClosureLowering } from "./CClosureLowering";
 import {
@@ -122,6 +134,9 @@ import {
 } from "./RuntimeHeaders";
 import {
   mangleName,
+  mangleNameRawItem,
+  escapeUnderscoreRuns,
+  sanitizeSegment,
   mangleTypeInfoAccessorName,
   mangleVtableTypeName,
   mangleExistentialTypeName,
@@ -142,6 +157,29 @@ import { ok, err, notFound, type NotFound, type LookupResult, type Result } from
 export const WORKSPACE_HEADER_NAME: string = "aster_workspace.h";
 
 /**
+ * Driver-validated reusable artifact knowledge for one package
+ * (Master Plan §18.5 item 5).
+ *
+ * The driver's artifact manifest proves the package's previously emitted
+ * files are the exact output of compiling its current AMU with this
+ * compiler generation and host toolchain. The codegen then:
+ *
+ *  - skips the package's translation units entirely (its `.o` files feed
+ *    the link / its `.c` files remain the `--emit c` deliverable), and
+ *  - routes this session's specializations: a monomorphized instance
+ *    whose §19 symbol is listed in {@linkcode monoSymbols} is already
+ *    DEFINED inside the reused package's object file and must never be
+ *    re-emitted (a duplicate definition would fail the link); any other
+ *    instantiation follows the ordinary owner/orphan routing.
+ */
+export interface ReusedPackageArtifact {
+  /** Mangled specialization symbols defined by the reused package's TUs. */
+  readonly monoSymbols: ReadonlySet<string>;
+  /** Mangled vtable-instance symbols defined by the reused package's TUs. */
+  readonly vtableSymbols: ReadonlySet<string>;
+}
+
+/**
  * The codegen orchestrator.
  *
  * Constructed once per compilation. The orchestrator holds shared
@@ -153,13 +191,43 @@ export const WORKSPACE_HEADER_NAME: string = "aster_workspace.h";
  *  1. **Typedef pass**: walks every module's `topLevelDefIds` and
  *     forces the {@link CTypeLayout} to compute the typedef text for
  *     each struct/enum/union/opaque type. The typedefs are collected
- *     into a single shared `aster_workspace.h` header.
+ *     into a single shared `aster_workspace.h` header. Per §17.25,
+ *     opaque types are EXCLUDED from the header's complete definitions
+ *     (the header keeps only the incomplete `typedef struct X_s X;`
+ *     external form) and their complete shells — plus the complete
+ *     definitions of any type embedding an opaque BY VALUE — are
+ *     emitted only into their defining module's translation unit.
  *  2. **Prototype pass**: walks every module's function declarations
  *     and emits `extern` prototypes into the same shared header.
  *  3. **Definition pass**: emits one `.c` translation unit per module
  *     with the function bodies (NON-static so they're visible to the
  *     linker), vtables, and string-literal pools.
  */
+
+/**
+ * A typedef deferred from the shared workspace header by the §17.25
+ * opaque barrier because its complete text embeds an opaque type BY
+ * VALUE. Emitted only into the defining module's translation unit by
+ * {@link emitModuleOpaqueDefinitions} (dependency-ordered via
+ * {@link depTypeIds}).
+ */
+interface TuDeferredTypedef {
+  /** The C typedef name (deduplication key). */
+  readonly cTypeName: string;
+  /** The complete typedef text, split into lines. */
+  readonly lines: readonly string[];
+  /**
+   * Optional leading comment label (e.g. the `TypeDef:` / `Result struct`
+   * header comments the shared-header emission uses).
+   */
+  readonly comment: string | null;
+  /**
+   * By-value embedded inner TypeIds whose own typedefs may themselves be
+   * deferred (or opaque shells) — emitted before this typedef.
+   */
+  readonly depTypeIds: readonly import("../common/Types").TypeId[];
+}
+
 export class CCodegen {
   /** The type interner. */
   private readonly interner: TypeInterner;
@@ -199,6 +267,22 @@ export class CCodegen {
   private readonly visitingTypedefs: Set<string> = new Set();
   /** Parent types while {@link emitDependentTypedefs} walks inward. */
   private readonly typedefDemandStack: string[] = [];
+  /**
+   * A typedef deferred from the shared workspace header by the §17.25
+   * opaque barrier: its complete text embeds an opaque type BY VALUE, so
+   * it is emitted ONLY in its defining module's translation unit (see
+   * {@link emitModuleOpaqueDefinitions}).
+   */
+  private tuOpaqueEmbeddedTypedefs: Map<number, TuDeferredTypedef[]> = new Map();
+  /**
+   * The ModuleId whose typedefs the header pass is currently walking.
+   * Set by {@link emitModuleTypedefs} / {@link emitSpecializedMonoTypedefs}
+   * so {@link emitDependentTypedefs} can attribute §17.25 deferrals to the
+   * defining module.
+   */
+  private currentTypedefModuleId: number | null = null;
+  /** Lazily-built cache for {@link owningModuleOf}. */
+  private readonly defIdToOwningModule: Map<number, number> = new Map();
   /** The total number of typedefs emitted. */
   private typedefCount: number = 0;
   /** The total number of function definitions emitted. */
@@ -222,6 +306,11 @@ export class CCodegen {
    */
   private readonly defIdToNamespace: Map<number, string> = new Map();
   /**
+   * DefId → owning ModuleId (vtable emission ownership).
+   * Populated alongside {@link defIdToNamespace} from the same walk.
+   */
+  private readonly defIdToOwningModuleId: Map<number, ModuleId> = new Map();
+  /**
    * Nominal type DefId → mangled `Finalizer::finalize` C symbol.
    * Built once at construction from every module's conformance tables
    * (Master Plan §17.9).
@@ -238,17 +327,29 @@ export class CCodegen {
   private readonly constValues: Map<number, MetaValue>;
   /**
    * Precomputed CTFE fold results for `const fun` calls with all-const
-   * arguments (codegen improvement review Finding 2), keyed by
+   * arguments, keyed by
    * {@link constFunFoldKey}. Populated by the driver (which owns the
    * async `ctfe_eval` demands) before `run()`; the per-body rewrite
    * ({@link prepareCloneForEmission}) consults it synchronously on a clone
    * of each body. Absent keys keep the runtime call — the defined
    * fallback behavior for any CTFE failure or unsupported result kind.
    */
-  private constFunFoldResults: ReadonlyMap<string, Constant> = new Map<string, Constant>();
+  private constFunFoldResults: ReadonlyMap<string, FoldedCallValue> = new Map<
+    string,
+    FoldedCallValue
+  >();
   /**
-   * The translation-unit-wide shared string-literal pool (codegen
-   * improvement review Finding 9 item 2). Created at the start of each
+   * The scalar folded constant per fold key — the value the folded
+   * call's destination local holds after the rewrite. Used by the
+   * candidate collector and the block constant environment to propagate
+   * chain arguments (`var a = g(1); var b = f(a);` shapes) within a
+   * block. Only scalar folds appear here; an array fold's `Aggregate`
+   * rvalue cannot serve as a call argument constant, so those keys are
+   * absent and chain propagation for them conservatively stops.
+   */
+  private constFunFoldConstants: ReadonlyMap<string, Constant> = new Map<string, Constant>();
+  /**
+   * The translation-unit-wide shared string-literal pool. Created at the start of each
    * `emitModuleTranslationUnit` and passed to every `CExprLowering`
    * constructed while that TU is being emitted, so identical literal
    * text across all of the TU's functions collapses to one file-scope
@@ -256,7 +357,7 @@ export class CCodegen {
    */
   private tuLiteralPool: WorkspaceLiteralPool | null = null;
   /**
-   * Finding 7: full reachability-gated emission. When `--emit bin`
+   * Full reachability-gated emission. When `--emit bin`
    * produces a self-contained binary, function definitions for the
    * whole workspace can be pruned to the runtime closure of `main`
    * (plus vtable witness methods and address-taken references). All
@@ -264,10 +365,11 @@ export class CCodegen {
    * deliverable and external consumers may call any exported symbol.
    */
   private readonly pruneUnreferencedFns: boolean;
+  /** The selected panic strategy (Spec §7.6.1) — drives CPanicUnwind and the prelude. */
+  private readonly panicStrategy: PanicStrategy;
   /**
    * Runtime-reachable function DefIds (as raw numbers) computed by
-   * {@link computeRuntimeReachableFunctions} at the start of `run()`
-   * (codegen improvement review Finding 1). Only consulted when
+   * {@link computeRuntimeReachableFunctions} at the start of `run()`. Only consulted when
    * {@link reachabilityComputed} is set, so pre-run queries (mono demand
    * collection, fold-candidate collection) behave exactly as before.
    */
@@ -275,7 +377,7 @@ export class CCodegen {
   /** Whether {@link runtimeReachableFunctions} has been computed. */
   private reachabilityComputed: boolean = false;
   /**
-   * Whether the run actually prunes with the Finding-7 main-rooted
+   * Whether the run actually prunes with the main-rooted
    * closure: `--emit bin` on a workspace whose entry function exists.
    * Never true for `--emit c` / `--emit obj` / library workspaces — the
    * emitted C is the deliverable there and external consumers may call
@@ -302,6 +404,34 @@ export class CCodegen {
   private readonly emittedMonoKeys: Set<string> = new Set();
   /** Module namespaces whose translation unit .c files have already been emitted to disk. */
   private readonly emittedModuleNamespaces: Set<string> = new Set();
+  /**
+   * Validated reusable artifacts per package name (Master Plan §18.5 item 5).
+   *
+   * A package listed here was proven (by the driver's artifact manifest) to
+   * have previously emitted `.c`/`.o` files that are the exact output of
+   * compiling its current AMU with this compiler generation. Its
+   * translation units are NOT re-emitted — the recorded objects feed the
+   * link — and this session's specializations are routed so a definition
+   * that already lives inside a reused `.o` is never duplicated.
+   */
+  private readonly reusedPackages: ReadonlyMap<string, ReusedPackageArtifact>;
+  /**
+   * Per-package emission metadata accumulated during `run()` for the
+   * driver's artifact manifest (defined symbols + written files).
+   */
+  private readonly packageArtifacts: CodegenPackageArtifact[] = [];
+  /** Mono symbols DEFINED by the translation unit currently being emitted. */
+  private currentTuMonoSymbols: Set<string> | null = null;
+  /** Vtable-instance symbol count snapshot at the start of the current TU. */
+  private currentTuVtableSymbolStart: number = 0;
+  /** Memo for mangled specialization symbol names (keyed by mono key). */
+  private readonly monoSymbolMemo: Map<string, string> = new Map();
+  /**
+   * Conformance pairs already registered from AMU-replayed Σ environments
+   * (`${targetDefId}|${interfaceDefId}`), so a witness imported through
+   * several `use` paths registers exactly once.
+   */
+  private readonly registeredAmuConformancePairs: Set<string> = new Set();
 
   /**
    * Construct a codegen orchestrator.
@@ -316,6 +446,11 @@ export class CCodegen {
    * @param engine         - The diagnostic engine.
    * @param outputDir      - The output directory.
    * @param resolvedModules - The per-moduleId resolved module map.
+   * @param reusedPackages - Packages whose translation units are the
+   *   driver-validated recorded artifacts instead of fresh emission
+   *   (Master Plan §18.5 item 5); empty for every build that compiles
+   *   all packages from source.
+   * @param panicStrategy  - The panic strategy (Spec §7.6.1).
    */
   public constructor(
     interner: TypeInterner,
@@ -330,6 +465,8 @@ export class CCodegen {
     resolvedModules: Map<number, ResolvedModule>,
     constValues: Map<number, MetaValue>,
     pruneUnreferencedFns: boolean = false,
+    reusedPackages: ReadonlyMap<string, ReusedPackageArtifact> = new Map(),
+    panicStrategy: PanicStrategy,
   ) {
     this.interner = interner;
     this.checker = checker;
@@ -343,6 +480,8 @@ export class CCodegen {
     this.resolvedModules = resolvedModules;
     this.constValues = constValues;
     this.pruneUnreferencedFns = pruneUnreferencedFns;
+    this.reusedPackages = reusedPackages;
+    this.panicStrategy = panicStrategy;
     this.buildDefIdNamespaceIndex();
     this.layout = new CTypeLayout(
       interner,
@@ -368,6 +507,9 @@ export class CCodegen {
       this.layout,
       (id, ns, name) => this.mangleFunctionName(id, ns, name),
       combinedExtendInstanceMethods,
+      // Vtable trampolines share the fatal-ICE channel so an
+      // unresolvable checked-arithmetic operand type fails closed (§17.20).
+      this.makeIceReporter(),
     );
     this.closureLowering = new CClosureLowering();
     this.asyncLowering = new CAsyncLowering();
@@ -463,15 +605,25 @@ export class CCodegen {
    * the same path to produce a matching mangled name.
    */
   private buildDefIdNamespaceIndex(): void {
-    for (const resolved of this.resolvedModules.values()) {
+    for (const [mid, resolved] of this.resolvedModules) {
+      const midBranded: ModuleId = makeModuleId(mid);
       for (const defId of resolved.topLevelDefIds) {
         this.defIdToNamespace.set(defId, resolved.namespace);
+        if (!this.defIdToOwningModuleId.has(defId)) {
+          this.defIdToOwningModuleId.set(defId, midBranded);
+        }
       }
       for (const defId of resolved.extendStaticMethodDecls.keys()) {
         this.defIdToNamespace.set(defId, resolved.namespace);
+        if (!this.defIdToOwningModuleId.has(defId)) {
+          this.defIdToOwningModuleId.set(defId, midBranded);
+        }
       }
       for (const defId of resolved.extendInstanceMethodDecls.keys()) {
         this.defIdToNamespace.set(defId, resolved.namespace);
+        if (!this.defIdToOwningModuleId.has(defId)) {
+          this.defIdToOwningModuleId.set(defId, midBranded);
+        }
       }
     }
   }
@@ -596,7 +748,11 @@ export class CCodegen {
         const typeEntry: SymbolEntry | undefined =
           typeDefId !== undefined ? this.defTable.lookup(typeDefId) : undefined;
         const typeName: string = typeEntry !== undefined ? typeEntry.name : "Type";
-        qualifiedItem = `${typeName}__${itemName}__${interfaceQualifier}`;
+        // Composed-symbol discipline (see mangleFunctionName): each
+        // user-identifier component is escaped individually BEFORE the
+        // `__` join, and the joined text is fed through the raw-item
+        // mangler so the join separators survive verbatim.
+        qualifiedItem = `${escapeUnderscoreRuns(sanitizeSegment(typeName))}__${escapeUnderscoreRuns(sanitizeSegment(itemName))}__${escapeUnderscoreRuns(sanitizeSegment(interfaceQualifier))}`;
         break;
       }
       const staticTypeDefId: DefId | undefined = resolved.extendMethodToType.get(mono.sourceDefId);
@@ -607,7 +763,7 @@ export class CCodegen {
       if (typeDefId !== undefined) {
         const typeEntry: SymbolEntry | undefined = this.defTable.lookup(typeDefId);
         if (typeEntry !== undefined) {
-          qualifiedItem = `${typeEntry.name}__${itemName}`;
+          qualifiedItem = `${escapeUnderscoreRuns(sanitizeSegment(typeEntry.name))}__${escapeUnderscoreRuns(sanitizeSegment(itemName))}`;
           break;
         }
       }
@@ -625,29 +781,76 @@ export class CCodegen {
       }
     }
     fingerprintKeys.sort((a, b) => (a as number) - (b as number));
+    // §19 type_args are the CONCRETE generic arguments of the
+    // specialization, one fingerprint per LOGICAL parameter. The same
+    // logical parameter can arrive under TWO session DefIds: the
+    // conformance method's own generic (bound by parameter unification)
+    // and the extended target's generic (bound by the extend-target /
+    // intrinsic-arg path — e.g. Task's builtin T at a warm drop site).
+    // Fingerprinting both double-counts and mangles a DIFFERENT symbol
+    // than the LSWR/witness path (which binds only the method's own T),
+    // so warm consumers re-specialize instances the reused dependency .o
+    // already defines (observed as `__I64` vs `__I64_I64` for
+    // Task[I64]::finalize). Therefore: the callee's
+    // OWN generic params fingerprint first and mark their values
+    // covered; inherited bindings are fingerprinted only when their
+    // value is not already covered. Distinct own params binding equal
+    // values (Foo[I64, I64]) never collapse — coverage only suppresses
+    // the own/inherited double view.
+    const coveredValues: Set<TypeId> = new Set();
+    const pushFingerprint = (tid: TypeId): void => {
+      // §19 uniqueness: a fingerprint may embed a user type's source name;
+      // escape it so a `__`-run inside that name cannot forge a separator
+      // inside the joined type-args segment.
+      fingerprints.push(escapeUnderscoreRuns(this.typeArgFingerprint(tid)));
+      coveredValues.add(tid);
+    };
     for (const key of fingerprintKeys) {
-      const tid: TypeId | undefined = mono.substs.types.get(key);
-      if (tid !== undefined) {
-        // Skip Self bindings that are just the nominal type constructor —
-        // §19 type_args are the concrete generic arguments (e.g. `i32`).
-        const entry: SymbolEntry | undefined = this.defTable.lookup(key);
-        if (entry !== undefined && entry.name === "Self") {
-          const selfRepr: TypeRepr = this.interner.resolve(tid);
-          if (
-            (selfRepr.kind === "Struct" ||
-              selfRepr.kind === "Enum" ||
-              selfRepr.kind === "Union" ||
-              selfRepr.kind === "Opaque") &&
-            selfRepr.args.length > 0
-          ) {
-            for (const arg of selfRepr.args) {
-              fingerprints.push(this.typeArgFingerprint(arg));
-            }
-          }
-          continue;
-        }
-        fingerprints.push(this.typeArgFingerprint(tid));
+      if (!sig.genericParams.includes(key)) {
+        continue;
       }
+      const tid: TypeId | undefined = mono.substs.types.get(key);
+      if (tid === undefined) {
+        continue;
+      }
+      // Skip Self bindings that are just the nominal type constructor —
+      // §19 type_args are the concrete generic arguments (e.g. `i32`).
+      // Self itself is NEVER a type argument: when the receiver carries
+      // generics its args ARE the generic arguments (pushed + covered so
+      // the inherited view of the same parameter is suppressed); an
+      // arg-less or non-nominal receiver contributes no fingerprint.
+      const entry: SymbolEntry | undefined = this.defTable.lookup(key);
+      if (entry !== undefined && entry.name === "Self") {
+        const selfRepr: TypeRepr = this.interner.resolve(tid);
+        if (
+          (selfRepr.kind === "Struct" ||
+            selfRepr.kind === "Enum" ||
+            selfRepr.kind === "Union" ||
+            selfRepr.kind === "Opaque") &&
+          selfRepr.args.length > 0
+        ) {
+          for (const arg of selfRepr.args) {
+            pushFingerprint(arg);
+          }
+        }
+        continue;
+      }
+      pushFingerprint(tid);
+    }
+    for (const key of fingerprintKeys) {
+      if (sig.genericParams.includes(key)) {
+        continue;
+      }
+      const tid: TypeId | undefined = mono.substs.types.get(key);
+      if (tid === undefined) {
+        continue;
+      }
+      if (coveredValues.has(tid)) {
+        // Same logical parameter already fingerprinted through the
+        // method's own generic — the inherited view adds nothing.
+        continue;
+      }
+      pushFingerprint(tid);
     }
     const constKeys: number[] = Array.from(mono.substs.consts.keys()).sort(
       (a: number, b: number): number => a - b,
@@ -655,7 +858,7 @@ export class CCodegen {
     for (const key of constKeys) {
       const constant = mono.substs.consts.get(key);
       if (constant !== undefined) {
-        fingerprints.push(fingerprintConstant(constant));
+        fingerprints.push(escapeUnderscoreRuns(fingerprintConstant(constant)));
       }
     }
     let witnessShort: string | null = null;
@@ -674,7 +877,7 @@ export class CCodegen {
         witnessShort = truncateWitnessShort(hex.padEnd(8, "0"));
       }
     }
-    return mangleName({
+    return mangleNameRawItem({
       modulePath,
       itemName: qualifiedItem,
       typeArgFingerprints: fingerprints,
@@ -762,9 +965,9 @@ export class CCodegen {
 
   /**
    * Resolve an interface-method call on a concrete receiver to the
-   * concrete conform method's mangled C symbol (audit Issue 1).
+   * concrete conform method's mangled C symbol.
    *
-   * Per Master Plan §15.4 Issue 1, when Phase 9 has
+   * Per Master Plan §15.4, when Phase 9 has
    * fully resolved a call on a concrete, fully-monomorphized
    * receiver, the codegen must emit a direct call to the concrete
    * implementation — not a residual empty stub.
@@ -784,7 +987,7 @@ export class CCodegen {
     ifaceMethodDefId: DefId,
     ifaceDefId: DefId,
     recvTypeId: TypeId,
-  ): LookupResult<string> {
+  ): LookupResult<ConcreteMethodImpl> {
     // Strip Ref/Ptr wrappers to recover the bare receiver type.
     const baseTypeId: TypeId = this.stripTypeWrappers(recvTypeId);
     const baseRepr: TypeRepr = this.interner.resolve(baseTypeId);
@@ -795,7 +998,14 @@ export class CCodegen {
     // be resolved here — mirroring CfgBuilder.typeDefIdOfRepr().
     let concreteDefId: number;
     if (baseRepr.kind === "Primitive") {
-      concreteDefId = builtinDefIdForPrim(baseRepr.prim);
+      // An unregistered primitive (invariant violation — the
+      // builtin table covers the closed PrimitiveType union) fails
+      // closed instead of silently resolving against Bool's DefId.
+      const primDefId: DefId | null = builtinDefIdForPrim(baseRepr.prim);
+      if (primDefId === null) {
+        return notFound<ConcreteMethodImpl>();
+      }
+      concreteDefId = primDefId;
     } else if (
       baseRepr.kind === "Struct" ||
       baseRepr.kind === "Enum" ||
@@ -804,12 +1014,12 @@ export class CCodegen {
     ) {
       concreteDefId = baseRepr.defId;
     } else {
-      return notFound<string>();
+      return notFound<ConcreteMethodImpl>();
     }
     // Recover the interface method's source-level name.
     const ifaceMethodEntry: SymbolEntry | undefined = this.defTable.lookup(ifaceMethodDefId);
     if (ifaceMethodEntry === undefined) {
-      return notFound<string>();
+      return notFound<ConcreteMethodImpl>();
     }
     const methodName: string = ifaceMethodEntry.name;
     // Search every resolved module's extendInstanceMethods for the
@@ -836,11 +1046,25 @@ export class CCodegen {
       }
       const modulePath: string =
         this.namespaceOf(concreteMethodDefId) ?? this.modulePathOfFallback(concreteMethodDefId);
-      return ok<string, NotFound>(
-        this.mangleFunctionName(concreteMethodDefId, modulePath, methodName),
+      // Surface the concrete method's
+      // `@intrinsic` token so the call site intercepts intrinsic
+      // witness methods (no C body) instead of naming a symbol no TU
+      // defines.
+      const concreteSig: Signature = this.checker.signatureOf(concreteMethodDefId);
+      const intrinsicAttr = concreteSig.attributes.find(
+        (a) => a.name === "intrinsic" && a.args.length > 0,
       );
+      const intrinsicName: string | undefined =
+        intrinsicAttr !== undefined && intrinsicAttr.args[0]!.kind === "StringLit"
+          ? (intrinsicAttr.args[0] as { readonly kind: "StringLit"; readonly value: string }).value
+          : undefined;
+      return ok<ConcreteMethodImpl, NotFound>({
+        cName: this.mangleFunctionName(concreteMethodDefId, modulePath, methodName),
+        defId: concreteMethodDefId,
+        intrinsicName,
+      });
     }
-    return notFound<string>();
+    return notFound<ConcreteMethodImpl>();
   }
 
   /**
@@ -1038,7 +1262,7 @@ export class CCodegen {
 
   /**
    * Whether a MIR body contains an Error-typed local, Aggregate type,
-   * or Constant operand (Master Plan §17 / Issue 6).
+   * or Constant operand (Master Plan §17).
    *
    * @param body - MIR body.
    * @returns `true` when Error types are present.
@@ -1217,7 +1441,7 @@ export class CCodegen {
   }
 
   public mangleFunctionName(defId: DefId, modulePath: string, itemName: string): string {
-    // Issue 13: For conformance methods, mangle with BOTH the target
+    // For conformance methods, mangle with BOTH the target
     // type name AND the interface qualifier (e.g.
     // `_aster_std__Stdout__write__Writer`,
     // `_aster_core__Text__at__Subscript_Range`) to avoid C symbol
@@ -1232,8 +1456,15 @@ export class CCodegen {
         const typeEntry: SymbolEntry | undefined =
           typeDefId !== undefined ? this.defTable.lookup(typeDefId) : undefined;
         const typeName: string = typeEntry !== undefined ? typeEntry.name : "Type";
-        const qualifiedItemName: string = `${typeName}__${itemName}__${interfaceQualifier}`;
-        return mangleName({
+        // Composed-symbol discipline (§19 uniqueness): each USER-IDENTIFIER
+        // component is escaped INDIVIDUALLY and only then joined with the
+        // `__` separator, so two different (type, method, qualifier)
+        // triples can never compose the same item text (e.g. type
+        // `Text__at` + method `mut` vs type `Text` + method `at__mut`).
+        // The joined text is fed through the raw-item mangler so the join
+        // separators and per-component escapes survive verbatim.
+        const qualifiedItemName: string = `${escapeUnderscoreRuns(sanitizeSegment(typeName))}__${escapeUnderscoreRuns(sanitizeSegment(itemName))}__${escapeUnderscoreRuns(sanitizeSegment(interfaceQualifier))}`;
+        return mangleNameRawItem({
           modulePath,
           itemName: qualifiedItemName,
           typeArgFingerprints: [],
@@ -1254,8 +1485,29 @@ export class CCodegen {
       if (typeDefId !== undefined) {
         const typeEntry: SymbolEntry | undefined = this.defTable.lookup(typeDefId);
         if (typeEntry !== undefined) {
-          const qualifiedItemName: string = `${typeEntry.name}__${itemName}`;
-          return mangleName({
+          // Extend-method overload discriminator. core extends Text
+          // with both `at(Range)` and `at(RangeInclusive)`; if both
+          // instantiations are referenced in one build their extern
+          // declarations share the workspace header, so the C symbol
+          // must encode the parameter types. When no sibling extend
+          // method on the same target type shares the source name the
+          // fingerprint is empty and the symbol keeps its pre-existing
+          // spelling.
+          const overloadFingerprint: string = this.extendMethodOverloadFingerprint(
+            defId,
+            typeDefId,
+            itemName,
+          );
+          // Same composed-symbol discipline as the conformance path: the
+          // type and method identifiers are escaped individually BEFORE
+          // the `__` join (two different (type, method) pairs can never
+          // compose the same text), and the overload fingerprint's own
+          // type-name components are escaped individually (inside
+          // extendMethodOverloadFingerprint) so a user type named with a
+          // `__` run cannot forge a separator inside the fingerprint. The
+          // joined text goes through the raw-item mangler.
+          const qualifiedItemName: string = `${escapeUnderscoreRuns(sanitizeSegment(typeEntry.name))}__${escapeUnderscoreRuns(sanitizeSegment(itemName))}${overloadFingerprint}`;
+          return mangleNameRawItem({
             modulePath,
             itemName: qualifiedItemName,
             typeArgFingerprints: [],
@@ -1273,6 +1525,124 @@ export class CCodegen {
   }
 
   /**
+   * The overload discriminator for an extend-block method's C symbol.
+   *
+   * Returns the empty string when no sibling extend method on the same
+   * target type shares the source name (the overwhelmingly common
+   * case), and a `__`-joined parameter-type fingerprint when it does —
+   * deterministically derived from the method's declared parameter
+   * types, so both the definition, every call site, and the workspace
+   * header's extern declaration converge on the same symbol.
+   *
+   * @param defId     - The extend method's DefId.
+   * @param typeDefId - The extended type's DefId.
+   * @param sourceName- The method's source name.
+   * @returns `""` or the `__fingerprint` suffix.
+   */
+  private extendMethodOverloadFingerprint(
+    defId: DefId,
+    typeDefId: DefId,
+    sourceName: string,
+  ): string {
+    // Sibling detection keyed by method DefId: the static and instance
+    // registration maps may both carry the same method, so counting map
+    // entries would misclassify a uniquely-named method as overloaded.
+    const sameNameSiblings: Set<number> = new Set<number>();
+    for (const [, resolved] of this.resolvedModules) {
+      for (const [methodDefId, targetTypeId] of resolved.extendInstanceMethodToType) {
+        if (targetTypeId !== typeDefId) {
+          continue;
+        }
+        const entry: SymbolEntry | undefined = this.defTable.lookup(methodDefId as DefId);
+        if (entry !== undefined && entry.name === sourceName) {
+          sameNameSiblings.add(methodDefId);
+        }
+      }
+      for (const [methodDefId, targetTypeId] of resolved.extendMethodToType) {
+        if (targetTypeId !== typeDefId) {
+          continue;
+        }
+        const entry: SymbolEntry | undefined = this.defTable.lookup(methodDefId as DefId);
+        if (entry !== undefined && entry.name === sourceName) {
+          sameNameSiblings.add(methodDefId);
+        }
+      }
+    }
+    if (sameNameSiblings.size <= 1) {
+      return "";
+    }
+    const sig: Signature = this.checker.signatureOf(defId);
+    const parts: string[] = sig.params.map((p) =>
+      escapeUnderscoreRuns(this.typeReprMangleFingerprint(p.ty, 0)),
+    );
+    return `__${parts.join("_")}`;
+  }
+
+  /**
+   * A deterministic, C-identifier-safe fingerprint of a TypeRepr for
+   * overload discriminators. Two extend methods that differ in their
+   * parameter types must produce different fingerprints; identical
+   * parameter types produce identical fingerprints.
+   *
+   * @param repr  - The type to fingerprint.
+   * @param depth - Recursion depth guard (types are finite; the cap is
+   *                defensive).
+   * @returns The fingerprint fragment.
+   */
+  private typeReprMangleFingerprint(repr: TypeRepr, depth: number): string {
+    if (depth > 12) {
+      return "Deep";
+    }
+    switch (repr.kind) {
+      case "Primitive":
+        return sanitizeCIdent(repr.prim);
+      case "Struct":
+      case "Enum":
+      case "Union":
+      case "Opaque": {
+        const entry: SymbolEntry | undefined = this.defTable.lookup(repr.defId);
+        return entry !== undefined ? sanitizeCIdent(entry.name) : `D${repr.defId as number}`;
+      }
+      case "Ref":
+        return `ref${repr.mutable ? "Mut" : ""}${this.typeReprMangleFingerprint(this.interner.resolve(repr.inner), depth + 1)}`;
+      case "Ptr":
+        return `ptr${this.typeReprMangleFingerprint(this.interner.resolve(repr.inner), depth + 1)}`;
+      case "MutBypass":
+        return `bypass${this.typeReprMangleFingerprint(this.interner.resolve(repr.inner), depth + 1)}`;
+      case "Tuple":
+        return `tuple${repr.elems.length}`;
+      case "Array":
+        return `arr${repr.length}_${this.typeReprMangleFingerprint(this.interner.resolve(repr.elem), depth + 1)}`;
+      case "Span":
+        return `span${this.typeReprMangleFingerprint(this.interner.resolve(repr.elem), depth + 1)}`;
+      case "Maybe":
+        return `maybe${this.typeReprMangleFingerprint(this.interner.resolve(repr.inner), depth + 1)}`;
+      case "Task":
+        return `task${this.typeReprMangleFingerprint(this.interner.resolve(repr.result), depth + 1)}`;
+      case "EnumVariant": {
+        const enumEntry: SymbolEntry | undefined = this.defTable.lookup(repr.enumDefId);
+        return `variant${enumEntry !== undefined ? sanitizeCIdent(enumEntry.name) : `D${repr.enumDefId as number}`}_${sanitizeCIdent(repr.variantName)}`;
+      }
+      case "Fn":
+        return `fn${repr.params.length}`;
+      case "TypeVar":
+        return `T${repr.id}`;
+      case "Never":
+        return "Never";
+      case "Void":
+        return "Void";
+      case "Error":
+        return "Error";
+      case "Sum":
+        return `sum${repr.arms.length}`;
+      case "Any":
+        return "Any";
+      case "StructRecord":
+        return `record${repr.fields.size}`;
+    }
+  }
+
+  /**
    * Run the full C codegen pipeline.
    *
    * Emits all C files for the workspace and returns the summary
@@ -1285,7 +1655,9 @@ export class CCodegen {
     this.emitRuntimeHeaders();
     this.emitRuntimeDefinitionsC();
     this.collectVtableConformances();
-    // Finding 1: compute the runtime-reachable function closure BEFORE any
+    this.collectAmuBackedVtableConformances();
+    this.markReusedPackageVtables();
+    // Compute the runtime-reachable function closure BEFORE any
     // translation unit is emitted, so `shouldEmitRuntimeCFunction` can
     // withhold C bodies for `const fun`s that no runtime call site can
     // reach (Spec §6.4.1 dual execution requires the *capability*, not
@@ -1294,11 +1666,27 @@ export class CCodegen {
     this.computeRuntimeReachableFunctions();
     this.emitSharedWorkspaceHeader();
     for (const pkg of this.workspaceDag.packages) {
+      // Master Plan §18.5 item 5: a driver-validated reusable package's
+      // translation units are the recorded artifacts on disk. No `.c` is
+      // re-emitted here — its `.o` files feed the link (obj/bin) or its
+      // verified `.c` files remain the deliverable (c). The artifact
+      // entry is recorded with no fresh files so the manifest keeps
+      // describing the reused state.
+      if (this.reusedPackages.has(pkg.name)) {
+        this.packageArtifacts.push({
+          packageName: pkg.name,
+          cFiles: [],
+          monoSymbols: [],
+          vtableSymbols: [],
+        });
+        continue;
+      }
       for (const moduleId of pkg.moduleIds) {
         this.emitModuleTranslationUnit(moduleId, pkg);
       }
     }
     this.emitMainWrapperIfExecutable();
+    this.sweepUnplacedSpecializations();
     if (this.aborted || this.engine.fatal) {
       this.discardEmittedTranslationUnits();
     }
@@ -1310,12 +1698,221 @@ export class CCodegen {
       stringLiteralCount: this.stringLiteralCount,
       vtableCount: this.vtableCount,
       trampolineCount: this.trampolineCount,
+      packageArtifacts: this.packageArtifacts,
     };
   }
 
   /**
-   * Compute the set of runtime-reachable function DefIds (codegen
-   * improvement review Finding 1).
+   * Register vtable conformance pairs for AMU-backed (primed) modules.
+   *
+   * The source walker ({@link collectVtableConformances}) reads `Conform`
+   * declarations from `rawModules`, which primed modules do not have —
+   * their conformance pairs live in the replayed Section 4 environment
+   * (`resolved.conformanceEnv`). Registering them here keeps the shared
+   * workspace header's `extern const` vtable declarations and existential
+   * coercion symbol lookups complete when a dependency package's
+   * translation units come from reused artifacts (§18.5 item 5): the
+   * definitions themselves live inside the reused `.o` files, and
+   * {@link markReusedPackageVtables} suppresses fresh re-emission.
+   */
+  private collectAmuBackedVtableConformances(): void {
+    for (const resolvedModule of this.resolvedModules.values()) {
+      if (resolvedModule.rawModules.length !== 0) {
+        continue;
+      }
+      // This module's package must OWN the witness's target for
+      // the pair to be emitted here. An AMU-primed module's replayed Σ
+      // also contains TRANSITIVELY MERGED witnesses whose home
+      // is a dependency package — the dependency's own modules (primed or
+      // source-resolved) register those. Attributing a merged copy to the
+      // importing module emitted dependency-owned vtable instances into
+      // the importer's TU, where the trampolines reference method symbols
+      // only the true owner's TU defines.
+      const modulePkgRes: LookupResult<string> = this.packageNameForModule(resolvedModule);
+      const modulePkgName: string | undefined = modulePkgRes.ok ? modulePkgRes.value : undefined;
+      for (const witness of resolvedModule.conformanceEnv.all) {
+        const targetHomeRes: LookupResult<string> = this.packageNameForDefId(witness.targetType);
+        const ifaceHomeRes: LookupResult<string> = this.packageNameForDefId(witness.interfaceType);
+        const targetHome: string | undefined = targetHomeRes.ok ? targetHomeRes.value : undefined;
+        const ifaceHome: string | undefined = ifaceHomeRes.ok ? ifaceHomeRes.value : undefined;
+        if (modulePkgName !== undefined) {
+          // Builtin/intrinsic targets (Text, I64, …) have no home package;
+          // they are owned by whichever package declares the conformance —
+          // checked via the interface's home.
+          if (targetHome !== undefined && targetHome !== modulePkgName) {
+            continue;
+          }
+          if (targetHome === undefined && ifaceHome !== undefined && ifaceHome !== modulePkgName) {
+            continue;
+          }
+        }
+        // A witness imported through several `use` paths appears in every
+        // importing module's replayed Σ; the (target, interface) pair is
+        // one semantic conformance and must register exactly once.
+        const pairKey: string = `${witness.targetType}|${witness.interfaceType}`;
+        if (this.registeredAmuConformancePairs.has(pairKey)) {
+          continue;
+        }
+        this.registeredAmuConformancePairs.add(pairKey);
+        this.vtableBuilder.registerConformance(
+          witness.targetType,
+          witness.interfaceType,
+          resolvedModule.namespace,
+        );
+      }
+    }
+  }
+
+  /**
+   * The workspace package a resolved module belongs to, by its top-level
+   * DefIds.
+   *
+   * @param resolved - The resolved module.
+   * @returns `ok(name)`, or `notFound` when it cannot be proven.
+   */
+  private packageNameForModule(resolved: ResolvedModule): LookupResult<string> {
+    for (const defId of resolved.topLevelDefIds) {
+      const homeRes: LookupResult<string> = this.packageNameForDefId(defId);
+      if (homeRes.ok) {
+        return homeRes;
+      }
+    }
+    return notFound<string>();
+  }
+
+  /**
+   * The workspace package whose module declares `defId`.
+   *
+   * Walks the session's DefId→module index (top-level + extend-method
+   * ownership, mirroring {@link buildDefIdNamespaceIndex}) and then the
+   * workspace DAG's `moduleIds` membership. Nested declarations fall
+   * back to the `parentModule` chain in the DefTable.
+   *
+   * @param defId - The DefId to locate.
+   * @returns `ok(packageName)`, or `notFound` when the DefId has no
+   *   workspace home (builtin/intrinsic DefIds).
+   */
+  private packageNameForDefId(defId: DefId): LookupResult<string> {
+    const seen: Set<number> = new Set();
+    let current: DefId | null = defId;
+    while (current !== null && !seen.has(current)) {
+      seen.add(current);
+      const mid: ModuleId | undefined = this.defIdToOwningModuleId.get(current);
+      if (mid !== undefined) {
+        for (const pkg of this.workspaceDag.packages) {
+          if (pkg.moduleIds.includes(mid)) {
+            return ok<string, NotFound>(pkg.name);
+          }
+        }
+      }
+      const entry: SymbolEntry | undefined = this.defTable.lookup(current);
+      if (entry === undefined) {
+        break;
+      }
+      current = entry.parentModule;
+    }
+    return notFound<string>();
+  }
+
+  /**
+   * Mark conformance pairs whose vtable instances already live inside a
+   * reused package's object file as externally emitted (§18.5 item 5).
+   *
+   * Pair identity for the cross-session check is the mangled §17.8
+   * vtable-instance symbol (semantic module path + type/interface names),
+   * never the session-local DefId numerals the builder keys pairs by.
+   * A pair not found in any reused artifact's recorded symbols is left
+   * for ordinary fresh emission.
+   */
+  private markReusedPackageVtables(): void {
+    if (this.reusedPackages.size === 0) {
+      return;
+    }
+    for (const pair of this.vtableBuilder.registeredPairs) {
+      const nameRes: LookupResult<string> = this.vtableBuilder.vtableInstanceName(
+        pair.concreteDefId,
+        pair.interfaceDefId,
+      );
+      if (!nameRes.ok) {
+        continue;
+      }
+      for (const reused of this.reusedPackages.values()) {
+        if (reused.vtableSymbols.has(nameRes.value)) {
+          this.vtableBuilder.markPairExternallyEmitted(pair.concreteDefId, pair.interfaceDefId);
+          break;
+        }
+      }
+    }
+  }
+
+  /**
+   * The mangled §19 symbol of a specialization (memoized per mono key).
+   *
+   * @param mono - The specialized MonoIr result.
+   * @returns The mangled function symbol.
+   */
+  private mangledMonoSymbol(mono: MonoResult): string {
+    const memo: string | undefined = this.monoSymbolMemo.get(mono.key);
+    if (memo !== undefined) {
+      return memo;
+    }
+    const symbol: string = this.mangleMonoFunctionName(mono);
+    this.monoSymbolMemo.set(mono.key, symbol);
+    return symbol;
+  }
+
+  /**
+   * Whether this session's specialization is already DEFINED inside a
+   * reused package's object file (§18.5 item 5 duplicate-symbol guard).
+   *
+   * @param mono - The specialized MonoIr result.
+   * @returns `true` when the definition comes from a reused `.o`.
+   */
+  private monoSymbolRecordedInReusedArtifact(mono: MonoResult): boolean {
+    if (this.reusedPackages.size === 0) {
+      return false;
+    }
+    const symbol: string = this.mangledMonoSymbol(mono);
+    for (const reused of this.reusedPackages.values()) {
+      if (reused.monoSymbols.has(symbol)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Fail-closed sweep: after all translation units are emitted, every
+   * emit-worthy specialization must be either emitted or proven to live
+   * inside a reused package's artifact. Anything else would link as an
+   * undefined symbol — a silent broken binary — so it is a loud `F0908`
+   * ICE instead (Master Plan §17: codegen is a total function).
+   */
+  private sweepUnplacedSpecializations(): void {
+    if (this.aborted || this.engine.fatal) {
+      return;
+    }
+    for (const mono of this.specializedMonoResults) {
+      if (this.emittedMonoKeys.has(mono.key)) {
+        continue;
+      }
+      if (!this.shouldEmitSpecializedMono(mono) || mono.mir.body === null) {
+        continue;
+      }
+      if (this.monoSymbolRecordedInReusedArtifact(mono)) {
+        this.emittedMonoKeys.add(mono.key);
+        continue;
+      }
+      this.reportIce(
+        "F0908",
+        `${this.mangledMonoSymbol(mono)} (source DefId ${mono.sourceDefId as number}) was neither emitted into a fresh translation unit nor covered by a reused package artifact`,
+      );
+      return;
+    }
+  }
+
+  /**
+   * Compute the set of runtime-reachable function DefIds.
    *
    * Roots (functions emitted unconditionally, whose callees must
    * therefore have C symbols):
@@ -1395,12 +1992,12 @@ export class CCodegen {
         walkBody(closure.bodyMir);
       }
     }
-    // Root selection (code Gen improvement review Findings 1 and 7):
-    // - `--emit bin` on an executable workspace (Finding 7): the root
+    // Root selection:
+    // - `--emit bin` on an executable workspace: the root
     //   is `main` alone — everything else must be transitively reached
     //   (vtable witness methods above, mono bodies, and the GlobalRef
     //   walk supply the indirect edges).
-    // - every other configuration (Finding 1 default): every non-const
+    // - every other configuration (the default): every non-const
     //   runtime function is a root, so only compile-time-only `const
     //   fun` bodies can be withheld.
     const mainDefId: DefId | undefined = this.pruneUnreferencedFns
@@ -1472,6 +2069,62 @@ export class CCodegen {
     this.aborted = true;
     this.engine.emit(
       makeDiagnostic("fatal", code, codegenIceMessage(code, message), SYNTHETIC_SPAN, null),
+    );
+  }
+
+  /**
+   * Persist one emitted file, converting a disk-write failure into a
+   * fatal diagnostic (`CEmitter.writeCFile` half). Per
+   * Master Plan §1.3 / §3.3 the compiler never throws; per the same
+   * intercept discipline a failed emission must also never be silent —
+   * an unpersisted translation unit would resurface as a misleading
+   * gcc "file not found" or, worse, silently link a stale file left by
+   * a previous build.
+   *
+   * @param filePath - The absolute target path.
+   * @param content  - The file content.
+   */
+  private writeCFileOrDiagnose(filePath: string, content: string): void {
+    const res: Result<null, CFileWriteError> = writeCFile(filePath, content);
+    if (!res.ok) {
+      this.reportIoFailure(filePath, res.error.osMessage);
+    }
+  }
+
+  /**
+   * Persist one emitted file from a pre-built emitter (see
+   * {@link writeCFileOrDiagnose}).
+   *
+   * @param filePath - The absolute target path.
+   * @param emitter  - The sealed-file source emitter.
+   */
+  private writeEmitterOrDiagnose(filePath: string, emitter: CEmitter): void {
+    const res: Result<null, CFileWriteError> = writeEmitter(filePath, emitter);
+    if (!res.ok) {
+      this.reportIoFailure(filePath, res.error.osMessage);
+    }
+  }
+
+  /**
+   * Emit the fatal E0306 diagnostic for an emission I/O failure and
+   * abort the codegen session.
+   *
+   * @param filePath  - The path that could not be written.
+   * @param osMessage - The OS-level error message.
+   */
+  private reportIoFailure(filePath: string, osMessage: string): void {
+    if (this.aborted) {
+      return;
+    }
+    this.aborted = true;
+    this.engine.emit(
+      makeDiagnostic(
+        "fatal",
+        "E0306",
+        `emission failed for "${filePath}": ${osMessage}`,
+        SYNTHETIC_SPAN,
+        null,
+      ),
     );
   }
 
@@ -1672,13 +2325,13 @@ export class CCodegen {
    */
   private emitRuntimeHeaders(): void {
     const preludePath: string = outputFilePath(this.outputDir, PRELUDE_HEADER_NAME);
-    writeCFile(preludePath, generatePreludeHeader());
+    this.writeCFileOrDiagnose(preludePath, generatePreludeHeader(this.panicStrategy));
     this.hFiles.push(preludePath);
     const executorPath: string = outputFilePath(this.outputDir, EXECUTOR_HEADER_NAME);
-    writeCFile(executorPath, readExecutorHeader());
+    this.writeCFileOrDiagnose(executorPath, readExecutorHeader());
     this.hFiles.push(executorPath);
     const atomicsPath: string = outputFilePath(this.outputDir, ATOMICS_HEADER_NAME);
-    writeCFile(atomicsPath, readAtomicsHeader());
+    this.writeCFileOrDiagnose(atomicsPath, readAtomicsHeader());
     this.hFiles.push(atomicsPath);
   }
 
@@ -1695,7 +2348,7 @@ export class CCodegen {
    */
   private emitRuntimeDefinitionsC(): void {
     const runtimeCPath: string = outputFilePath(this.outputDir, RUNTIME_C_NAME);
-    writeCFile(runtimeCPath, generateRuntimeC());
+    this.writeCFileOrDiagnose(runtimeCPath, generateRuntimeC(this.panicStrategy));
     this.cFiles.push(runtimeCPath);
   }
 
@@ -1717,13 +2370,22 @@ export class CCodegen {
             const targetDefId: DefId | undefined = this.resolveTypePathDefId(
               conformDecl.targetType,
               resolvedModule,
+              rawMod.fileId,
             );
             const ifaceDefId: DefId | undefined = this.resolveTypePathDefId(
               conformDecl.ifaceType,
               resolvedModule,
+              rawMod.fileId,
             );
             if (targetDefId !== undefined && ifaceDefId !== undefined) {
-              this.vtableBuilder.registerConformance(targetDefId, ifaceDefId);
+              // The declaring module owns this pair's vtable
+              // emission (its TU defines the concrete methods the
+              // trampolines call).
+              this.vtableBuilder.registerConformance(
+                targetDefId,
+                ifaceDefId,
+                resolvedModule.namespace,
+              );
             }
           }
         }
@@ -1734,11 +2396,24 @@ export class CCodegen {
   /**
    * Resolve a `TypeNode` path to its DefId using the module's scope.
    *
+   * `fileId` extends the lookup with the declaring FILE's
+   * import scope (Spec §6.2 file-scoped imports). A `conform Point to
+   * Display` in a file that imports `Display` via `use std.{Display}`
+   * previously failed to resolve the interface (module-top scope only)
+   * — the pair was silently dropped from vtable registration and every
+   * subsequent concrete→`any Display` coercion then failed fail-closed
+   * F0903.
+   *
    * @param node        - The TypeNode (must be a Path).
    * @param resolved    - The resolved module (for scope lookup).
+   * @param fileId      - The declaring file's id (for its import scope).
    * @returns The DefId, or `undefined` if not resolvable.
    */
-  private resolveTypePathDefId(node: TypeNode, resolved: ResolvedModule): DefId | undefined {
+  private resolveTypePathDefId(
+    node: TypeNode,
+    resolved: ResolvedModule,
+    fileId?: number,
+  ): DefId | undefined {
     if (node.kind !== "Path") {
       const notPath: DefId | undefined = undefined;
       return notPath;
@@ -1750,6 +2425,21 @@ export class CCodegen {
       return emptyPath;
     }
     const lastSeg: string = path.segments[path.segments.length - 1]!.name;
+    // The declaring file's import scope wins, mirroring the §6.2 rule
+    // the name binder and body checker apply (file imports shadow the
+    // module-top namespace).
+    if (fileId !== undefined) {
+      const fileScope: Scope | null = resolved.fileImportScopes.get(fileId) ?? null;
+      const fileTypeBinding: ScopeBinding | null = fileScope?.lookupLocal("type", lastSeg) ?? null;
+      if (fileTypeBinding !== null) {
+        return fileTypeBinding.defId;
+      }
+      const fileValueBinding: ScopeBinding | null =
+        fileScope?.lookupLocal("value", lastSeg) ?? null;
+      if (fileValueBinding !== null) {
+        return fileValueBinding.defId;
+      }
+    }
     const typeBinding = resolved.moduleScope.lookupLocal("type", lastSeg);
     if (typeBinding !== null) {
       return typeBinding.defId;
@@ -1872,7 +2562,7 @@ export class CCodegen {
     emitter.appendBlank();
     emitter.appendDirective("endif /* ASTER_WORKSPACE_H */");
     const path: string = outputFilePath(this.outputDir, WORKSPACE_HEADER_NAME);
-    writeEmitter(path, emitter);
+    this.writeEmitterOrDiagnose(path, emitter);
     this.hFiles.push(path);
   }
 
@@ -1973,6 +2663,16 @@ export class CCodegen {
    * compute the typedef text for each type declaration.
    */
   private emitModuleTypedefs(emitter: CEmitter, resolved: ResolvedModule): void {
+    const previousTypedefModuleId: number | null = this.currentTypedefModuleId;
+    this.currentTypedefModuleId = resolved.moduleId;
+    try {
+      this.emitModuleTypedefsInner(emitter, resolved);
+    } finally {
+      this.currentTypedefModuleId = previousTypedefModuleId;
+    }
+  }
+
+  private emitModuleTypedefsInner(emitter: CEmitter, resolved: ResolvedModule): void {
     for (const defId of resolved.topLevelDefIds) {
       const entry: SymbolEntry | undefined = this.defTable.lookup(defId);
       if (entry === undefined) {
@@ -2005,6 +2705,21 @@ export class CCodegen {
       // Now emit the struct/enum/union's own typedef.
       const record = this.layout.layoutOf(typeId);
       if (this.layout.isEmitted(record.cTypeName)) {
+        continue;
+      }
+      // §17.25 opaque barrier: opaque types are emitted INCOMPLETE in the
+      // shared workspace header (the forward declaration of Pass 0 is the
+      // exact §17.25 external form `typedef struct X_s X;`); the complete
+      // shell is emitted ONLY in the defining module's translation unit by
+      // {@link emitModuleOpaqueDefinitions}.
+      if (entry.kind === "opaqueType") {
+        continue;
+      }
+      // §17.25: a composite embedding an opaque BY VALUE cannot be defined
+      // in the shared header either (its member would be incomplete there);
+      // its complete definition is deferred to the defining module's TU.
+      if (this.embedsOpaqueByValue(typeId)) {
+        this.deferTuTypedef(typeId, record, `TypeDef: ${entry.name} (DefId ${defId})`);
         continue;
       }
       this.layout.markEmitted(record.cTypeName);
@@ -2061,6 +2776,18 @@ export class CCodegen {
         this.emitDependentTypedefs(emitter, errTid);
         const resultRecord = this.layout.registerResultType(okTid, errTid);
         if (!this.layout.isEmitted(resultRecord.cTypeName)) {
+          // §17.25: a result union embedding an opaque (or an
+          // opaque-embedding payload) BY VALUE is deferred to the defining
+          // module's TU — the shared header keeps only the declaration
+          // surface, whose payload members may stay incomplete.
+          if (this.embedsOpaqueByValue(okTid) || this.embedsOpaqueByValue(errTid)) {
+            this.deferTuTypedef(
+              okTid,
+              resultRecord,
+              `Result struct for raises function: ${entry.name}`,
+            );
+            continue;
+          }
           this.layout.markEmitted(resultRecord.cTypeName);
           emitter.appendComment(`Result struct for raises function: ${entry.name}`);
           for (const line of resultRecord.typedefText!.split("\n")) {
@@ -2158,52 +2885,63 @@ export class CCodegen {
       if (specialized.mir.body === null) {
         continue;
       }
-      for (const local of specialized.mir.body.locals) {
-        const localRepr: TypeRepr = this.interner.resolve(local.type);
-        if (localRepr.kind === "Error") {
-          const monoEntry: SymbolEntry | undefined = this.defTable.lookup(specialized.sourceDefId);
-          const monoName: string = monoEntry?.name ?? "?";
-          this.reportIce(
-            "F0906",
-            `Error-typed MIR local _l${local.id} in monomorphized ${monoName} (DefId ${specialized.sourceDefId as number})`,
-          );
-          return;
-        }
-        if (localRepr.kind === "TypeVar" || this.layout.isGenericTemplateType(local.type)) {
-          const monoEntry: SymbolEntry | undefined = this.defTable.lookup(specialized.sourceDefId);
-          const monoName: string = monoEntry?.name ?? "?";
-          this.reportIce(
-            "F0907",
-            `generic-template MIR local _l${local.id} kind=${localRepr.kind} in monomorphized ${monoName} (DefId ${specialized.sourceDefId as number})`,
-          );
-          return;
-        }
-        this.emitDependentTypedefs(emitter, local.type);
-      }
-      for (const block of specialized.mir.body.blocks) {
-        for (const instr of block.instructions) {
-          this.emitInstrDependentTypedefs(emitter, instr);
-        }
-      }
-      for (const closure of specialized.closureSites) {
-        for (const local of closure.bodyMir.locals) {
+      const previousTypedefModuleId: number | null = this.currentTypedefModuleId;
+      const owningModule: number | undefined = this.owningModuleOf(specialized.sourceDefId);
+      this.currentTypedefModuleId = owningModule ?? previousTypedefModuleId;
+      try {
+        for (const local of specialized.mir.body.locals) {
+          const localRepr: TypeRepr = this.interner.resolve(local.type);
+          if (localRepr.kind === "Error") {
+            const monoEntry: SymbolEntry | undefined = this.defTable.lookup(
+              specialized.sourceDefId,
+            );
+            const monoName: string = monoEntry?.name ?? "?";
+            this.reportIce(
+              "F0906",
+              `Error-typed MIR local _l${local.id} in monomorphized ${monoName} (DefId ${specialized.sourceDefId as number})`,
+            );
+            return;
+          }
+          if (localRepr.kind === "TypeVar" || this.layout.isGenericTemplateType(local.type)) {
+            const monoEntry: SymbolEntry | undefined = this.defTable.lookup(
+              specialized.sourceDefId,
+            );
+            const monoName: string = monoEntry?.name ?? "?";
+            this.reportIce(
+              "F0907",
+              `generic-template MIR local _l${local.id} kind=${localRepr.kind} in monomorphized ${monoName} (DefId ${specialized.sourceDefId as number})`,
+            );
+            return;
+          }
           this.emitDependentTypedefs(emitter, local.type);
         }
-        for (const block of closure.bodyMir.blocks) {
+        for (const block of specialized.mir.body.blocks) {
           for (const instr of block.instructions) {
             this.emitInstrDependentTypedefs(emitter, instr);
           }
         }
-      }
-      for (const blk of specialized.asyncBlockSites) {
-        for (const local of blk.bodyMir.locals) {
-          this.emitDependentTypedefs(emitter, local.type);
-        }
-        for (const block of blk.bodyMir.blocks) {
-          for (const instr of block.instructions) {
-            this.emitInstrDependentTypedefs(emitter, instr);
+        for (const closure of specialized.closureSites) {
+          for (const local of closure.bodyMir.locals) {
+            this.emitDependentTypedefs(emitter, local.type);
+          }
+          for (const block of closure.bodyMir.blocks) {
+            for (const instr of block.instructions) {
+              this.emitInstrDependentTypedefs(emitter, instr);
+            }
           }
         }
+        for (const blk of specialized.asyncBlockSites) {
+          for (const local of blk.bodyMir.locals) {
+            this.emitDependentTypedefs(emitter, local.type);
+          }
+          for (const block of blk.bodyMir.blocks) {
+            for (const instr of block.instructions) {
+              this.emitInstrDependentTypedefs(emitter, instr);
+            }
+          }
+        }
+      } finally {
+        this.currentTypedefModuleId = previousTypedefModuleId;
       }
     }
   }
@@ -2267,6 +3005,321 @@ export class CCodegen {
   }
 
   /**
+   * Locate the ModuleId whose `topLevelDefIds` contain `defId` (the
+   * owning module for §17.25 deferral attribution). Cached; `undefined`
+   * when the DefId is not a top-level declaration of any resolved module.
+   *
+   * @param defId - The DefId to locate.
+   * @returns The owning ModuleId as a number, or `undefined`.
+   */
+  private owningModuleOf(defId: DefId): number | undefined {
+    const cached: number | undefined = this.defIdToOwningModule.get(defId);
+    if (cached !== undefined) {
+      return cached;
+    }
+    let found: number | undefined;
+    for (const [mid, resolved] of this.resolvedModules) {
+      if (resolved.topLevelDefIds.includes(defId)) {
+        found = mid;
+        break;
+      }
+    }
+    if (found !== undefined) {
+      this.defIdToOwningModule.set(defId, found);
+    }
+    return found;
+  }
+
+  /**
+   * Collect every type that `typeId` embeds BY VALUE (transitively),
+   * stopping at pointer-like forms (`Ptr` / `Ref` / `Span` / `Any` — a
+   * pointer member to an incomplete type is valid C, and the existential
+   * fat pointer holds only pointers) and at `Fn` (a function-POINTER
+   * typedef is declrable with incomplete parameter/return types; only
+   * calling through it requires completeness). Nominal composites
+   * recurse through their INSTANTIATED field types, cycle-safe over
+   * DefIds.
+   *
+   * @param typeId - The type to walk.
+   * @param seen   - Internal DefId cycle guard.
+   * @returns Every by-value embedded TypeId (including nominal composites
+   *          themselves, whose own typedef must also precede the container).
+   */
+  private collectByValueEmbeddedTypeIds(
+    typeId: import("../common/Types").TypeId,
+    seen: Set<string>,
+  ): import("../common/Types").TypeId[] {
+    const out: import("../common/Types").TypeId[] = [];
+    const walk = (tid: import("../common/Types").TypeId): void => {
+      const repr: TypeRepr = this.interner.resolve(tid);
+      switch (repr.kind) {
+        case "Opaque":
+          out.push(tid);
+          return;
+        case "Ptr":
+        case "Ref":
+        case "Span":
+        case "Any":
+        case "Fn":
+          // Pointer-shaped: a pointer member to an incomplete type is
+          // valid C, so no embedding propagates through these.
+          return;
+        case "Array":
+          walk(repr.elem);
+          return;
+        case "Tuple":
+          for (const elem of repr.elems) {
+            walk(elem);
+          }
+          return;
+        case "MutBypass":
+        case "Maybe":
+        case "Task":
+          walk(this.interner.intern(this.interner.resolve(this.innerTypeIdOf(repr))));
+          return;
+        case "Sum":
+          for (const arm of repr.arms) {
+            walk(arm);
+          }
+          return;
+        case "Struct":
+        case "Union": {
+          const key: string = `d${repr.defId as number}`;
+          if (seen.has(key)) {
+            return;
+          }
+          seen.add(key);
+          out.push(tid);
+          const sig: Signature = this.checker.signatureOf(repr.defId);
+          for (let fieldIndex: number = 0; fieldIndex < sig.fields.length; fieldIndex += 1) {
+            const field = sig.fields[fieldIndex]!;
+            const instantiated: TypeRepr = this.layout.instantiatedFieldType(
+              repr.defId,
+              repr.args,
+              field.ty,
+              fieldIndex,
+            );
+            walk(this.interner.intern(instantiated.kind === "Error" ? field.ty : instantiated));
+          }
+          return;
+        }
+        case "Enum":
+        case "EnumVariant": {
+          // Enum payloads live on the parent enum's signature (EnumVariant
+          // shares the parent enum's layout per Spec §8.5).
+          const enumDefId: DefId = repr.kind === "Enum" ? repr.defId : repr.enumDefId;
+          const key: string = `d${enumDefId as number}`;
+          if (seen.has(key)) {
+            return;
+          }
+          seen.add(key);
+          out.push(tid);
+          const sig: Signature = this.checker.signatureOf(enumDefId);
+          for (let fieldIndex: number = 0; fieldIndex < sig.fields.length; fieldIndex += 1) {
+            const field = sig.fields[fieldIndex]!;
+            const instantiated: TypeRepr = this.layout.instantiatedFieldType(
+              enumDefId,
+              repr.args,
+              field.ty,
+              fieldIndex,
+            );
+            walk(this.interner.intern(instantiated.kind === "Error" ? field.ty : instantiated));
+          }
+          return;
+        }
+        case "StructRecord":
+          for (const fieldTypeId of repr.fields.values()) {
+            walk(fieldTypeId);
+          }
+          return;
+        case "Primitive":
+        case "Never":
+        case "Void":
+        case "TypeVar":
+        case "Error":
+        default:
+          return;
+      }
+    };
+    walk(typeId);
+    return out;
+  }
+
+  /**
+   * §17.25 predicate: does `typeId`'s complete C definition embed an
+   * opaque type BY VALUE (transitively)? Such typedefs cannot live in
+   * the shared workspace header (the opaque is incomplete there) and are
+   * deferred to the defining module's translation unit.
+   *
+   * @param typeId - The type to test.
+   * @returns `true` when the type embeds an opaque by value.
+   */
+  private embedsOpaqueByValue(typeId: import("../common/Types").TypeId): boolean {
+    const embedded: readonly import("../common/Types").TypeId[] =
+      this.collectByValueEmbeddedTypeIds(typeId, new Set<string>());
+    for (const tid of embedded) {
+      if (this.interner.resolve(tid).kind === "Opaque") {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * §17.25: defer a typedef whose complete text embeds an opaque by value
+   * from the shared header to the defining module's translation unit.
+   * Deduplicated by cTypeName (first registration wins). No-ops (leaving
+   * the caller to emit into the header as before) when there is no
+   * current header-pass module context — the deferral machinery never
+   * silently DROPS a typedef.
+   *
+   * @param typeId  - The deferred typedef's own TypeId.
+   * @param record  - Its materialized CTypeRecord.
+   * @param comment - Optional leading comment label.
+   * @returns `true` when the typedef was deferred.
+   */
+  private deferTuTypedef(
+    typeId: import("../common/Types").TypeId,
+    record: import("./CTypeLayout").CTypeRecord,
+    comment: string | null,
+  ): boolean {
+    if (this.currentTypedefModuleId === null || record.typedefText === null) {
+      return false;
+    }
+    const existing: TuDeferredTypedef[] | undefined = this.tuOpaqueEmbeddedTypedefs.get(
+      this.currentTypedefModuleId,
+    );
+    if (existing !== undefined && existing.some((e) => e.cTypeName === record.cTypeName)) {
+      return true;
+    }
+    const entry: TuDeferredTypedef = {
+      cTypeName: record.cTypeName,
+      lines: record.typedefText.split("\n"),
+      comment,
+      depTypeIds: this.collectByValueEmbeddedTypeIds(typeId, new Set<string>()).filter(
+        (tid: import("../common/Types").TypeId): boolean => {
+          const repr: TypeRepr = this.interner.resolve(tid);
+          return (
+            repr.kind === "Opaque" ||
+            repr.kind === "Struct" ||
+            repr.kind === "Enum" ||
+            repr.kind === "EnumVariant" ||
+            repr.kind === "Union" ||
+            repr.kind === "StructRecord"
+          );
+        },
+      ),
+    };
+    if (existing !== undefined) {
+      existing.push(entry);
+    } else {
+      this.tuOpaqueEmbeddedTypedefs.set(this.currentTypedefModuleId, [entry]);
+    }
+    return true;
+  }
+
+  /**
+   * §17.25 opaque barrier — defining-module emission.
+   *
+   * Emits into the defining module's translation unit (before any
+   * function definitions):
+   *
+   *  1. the COMPLETE shell typedef of the module's own `opaque type`
+   *     declarations (the shared header keeps only the incomplete
+   *     `typedef struct X_s X;` external form), and
+   *  2. the complete definitions of every typedef the header pass
+   *     deferred because it embeds an opaque BY VALUE (dependency-first:
+   *     a deferred dependency's own definition is emitted before its
+   *     container).
+   *
+   * External translation units intentionally cannot see these complete
+   * forms: that IS the §17.25 representation barrier. A program that
+   * embeds a FOREIGN module's opaque by value fails loudly at the host C
+   * compiler (incomplete member/return type), which is the barrier doing
+   * its mandated job — never a silent wrong output.
+   *
+   * @param emitter - The defining module's TU emitter.
+   * @param resolved - The defining module.
+   */
+  private emitModuleOpaqueDefinitions(emitter: CEmitter, resolved: ResolvedModule): void {
+    const mid: number = resolved.moduleId;
+    // 1. Complete shells for the module's own opaque declarations.
+    for (const defId of resolved.topLevelDefIds) {
+      const entry: SymbolEntry | undefined = this.defTable.lookup(defId);
+      if (entry === undefined || entry.kind !== "opaqueType") {
+        continue;
+      }
+      const sig: Signature = this.checker.signatureOf(defId);
+      if (this.isUnspecializedGenericTemplate(sig)) {
+        continue;
+      }
+      const typeId = this.interner.intern(sig.selfType);
+      const selfRepr: TypeRepr = this.interner.resolve(typeId);
+      if (selfRepr.kind === "TypeVar") {
+        continue;
+      }
+      const record = this.layout.layoutOf(typeId);
+      if (!record.requiresTypedef || record.typedefText === null) {
+        continue;
+      }
+      if (this.layout.isEmitted(record.cTypeName)) {
+        continue;
+      }
+      this.layout.markEmitted(record.cTypeName);
+      emitter.appendComment(`TypeDef: ${entry.name} (DefId ${defId}) — defining-module form`);
+      for (const line of record.typedefText.split("\n")) {
+        emitter.appendRaw(line);
+      }
+      emitter.appendBlank();
+      this.typedefCount += 1;
+    }
+    // 2. Deferred opaque-embedding typedefs owned by this module.
+    const deferred: readonly TuDeferredTypedef[] | undefined =
+      this.tuOpaqueEmbeddedTypedefs.get(mid);
+    if (deferred === undefined || deferred.length === 0) {
+      return;
+    }
+    const emittedHere: Set<string> = new Set<string>();
+    const emitEntry = (entry: TuDeferredTypedef, visiting: Set<string>): void => {
+      if (emittedHere.has(entry.cTypeName) || visiting.has(entry.cTypeName)) {
+        return;
+      }
+      visiting.add(entry.cTypeName);
+      // Dependency-first: by-value embedded composites/shells that are
+      // themselves deferred (or this module's opaques) must precede.
+      for (const depTid of entry.depTypeIds) {
+        const depRepr: TypeRepr = this.interner.resolve(depTid);
+        if (depRepr.kind === "Opaque") {
+          continue; // same-module shells were emitted in step 1
+        }
+        const depRecord = this.layout.layoutOf(depTid);
+        const depEntry: TuDeferredTypedef | undefined = deferred.find(
+          (e) => e.cTypeName === depRecord.cTypeName,
+        );
+        if (depEntry !== undefined) {
+          emitEntry(depEntry, visiting);
+        }
+      }
+      if (this.layout.isEmitted(entry.cTypeName)) {
+        return;
+      }
+      this.layout.markEmitted(entry.cTypeName);
+      if (entry.comment !== null) {
+        emitter.appendComment(entry.comment);
+      }
+      for (const line of entry.lines) {
+        emitter.appendRaw(line);
+      }
+      emitter.appendBlank();
+      this.typedefCount += 1;
+      emittedHere.add(entry.cTypeName);
+    };
+    for (const entry of deferred) {
+      emitEntry(entry, new Set<string>());
+    }
+  }
+
+  /**
    * Recursively emit typedefs for a single TypeId and all of its
    * structural dependencies (field types, inner types, etc.).
    *
@@ -2303,6 +3356,22 @@ export class CCodegen {
       }
       const record = this.layout.layoutOf(typeId);
       if (this.layout.isEmitted(record.cTypeName) || this.visitingTypedefs.has(record.cTypeName)) {
+        return;
+      }
+      // §17.25 opaque barrier: an Opaque repr's complete shell is NEVER
+      // emitted from a dependency walk into the shared header — external
+      // translation units keep only the incomplete §17.25 forward
+      // declaration, and the defining module's TU carries the complete
+      // shell (emitted by {@link emitModuleOpaqueDefinitions}).
+      if (demandRepr.kind === "Opaque") {
+        return;
+      }
+      // §17.25: a typedef whose complete text embeds an opaque BY VALUE
+      // cannot be defined in the shared header (its member would be
+      // incomplete there) — defer its complete definition to the defining
+      // module's TU.
+      if (this.embedsOpaqueByValue(typeId)) {
+        this.deferTuTypedef(typeId, record, null);
         return;
       }
       this.visitingTypedefs.add(record.cTypeName);
@@ -3012,7 +4081,7 @@ export class CCodegen {
         for (const field of sig.fields) {
           const fieldNameBytes: string = this.internStringLiteral(field.name);
           emitter.appendLine(
-            `    { (aster_text_t){ (uint8_t*)${fieldNameBytes}, ${field.name.length} }, ${field.offset}, ${this.layout.layoutOf(this.interner.intern(field.ty)).sizeOf} },`,
+            `    { (aster_text_t){ (uint8_t*)${fieldNameBytes}, ${utf8ByteLength(field.name)} }, ${field.offset}, ${this.layout.layoutOf(this.interner.intern(field.ty)).sizeOf} },`,
           );
         }
         emitter.appendLine(`};`);
@@ -3020,7 +4089,9 @@ export class CCodegen {
       // 2. TypeInfo global (name + field_count + FieldInfo span).
       const typeNameBytes: string = this.internStringLiteral(entry.name);
       emitter.appendLine(`static const aster_TypeInfo_t ${typeInfoGlobalName} = {`);
-      emitter.appendLine(`    (aster_text_t){ (uint8_t*)${typeNameBytes}, ${entry.name.length} },`);
+      emitter.appendLine(
+        `    (aster_text_t){ (uint8_t*)${typeNameBytes}, ${utf8ByteLength(entry.name)} },`,
+      );
       emitter.appendLine(`    ${fieldCount},`);
       emitter.appendLine(`    (aster_FieldInfo_t*)${fieldInfoArrayName},`);
       emitter.appendLine(`    ${fieldCount},`);
@@ -3047,22 +4118,12 @@ export class CCodegen {
    * @returns A C string-literal expression (e.g. `"foo"`).
    */
   private internStringLiteral(text: string): string {
-    // Emit as a C string literal with hex-escapes for non-printable
-    // characters. The text is a Unicode scalar sequence; for the
-    // common case (ASCII identifiers used as field/type names) we
-    // emit the raw bytes. For non-ASCII, we emit `\xNN` escapes.
-    let result: string = '"';
-    for (let i: number = 0; i < text.length; i++) {
-      const code: number = text.charCodeAt(i);
-      if (code >= 0x20 && code < 0x7f && code !== 0x22 && code !== 0x5c) {
-        result += text.charAt(i);
-      } else {
-        const hex: string = code.toString(16).padStart(2, "0");
-        result += `\\x${hex}`;
-      }
-    }
-    result += '"';
-    return result;
+    // Emit as a C string literal via the shared UTF-8 byte escaper
+    // (three-digit octal escapes for non-printable bytes). Encoding to
+    // UTF-8 first keeps non-BMP identifiers correct, and octal escapes
+    // cannot merge with a following hex-digit byte the way `\xNN`
+    // escapes can under C's longest-match hex-escape rule.
+    return escapeCStringLiteral(text);
   }
 
   /**
@@ -3308,13 +4369,17 @@ export class CCodegen {
    *  6. Closure env structs and async state machines.
    *  7. String-literal pools (at file scope, not function scope).
    */
-  private emitModuleTranslationUnit(moduleId: ModuleId, _pkg: WorkspaceDagPackage): void {
-    void _pkg;
+  private emitModuleTranslationUnit(moduleId: ModuleId, pkg: WorkspaceDagPackage): void {
     const moduleEntry: ModuleEntry | undefined = this.workspace.getModule(moduleId);
     if (moduleEntry === undefined) {
       return;
     }
-    // Master Plan §17 Issue 6: clear accumulated closure
+    // §18.5 item 5 per-TU artifact recording: snapshot what this TU
+    // defines so the driver's manifest can prove the package's artifacts
+    // (mono symbols + vtable instances) on the next reuse build.
+    this.currentTuMonoSymbols = new Set<string>();
+    this.currentTuVtableSymbolStart = this.vtableBuilder.definedInstanceSymbols.length;
+    // Master Plan §17: clear accumulated closure
     // sites from any previously-emitted translation unit so this module's
     // `.c` file only contains closures registered while lowering its own
     // function bodies. Without this, dead foreign closure bodies (e.g. a
@@ -3322,7 +4387,7 @@ export class CCodegen {
     // primary module's translation unit.
     this.closureLowering.resetForModule();
     this.asyncLowering.resetForModule();
-    // Finding 9 item 2: one content-deduplicated literal pool per TU.
+    // One content-deduplicated literal pool per TU.
     // Every CExprLowering constructed below (prescan + real emission)
     // registers into it; definitions flush at TU top from the prescan.
     const tuLiteralPool: WorkspaceLiteralPool = new WorkspaceLiteralPool(moduleEntry.namespace);
@@ -3344,13 +4409,23 @@ export class CCodegen {
     emitter.appendBlank();
     if (resolved === undefined) {
       emitter.appendComment("No resolved module registered for this ID.");
-      writeEmitter(
-        outputFilePath(this.outputDir, `${this.sanitizeFileName(moduleEntry.namespace)}.c`),
-        emitter,
+      const stubPath: string = outputFilePath(
+        this.outputDir,
+        `${this.sanitizeFileName(moduleEntry.namespace)}.c`,
       );
+      this.writeEmitterOrDiagnose(stubPath, emitter);
+      this.cFiles.push(stubPath);
+      this.recordTuPackageArtifact(pkg, moduleEntry.namespace, stubPath);
       this.tuLiteralPool = null;
       return;
     }
+    // §17.25 opaque barrier — defining-module forms. The complete shells
+    // of this module's own `opaque type` declarations and the complete
+    // definitions of every typedef that embeds an opaque BY VALUE live
+    // ONLY here (the shared header keeps the incomplete external forms),
+    // before any const/static or function definition that can reference
+    // them.
+    this.emitModuleOpaqueDefinitions(emitter, resolved);
     // Pass 1: emit all top-level const/static definitions.
     this.emitModuleConstStaticDefinitions(emitter, resolved);
     // Pass 2: collect string-literal pools from every function FIRST,
@@ -3443,6 +4518,14 @@ export class CCodegen {
         if (this.emittedMonoKeys.has(mono.key)) {
           continue;
         }
+        // §18.5 item 5: a specialization whose §19 definition already
+        // lives inside a reused package's `.o` is never re-emitted — a
+        // second definition would be a duplicate-symbol link failure.
+        if (this.monoSymbolRecordedInReusedArtifact(mono)) {
+          this.emittedMonoKeys.add(mono.key);
+          progress = true;
+          continue;
+        }
         if (!this.shouldEmitSpecializedMono(mono)) {
           this.emittedMonoKeys.add(mono.key);
           continue;
@@ -3451,13 +4534,15 @@ export class CCodegen {
         const isOwnModule: boolean = monoNs === moduleEntry.namespace;
         const isOrphan: boolean =
           (!this.isModuleNamespaceEmitted(monoNs) || this.emittedModuleNamespaces.has(monoNs)) &&
-          _pkg.name === this.workspaceDag.rootPackage;
+          pkg.name === this.workspaceDag.rootPackage;
         if (!isOwnModule && !isOrphan) {
           continue;
         }
         this.emittedMonoKeys.add(mono.key);
         progress = true;
         this.emitMonoFunctionDefinition(bodyEmitter, mono, moduleEntry, boundIfaceCallees);
+        // Record the §19 symbol this TU now defines (manifest metadata).
+        this.currentTuMonoSymbols?.add(this.mangledMonoSymbol(mono));
       }
     }
     // Pass 3b: stubs for residual Tier 2/3 interface-method calls on
@@ -3467,7 +4552,7 @@ export class CCodegen {
     // emitter so they appear BEFORE the buffered function bodies. This
     // ensures closure env struct typedefs and exec function definitions
     // are visible to the function bodies that reference them.
-    this.vtableBuilder.emitAll(emitter);
+    this.vtableBuilder.emitAll(emitter, moduleEntry.namespace);
     this.closureLowering.emitAll(emitter);
     this.asyncLowering.emitAll(emitter);
     // Flush the buffered function bodies AFTER the closure/vtable/async
@@ -3476,7 +4561,7 @@ export class CCodegen {
     if (bodyText.length > 0) {
       emitter.appendRaw(bodyText);
     }
-    // Update the vtable/trampoline counts from the builders (Issue 10).
+    // Update the vtable/trampoline counts from the builders.
     // The vtableBuilder emits vtables for every registered conformance
     // pair; the counts are reported in the E9009 summary.
     this.vtableCount += this.vtableBuilder.emittedVtableCount;
@@ -3490,11 +4575,57 @@ export class CCodegen {
     }
     const fileName: string = `${this.sanitizeFileName(moduleEntry.namespace)}.c`;
     const filePath: string = outputFilePath(this.outputDir, fileName);
-    writeEmitter(filePath, emitter);
+    this.writeEmitterOrDiagnose(filePath, emitter);
     this.cFiles.push(filePath);
     this.emittedModuleNamespaces.add(moduleEntry.namespace);
-    // The shared literal pool is scoped to this TU (Finding 9 item 2).
+    this.recordTuPackageArtifact(pkg, moduleEntry.namespace, filePath);
+    // The shared literal pool is scoped to this TU.
     this.tuLiteralPool = null;
+  }
+
+  /**
+   * Record one translation unit's emission metadata into the per-package
+   * artifact list consumed by the driver's §18.5 item 5 manifest.
+   *
+   * @param pkg       - The workspace package owning the translation unit.
+   * @param namespace - The emitting module's namespace (unused today; kept
+   *                    for per-module attribution debugging).
+   * @param filePath  - The `.c` file just written.
+   */
+  private recordTuPackageArtifact(
+    pkg: WorkspaceDagPackage,
+    namespace: string,
+    filePath: string,
+  ): void {
+    void namespace;
+    const monoSymbols: readonly string[] = this.currentTuMonoSymbols
+      ? [...this.currentTuMonoSymbols]
+      : [];
+    const vtableSymbols: readonly string[] = this.vtableBuilder.definedInstanceSymbols.slice(
+      this.currentTuVtableSymbolStart,
+    );
+    const existing: CodegenPackageArtifact | undefined = this.packageArtifacts.find(
+      (a: CodegenPackageArtifact): boolean => a.packageName === pkg.name,
+    );
+    if (existing !== undefined) {
+      // Several modules can share a package; merge into one entry.
+      const merged: CodegenPackageArtifact = {
+        packageName: existing.packageName,
+        cFiles: [...existing.cFiles, filePath],
+        monoSymbols: [...existing.monoSymbols, ...monoSymbols],
+        vtableSymbols: [...existing.vtableSymbols, ...vtableSymbols],
+      };
+      const idx: number = this.packageArtifacts.indexOf(existing);
+      this.packageArtifacts[idx] = merged;
+    } else {
+      this.packageArtifacts.push({
+        packageName: pkg.name,
+        cFiles: [filePath],
+        monoSymbols,
+        vtableSymbols,
+      });
+    }
+    this.currentTuMonoSymbols = null;
   }
 
   /**
@@ -3537,7 +4668,7 @@ export class CCodegen {
       }
       // Codegen-only cleanup on a clone — never mutate mir_of / AMU MIR.
       // The clone first receives the conservative @inline expansion
-      // (Finding 8) and the precomputed CTFE folds (Finding 2).
+      // and the precomputed CTFE folds.
       const cleanedBody: MirBody = cleanupMirBody(
         this.prepareCloneForEmission(mirFunc.body, defId),
         this.interner,
@@ -3564,7 +4695,16 @@ export class CCodegen {
           resultTypeId?: TypeId,
           calleeFnType?: TypeId,
         ) => this.resolveMonoCalleeName(calleeDefId, argTypeIds, resultTypeId, calleeFnType),
-        null,
+        // The prescan must resolve interface-method
+        // callees EXACTLY like the real pass. Passing `null` here made
+        // every Tier-3 bound call (`T + T` desugared through `T: Add[T]`)
+        // record as a bound interface callee, and the forward-decl
+        // emitter then tried to prototype the GENERIC method signature
+        // (`Self`/`Output` Opaques) — F0907 on signatures that can never
+        // be prototyped. The real pass resolves these concretely; the
+        // prescan must not manufacture residuals.
+        (ifaceMethodDefId: DefId, ifaceDefId: DefId, recvTypeId: TypeId) =>
+          this.resolveConcreteMethodName(ifaceMethodDefId, ifaceDefId, recvTypeId),
         this.tuLiteralPool,
       );
       this.wireFunctionItemTrampolines(expr);
@@ -3575,7 +4715,7 @@ export class CCodegen {
         this.defTable,
         cleanedFunc,
         expr,
-        new CPanicUnwind(false, "void", this.cleanupCounter),
+        new CPanicUnwind(false, "void", this.cleanupCounter, this.panicStrategy),
         new Map(),
         this.checker.signatureOf(defId).returnType,
         this.interner,
@@ -3597,6 +4737,9 @@ export class CCodegen {
       );
       // Walk the MIR body to intern every string literal and collect
       // bound interface method callees for forward-declaration.
+      // Prescan mode — skip emission-only argument coercions
+      // (their fail-closed gates require the real pass's collaborators).
+      stmt.prescanMode = true;
       stmt.lowerBody(new CEmitter(), cleanedBody);
       for (const ifaceMethodDefId of expr.getBoundInterfaceCallees()) {
         prescanIfaceCallees.add(ifaceMethodDefId);
@@ -3610,7 +4753,7 @@ export class CCodegen {
           }
           this.stringLiteralCount += count;
         }
-        // With the shared TU pool (Finding 9 item 2) this flushes only
+        // With the shared TU pool this flushes only
         // the content-deduplicated definitions not yet written; the
         // deduped total is accounted once after the walk below.
         expr.emitStringLiteralPool(emitter);
@@ -3663,7 +4806,13 @@ export class CCodegen {
             resultTypeId?: TypeId,
             calleeFnType?: TypeId,
           ) => this.resolveMonoCalleeName(calleeDefId, argTypeIds, resultTypeId, calleeFnType),
-          null,
+          // Prescan parity with the real pass:
+          // resolve interface-method callees concretely here too, so the
+          // prescan never records a callee the real pass resolves — the
+          // forward-decl emitter cannot prototype generic interface
+          // method signatures (`Self`/`Output` Opaques).
+          (ifaceMethodDefId: DefId, ifaceDefId: DefId, recvTypeId: TypeId) =>
+            this.resolveConcreteMethodName(ifaceMethodDefId, ifaceDefId, recvTypeId),
           this.tuLiteralPool,
         );
         this.wireFunctionItemTrampolines(expr);
@@ -3674,7 +4823,7 @@ export class CCodegen {
           this.defTable,
           cleanedFunc,
           expr,
-          new CPanicUnwind(false, "void", this.cleanupCounter),
+          new CPanicUnwind(false, "void", this.cleanupCounter, this.panicStrategy),
           new Map(),
           this.specializedMonoReturnType(mono),
           this.interner,
@@ -3695,6 +4844,9 @@ export class CCodegen {
           mono.asyncBlockSites,
           null,
         );
+        // Prescan mode — skip emission-only argument coercions
+        // (their fail-closed gates require the real pass's collaborators).
+        stmt.prescanMode = true;
         stmt.lowerBody(new CEmitter(), cleanedBody);
         for (const ifaceMethodDefId of expr.getBoundInterfaceCallees()) {
           prescanIfaceCallees.add(ifaceMethodDefId);
@@ -3713,7 +4865,7 @@ export class CCodegen {
       }
     }
     if (this.tuLiteralPool !== null) {
-      // Finding 9 item 2: account the deduped entry count once per TU.
+      // Account the deduped entry count once per TU.
       this.stringLiteralCount += this.tuLiteralPool.entryCount;
       this.tuLiteralPool.emitPendingDefinitions(emitter);
     } else if (anyLiterals) {
@@ -3748,6 +4900,17 @@ export class CCodegen {
       }
     };
     const walkMirBody = (body: MirBody): void => {
+      // A global-alias local (Master Plan §17.18) renders as
+      // the raw mangled global symbol at C codegen — every projection
+      // rooted at it (`P.a`, `S.field = x`) is a direct symbolic
+      // reference to the global's storage object. The definition MUST
+      // be emitted or the TU fails to link. (Const(GlobalRef)
+      // operands, the other reference form, are handled below.)
+      for (const local of body.locals) {
+        if (local.globalDefId !== undefined) {
+          referenced.add(local.globalDefId);
+        }
+      }
       for (const block of body.blocks) {
         for (const instr of block.instructions) {
           this.walkInstrForGlobalRef(instr, walkOperand);
@@ -4005,14 +5168,101 @@ export class CCodegen {
       }
       case "Bool":
         return { ok: true, expr: metaValue.b ? "1" : "0" };
+      case "Float": {
+        // IEEE 754 initializers are emitted as the exact decimal
+        // round-trip of the folded value: `Number.prototype.toString`
+        // produces the shortest string that parses back to the same
+        // double, so the C compiler reconstructs the exact value. F32
+        // initializers are rounded to single precision first and carry
+        // the `f` suffix so the C literal has float type.
+        const cTypeId: import("../common/Types").TypeId = this.interner.intern(declType);
+        const floatRecord = this.layout.layoutOf(cTypeId);
+        const floatCTypeName: string = floatRecord.cTypeName;
+        const isF32Literal: boolean = floatCTypeName === "float";
+        const raw: number = isF32Literal ? Math.fround(metaValue.value) : metaValue.value;
+        if (!Number.isFinite(raw) || Object.is(raw, -0)) {
+          // C has no literal for NaN/±Infinity, and a `-0` initializer
+          // would lose its sign bit when printed as `0` — both shapes
+          // cannot be materialized as a plain C constant literal.
+          this.engine.emit(
+            makeDiagnostic(
+              "fatal",
+              "E0605",
+              `internal compiler error: float initializer ${String(metaValue.value)} for '${entryName}' cannot be materialized as an exact C literal (non-finite or negative zero)`,
+              SYNTHETIC_SPAN,
+              null,
+            ),
+          );
+          return { ok: false, expr: "" };
+        }
+        const lit: string = String(raw);
+        if (isF32Literal) {
+          return { ok: true, expr: `((float)(${lit}f))` };
+        }
+        if (floatCTypeName === "double") {
+          return { ok: true, expr: `((double)(${lit}))` };
+        }
+        this.engine.emit(
+          makeDiagnostic(
+            "fatal",
+            "E0605",
+            `internal compiler error: float initializer for non-float C type ${floatCTypeName} of '${entryName}'`,
+            SYNTHETIC_SPAN,
+            null,
+          ),
+        );
+        return { ok: false, expr: "" };
+      }
       case "Unit":
         return { ok: true, expr: "{0}" };
       case "Text": {
+        // Const-definition position: when
+        // the declared type is the Text fat-pointer struct
+        // (`aster_text_t`), the initializer must be the FULL span
+        // literal `{ .data_ptr, .len }` — a bare C string only fits a
+        // raw pointer. The literal has static storage in C, so the
+        // inline escaped string is the pointer's initializer.
+        const textRecord = this.layout.layoutOf(this.interner.intern(declType));
+        // `Text` layouts as the canonical `aster_text_t` OR as a direct
+        // `Span[U8]` instantiation (`aster_span_uint8_t_t`) depending on
+        // how the declaration resolved — both are the same fat-pointer
+        // struct with `data_ptr` / `len` fields.
+        const textIsSpan: boolean =
+          textRecord.repr.kind === "Span" ||
+          textRecord.cTypeName === "aster_text_t" ||
+          textRecord.cTypeName === "aster_bytes_t" ||
+          textRecord.cTypeName.startsWith("aster_span_");
+        if (textIsSpan) {
+          const lit: string = this.internStringLiteral(metaValue.s);
+          return {
+            ok: true,
+            expr: `((${textRecord.cTypeName}){ .data_ptr = (uint8_t*)(void*)${lit}, .len = (size_t)${utf8ByteLength(metaValue.s)} })`,
+          };
+        }
         const cStr: string = this.internStringLiteral(metaValue.s);
         return { ok: true, expr: cStr };
       }
       case "Bytes": {
+        // Const-definition position: when
+        // the declared type is the Bytes fat-pointer struct
+        // (`aster_bytes_t`), emit the full `{ .data_ptr, .len }` span
+        // literal with the byte sequence escaped verbatim (octal
+        // escapes; embedded NUL preserved) — a bare C string or a
+        // brace byte-list is invalid C for the struct.
         const bytes: Uint8Array = metaValue.data;
+        const bytesRecord = this.layout.layoutOf(this.interner.intern(declType));
+        const bytesIsSpan: boolean =
+          bytesRecord.repr.kind === "Span" ||
+          bytesRecord.cTypeName === "aster_bytes_t" ||
+          bytesRecord.cTypeName === "aster_text_t" ||
+          bytesRecord.cTypeName.startsWith("aster_span_");
+        if (bytesIsSpan) {
+          const lit: string = bytes.length === 0 ? '""' : escapeCStringBytes(bytes);
+          return {
+            ok: true,
+            expr: `((${bytesRecord.cTypeName}){ .data_ptr = (uint8_t*)(void*)${lit}, .len = (size_t)${bytes.length} })`,
+          };
+        }
         if (bytes.length === 0) {
           return { ok: true, expr: "{0}" };
         }
@@ -4023,9 +5273,33 @@ export class CCodegen {
         return { ok: true, expr: `{ ${elems.join(", ")} }` };
       }
       case "Array": {
+        // Typed recursive initializer printer: the CTFE folds
+        // array ELEMENTS and positional struct AGGREGATES into one Array
+        // MetaValue. Lowering each item with the OUTER declared type made
+        // nested Text/Bytes/composite items emit bare C strings where the
+        // item's own type needs a `{ .data_ptr, .len }` fat-pointer
+        // literal (gcc either rejects the initializer or — worse, via
+        // brace elision — silently binds the values to the wrong members:
+        // A/B-probed, `Rec { name: "hello", size: 42 }` read back
+        // `R.size == 0`). Each item now recurses with its OWN declared
+        // type derived from the aggregate's layout: array/span element
+        // type, or the struct's positional field types. Any arity
+        // mismatch or unsupported aggregate shape is a LOUD ICE — never
+        // a silent positional fallback.
+        const itemTypes: LookupResult<readonly import("../common/Types").TypeRepr[]> =
+          this.aggregateItemTypes(declType, metaValue.items.length, entryName);
+        if (!itemTypes.ok) {
+          return { ok: false, expr: "" };
+        }
         const elems: string[] = [];
-        for (const item of metaValue.items) {
-          const lowered = this.lowerMetaValueToCLiteral(item, declType, defId, entryName);
+        for (let i: number = 0; i < metaValue.items.length; i++) {
+          const item: MetaValue = metaValue.items[i]!;
+          const lowered = this.lowerMetaValueToCLiteral(
+            item,
+            itemTypes.value[i]!,
+            defId,
+            entryName,
+          );
           if (!lowered.ok) {
             return { ok: false, expr: "" };
           }
@@ -4033,6 +5307,34 @@ export class CCodegen {
         }
         if (elems.length === 0) {
           return { ok: true, expr: "{0}" };
+        }
+        // §17.12 array storage: a fixed-size `[T; N]` is the wrapper
+        // struct `{ T _data[N]; }` — the element list must initialize the
+        // `_data` member (the body-side Aggregate lowering uses the same
+        // `._data` form; a bare `{ e0, e1, ... }` only brace-elides
+        // reliably for scalar elements and BREAKS for composite ones —
+        // gcc "extra brace group at end of initializer"). A `Span[T]`
+        // declared type is NOT materializable here: its fat-pointer
+        // storage needs a .rodata backing symbol the const printer does
+        // not mint, so it fails loud (E0605) instead of emitting an
+        // invalid positional initializer.
+        if (declType.kind === "Array") {
+          return {
+            ok: true,
+            expr: `{ ._data = { ${elems.join(", ")} } }`,
+          };
+        }
+        if (declType.kind === "Span") {
+          this.engine.emit(
+            makeDiagnostic(
+              "fatal",
+              "E0605",
+              `internal compiler error: Span-typed const/static '${entryName}' cannot be materialized as a C initializer — Span storage is a fat pointer requiring a .rodata backing symbol`,
+              SYNTHETIC_SPAN,
+              null,
+            ),
+          );
+          return { ok: false, expr: "" };
         }
         return { ok: true, expr: `{ ${elems.join(", ")} }` };
       }
@@ -4097,6 +5399,145 @@ export class CCodegen {
         return { ok: false, expr: "" };
       }
     }
+  }
+
+  /**
+   * Per-item declared types for an Array-shaped MetaValue initializer
+   * (the typed recursive initializer printer).
+   *
+   * The CTFE folds both array ELEMENTS and positional struct AGGREGATES
+   * into the same `Array` MetaValue shape, so the item type cannot be the
+   * outer declared type — it must come from the aggregate's own layout:
+   *
+   * - `Array[T; N]` / `Span[T]` declared type → every item is `T` (a
+   *   fixed-length `Array[T; N]` whose folded item count differs from `N`
+   *   is a loud ICE — the fold cannot be rendered faithfully).
+   * - Nominal struct declared type → item `i` takes field `i`'s resolved
+   *   field type (positional aggregate; arity mismatch is a loud ICE).
+   * - Anything else (enums, interfaces, opaque, primitives) is not a
+   *   legal aggregate-initializer shape here — loud ICE.
+   *
+   * Every failure path emits a fatal E0605 before returning `err` — the
+   * printer never falls back to positional lowering with a wrong type.
+   *
+   * @param declType  - The aggregate's declared `TypeRepr`.
+   * @param itemCount - Folded item count in the MetaValue.
+   * @param entryName - The const/static name (for the diagnostic).
+   * @returns `ok` with the per-item `TypeRepr`s, or `err` after a fatal
+   *   diagnostic.
+   */
+  private aggregateItemTypes(
+    declType: import("../common/Types").TypeRepr,
+    itemCount: number,
+    entryName: string,
+  ): LookupResult<readonly import("../common/Types").TypeRepr[]> {
+    if (declType.kind === "Array") {
+      if (declType.length !== BigInt(itemCount)) {
+        this.engine.emit(
+          makeDiagnostic(
+            "fatal",
+            "E0605",
+            `internal compiler error: array initializer for '${entryName}' has ${itemCount} folded item(s) but the declared type holds ${declType.length} — the CTFE fold cannot be rendered faithfully`,
+            SYNTHETIC_SPAN,
+            null,
+          ),
+        );
+        return notFound<readonly import("../common/Types").TypeRepr[]>();
+      }
+      const elem: import("../common/Types").TypeRepr = this.interner.resolve(declType.elem);
+      const itemTypes: import("../common/Types").TypeRepr[] = [];
+      for (let i: number = 0; i < itemCount; i++) {
+        itemTypes.push(elem);
+      }
+      return ok<readonly import("../common/Types").TypeRepr[], NotFound>(itemTypes);
+    }
+    if (declType.kind === "Span") {
+      const elem: import("../common/Types").TypeRepr = this.interner.resolve(declType.elem);
+      const itemTypes: import("../common/Types").TypeRepr[] = [];
+      for (let i: number = 0; i < itemCount; i++) {
+        itemTypes.push(elem);
+      }
+      return ok<readonly import("../common/Types").TypeRepr[], NotFound>(itemTypes);
+    }
+    if (declType.kind === "StructRecord") {
+      // A folded structural record (Spec §4.5) renders as a positional
+      // C initializer over the record's CANONICAL (alphabetical) field
+      // order — the same order layoutStructRecord emits C members in
+      // and the MIR Aggregate assembles field operands in, so item i
+      // initializes the i-th C member.
+      const canonicalNames: string[] = Array.from(declType.fields.keys()).sort();
+      if (canonicalNames.length !== itemCount) {
+        this.engine.emit(
+          makeDiagnostic(
+            "fatal",
+            "E0605",
+            `internal compiler error: aggregate initializer for '${entryName}' has ${itemCount} folded item(s) but the structural record declares ${canonicalNames.length} field(s)`,
+            SYNTHETIC_SPAN,
+            null,
+          ),
+        );
+        return notFound<readonly import("../common/Types").TypeRepr[]>();
+      }
+      const fieldReprs: import("../common/Types").TypeRepr[] = [];
+      for (const name of canonicalNames) {
+        const fieldTypeId: TypeId | undefined = declType.fields.get(name);
+        if (fieldTypeId === undefined) {
+          this.engine.emit(
+            makeDiagnostic(
+              "fatal",
+              "E0605",
+              `internal compiler error: structural record field '${name}' of '${entryName}' has no resolved type`,
+              SYNTHETIC_SPAN,
+              null,
+            ),
+          );
+          return notFound<readonly import("../common/Types").TypeRepr[]>();
+        }
+        fieldReprs.push(this.interner.resolve(fieldTypeId));
+      }
+      return ok<readonly import("../common/Types").TypeRepr[], NotFound>(fieldReprs);
+    }
+    const nomRes: LookupResult<DefId> = this.nominalDefIdOfRepr(declType);
+    if (nomRes.ok) {
+      const sig: Signature = this.checker.signatureOf(nomRes.value);
+      if (sig.kind === "struct" || sig.kind === "union") {
+        // FieldInfo.ty is already the resolved field TypeRepr.
+        const fieldReprs: import("../common/Types").TypeRepr[] = sig.fields.map((f) => f.ty);
+        if (fieldReprs.length !== itemCount) {
+          this.engine.emit(
+            makeDiagnostic(
+              "fatal",
+              "E0605",
+              `internal compiler error: aggregate initializer for '${entryName}' has ${itemCount} folded item(s) but the struct declares ${fieldReprs.length} field(s)`,
+              SYNTHETIC_SPAN,
+              null,
+            ),
+          );
+          return notFound<readonly import("../common/Types").TypeRepr[]>();
+        }
+        return ok<readonly import("../common/Types").TypeRepr[], NotFound>(fieldReprs);
+      }
+      this.engine.emit(
+        makeDiagnostic(
+          "fatal",
+          "E0605",
+          `internal compiler error: aggregate initializer for '${entryName}' has nominal kind ${sig.kind}, which cannot be rendered as a positional C initializer`,
+          SYNTHETIC_SPAN,
+          null,
+        ),
+      );
+      return notFound<readonly import("../common/Types").TypeRepr[]>();
+    }
+    this.engine.emit(
+      makeDiagnostic(
+        "fatal",
+        "E0605",
+        `internal compiler error: aggregate initializer for '${entryName}' has non-aggregate declared type — no per-item type can be derived`,
+        SYNTHETIC_SPAN,
+        null,
+      ),
+    );
+    return notFound<readonly import("../common/Types").TypeRepr[]>();
   }
 
   /**
@@ -4195,7 +5636,7 @@ export class CCodegen {
     emitter.appendComment(`Function: ${entry.name} (DefId ${defId})`);
     // Emit the function signature with named parameters (NON-static).
     const paramNames: string[] = sig.params.map(
-      (_p, i) => `${paramTypes[i]!} _arg${i} __attribute__((unused))`,
+      (_p, i) => `${paramTypes[i]!} _arg${i} ASTER_UNUSED`,
     );
     const paramDecls: string = paramNames.length > 0 ? paramNames.join(", ") : "void";
     emitter.beginBlock(`${returnType} ${mangledName}(${paramDecls})`);
@@ -4223,7 +5664,12 @@ export class CCodegen {
     this.wireFunctionItemTrampolines(expr);
     const returnsValue: boolean =
       (sig.returnType !== null && sig.returnType.kind !== "Void") || sig.raises.length > 0;
-    const panic: CPanicUnwind = new CPanicUnwind(returnsValue, returnType, this.cleanupCounter);
+    const panic: CPanicUnwind = new CPanicUnwind(
+      returnsValue,
+      returnType,
+      this.cleanupCounter,
+      this.panicStrategy,
+    );
     this.cleanupCounter += 1;
     const stmt: CStmtLowering = new CStmtLowering(
       this.interner,
@@ -4257,6 +5703,17 @@ export class CCodegen {
       returnType !== "aster_Void_ret_t" &&
       !this.bodyAlwaysReturns(cleanedBody, sig.raises.length > 0)
     ) {
+      // This defensive append fabricates a return value for a
+      // non-void body that MIR-level analysis could not prove always
+      // returns. For an accepted program the phase-7/8 contract makes
+      // this unreachable; when it fires it is a contract violation, and
+      // the previously silent fabricated `return {0};` masked it. Keep
+      // the append (C requires every non-void path to return — removing
+      // it would produce invalid C) but make the violation loud.
+      this.reportIce(
+        "F0903",
+        `non-void body of ${entry.name} was not proven to always return; a fabricated zero return was appended`,
+      );
       const zstInit =
         sig.returnType !== null && this.layout.layoutOf(this.interner.intern(sig.returnType)).isZst
           ? "{}"
@@ -4552,7 +6009,7 @@ export class CCodegen {
         }
       }
       const pty: string = this.typeNameOf(this.interner.resolve(paramTypeId));
-      paramDeclsParts.push(`${pty} _arg${i} __attribute__((unused))`);
+      paramDeclsParts.push(`${pty} _arg${i} ASTER_UNUSED`);
     }
     const paramDecls: string = paramDeclsParts.length > 0 ? paramDeclsParts.join(", ") : "void";
     const cleanedBody: MirBody = cleanupMirBody(
@@ -4591,7 +6048,12 @@ export class CCodegen {
     this.wireFunctionItemTrampolines(expr);
     const returnsValue: boolean =
       (sig.returnType !== null && sig.returnType.kind !== "Void") || sig.raises.length > 0;
-    const panic: CPanicUnwind = new CPanicUnwind(returnsValue, returnType, this.cleanupCounter);
+    const panic: CPanicUnwind = new CPanicUnwind(
+      returnsValue,
+      returnType,
+      this.cleanupCounter,
+      this.panicStrategy,
+    );
     this.cleanupCounter += 1;
     const substReturn: TypeRepr | null = this.specializedMonoReturnType(mono);
     const stmt: CStmtLowering = new CStmtLowering(
@@ -4626,6 +6088,13 @@ export class CCodegen {
       returnType !== "aster_Void_ret_t" &&
       !this.bodyAlwaysReturns(cleanedBody, sig.raises.length > 0)
     ) {
+      // Loud contract-violation report for the monomorphized
+      // emission path (mirrors the generic path's reportIce above) — the
+      // appended zero return is defense, never silence.
+      this.reportIce(
+        "F0903",
+        `non-void monomorphized body of ${name} was not proven to always return; a fabricated zero return was appended`,
+      );
       const zstInit =
         substReturn !== null && this.layout.layoutOf(this.interner.intern(substReturn)).isZst
           ? "{}"
@@ -4647,7 +6116,7 @@ export class CCodegen {
    * bodies emitted in Pass 3 may call these stubs, so the forward
    * declarations must appear before Pass 3.
    *
-   * Master Plan §17 Issue 5: this emission path must be
+   * Master Plan §17: this emission path must be
    * unreachable once monomorphization has completed. The comment
    * "Forward declarations for interface-method stubs" and any actual
    * prototype declarations are emitted ONLY when at least one entry in
@@ -4720,9 +6189,9 @@ export class CCodegen {
 
   /**
    * Emit linkable stub bodies for interface methods referenced via Tier 2/3
-   * bound calls on non-existential receivers (Master Plan §8.4 / Wave 3).
+   * bound calls on non-existential receivers (Master Plan §8.4).
    *
-   * Master Plan §17 Issue 5: this emission path must be
+   * Master Plan §17: this emission path must be
    * unreachable once monomorphization has completed for a given DefId.
    * Phase 9 monomorphization runs to a fixed point before Phase 10 C
    * codegen, so for any package that successfully monomorphizes all
@@ -4748,7 +6217,7 @@ export class CCodegen {
     void emitter;
     void boundIfaceCallees;
     void moduleEntry;
-    // Intentionally emits nothing. See method docstring (Issue 5).
+    // Intentionally emits nothing. See method docstring.
   }
 
   /**
@@ -4859,68 +6328,117 @@ export class CCodegen {
   }
 
   /**
-   * Install the precomputed CTFE fold results (codegen improvement
-   * review Finding 2). Called by the driver after it awaits
+   * Install the precomputed CTFE fold results. Called by the driver after
+   * it awaits
    * `ctfe_eval` for every candidate reported by
    * {@link collectConstFunFoldCandidates}.
    *
-   * @param results - Fold key → folded MIR constant. Keys absent from
+   * @param results - Fold key → folded MIR rvalue. Keys absent from
    *                  the map keep their runtime call.
    */
-  public setConstFunFoldResults(results: ReadonlyMap<string, Constant>): void {
+  public setConstFunFoldResults(results: ReadonlyMap<string, FoldedCallValue>): void {
     this.constFunFoldResults = results;
   }
 
   /**
+   * Install the scalar folded constant per fold key (the chain
+   * propagation source — see {@link constFunFoldConstants}). Called by
+   * the driver alongside {@link setConstFunFoldResults}.
+   *
+   * @param constants - Fold key → folded scalar constant.
+   */
+  public setConstFunFoldConstants(constants: ReadonlyMap<string, Constant>): void {
+    this.constFunFoldConstants = constants;
+  }
+
+  /**
    * Walk the bodies about to be emitted and report every `const fun`
-   * call whose arguments are all foldable compile-time constants
-   * (codegen improvement review Finding 2). The driver awaits
+   * call whose arguments are all foldable compile-time constants. The driver awaits
    * `ctfe_eval` for each unique {@link constFunFoldKey} and hands the
    * results back via {@link setConstFunFoldResults}.
    *
    * The walk mirrors the emission enumeration: non-generic runtime
    * function MIR (`topLevelDefIds` per resolved module — including
    * `const fun` bodies themselves, which may call further `const funs`)
-   * plus this session's specialized MonoIr bodies. Closure / async-block
-   * sub-bodies are not walked; their foldable calls simply keep the
-   * (correct) runtime call.
+   * plus this session's specialized MonoIr bodies, each including its
+   * closure and async-block sub-bodies (their foldable calls fold the
+   * same way when those sub-bodies are emitted).
+   *
+   * Argument values are resolved through a per-block constant
+   * environment ({@link BlockConstEnv}): a call argument may be a local
+   * whose last same-block definition is a compile-time constant or an
+   * already-folded call, which is what lets chains like
+   * `var a = g(1); var b = f(a);` fold once `g`'s result is installed.
+   * The environment's kill rules are conservative (any non-folded call
+   * or write through a dereference clears the block's entries), so a
+   * reported candidate's argument values are always exact.
    *
    * @returns The deduplicated candidate list.
    */
   public collectConstFunFoldCandidates(): ConstFunFoldCandidate[] {
     const candidates: ConstFunFoldCandidate[] = [];
     const seen: Set<string> = new Set<string>();
-    const considerCall = (instr: MirInstr): void => {
-      if (instr.kind !== "Call") {
-        return;
+    const isFoldableGRef = (defId: DefId): boolean => {
+      const entry: SymbolEntry | undefined = this.defTable.lookup(defId);
+      if (entry === undefined) {
+        return false;
       }
-      const func: Operand = instr.func;
-      if (func.kind !== "Const" || func.value.kind !== "GlobalRef") {
-        return;
-      }
-      const calleeDefId: DefId = func.value.defId;
-      if (!this.isFoldableConstFunCallee(calleeDefId)) {
-        return;
-      }
-      const args: Constant[] = [];
-      for (const a of instr.args) {
-        if (a.kind !== "Const" || !isFoldableConstArg(a.value)) {
-          return;
-        }
-        args.push(a.value);
-      }
-      const key: string = constFunFoldKey(calleeDefId, args);
-      if (seen.has(key)) {
-        return;
-      }
-      seen.add(key);
-      candidates.push({ calleeDefId, args });
+      return isFoldableGlobalRefConst(defId, entry.kind);
     };
     const walkBody = (body: MirBody): void => {
-      for (const block of body.blocks) {
-        for (const instr of block.instructions) {
-          considerCall(instr);
+      const inEnvs: Map<number, BlockConstEnv> = computeBlockInEnvs(
+        body,
+        (defId: DefId): boolean => this.isFoldableConstFunCallee(defId),
+        isFoldableGRef,
+        this.constFunFoldConstants,
+      );
+      for (let bi: number = 0; bi < body.blocks.length; bi += 1) {
+        const env: BlockConstEnv = (inEnvs.get(bi) ?? new BlockConstEnv()).copy();
+        for (const instr of body.blocks[bi]!.instructions) {
+          if (instr.kind === "Call") {
+            const keyRes: Result<string, string> = constFunCallFoldKey(
+              instr,
+              env,
+              (defId: DefId): boolean => this.isFoldableConstFunCallee(defId),
+              isFoldableGRef,
+            );
+            if (keyRes.ok && !seen.has(keyRes.value)) {
+              seen.add(keyRes.value);
+              const args: Constant[] = [];
+              for (const a of instr.args) {
+                const knownRes: Result<Constant, string> = env.constantOfOperand(a);
+                if (knownRes.ok) {
+                  args.push(knownRes.value);
+                }
+              }
+              const func: Operand = instr.func;
+              if (
+                func.kind === "Const" &&
+                func.value.kind === "GlobalRef" &&
+                args.length === instr.args.length
+              ) {
+                candidates.push({ calleeDefId: func.value.defId, args });
+              }
+            }
+          }
+          env.observe(
+            instr,
+            (defId: DefId): boolean => this.isFoldableConstFunCallee(defId),
+            isFoldableGRef,
+            this.constFunFoldConstants,
+          );
         }
+      }
+    };
+    const walkFunctionWithSubBodies = (mirResult: MirOfResult): void => {
+      if (mirResult.mir.body !== null) {
+        walkBody(mirResult.mir.body);
+      }
+      for (const closure of mirResult.closureSites) {
+        walkBody(closure.bodyMir);
+      }
+      for (const asyncBlock of mirResult.asyncBlockSites) {
+        walkBody(asyncBlock.bodyMir);
       }
     };
     for (const resolved of this.resolvedModules.values()) {
@@ -4935,10 +6453,7 @@ export class CCodegen {
         if (!this.shouldEmitRuntimeCFunction(defId) && !this.checker.isConstFunction(defId)) {
           continue;
         }
-        const mirResult = this.borrowChecker.mirOf(defId);
-        if (mirResult.mir.body !== null) {
-          walkBody(mirResult.mir.body);
-        }
+        walkFunctionWithSubBodies(this.borrowChecker.mirOf(defId));
       }
     }
     for (const mono of this.specializedMonoResults) {
@@ -4947,6 +6462,12 @@ export class CCodegen {
       }
       if (mono.mir.body !== null) {
         walkBody(mono.mir.body);
+      }
+      for (const closure of mono.closureSites) {
+        walkBody(closure.bodyMir);
+      }
+      for (const asyncBlock of mono.asyncBlockSites) {
+        walkBody(asyncBlock.bodyMir);
       }
     }
     return candidates;
@@ -4983,8 +6504,8 @@ export class CCodegen {
 
   /**
    * Prepare a body clone for emission cleanup: apply the conservative
-   * `@inline` expansion (Finding 8) and then the precomputed CTFE folds
-   * (Finding 2) to a fresh clone and hand the result to
+   * `@inline` expansion and then the precomputed CTFE folds
+   * to a fresh clone and hand the result to
    * {@link cleanupMirBody}. The inline pass runs first so calls that land
    * inside expanded regions still see the fold results (their candidates
    * were collected over the original bodies). When the body has no inline
@@ -4998,7 +6519,7 @@ export class CCodegen {
    * @returns The clone to feed into {@link cleanupMirBody}.
    */
   private prepareCloneForEmission(body: MirBody, callerDefId: DefId | null): MirBody {
-    // Async callers are excluded from expansion (Finding 8 sequencing):
+    // Async callers are excluded from expansion (sequencing):
     // their bodies are re-lowered into poll state machines whose block /
     // Return conventions the inliner does not perturb by design.
     const inlineSafeCaller: boolean =
@@ -5022,8 +6543,15 @@ export class CCodegen {
       );
     }
     if (this.constFunFoldResults.size > 0) {
-      applyConstFunFolds(clone, this.constFunFoldResults, (defId: DefId): boolean =>
-        this.isFoldableConstFunCallee(defId),
+      applyConstFunFolds(
+        clone,
+        this.constFunFoldResults,
+        this.constFunFoldConstants,
+        (defId: DefId): boolean => this.isFoldableConstFunCallee(defId),
+        (defId: DefId): boolean => {
+          const entry: SymbolEntry | undefined = this.defTable.lookup(defId);
+          return entry !== undefined && isFoldableGlobalRefConst(defId, entry.kind);
+        },
       );
     }
     return clone;
@@ -5031,8 +6559,7 @@ export class CCodegen {
 
   /**
    * Resolve the MIR body of a direct callee when it satisfies every
-   * eligibility rule of the conservative `@inline` expansion (codegen
-   * improvement review Finding 8). Any disqualifying property — explicit
+   * eligibility rule of the conservative `@inline` expansion. Any disqualifying property — explicit
    * attribute missing, extern / meta / const fun, generic template,
    * raising / async / Task-linear signature, closure / async-block /
    * reflection registrations, `defer` sites, `Suspend`, unwinding calls,
@@ -5151,7 +6678,7 @@ export class CCodegen {
     if (this.isUnspecializedGenericTemplate(sig) || this.isCompileTimeOnlyFunction(defId, sig)) {
       return false;
     }
-    // Codegen improvement review Finding 1: `const fun` dual execution
+    // `const fun` dual execution
     // (Spec §6.4.1) requires a C symbol only when a runtime call can
     // actually reach the function. Const funs whose bodies are not in
     // the runtime-reachable closure (computed at the start of `run()`
@@ -5162,7 +6689,7 @@ export class CCodegen {
     // header (an unreferenced declaration is free), so linkage is
     // unchanged for anything the walk conservatively missed.
     //
-    // Finding 7 additionally applies the same closure to EVERY function
+    // Reachability-gated emission additionally applies the same closure to EVERY function
     // when the run prunes (`--emit bin` on an executable workspace):
     // unreachable definitions are dead weight in a self-contained
     // binary. Other emit modes keep whole-module emission.
@@ -5178,7 +6705,7 @@ export class CCodegen {
 
   /**
    * Whether this signature is an unspecialized generic template and
-   * therefore not a C symbol (Master Plan §15.4 / Issue 2).
+   * therefore not a C symbol (Master Plan §15.4).
    *
    * Extend-block methods on generic types (`extend Maybe[T]`) inherit
    * `T` in parameter types while `genericParams` is empty. Those
@@ -5415,7 +6942,12 @@ export class CCodegen {
       this.tuLiteralPool,
     );
     this.wireFunctionItemTrampolines(expr);
-    const panic: CPanicUnwind = new CPanicUnwind(true, resultTypeName, this.cleanupCounter);
+    const panic: CPanicUnwind = new CPanicUnwind(
+      true,
+      resultTypeName,
+      this.cleanupCounter,
+      this.panicStrategy,
+    );
     this.cleanupCounter += 1;
     const substReturn: TypeRepr | null =
       sig.returnType !== null ? this.interner.resolve(payloadTid) : { kind: "Void" };
@@ -5445,6 +6977,13 @@ export class CCodegen {
     );
     const bodyEmitter: CEmitter = new CEmitter();
     stmt.lowerBody(bodyEmitter, body);
+    // Closure env structs created inside this poll body were allocated
+    // on the FRAME (they must survive suspends — a poll-function stack
+    // local would dangle at the first `return ASTER_POLL_PENDING`);
+    // merge the fields the nested lowering collected.
+    for (const extraField of stmt.takeExtraAsyncFrameFields()) {
+      frameFields.push(extraField);
+    }
     if (boundIfaceCallees !== undefined) {
       for (const ifaceMethodDefId of expr.getBoundInterfaceCallees()) {
         boundIfaceCallees.add(ifaceMethodDefId);
@@ -5509,10 +7048,132 @@ export class CCodegen {
       return;
     }
     const mangledName: string = this.mangleFunctionName(mainDefId, moduleNamespace, entry.name);
-    const wrapperText: string = generateMainWrapper(mangledName);
+    // Derive the declared `main` signature form and enforce the Spec
+    // §14.7.1 restrictions (exactly four legal forms; strictly
+    // synchronous). The wrapper's forward declaration, argument
+    // translation (Spec §14.7.2 / Master Plan §17.21), and exit-code
+    // translation are all driven by this form.
+    const mainSig: Signature = this.checker.signatureOf(mainDefId);
+    if (this.checker.isAsyncFunction(mainDefId)) {
+      this.engine.emit(
+        makeDiagnostic(
+          "fatal",
+          "E1001",
+          "main cannot be declared `async` (Spec §14.7.1: the entry point is strictly synchronous)",
+          SYNTHETIC_SPAN,
+          makeModuleId(0),
+        ),
+      );
+    }
+    const textDefId: DefId | undefined = BUILTINS_BY_NAME.get("Text")?.defId;
+    // `Text` resolves structurally to `Span[U8]` (Spec §4.1), so the
+    // Spec §14.7.1 parameter type `ref Span[Text]` resolves to
+    // `Span{elem: Span{elem: U8}}`. Accept that canonical repr (an
+    // Opaque(Text) element is accepted too for robustness against
+    // resolution order).
+    let takesArgs: boolean = false;
+    let argsParamCType: string | null = null;
+    let argsTypedefText: string | null = null;
+    if (mainSig.params.length === 1) {
+      const paramRepr: TypeRepr = mainSig.params[0]!.ty;
+      const paramInner: TypeRepr | null =
+        paramRepr.kind === "Ref" ? this.interner.resolve(paramRepr.inner) : null;
+      let elemIsText: boolean = false;
+      if (paramInner !== null && paramInner.kind === "Span") {
+        const elemRepr: TypeRepr = this.interner.resolve(paramInner.elem);
+        if (elemRepr.kind === "Span") {
+          const innerElem: TypeRepr = this.interner.resolve(elemRepr.elem);
+          elemIsText = innerElem.kind === "Primitive" && innerElem.prim === "U8";
+        } else if (textDefId !== undefined) {
+          elemIsText = elemRepr.kind === "Opaque" && elemRepr.defId === textDefId;
+        }
+      }
+      const isRefSpanText: boolean =
+        paramInner !== null && paramInner.kind === "Span" && elemIsText;
+      if (!isRefSpanText) {
+        this.engine.emit(
+          makeDiagnostic(
+            "fatal",
+            "E1001",
+            "main's parameter must be `args: ref Span[Text]` (Spec §14.7.1 legal forms)",
+            SYNTHETIC_SPAN,
+            makeModuleId(0),
+          ),
+        );
+      }
+      takesArgs = true;
+      if (paramInner !== null && paramInner.kind === "Span") {
+        const spanTid: TypeId = this.interner.intern(paramInner);
+        const spanLayout = this.layout.layoutOf(spanTid);
+        argsParamCType = `${spanLayout.cTypeName}*`;
+        argsTypedefText = spanLayout.typedefText;
+      }
+    } else if (mainSig.params.length > 1) {
+      this.engine.emit(
+        makeDiagnostic(
+          "fatal",
+          "E1001",
+          `main declares ${mainSig.params.length} parameters; only () or (args: ref Span[Text]) are legal (Spec §14.7.1)`,
+          SYNTHETIC_SPAN,
+          makeModuleId(0),
+        ),
+      );
+    }
+    let returnsI32: boolean = false;
+    if (mainSig.returnType !== null) {
+      const retRepr: TypeRepr = mainSig.returnType;
+      if (retRepr.kind === "Primitive" && retRepr.prim === "I32") {
+        returnsI32 = true;
+      } else if (retRepr.kind !== "Void") {
+        this.engine.emit(
+          makeDiagnostic(
+            "fatal",
+            "E1001",
+            "main's return type must be Void or I32 (Spec §14.7.1 legal forms)",
+            SYNTHETIC_SPAN,
+            makeModuleId(0),
+          ),
+        );
+      }
+    }
+    let resultRecordCType: string | null = null;
+    const raises: boolean = mainSig.raises.length > 0;
+    if (raises) {
+      const okTid: TypeId = this.interner.intern(
+        returnsI32 ? { kind: "Primitive", prim: "I32" } : { kind: "Void" },
+      );
+      const errTid: TypeId = this.interner.intern(mainSig.raises[0]!);
+      resultRecordCType = this.layout.registerResultType(okTid, errTid).cTypeName;
+    }
+    const wrapperText: string = generateMainWrapper(mangledName, {
+      takesArgs,
+      argsParamCType,
+      returnsI32,
+      raises,
+      resultRecordCType,
+      argsTypedefText,
+    });
     const wrapperPath: string = outputFilePath(this.outputDir, "aster_main_wrapper.c");
-    writeCFile(wrapperPath, wrapperText);
+    this.writeCFileOrDiagnose(wrapperPath, wrapperText);
     this.cFiles.push(wrapperPath);
+    // Attribute the wrapper to the root package's artifact entry so the
+    // §18.5 item 5 manifest describes every root-package file (the root
+    // is always recompiled, so this entry is informational, but the
+    // recorded file set stays complete and honest).
+    const existing: CodegenPackageArtifact | undefined = this.packageArtifacts.find(
+      (a: CodegenPackageArtifact): boolean => a.packageName === rootPkgName,
+    );
+    if (existing !== undefined) {
+      const idx: number = this.packageArtifacts.indexOf(existing);
+      this.packageArtifacts[idx] = { ...existing, cFiles: [...existing.cFiles, wrapperPath] };
+    } else {
+      this.packageArtifacts.push({
+        packageName: rootPkgName,
+        cFiles: [wrapperPath],
+        monoSymbols: [],
+        vtableSymbols: [],
+      });
+    }
   }
 
   /**

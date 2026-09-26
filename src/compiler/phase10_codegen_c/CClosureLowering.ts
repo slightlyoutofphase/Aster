@@ -167,7 +167,7 @@ export class CClosureLowering {
   /**
    * Clear all accumulated closure sites (and trampolines) so the next
    * translation unit starts with an empty closure set
-   * (Master Plan §17.7 Issue 6).
+   * (Master Plan §17.7).
    *
    * The {@link CClosureLowering} instance is shared across every module
    * translation unit in a compilation. Without a per-module reset, closure
@@ -339,7 +339,7 @@ export class CClosureLowering {
  * the function pointer set to the execution function and the env
  * pointer set to the address of the env-struct local.
  *
- * NOTE: With the post-remediation design, the env struct is emitted
+ * NOTE: With the current design, the env struct is emitted
  * as a separate local (declared just before the assignment) and the
  * closure literal's `._env` is `(void*)&_env_<N>`. The CStmtLowering
  * uses this helper when emitting the placeholder Assign site.

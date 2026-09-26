@@ -67,6 +67,35 @@ import { makeDiagnostic } from "./DiagnosticEngine";
 function severityForCode(code: string): "error" | "warning" {
   return code.startsWith("W") ? "warning" : "error";
 }
+
+/**
+ * A validated reusable artifact set for one dependency package
+ * (Master Plan §18.5 item 5).
+ *
+ * Produced by `reusableArtifactForPackage` after every fail-closed check
+ * passes (AMU byte identity, compiler generation, host toolchain,
+ * emit-mode equality, on-disk artifact hashes).
+ */
+/**
+ * An entry in {@link QueryOrchestrator}`'s package-scopes map: a module's
+ * top-level scope plus the FULL namespace that declared it —
+ * the defining-module identity the §6.1 Namespace Firewall gate reports.
+ */
+interface PackageScopeEntry {
+  /** The module's top-level scope. */
+  readonly scope: Scope;
+  /** The module's full namespace path (e.g. `"lib.internal"`). */
+  readonly namespace: string;
+}
+
+interface ReusablePackageArtifact {
+  /** The package's canonical AMU cache-directory key. */
+  readonly cacheKey: string;
+  /** The manifest entry recorded by the producing build. */
+  readonly entry: ArtifactPackageEntry;
+  /** The directory holding the manifest and the recorded artifact files. */
+  readonly manifestDir: string;
+}
 import type { Workspace, ModuleEntry } from "./Workspace";
 import { serializeAstJson, serializeMirJson, type IrJsonFunctionEntry } from "./JsonEmitter";
 import { SYNTHETIC_SPAN, span, type SourceSpan } from "../common/Span";
@@ -81,6 +110,7 @@ import {
 import { ok, err, type Result, notFound, type NotFound, type LookupResult } from "../common/Result";
 import {
   PackageLoader,
+  E0301_NAMESPACE_FIREWALL,
   type WorkspaceDag,
   type WorkspaceDagPackage,
 } from "../phase1_workspace/PackageLoader";
@@ -91,6 +121,9 @@ import {
   registerIntrinsics,
   type ResolvedModule,
   type CrossModuleResolver,
+  type CrossModuleResolution,
+  declVisibilityTierOf,
+  E0313_NON_PUB_IMPORT,
   wrapImplicitUnquoteCallsInFunBody,
   collectExpandableUnquotesInFunBody,
   collectExpandableUnquoteDeclsInFunBody,
@@ -100,14 +133,22 @@ import {
   resolveValuePathInScope,
   type ImplicitUnquoteCallResolver,
 } from "../phase4_resolve/NameBinder";
-import { DefTable, Scope, type Namespace } from "../phase4_resolve/DefTable";
+import {
+  DefTable,
+  Scope,
+  type DeclVisibilityTier,
+  type Namespace,
+  type ScopeBinding,
+  lookupInScopeChain,
+} from "../phase4_resolve/DefTable";
 import {
   SignatureChecker,
   type Signature,
-  type SignatureKind,
   type LayoutInfo,
-  type LayoutRepr,
   type ParamInfo,
+  type FieldInfo,
+  type ResolvedWhereClause,
+  type DelegatedMethodRegistration,
 } from "../phase5_signature_type/SignatureCheck";
 import { AttributeEval } from "../phase5_signature_type/AttributeEval";
 import { TypeInterner, makeTypeId } from "../common/Types";
@@ -118,6 +159,7 @@ import type {
   MetaTypeInfo,
   MetaFieldInfo,
   MetaCallProfileEntry,
+  TypeLayoutProvider,
 } from "../phase6_meta_ctfe/MetaVm";
 import type { ExpansionContext } from "../phase6_meta_ctfe/HygieneContext";
 import {
@@ -130,6 +172,7 @@ import {
 } from "../phase6_meta_ctfe/MetaVm";
 import { metaValueToExpr, exprContainsUnquote } from "../phase6_meta_ctfe/QuoteExpander";
 import { BodyChecker, type CrossModuleTypeResolver } from "../phase7_body_type/BodyChecker";
+import { bodyTypeErrorRelated } from "../phase7_body_type/ExprChecker";
 import { BorrowChecker, type MirOfResult } from "../phase8_borrow/BorrowChecker";
 import type { MirFunction, MirModule } from "../mir/MirNodes";
 import {
@@ -144,15 +187,29 @@ import {
   type Substs,
   type GenericCallSite,
 } from "../phase9_mono/Monomorphizer";
-import { ConformanceEnv, computeWitnessId, type WitnessId } from "../phase4_resolve/ConformanceEnv";
+import { ConformanceEnv, canonicalDefRef, type WitnessId } from "../phase4_resolve/ConformanceEnv";
 import { CCodegen } from "../phase10_codegen_c/CCodegen";
+import { CTypeLayout, type CTypeRecord } from "../phase10_codegen_c/CTypeLayout";
 import {
   constArgToMetaValue,
   constFunFoldKey,
   metaValueToFoldedConst,
   type ConstFunFoldCandidate,
+  type FoldedCallValue,
 } from "../phase10_codegen_c/CtfeFold";
 import type { CCodegenOutput } from "../phase10_codegen_c/CEmitter";
+import type { ReusedPackageArtifact } from "../phase10_codegen_c/CCodegen";
+import {
+  ARTIFACT_MANIFEST_VERSION,
+  isPackageArtifactEntryReusable,
+  readArtifactManifest,
+  sha256File,
+  writeArtifactManifestAtomic,
+  type ArtifactHostFingerprint,
+  type ArtifactManifestFile,
+  type ArtifactPackageEntry,
+} from "./ArtifactManifest";
+import { compilerBuildStamp } from "../common/CompilerBuildStamp";
 import {
   AMU_CURRENT_VERSION,
   AMU_IR_BLOCK_SENTINEL,
@@ -167,14 +224,34 @@ import {
   type AmuPackageCapabilities,
   type AmuSignatureBlob,
   type AmuSignatureContract,
+  type AmuSigField,
   type AmuTypeNode,
   type AmuSigLayout,
   type AmuWhereClause,
   type AmuAttributeEntry,
 } from "../amu/AmuFormat";
-import { encodeAmuSignatureContract } from "../amu/AmuWriter";
+import { computeIdentityBodyIrHash, encodeAmuSignatureContract } from "../amu/AmuWriter";
+import {
+  amuItemKindToSignatureKind,
+  amuItemKindToSymbolKind,
+  isZeroWitnessUuid,
+  layoutReprFromKind,
+  parseSignatureKind,
+  symbolKindToAmuItemKind,
+  uuidBytesToWitnessId,
+  witnessIdToUuidBytes,
+} from "./AmuKindMapping";
+import {
+  collectTypePositionUnquotes,
+  collectTypePositionUnquotesFromEnum,
+  collectTypePositionUnquotesFromFun,
+  collectTypePositionUnquotesFromInterface,
+  collectTypePositionUnquotesFromStruct,
+  collectTypePositionUnquotesFromTypeAlias,
+  collectTypePositionUnquotesFromUnion,
+} from "./TypePositionUnquotes";
 import type { AmuReader } from "../amu/AmuReader";
-import type { AmuReaderLookupError } from "./CacheManager";
+import { CacheManager, type AmuReaderLookupError } from "./CacheManager";
 import type {
   FunDecl,
   ConstDecl,
@@ -188,10 +265,7 @@ import type {
   ConformDecl,
   StructDecl,
   EnumDecl,
-  EnumVariantPayload,
   UnionDecl,
-  InterfaceDecl,
-  InterfaceMember,
   TypeAliasDecl,
   GenericArg,
   GenericParams,
@@ -202,6 +276,22 @@ import type {
   Arg,
   Param,
 } from "../phase3_parser/AstNodes";
+/**
+ * Builtins whose values carry a DEDICATED TypeRepr variant (kind
+ * "Task" / "Maybe" / "Span" / "MutBypass") rather than the nominal
+ * struct repr their source declaration produces. AMU source-free
+ * extend-method registration must key these under the BUILTIN DefId —
+ * that is the DefId Phase 7's `typeDefIdOfRepr` derives from the
+ * intrinsic repr on the consumer side. (Text/Bytes are structural
+ * aliases handled separately by the Span[U8] alias fallbacks.)
+ */
+const INTRINSIC_REPR_BUILTIN_NAMES: ReadonlySet<string> = new Set<string>([
+  "Task",
+  "Maybe",
+  "Span",
+  "MutBypass",
+]);
+
 import {
   BUILTINS_BY_NAME,
   BUILTINS,
@@ -224,7 +314,7 @@ import {
 import { createHash } from "node:crypto";
 import { readFileSync, existsSync, unlinkSync } from "node:fs";
 import { spawnSync, type SpawnSyncReturns } from "node:child_process";
-import { join, resolve } from "node:path";
+import { join, resolve, basename } from "node:path";
 import { platform } from "node:os";
 import type { CompilerConfig } from "../main";
 import { DEFAULT_BIN_C_OPT_LEVEL } from "../main";
@@ -242,6 +332,24 @@ import type {
 
 /** Low 64 bits of a Package Identity Hash (AMU Section 0 / Section 2). */
 const AMU_HASH_LOW64_MASK: bigint = 0xffff_ffff_ffff_ffffn;
+
+/**
+ * Recursion guard: maximum in-flight `monomorphize`
+ * demand depth. Real programs nest generic instantiations a handful of
+ * levels (type-constructor depth ≈ nesting); 128 sits far above every
+ * legitimate body and can only be exceeded by a demand chain growing at
+ * novel types each level — non-termination, fatal F0011.
+ */
+const MONO_DEPTH_BUDGET: number = 128;
+
+/**
+ * Recursion guard: maximum distinct demanded
+ * `monomorphize` keys per session. Bounds the total specialization
+ * population; a finite program's instantiations are bounded by its call
+ * graph × type lattice, which for real code is orders of magnitude below
+ * 65536. Exhaustion is fatal F0011, never a hang or OOM.
+ */
+const MONO_INSTANTIATION_BUDGET: number = 65536;
 
 /**
  * The result of a full compilation run via the query orchestrator.
@@ -374,6 +482,15 @@ export class QueryOrchestrator {
 
   /** The DefTable (allocated DefIds + module scopes). */
   private defTable: DefTable = new DefTable();
+  /**
+   * Identity support: DefIds the AMU loader bound for the
+   * compile-time AST `Expr` handle (module namespace `core.meta_ast`,
+   * bare name `Expr`). In source-free/warm-cache mode the Expr arrives
+   * remapped with a null parent module, so the workspace-mode module-
+   * chain identity cannot apply — this load-time record is the AMU
+   * branch's identity source for `isAstExprTypeRepr`.
+   */
+  private readonly metaAstExprDefIds: Set<number> = new Set();
   /** The type interner (canonical TypeRepr cache). */
   private interner: TypeInterner = new TypeInterner();
   /** The signature checker (Phase 5). */
@@ -419,6 +536,8 @@ export class QueryOrchestrator {
 
   // ── Registration epoch guard (performance) ──
   // Bumped whenever resolvedModules grows; checked by ensureQueryDrivenAnalysis()
+  /** E0306 collisions already reported by delegation environment merges (dedup). */
+  private readonly reportedDelegationCollisions: Set<string> = new Set();
   // to skip redundant re-registration of all analysis modules.
   /** Monotonic counter bumped whenever a new module is added to resolvedModules. */
   private registrationEpoch: number = 0;
@@ -478,6 +597,27 @@ export class QueryOrchestrator {
    * Phase 10 emits a fatal `F09xx` ICE (Master Plan §6.3 / §17).
    */
   private readonly writtenAmuPaths: string[] = [];
+  /**
+   * Session memo of §18.5 item 5 artifact-reuse validation results, keyed
+   * by the package's canonical cache key. A `notFound` result = validated
+   * as not reusable (the package compiles from source); an `ok` value
+   * carries the manifest entry consumed by codegen/link/manifest
+   * recording.
+   *
+   * The memo is sound for the process lifetime: an `ok` result means the
+   * package is intercepted (its AMU is never rewritten mid-build), and a
+   * `notFound` result pins the package to the source path for this build
+   * even if a source rebuild refreshes its AMU afterwards.
+   */
+  private readonly artifactReuseMemo: Map<string, LookupResult<ReusablePackageArtifact>> =
+    new Map();
+  /**
+   * The validated reusable dependency packages for the running build,
+   * computed once after `load_workspace` and consumed by Phase 10
+   * (translation-unit skip + specialization routing) and the linker
+   * (recorded `.o` substitution).
+   */
+  private sessionReusableArtifacts: ReadonlyMap<string, ReusablePackageArtifact> = new Map();
 
   /**
    * Construct a `QueryOrchestrator`.
@@ -521,11 +661,11 @@ export class QueryOrchestrator {
    */
   public registerProviders(): void {
     this.driver.register<string, WorkspaceDag>("load_workspace", this.loadWorkspaceProvider);
-    // Master Plan §5 / Issue 1: `parse_file(ModuleId)` owns lex + parse.
+    // Master Plan §5: `parse_file(ModuleId)` owns lex + parse.
     // `surface_def_table` and `resolve_module` demand this query; they never
     // lex or parse source themselves.
     this.driver.register<number, readonly RawModule[]>("parse_file", this.parseFileProvider);
-    // Three-tier name resolution (Issue 9, §10.2):
+    // Three-tier name resolution (§10.2):
     //   surface_def_table → expand_top_level_macros → resolve_module
     // The legacy `parse_and_bind_module` is retained as a compatibility
     // wrapper that demands `resolve_module`.
@@ -729,7 +869,7 @@ export class QueryOrchestrator {
   };
 
   /**
-   * The `parse_file` query provider (Master Plan §5 / Issue 1).
+   * The `parse_file` query provider (Master Plan §5).
    *
    * Lexes and parses every source file belonging to `moduleId`. Lex lives
    * inside this query; no other provider reads source bytes. AMU-only and
@@ -793,10 +933,20 @@ export class QueryOrchestrator {
       }
       const lexResult = lexFile(fileId, sourceBytes);
       if (!lexResult.ok) {
+        // `lexFile` errs ONLY on the UTF-8 validation step —
+        // Plan §8.2 makes E0001 ("Source file contains invalid UTF-8")
+        // a FATAL abort, not a skip-and-continue error. The previous
+        // handling emitted the diagnostic at `error` severity and
+        // `continue`d past the file, so a corrupt source silently
+        // dropped out of the compilation while the build went on
+        // without its declarations (the module taint barrier was the
+        // only thing keeping the final output honest). Emit at `fatal`
+        // severity and abort the whole provider, mirroring the
+        // E0301/E0305 fatal pattern below.
         for (const lexErr of lexResult.error) {
           this.engine.emit(
             makeDiagnostic(
-              "error",
+              "fatal",
               lexErr.code,
               lexErr.message,
               span(fileId, lexErr.line, lexErr.column, 1),
@@ -804,13 +954,59 @@ export class QueryOrchestrator {
             ),
           );
         }
-        continue;
+        const utf8Diag: Diagnostic = makeDiagnostic(
+          "fatal",
+          lexResult.error[0]?.code ?? "E0001",
+          `aborting: ${filePath} cannot be lexed (${lexResult.error[0]?.message ?? "invalid UTF-8"}); Plan §8.2 mandates a fatal abort for E0001`,
+          SYNTHETIC_SPAN,
+          makeModuleId(moduleId),
+        );
+        this.engine.emit(utf8Diag);
+        return err<readonly Diagnostic[], readonly RawModule[]>([utf8Diag]);
       }
       const parseOutput = parseFileWithRecovery(fileId, lexResult.value);
       for (const pe of parseOutput.errors) {
         this.engine.emit(
           makeDiagnostic("error", pe.code, pe.message, pe.span, makeModuleId(moduleId)),
         );
+      }
+      // Namespace Firewall — declaration check (Master Plan §7.1, Spec
+      // §14.6.2). The loader enforces the physical-path mapping; THIS is
+      // the Plan §7.1 letter: the file's parsed `module` declaration path
+      // must be explicitly authorized by its OWN package's manifest
+      // `modules` array. A file named per the manifest but declaring a
+      // rogue `module` path is a fatal security violation, instantly
+      // aborting compilation. Files without a declaration (legal in
+      // ephemeral periphery) contribute to their path-derived namespace,
+      // which the loader's check authorizes. Ephemeral single-file mode
+      // synthesizes `modules = [basename]`, so the same rule enforces
+      // §14.6.4: a declared path differing from the basename is fatal.
+      const pkgEntry = this.workspace.getPackage(modEntry.packageName);
+      if (pkgEntry === undefined) {
+        const diag: Diagnostic = makeDiagnostic(
+          "fatal",
+          "F0004",
+          `module ${modEntry.namespace} references unregistered package ${modEntry.packageName}`,
+          SYNTHETIC_SPAN,
+          makeModuleId(moduleId),
+        );
+        this.engine.emit(diag);
+        return err<readonly Diagnostic[], readonly RawModule[]>([diag]);
+      }
+      const moduleDecl = parseOutput.module.moduleDecl;
+      if (moduleDecl !== null) {
+        const declaredPath: string = moduleDecl.path.segments.map((seg) => seg.name).join(".");
+        if (!pkgEntry.manifest.modules.includes(declaredPath)) {
+          const diag: Diagnostic = makeDiagnostic(
+            "fatal",
+            E0301_NAMESPACE_FIREWALL,
+            `Module path "${declaredPath}" declared in ${fileEntry.path} is not declared in the Namespace Firewall of package.manifest (authorized: ${pkgEntry.manifest.modules.join(", ")})`,
+            moduleDecl.span,
+            makeModuleId(moduleId),
+          );
+          this.engine.emit(diag);
+          return err<readonly Diagnostic[], readonly RawModule[]>([diag]);
+        }
       }
       moduleRawModules.push(parseOutput.module);
     }
@@ -883,7 +1079,7 @@ export class QueryOrchestrator {
       this.surfaceResults.set(moduleId, synthetic);
       return ok<SurfaceDefTableResult, readonly Diagnostic[]>(synthetic);
     }
-    // Issue 3.1 + 3.3: for dependencies with a validated AMU, serve
+    // For dependencies with a validated AMU, serve
     // surface_def_table from the AMU-primed surface and do not parse
     // source. This ensures that when signatureOfProvider or mirOfProvider
     // demands surface_def_table for a dependency with a valid AMU, the
@@ -904,17 +1100,17 @@ export class QueryOrchestrator {
       }
       // Prime did not populate surfaceResults — fall through to source.
     }
-    // Issue 1: lex + parse live in `parse_file`. Demand that query; never
+    // Lex + parse live in `parse_file`. Demand that query; never
     // read source bytes from this provider.
     const parseResult = await ctx.demand<number, readonly RawModule[]>("parse_file", moduleId);
     if (!parseResult.ok) {
       return err<readonly Diagnostic[], SurfaceDefTableResult>(parseResult.error);
     }
-    // Master Plan §12.2.1: never mutate the memoized `parse_file` arrays.
-    const moduleRawModules: RawModule[] = parseResult.value.map((mod: RawModule): RawModule => ({
-      ...mod,
-      decls: [...mod.decls],
-    }));
+    // Master Plan §12.2.1: never mutate the memoized `parse_file` arrays
+    // — nor the decl objects they contain: the array-
+    // only clone still shared every Decl, so the Phase 4 open-record
+    // desugar wrote through to the memoized AST.
+    const moduleRawModules: RawModule[] = cloneRawModulesForBuild(parseResult.value);
     const crossRes: CrossModuleResolver = this.crossResolver ?? this.makeCrossResolver();
     this.crossResolver = crossRes;
     const mergedRaw = mergeRawModules([...moduleRawModules]);
@@ -944,7 +1140,7 @@ export class QueryOrchestrator {
           be.message,
           be.span,
           makeModuleId(moduleId),
-          be.related ?? [],
+          bodyTypeErrorRelated(be),
         ),
       );
     }
@@ -968,7 +1164,7 @@ export class QueryOrchestrator {
     // modules can resolve `use` paths against its explicit declarations
     // during their own `surface_def_table` import pass.
     const firstSeg: string = modEntry.namespace.split(".", 1)[0] ?? modEntry.namespace;
-    this.registerPackageScope(firstSeg, surface.moduleScope);
+    this.registerPackageScope(firstSeg, surface.moduleScope, modEntry.namespace);
     // Index Fun/Const/Static decls for query-driven lookup before finalize.
     this.indexSurfaceDeclsForQueries(surface);
     return ok<SurfaceDefTableResult, readonly Diagnostic[]>(result);
@@ -997,7 +1193,7 @@ export class QueryOrchestrator {
         synthesizedDecls: [],
       });
     }
-    // Issue 3.1 + 3.3: dependencies with a validated AMU are primed from
+    // Dependencies with a validated AMU are primed from
     // AMU Sections 0-2, so no top-level macro expansion from source is
     // needed. Their synthesized decls are empty (all exports come from AMU).
     if (this.isDependencyWithValidAmu(moduleId)) {
@@ -1018,9 +1214,18 @@ export class QueryOrchestrator {
     const synthesizedDecls: Decl[] = [];
 
     // 1. Process @derive attribute invocations (declaration synthesis only).
+    // TypeAlias declarations are included: `@derive(Copy)` on a generic
+    // opaque handle (e.g. `core.meta_ast`'s `AstList[T]`) must reach the
+    // witness pipeline as a synthesized ConformDecl, not flow through the
+    // Phase 8 attribute scan alone.
     for (const rawMod of surface.rawModules) {
       for (const decl of rawMod.decls) {
-        if (decl.kind === "Struct" || decl.kind === "Enum" || decl.kind === "Union") {
+        if (
+          decl.kind === "Struct" ||
+          decl.kind === "Enum" ||
+          decl.kind === "Union" ||
+          decl.kind === "TypeAlias"
+        ) {
           for (const attr of decl.attributes) {
             if (attr.name === "derive") {
               for (const arg of attr.args) {
@@ -1109,7 +1314,7 @@ export class QueryOrchestrator {
 
   /**
    * Expand one top-level `UnquoteDecl` (`#{...}`) into zero or more `Decl`s
-   * (Master Plan §12.2.1 / remediation Phase 3).
+   * (Master Plan §12.2.1).
    *
    * Prefer calling a resolved `meta fun` with prepared MetaValue args. Fall
    * back to an ephemeral expression body only when the operand is not a
@@ -1153,7 +1358,16 @@ export class QueryOrchestrator {
       );
       if (calleeDefIdRes.ok && this.checker.isMetaFunction(calleeDefIdRes.value)) {
         // Ensure the meta fun's signature is available before arg prep.
-        await ctx.demand<number, Signature>("signature_of", calleeDefIdRes.value);
+        // Plan §5: a failed demand halts dependent computations — the
+        // previous fire-and-discarded demand continued into argument
+        // preparation against a poison Signature.
+        const metaSigDemand = await ctx.demand<number, Signature>(
+          "signature_of",
+          calleeDefIdRes.value,
+        );
+        if (!metaSigDemand.ok) {
+          return err<readonly Diagnostic[], readonly Decl[]>(metaSigDemand.error);
+        }
         const sig: Signature = this.checker.signatureOf(calleeDefIdRes.value);
         const metaArgs: MetaValue[] = await this.prepareMetaCallArgs(
           operand,
@@ -1184,9 +1398,12 @@ export class QueryOrchestrator {
     }
     const collected: Decl[] = collectDecls(evalResult.value, this.ctfe);
     if (collected.length === 0) {
+      // E0428: result-shape failure of a top-level unquote — outside the
+      // Plan-assigned E0400-E0405 meanings (E0403 is exclusively "meta
+      // function cannot call non-const runtime function"), non-colliding.
       const diag: Diagnostic = makeDiagnostic(
         "error",
-        "E0403",
+        "E0428",
         `Top-level unquote #{...} must evaluate to a DeclHandle (or AstList of decls); got ${evalResult.value.kind}`,
         decl.span,
         makeModuleId(moduleId),
@@ -1209,6 +1426,242 @@ export class QueryOrchestrator {
    * @param ctx      - The query context.
    * @returns `ok(ResolvedModule)` on success.
    */
+  /**
+   * Merge the conformance witnesses of every TRANSITIVE dependency
+   * package's modules into a resolved module's Σ (Spec §11.4).
+   *
+   * Per the ConformanceEnv contract, a module's Σ holds its local
+   * `conform` blocks plus the conformances "transitively imported via
+   * `use`". The source binder registers only the LOCAL witnesses;
+   * dependency witnesses reached body checking only through the
+   * BodyChecker's global union, which Phase 9's per-module
+   * {@link LswrResolver} / {@link Monomorphizer} never consult — a
+   * where-bound or witness-selection query during monomorphization
+   * failed for witnesses declared in transitive dependency packages.
+   * This merge makes the module's own env lexically complete at
+   * resolve time so every consumer (Phase 7 BodyContext, Phase 8,
+   * Phase 9 stamping) observes the same Σ.
+   *
+   * Diamond dependencies are safe: `ConformanceEnv.register` dedupes
+   * by the witness's stable `WitnessId`, so the same `conform` block
+   * arriving via two dependency paths registers once.
+   *
+   * @param moduleId - The resolved module's ID.
+   * @param env      - The module's Σ (mutated in place).
+   * @param ctx      - The query context (demands dependency resolution
+   *                   so late-loading dependency modules contribute
+   *                   their witnesses before any consumer runs).
+   */
+  private async mergeTransitiveDependencyConformances(
+    moduleId: number,
+    env: ConformanceEnv,
+    ctx: QueryContext,
+  ): Promise<void> {
+    await Promise.resolve();
+    const modEntry = this.workspace.getModule(makeModuleId(moduleId));
+    if (modEntry === undefined) {
+      return;
+    }
+    // BFS over the package dependency DAG collecting every package in
+    // the transitive dependency closure of the module's owning package.
+    // The graph is acyclic (E0302 rejects circular package dependencies),
+    // so the visited set only guards diamond re-entry.
+    const visited: Set<string> = new Set([modEntry.packageName]);
+    const queue: string[] = [];
+    const ownPkg = this.workspace.getPackage(modEntry.packageName);
+    if (ownPkg !== undefined) {
+      for (const depName of ownPkg.manifest.dependencies.keys()) {
+        queue.push(depName);
+      }
+    }
+    while (queue.length > 0) {
+      const name: string | undefined = queue.shift();
+      if (name === undefined || visited.has(name)) {
+        continue;
+      }
+      visited.add(name);
+      const pkg = this.workspace.getPackage(name);
+      if (pkg === undefined) {
+        continue;
+      }
+      for (const depName of pkg.manifest.dependencies.keys()) {
+        queue.push(depName);
+      }
+      for (const depModuleId of this.orderedModuleIdsForResolution({
+        name,
+        moduleIds: pkg.moduleIds,
+      })) {
+        const depResolvedRes = await ctx.demand<number, ResolvedModule>(
+          "resolve_module",
+          depModuleId,
+        );
+        if (!depResolvedRes.ok) {
+          continue;
+        }
+        for (const witness of depResolvedRes.value.conformanceEnv.all) {
+          env.register(witness);
+        }
+      }
+    }
+  }
+
+  /**
+   * Demand-ordered module resolution within a package.
+   *
+   * SOURCE-path qualified cross-module references (`use fixdep.impls.{Shape}`
+   * in `fixdep.aster`, `core.MutBypass.new` in std) resolve the referenced
+   * module's NAMESPACE through `defTable.lookupModuleNamespace`, which
+   * `NameBinder.buildSurfaceDefTable` registers only at that module's own
+   * resolve time — AFTER its import pass has already consumed sibling
+   * namespaces. When the resolver walks a package's modules in MANIFEST
+   * order, a referencing module that resolves before the module owning the
+   * referenced item fails its import (E0310) or reference (E0620) — the
+   * build's success depended on the manifest author listing modules in
+   * dependency order.
+   *
+   * The fix is demand-ordered resolution (Master Plan §14.1): derive each
+   * module's intra-package import edges from its raw `use` paths (a cheap
+   * line-anchored lexical scan of the source text — no parse; a missed or
+   * spurious edge can only degrade to the manifest order, never to a wrong
+   * result) and topologically sort with the manifest order as the stable
+   * tie-break among independents. A cycle in the intra-package import
+   * graph cannot be satisfied in ANY order — it fails loudly (E0401) and
+   * falls back to the manifest order so the binder's own diagnostics
+   * pinpoint the offending imports.
+   *
+   * @param pkg - The package whose module resolution order is needed
+   *                (any shape with a name and module id list).
+   * @returns The module ids in demand order (topological; manifest order
+   *          on any cycle, after a loud diagnostic).
+   */
+  private orderedModuleIdsForResolution(pkg: {
+    readonly name: string;
+    readonly moduleIds: readonly ModuleId[];
+  }): readonly ModuleId[] {
+    const cached: readonly ModuleId[] | undefined = this.moduleResolutionOrderCache.get(pkg.name);
+    if (cached !== undefined) {
+      return cached;
+    }
+    const manifestOrder: readonly ModuleId[] = pkg.moduleIds;
+    // Lexically extract each module's `use` paths from its raw file texts.
+    // Line-anchored: Aster imports are top-level statements (§6.2), so a
+    // leading `use` on its own line is an import; `use` inside string
+    // literals never begins a line. `//` comments are stripped per line.
+    const usePathsByModule: Map<ModuleId, string[]> = new Map();
+    for (const mid of manifestOrder) {
+      const modEntry = this.workspace.getModule(mid);
+      const paths: string[] = [];
+      if (modEntry !== undefined) {
+        for (const fid of modEntry.fileIds) {
+          const fileEntry = this.workspace.getFile(fid);
+          if (fileEntry === undefined) {
+            continue;
+          }
+          for (const rawLine of fileEntry.text.split("\n")) {
+            const line: string = rawLine.includes("//")
+              ? rawLine.slice(0, rawLine.indexOf("//"))
+              : rawLine;
+            const m: RegExpMatchArray | null = line.match(
+              /^\s*use\s+([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*)/,
+            );
+            if (m !== null && m[1] !== undefined) {
+              paths.push(m[1]);
+            }
+          }
+        }
+      }
+      usePathsByModule.set(mid, paths);
+    }
+    const namespaceByModule: Map<ModuleId, string> = new Map();
+    for (const mid of manifestOrder) {
+      const modEntry = this.workspace.getModule(mid);
+      namespaceByModule.set(mid, modEntry !== undefined ? modEntry.namespace : "");
+    }
+    // Intra-package edges: X depends on Y when a `use` path in X names Y's
+    // namespace (exactly or as a dotted prefix). Self-edges are skipped.
+    const dependenciesOf: Map<ModuleId, Set<ModuleId>> = new Map();
+    for (const mid of manifestOrder) {
+      dependenciesOf.set(mid, new Set());
+    }
+    for (const mid of manifestOrder) {
+      for (const p of usePathsByModule.get(mid) ?? []) {
+        for (const other of manifestOrder) {
+          if (other === mid) {
+            continue;
+          }
+          const nsOther: string = namespaceByModule.get(other) ?? "";
+          if (nsOther.length === 0) {
+            continue;
+          }
+          if (p === nsOther || p.startsWith(nsOther + ".")) {
+            dependenciesOf.get(mid)!.add(other);
+          }
+        }
+      }
+    }
+    // Kahn's algorithm; the ready set is scanned in manifest order so
+    // independents keep their listed relative order (deterministic).
+    const indegree: Map<ModuleId, number> = new Map();
+    for (const mid of manifestOrder) {
+      indegree.set(mid, dependenciesOf.get(mid)!.size);
+    }
+    const dependentsOf: Map<ModuleId, ModuleId[]> = new Map();
+    for (const mid of manifestOrder) {
+      for (const dep of dependenciesOf.get(mid)!) {
+        const list: ModuleId[] | undefined = dependentsOf.get(dep);
+        if (list === undefined) {
+          dependentsOf.set(dep, [mid]);
+        } else {
+          list.push(mid);
+        }
+      }
+    }
+    const ordered: ModuleId[] = [];
+    const remaining: Set<ModuleId> = new Set(manifestOrder);
+    while (remaining.size > 0) {
+      let progressed: boolean = false;
+      for (const mid of manifestOrder) {
+        if (!remaining.has(mid)) {
+          continue;
+        }
+        if ((indegree.get(mid) ?? 0) === 0) {
+          ordered.push(mid);
+          remaining.delete(mid);
+          progressed = true;
+          for (const dependent of dependentsOf.get(mid) ?? []) {
+            const d: number = (indegree.get(dependent) ?? 0) - 1;
+            indegree.set(dependent, d);
+          }
+          break;
+        }
+      }
+      if (!progressed) {
+        // A cycle among the remaining modules: no resolution order can
+        // satisfy it. Fail loudly and fall back to the manifest order —
+        // the binder's import diagnostics then pinpoint the offending
+        // `use` statements. Never silently guess an order.
+        const cycleMembers: string[] = manifestOrder
+          .filter((mid: ModuleId): boolean => remaining.has(mid))
+          .map((mid: ModuleId): string => namespaceByModule.get(mid) ?? `module#${mid as number}`);
+        this.engine.emit(
+          makeDiagnostic(
+            "error",
+            "E0401",
+            `circular module import dependency within package "${pkg.name}": ${cycleMembers.join(" <-> ")} — no module resolution order satisfies it; resolve the circular import relationships`,
+            SYNTHETIC_SPAN,
+            manifestOrder.length > 0 ? manifestOrder[0]! : makeModuleId(0),
+          ),
+        );
+        this.moduleResolutionOrderCache.set(pkg.name, manifestOrder);
+        return manifestOrder;
+      }
+    }
+    this.moduleResolutionOrderCache.set(pkg.name, ordered);
+    return ordered;
+  }
+
+  private readonly moduleResolutionOrderCache: Map<string, readonly ModuleId[]> = new Map();
+
   private readonly resolveModuleProvider = async (
     moduleId: number,
     ctx: QueryContext,
@@ -1216,6 +1669,9 @@ export class QueryOrchestrator {
     await Promise.resolve();
     // Phase 8: AMU-only modules are fully primed from Sec3 — no source resolve.
     if (!this.isModuleSourceAvailable(moduleId)) {
+      // The module has no source: it is served entirely from its AMU
+      // (§18.5). Count the resolve intercept here — genuinely AMU-backed.
+      this.driver.cacheManager.recordIntercept("resolve");
       const existing: ResolvedModule | undefined = this.resolvedModules.get(moduleId);
       if (existing !== undefined) {
         this.tryResolveModuleAmuIntercept(moduleId);
@@ -1231,10 +1687,13 @@ export class QueryOrchestrator {
       const resolved: ResolvedModule = surfaceResultEarly.value.surface;
       this.resolvedModules.set(moduleId, resolved);
       this.registrationEpoch++;
+      // Dependency witnesses join the primed module's Σ before
+      // any consumer observes it (same contract as the source path).
+      await this.mergeTransitiveDependencyConformances(moduleId, resolved.conformanceEnv, ctx);
       this.tryResolveModuleAmuIntercept(moduleId);
       return ok<ResolvedModule, readonly Diagnostic[]>(resolved);
     }
-    // Issue 3.1 + 3.3: per Master Plan §18.5, for every dependency
+    // Per Master Plan §18.5, for every dependency
     // with a validated AMU, serve resolve_module from AMU Sections 0-2 and
     // do not re-parse, re-bind, or re-typecheck that dependency from source.
     // Fall back to source only when the AMU is missing or dirty (§18.5
@@ -1249,21 +1708,26 @@ export class QueryOrchestrator {
       const primedResult: Result<ResolvedModule, readonly Diagnostic[]> =
         this.primeDependencyResolveFromAmu(moduleId);
       if (primedResult.ok) {
+        // Dependency witnesses join the primed module's Σ
+        // before any consumer observes it (same contract as the source
+        // path).
+        await this.mergeTransitiveDependencyConformances(
+          moduleId,
+          primedResult.value.conformanceEnv,
+          ctx,
+        );
         return primedResult;
       }
       // AMU prime failed — fall through to source (missing/dirty per §18.5).
     }
-    // Issue 1 / Master Plan §5: `resolve_module` demands `parse_file`.
+    // Master Plan §5: `resolve_module` demands `parse_file`.
     // Allocate a *new* declaration array for macro insertion (§12.2.1);
     // never splice the memoized `parse_file` result in place.
     const parseResult = await ctx.demand<number, readonly RawModule[]>("parse_file", moduleId);
     if (!parseResult.ok) {
       return err<readonly Diagnostic[], ResolvedModule>(parseResult.error);
     }
-    const clonedParseDecls: RawModule[] = parseResult.value.map((mod: RawModule): RawModule => ({
-      ...mod,
-      decls: [...mod.decls],
-    }));
+    const clonedParseDecls: RawModule[] = cloneRawModulesForBuild(parseResult.value);
     // Demand surface_def_table (tier 1).
     const surfaceResult = await ctx.demand<number, SurfaceDefTableResult>(
       "surface_def_table",
@@ -1342,7 +1806,7 @@ export class QueryOrchestrator {
           be.message,
           be.span,
           makeModuleId(moduleId),
-          be.related ?? [],
+          bodyTypeErrorRelated(be),
         ),
       );
     }
@@ -1353,10 +1817,23 @@ export class QueryOrchestrator {
     }
     this.resolvedModules.set(moduleId, resolved);
     this.registrationEpoch++;
+    // Delegation synthesis may have run against this module's SURFACE
+    // environment (analysis registration precedes resolution on the query
+    // timeline); re-apply the persistent registration registry to the
+    // final environment so the synthesized methods are present before any
+    // downstream demand observes it.
+    this.expandDelegationsIntoEnvs();
     const firstSeg: string = modEntry.namespace.split(".", 1)[0] ?? modEntry.namespace;
-    this.registerPackageScope(firstSeg, resolved.moduleScope);
+    this.registerPackageScope(firstSeg, resolved.moduleScope, modEntry.namespace);
     // Refresh query-driven Decl indices with finalized AST (includes macros).
     this.indexSurfaceDeclsForQueries(resolved);
+    // Merge the transitive dependency packages' conformance
+    // witnesses into this module's Σ. The binder registered only local
+    // `conform` blocks; per Spec §11.4 the module's Σ also holds the
+    // conformances transitively imported via `use`. Dependency modules
+    // have completed resolution by now (their scopes were demanded
+    // during binding); the demand inside the merge guarantees it.
+    await this.mergeTransitiveDependencyConformances(moduleId, resolved.conformanceEnv, ctx);
     // §18.5 resolve_module AMU intercept: after source resolve, if a
     // package AMU is present, validate Sec2 SRI locks and load Sec1.
     this.tryResolveModuleAmuIntercept(moduleId);
@@ -1366,7 +1843,7 @@ export class QueryOrchestrator {
   /**
    * The `parse_and_bind_module` query provider (Phases 2–4).
    *
-   * This is now a compatibility wrapper (Issue 9) that demands
+   * This is now a compatibility wrapper that demands
    * `resolve_module`. The three-tier pipeline (surface_def_table →
    * expand_top_level_macros → resolve_module) is the canonical path.
    *
@@ -1383,7 +1860,7 @@ export class QueryOrchestrator {
     ctx: QueryContext,
   ): Promise<Result<ResolvedModule, readonly Diagnostic[]>> => {
     await Promise.resolve();
-    // Issue 9: parse_and_bind_module is now a compatibility wrapper that
+    // parse_and_bind_module is now a compatibility wrapper that
     // demands resolve_module, which in turn demands surface_def_table and
     // expand_top_level_macros (the three-tier pipeline per §10.2).
     // The result is memoized by the Driver's query database, so the
@@ -1427,9 +1904,9 @@ export class QueryOrchestrator {
     // surface_def_table so dependency AMU hits never invoke source providers
     // for that function (verification matrix stage 6).
     //
-    // Issue 3.2 (Master Plan §18.5): when a dependency has a
+    // Per Master Plan §18.5: when a dependency has a
     // validated AMU, signature_of must be served from Sections 3–4 without
-    // recomputing signatures from source. With the Issue 3.1 resolve_module
+    // recomputing signatures from source. With the resolve_module
     // intercept in place, dependency DefIds are AMU-backed (populated via
     // primeAmuOnlyPackage / primeDependencyResolveFromAmu), so this early
     // intercept will succeed and the source path below is never reached.
@@ -1447,7 +1924,7 @@ export class QueryOrchestrator {
       if (ownerForGuard !== undefined && !this.isModuleSourceAvailable(ownerForGuard)) {
         this.sourceFreeGuards.signatureSourcePath += 1;
       }
-      // Issue 3.2 + 3.3: count source-path signature resolution for
+      // Count source-path signature resolution for
       // dependencies with valid AMU (these should be intercepted; if
       // we reach here the intercept missed, which is a bug, but we
       // track it for diagnostics).
@@ -1477,7 +1954,7 @@ export class QueryOrchestrator {
 
   /**
    * Demand `resolve_module` unless that query is already on this path's
-   * call stack (Issue 1 / Master Plan §5). Nested
+   * call stack (Master Plan §5). Nested
    * `expand_top_level_macros` → `ctfe_eval` → `mir_of` → `typecheck_body`
    * → `signature_of` would otherwise cycle. In that case demand
    * `surface_def_table` (already a cache hit while resolve is running).
@@ -1513,8 +1990,8 @@ export class QueryOrchestrator {
    */
   private activeCtfeQueryContext: QueryContext | null = null;
   /**
-   * Interned keys of "quiet" `ctfe_eval` demands (codegen improvement
-   * review Finding 2): the CTFE fold of runtime `const fun` call sites.
+   * Interned keys of "quiet" `ctfe_eval` demands: the CTFE fold of
+   * runtime `const fun` call sites.
    * A failed fold must silently keep the runtime call (Spec §6.4.1 keeps
    * runtime execution available for every `const fun`), so CTFE errors
    * for these keys are NOT emitted as diagnostics — unlike initializer /
@@ -1595,7 +2072,7 @@ export class QueryOrchestrator {
    *
    * Always demands `mir_of` for the target (or a query-local ephemeral
    * expression body) and executes the resulting Phase-8 MIR
-   * (remediation Phase 2 items 2–6).
+   *.
    *
    * @param key - The structured {@link CtfeEvalKey}.
    * @param ctx - The query context.
@@ -1667,10 +2144,13 @@ export class QueryOrchestrator {
           staticDecl?.span ??
           this.ctfeCallSiteByKey.get(interned) ??
           SYNTHETIC_SPAN;
+        // E0431: the const-eval target's MIR is unavailable (e.g. an
+        // AMU-backed body the producer selectively did not serialize) —
+        // outside the Plan-assigned E0400-E0405 meanings, non-colliding.
         const diag: Diagnostic = makeDiagnostic(
           "error",
-          "E0403",
-          `ctfe_eval: mir_of returned no MIR for DefId ${mirDefId}`,
+          "E0431",
+          `ctfe_eval: MIR unavailable for DefId ${mirDefId} (body not lowered or not serialized)`,
           spanForDiag,
           makeModuleId(
             this.ephemeralUnquoteModuleId.get(mirDefId) ??
@@ -1696,7 +2176,7 @@ export class QueryOrchestrator {
         staticDecl?.span ??
         this.ctfeCallSiteByKey.get(interned) ??
         SYNTHETIC_SPAN;
-      // Quiet demands (the Finding 2 const-fun fold) fall back to the
+      // Quiet demands (the const-fun fold) fall back to the
       // runtime call on CTFE failure without user-facing diagnostics:
       // the runtime call is the correct output, and a fold failure is a
       // quality-of-implementation event, not a program error.
@@ -1882,10 +2362,10 @@ export class QueryOrchestrator {
     this.registerEphemeralWithCheckers(defId as DefId);
     // §18.5 mir_of AMU intercept: Sec5 IR block (non-sentinel only).
     //
-    // Issue 3.2 (Master Plan §18.5): when a dependency has a
+    // Per Master Plan §18.5: when a dependency has a
     // validated AMU and Section 5 contains an IR block for the demanded
     // DefId, mir_of must be served from that block without source
-    // lowering. With the Issue 3.1 resolve_module intercept in place,
+    // lowering. With the resolve_module intercept in place,
     // dependency DefIds are AMU-backed (populated via primeAmuOnlyPackage
     // / primeDependencyResolveFromAmu), so this intercept will succeed
     // for DefIds with a real (non-sentinel) IR block offset.
@@ -1899,18 +2379,70 @@ export class QueryOrchestrator {
       // Do NOT treat "amuBacked" alone as deny — ordinary functions without
       // Sec5 IR still lower from source when source is available.
       if (ownerMir !== undefined && !this.isModuleSourceAvailable(ownerMir)) {
-        this.sourceFreeGuards.mirSourceLower += 1;
-        const diag: Diagnostic = makeDiagnostic(
-          "error",
-          "E0902",
-          `mir_of: no AMU Section 5 IR for DefId ${defId} (source unavailable for owning package)`,
-          SYNTHETIC_SPAN,
-          ownerMir,
-        );
-        this.engine.emit(diag);
-        return err<readonly Diagnostic[], MirOfResult>([diag]);
+        // Placeholder widening: defs that legitimately have NO MIR body
+        // in ANY mode must get the same bodyless placeholder the source
+        // path produces, not a source-free failure. An interface method
+        // (Add::add) is never a Sec3 export and never has a body: the
+        // widened `T: Add[T]` bound desugars `t + t` in the AMU-primed
+        // template to a Call on that handle, and the nested-generic-call
+        // demand path reaches mir_of for it. Same for @intrinsic
+        // methods (no body by definition). Anything else still fails
+        // closed below.
+        const bodylessEntry: SymbolEntry | undefined = this.defTable.lookup(defId as DefId);
+        let isBodyless: boolean = false;
+        if (bodylessEntry !== undefined && bodylessEntry.parentModule !== null) {
+          const parentSig: Signature | null =
+            this.checker?.signatureOf(bodylessEntry.parentModule) ?? null;
+          if (parentSig !== null && parentSig.kind === "interface") {
+            isBodyless = true;
+          }
+        }
+        if (!isBodyless && this.checker !== null) {
+          const defSigRes: Signature = this.checker.signatureOf(defId as DefId);
+          if (
+            defSigRes.kind === "function" &&
+            defSigRes.attributes.some((a) => a.name === "intrinsic")
+          ) {
+            isBodyless = true;
+          }
+        }
+        if (!isBodyless) {
+          this.sourceFreeGuards.mirSourceLower += 1;
+          const diag: Diagnostic = makeDiagnostic(
+            "error",
+            "E0902",
+            `mir_of: no AMU Section 5 IR for DefId ${defId} (source unavailable for owning package)`,
+            SYNTHETIC_SPAN,
+            ownerMir,
+          );
+          this.engine.emit(diag);
+          return err<readonly Diagnostic[], MirOfResult>([diag]);
+        }
+        // Bodyless placeholder, identical shape to the source path's
+        // result for a bodyless def (interface methods / intrinsics).
+        const sig: Signature | null = this.checker?.signatureOf(defId as DefId) ?? null;
+        const sigType: TypeId =
+          sig !== null
+            ? this.interner.intern(sig.selfType)
+            : this.interner.intern({ kind: "Void" });
+        return ok<MirOfResult, readonly Diagnostic[]>({
+          defId: defId as DefId,
+          mir: { defId: defId as DefId, signatureType: sigType, body: null },
+          blockCount: 0,
+          instrCount: 0,
+          borrowSiteCount: 0,
+          dropCount: 0,
+          suspendCount: 0,
+          moveCount: 0,
+          callCount: 0,
+          branchCount: 0,
+          diagnosticCount: 0,
+          typeInfoAccessorCallees: new Set<DefId>(),
+          closureSites: [],
+          asyncBlockSites: [],
+        });
       }
-      // Issue 3.2 + 3.3: for dependencies with a valid AMU, reaching
+      // For dependencies with a valid AMU, reaching
       // the source-lowering path after a Sec5 intercept miss is expected
       // only for functions without a serialized IR block (non-const,
       // non-meta, non-generic, non-@inline). Track it for diagnostics.
@@ -1920,7 +2452,17 @@ export class QueryOrchestrator {
     }
     this.borrowChecker.uncacheMir(defId as DefId);
     // Demand typecheck_body first so Phase 7 results are available.
-    await ctx.demand<number, { exprCount: number; stmtCount: number }>("typecheck_body", defId);
+    // Plan §5: a failed demand halts dependent computations — the
+    // previous fire-and-discarded demand let mir_of run a borrow check
+    // over an un-typechecked body and mis-attribute the failure to the
+    // lowering instead of the diagnosed Phase 7 errors.
+    const bodyDemand = await ctx.demand<number, { exprCount: number; stmtCount: number }>(
+      "typecheck_body",
+      defId,
+    );
+    if (!bodyDemand.ok) {
+      return err<readonly Diagnostic[], MirOfResult>(bodyDemand.error);
+    }
     if (this.borrowChecker === null) {
       const diag: Diagnostic = makeDiagnostic(
         "fatal",
@@ -1936,7 +2478,21 @@ export class QueryOrchestrator {
     if (result.mir.body === null && !isBuiltinDefId(defId as DefId)) {
       const decl = this.borrowChecker.funDeclOf(defId as DefId);
       if (decl !== undefined && decl.body !== null) {
-        return err<readonly Diagnostic[], MirOfResult>([]);
+        // An AST body exists but lowering produced no MIR body —
+        // an internal invariant violation. The previous failure carried an
+        // EMPTY diagnostics array, so every dependent computation halted
+        // with no explanation anywhere in the output. Fail with a real
+        // ICE naming the function instead (F0014).
+        const sym = this.defTable.lookup(defId as DefId);
+        const diag: Diagnostic = makeDiagnostic(
+          "fatal",
+          "F0014",
+          `mir_of: lowering produced no MIR body for "${sym?.name ?? String(defId)}" despite a non-empty AST body`,
+          SYNTHETIC_SPAN,
+          this.defIdToModuleId.get(defId) ?? makeModuleId(0),
+        );
+        this.engine.emit(diag);
+        return err<readonly Diagnostic[], MirOfResult>([diag]);
       }
     }
     return ok<MirOfResult, readonly Diagnostic[]>(result);
@@ -2018,7 +2574,7 @@ export class QueryOrchestrator {
           continue;
         }
         const funName: string = funNameRes.value;
-        const defId: DefId | null = this.lookupDefId(resolved, funName);
+        const defId: DefId | null = this.lookupDefIdForDecl(resolved, decl, funName);
         if (defId !== null) {
           demandedDefIds.add(defId);
           mirDemands.push(ctx.demand<number, MirOfResult>("mir_of", defId));
@@ -2146,13 +2702,15 @@ export class QueryOrchestrator {
       if (pkg.sourceAvailable === false) {
         continue;
       }
-      for (const moduleId of pkg.moduleIds) {
+      // Demand (topological) order, not manifest order — a
+      // referencing module must resolve after the module owning the
+      // referenced item's namespace registration.
+      for (const moduleId of this.orderedModuleIdsForResolution(pkg)) {
         await ctx.demand<number, ResolvedModule>("resolve_module", moduleId);
       }
     }
     this.propagateTaint();
     this.ensureQueryDrivenAnalysis();
-    this.wireCtfeFieldIndexResolver();
     await this.demandMirOfModules(ctx);
     this.emitSignatureDiagnostics();
     this.emitBodyDiagnostics();
@@ -2401,6 +2959,11 @@ export class QueryOrchestrator {
     }
     const dag: WorkspaceDag = loadResult.value;
     this.workspaceDag = dag;
+    // Master Plan §18.5 item 5: compute the validated reusable dependency
+    // packages BEFORE any resolve demand, so the interception decision the
+    // gate makes lazily is the same decision Phase 10 (translation-unit
+    // skip) and the linker (recorded `.o` substitution) act on.
+    this.collectReusablePackageArtifacts(dag);
 
     registerIntrinsics(this.defTable);
     this.ensureCrossResolver();
@@ -2410,15 +2973,17 @@ export class QueryOrchestrator {
       if (pkg.sourceAvailable === false) {
         continue;
       }
-      for (const moduleId of pkg.moduleIds) {
+      // Demand (topological) order, not manifest order — a
+      // referencing module must resolve after the module owning the
+      // referenced item's namespace registration.
+      for (const moduleId of this.orderedModuleIdsForResolution(pkg)) {
         await ctx.demand<number, ResolvedModule>("resolve_module", moduleId);
       }
     }
 
     this.ensureQueryDrivenAnalysis();
-    this.wireCtfeFieldIndexResolver();
 
-    // Always-on AMU (Master Plan §14.10 / Issue 1): `mir_of_module` is the
+    // Always-on AMU (Master Plan §14.10): `mir_of_module` is the
     // only enumerator of every exportable item. Nested `mir_of` demands
     // `typecheck_body` → `signature_of` / `ctfe_eval` as encountered.
     await this.demandMirOfModules(ctx);
@@ -2428,7 +2993,10 @@ export class QueryOrchestrator {
     this.propagateTaint();
 
     if (this.config.emit === "amu") {
-      const summary: string = this.buildSummary(null);
+      const summary: string = this.buildSummary(
+        null,
+        this.engine.hasErrors() ? "build incomplete" : "amu emit ok",
+      );
       return ok<BuildResult, readonly Diagnostic[]>({
         codegenOutput: null,
         stdoutPayload: null,
@@ -2483,6 +3051,13 @@ export class QueryOrchestrator {
         outputDir,
         this.resolvedModules,
         this.constValuesByDefId,
+        false,
+        // The const-static collection codegen never emits translation
+        // units, so no package is reused in it.
+        new Map(),
+        // The panic strategy is a whole-program property: the const-static
+        // collection codegen must agree with the real emission codegen.
+        this.config.panic,
       );
       for (const constDefId of codegenForConsts.collectEmittedConstStaticDefIds()) {
         await this.demandCtfeEvalKey(ctx, constDefId);
@@ -2518,17 +3093,54 @@ export class QueryOrchestrator {
         exitCode: 1,
       });
     }
+    // Selective-IR satisfiability: a `--emit bin` build
+    // with `--deny-dependency-source` is only satisfiable when every
+    // source-denied dependency's ordinary bodies are available as
+    // validated recorded objects. Section 18.5 stores only
+    // const/meta/generic/@inline MIR in the AMU — ordinary bodies ride
+    // the artifact layer. When a source-denied dependency has a valid
+    // AMU but NO validated recorded objects, its ordinary-body symbols
+    // are defined NOWHERE in the link inputs and the build fails at the
+    // system linker with raw `undefined reference` errors. Check the
+    // satisfiability BEFORE codegen invokes the host compiler and fail
+    // with a package-level diagnostic naming the unsatisfiable
+    // dependency.
+    if (this.config.emit === "bin") {
+      const satisfiable: boolean = this.checkSourceDeniedArtifactSatisfiability(dag);
+      if (!satisfiable) {
+        this.discardWrittenAmuFiles();
+        const summary: string = this.buildSummary(null);
+        return ok<BuildResult, readonly Diagnostic[]>({
+          codegenOutput: null,
+          stdoutPayload: null,
+          summary,
+          exitCode: 1,
+        });
+      }
+    }
     // `--emit obj` / `--emit bin` (Master Plan §6.2.1 + Spec executable
     // packages): after writing `.c` files, invoke the host C compiler
     // (`--cc`, default `clang`) to produce native object files. Always
     // pass `-fno-strict-aliasing` so interior mutability does not
     // trigger TBAA UB (§17.17). `--emit bin` then links `.o` files into
-    // a runnable native binary.
+    // a runnable native binary. Reused packages' recorded objects
+    // (§18.5 item 5) are merged into the link inputs by
+    // `linkEmittedObjects`.
     if (this.config.emit === "obj" || this.config.emit === "bin") {
       this.compileEmittedCToObjects(codegenOutput);
       if (this.config.emit === "bin" && !this.engine.hasErrors()) {
         this.linkEmittedObjects(codegenOutput);
       }
+    }
+    // Master Plan §18.5 item 5: persist the artifact manifest for the
+    // next build's reuse validation — only after a fully successful
+    // C-emitting build (no error diagnostics; codegen ICEs already
+    // returned above and discarded the written AMUs).
+    if (
+      !this.engine.hasErrors() &&
+      (this.config.emit === "c" || this.config.emit === "obj" || this.config.emit === "bin")
+    ) {
+      this.recordArtifactManifest(dag, codegenOutput);
     }
     const summary: string = this.buildSummary(codegenOutput);
     return ok<BuildResult, readonly Diagnostic[]>({
@@ -2563,7 +3175,10 @@ export class QueryOrchestrator {
       if (pkg.sourceAvailable === false) {
         continue;
       }
-      for (const moduleId of pkg.moduleIds) {
+      // Demand (topological) order, not manifest order — a
+      // referencing module must resolve after the module owning the
+      // referenced item's namespace registration.
+      for (const moduleId of this.orderedModuleIdsForResolution(pkg)) {
         await ctx.demand<number, ResolvedModule>("resolve_module", moduleId);
       }
     }
@@ -2698,9 +3313,19 @@ export class QueryOrchestrator {
    *
    * Multiple modules may share the same first segment (e.g. `core`,
    * `core.meta.ast` both start with `core`); they are all consulted in
-   * turn until a binding is found.
+   * turn until a binding is found. Each entry carries the module's FULL
+   * namespace so cross-module resolutions expose the defining module's
+   * identity to the §6.1 Namespace Firewall gate.
    */
-  private readonly packageScopes: Map<string, Scope[]> = new Map();
+  private readonly packageScopes: Map<string, PackageScopeEntry[]> = new Map();
+
+  /**
+   * §6.1 import-visibility tier per AMU-primed export DefId.
+   * Decoded from each Sec-3 contract's visibility tag during priming;
+   * consulted by the cross-module static-method gate for primed methods
+   * (whose FunDecl AST does not exist on the replay side).
+   */
+  private readonly amuPrimedExportTiers: Map<number, DeclVisibilityTier> = new Map();
 
   /** The fun-decl-by-DefId lookup (populated during Phase 6 setup). */
   private readonly funDeclByDefId: Map<number, FunDecl> = new Map();
@@ -2797,6 +3422,8 @@ export class QueryOrchestrator {
         switch (a.kind) {
           case "Int":
             return `I:${a.n.toString()}`;
+          case "Float":
+            return Object.is(a.value, -0) ? "F:-0" : `F:${a.value.toString()}`;
           case "Bool":
             return `B:${a.b ? "1" : "0"}`;
           case "Text":
@@ -2873,7 +3500,7 @@ export class QueryOrchestrator {
 
   /**
    * Index Fun/Const/Static decls from a surface or finalized resolved module
-   * into the query-owned DefId maps (Master Plan remediation Phase 1 item 4).
+   * into the query-owned DefId maps (Master Plan §14).
    *
    * @param resolved - The module whose declarations should be indexed.
    */
@@ -2918,24 +3545,53 @@ export class QueryOrchestrator {
   private indexDeclsFromResolved(resolved: ResolvedModule, declByDefId: Map<number, Decl>): void {
     for (const rawMod of resolved.rawModules) {
       for (const decl of rawMod.decls) {
-        const nameRes: LookupResult<string> = extractDeclName(decl);
-        if (!nameRes.ok) {
+        // §7.6 FFI extern blocks: the block itself binds no name, but each
+        // inner `pub fun` is a module-namespace value declaration (bound by
+        // the declaration pass's extern recursion). Index the INNER decls so
+        // DefId→Decl lookups (AMU visibility classification) see
+        // them — an extern member unindexed here was fail-closed classified
+        // `non_importable`, refusing cross-package imports of `pub` FFI
+        // declarations that the source path correctly permits.
+        if (decl.kind === "Extern") {
+          for (const inner of decl.decls) {
+            this.indexSingleDecl(resolved, inner, declByDefId);
+          }
           continue;
         }
-        const name: string = nameRes.value;
-        const typeBinding = resolved.moduleScope.lookupLocal("type", name);
-        const valueBinding = resolved.moduleScope.lookupLocal("value", name);
-        const macroBinding = resolved.moduleScope.lookupLocal("macro", name);
-        const defIdRes: LookupResult<DefId> = resolveDeclBindingDefId(
-          decl,
-          typeBinding,
-          valueBinding,
-          macroBinding,
-        );
-        if (defIdRes.ok) {
-          declByDefId.set(defIdRes.value, decl);
-        }
+        this.indexSingleDecl(resolved, decl, declByDefId);
       }
+    }
+  }
+
+  /**
+   * Index one top-level declaration into the DefId→Decl map when it has a
+   * module-namespace binding.
+   *
+   * @param resolved    - The resolved module (for scope lookups).
+   * @param decl        - The declaration.
+   * @param declByDefId - Destination map.
+   */
+  private indexSingleDecl(
+    resolved: ResolvedModule,
+    decl: Decl,
+    declByDefId: Map<number, Decl>,
+  ): void {
+    const nameRes: LookupResult<string> = extractDeclName(decl);
+    if (!nameRes.ok) {
+      return;
+    }
+    const name: string = nameRes.value;
+    const typeBinding = resolved.moduleScope.lookupLocal("type", name);
+    const valueBinding = resolved.moduleScope.lookupLocal("value", name);
+    const macroBinding = resolved.moduleScope.lookupLocal("macro", name);
+    const defIdRes: LookupResult<DefId> = resolveDeclBindingDefId(
+      decl,
+      typeBinding,
+      valueBinding,
+      macroBinding,
+    );
+    if (defIdRes.ok) {
+      declByDefId.set(defIdRes.value, decl);
     }
   }
 
@@ -3026,7 +3682,11 @@ export class QueryOrchestrator {
     if (env === undefined) {
       return ok<void, readonly Diagnostic[]>(undefined);
     }
-    const moduleScope: Scope = env.moduleScope;
+    // Spec §6.2 file-scoped imports: the declaring file's import scope is
+    // the resolution root (its chain reaches the module scope), so an
+    // imported `@implicit_unquote` macro like `use std.{println}` is
+    // recognized for wrapping in THIS file's bodies.
+    const moduleScope: Scope = this.rootScopeForDecl(env, funDecl);
     const resolver: ImplicitUnquoteCallResolver = {
       resolveCallCallee: (call: Extract<Expr, { kind: "Call" }>): LookupResult<DefId> => {
         if (call.callee.kind !== "Path") {
@@ -3099,10 +3759,12 @@ export class QueryOrchestrator {
     this.bodyChecker.registerFunDecl(
       defId,
       updated,
-      moduleScope,
+      env.moduleScope,
       env.conformanceEnv,
       env.extendStaticMethods,
       env.extendInstanceMethods,
+      env.moduleDefId,
+      this.rootScopeForDecl(env, funDecl),
     );
     if (this.borrowChecker !== null) {
       this.borrowChecker.registerFunDecl(
@@ -3111,6 +3773,7 @@ export class QueryOrchestrator {
         moduleScope,
         env.extendStaticMethods,
         env.extendInstanceMethods,
+        this.rootScopeForDecl(env, funDecl),
       );
     }
     return ok<void, readonly Diagnostic[]>(undefined);
@@ -3165,9 +3828,11 @@ export class QueryOrchestrator {
       return err<readonly Diagnostic[], Expr>(evalResult.error);
     }
     if (evalResult.value === null) {
+      // E0429: expression unquote evaluated to nothing — outside the
+      // Plan-assigned E0400-E0405 meanings, non-colliding.
       const diag: Diagnostic = makeDiagnostic(
         "error",
-        "E0403",
+        "E0429",
         "Unquote expansion produced no MetaValue",
         unquote.span,
         makeModuleId(0),
@@ -3179,9 +3844,11 @@ export class QueryOrchestrator {
       this.ctfe!.derefAst(id),
     );
     if (!convertedRes.ok) {
+      // E0430: expression unquote produced a non-Expr AST handle —
+      // outside the Plan-assigned E0400-E0405 meanings, non-colliding.
       const diag: Diagnostic = makeDiagnostic(
         "error",
-        "E0403",
+        "E0430",
         "Unquote expansion did not produce an Expr AST handle",
         unquote.span,
         makeModuleId(0),
@@ -3367,7 +4034,47 @@ export class QueryOrchestrator {
       return false;
     }
     const sym = this.checker?.defTableRef.lookup(ty.defId);
-    return sym !== undefined && sym.name === "Expr";
+    if (sym === undefined || sym.name !== "Expr") {
+      return false;
+    }
+    // The previous bare-name match (`sym.name === "Expr"`)
+    // confused ANY user-declared type named `Expr` with the compile-time
+    // AST handle — a user `pub opaque type Expr` in their own module
+    // would have had its meta-fun parameters silently quoted. Identity
+    // is now structural: in workspace mode the AST Expr is the one whose
+    // declaring module's namespace is `core.meta_ast`.
+    if (sym.parentModule !== null) {
+      const moduleSym = this.checker?.defTableRef.lookup(sym.parentModule);
+      return moduleSym !== undefined && moduleSym.name === "core.meta_ast";
+    }
+    // Source-free/warm-cache AMU mode: exports carry bare names and a
+    // null parent module, so the workspace-mode module-chain identity
+    // cannot apply. Identity comes from the load-time record the AMU
+    // Sec3 export binding maintains (module namespace `core.meta_ast` +
+    // bare name `Expr` → DefId).
+    return this.metaAstExprDefIds.has(ty.defId);
+  }
+
+  /**
+   * Structural identity for the core `Text` type's DefId.
+   *
+   * Used by the CTFE intrinsic dispatch to recognize `Text.as_slice`
+   * without confusing a user-declared `as_slice` method on their own type
+   * with the compiler's Text view-conversion intrinsic.
+   *
+   * @param typeDefId - The candidate owner-type DefId.
+   * @returns `true` when the symbol is `Text` declared by module `core`.
+   */
+  private isCoreTextDefId(typeDefId: DefId): boolean {
+    const sym = this.checker?.defTableRef.lookup(typeDefId);
+    if (sym === undefined || sym.name !== "Text") {
+      return false;
+    }
+    if (sym.parentModule !== null) {
+      const moduleSym = this.checker?.defTableRef.lookup(sym.parentModule);
+      return moduleSym !== undefined && moduleSym.name === "core";
+    }
+    return false;
   }
 
   /**
@@ -3862,6 +4569,8 @@ export class QueryOrchestrator {
         env.conformanceEnv,
         env.extendStaticMethods,
         env.extendInstanceMethods,
+        env.moduleDefId,
+        this.rootScopeForDecl(env, synthFun),
       );
     }
     if (this.borrowChecker !== null) {
@@ -3871,6 +4580,7 @@ export class QueryOrchestrator {
         env.moduleScope,
         env.extendStaticMethods,
         env.extendInstanceMethods,
+        this.rootScopeForDecl(env, synthFun),
       );
     }
   }
@@ -3884,18 +4594,161 @@ export class QueryOrchestrator {
     }
     for (const resolved of this.analysisModules()) {
       for (const rawMod of resolved.rawModules) {
-        this.checker.registerModule(rawMod, resolved.moduleScope);
+        // Spec §6.2 file-scoped imports: a file's declarations resolve
+        // imported names through THAT FILE's import scope (whose parent
+        // chain reaches the module scope).
+        this.checker.registerModule(
+          rawMod,
+          resolved.fileImportScopes.get(rawMod.fileId) ?? resolved.moduleScope,
+        );
       }
       this.checker.registerExtendStaticMethods(
         resolved.extendStaticMethodDecls,
         resolved.moduleScope,
+        resolved.fileImportScopes,
       );
       this.checker.registerExtendInstanceMethods(
         resolved.extendInstanceMethodDecls,
         resolved.moduleScope,
+        resolved.fileImportScopes,
       );
       this.checker.registerExtendMethodToType(resolved.extendMethodToType);
       this.checker.registerExtendInstanceMethodToType(resolved.extendInstanceMethodToType);
+      this.checker.registerExtendMethodWhereClauses(resolved.extendMethodWhereClauses);
+    }
+    // Master Plan §11.4.1 item 3: delegation synthesis registers every
+    // forwarding method in its module's DefTable. Expansion is lazy (it
+    // runs inside the SignatureChecker on `signature_of` demand), so the
+    // query orchestrator drains the resulting registrations here — AFTER
+    // all modules' extend/conform methods are registered on the checker
+    // (the forwarder target lookup needs them) and BEFORE the Body/Borrow
+    // checkers are set up, which read the same `ResolvedModule` maps. Each
+    // synthesized method thereby joins its module's dispatch tables and is
+    // discovered by every downstream phase exactly like a handwritten
+    // extend/conform method.
+    this.expandDelegationsIntoEnvs();
+  }
+
+  /**
+   * Expand all delegation blocks and merge the synthesized forwarding
+   * methods into their owning modules' `ResolvedModule` environments.
+   *
+   * Per registration, each synthesized method is added to:
+   *  - `extendInstanceMethodDecls` — Phase 5 signature resolution, Phase 7
+   *    body registration, and {@link moduleFunctionDefIds} (MIR/codegen
+   *    discovery);
+   *  - `extendInstanceMethods` — the `${Type}::${method}` Tier 1 dispatch
+   *    key consumed by Phase 7 method resolution and the Phase 10 vtable
+   *    builder's trampoline target lookup;
+   *  - `extendInstanceMethodToType` — the C mangling receiver qualifier;
+   *  - `conformanceMethodDefIds` / `conformanceMethodToInterface` (conform
+   *    form) — interface-qualified mangling and witness membership;
+   *  - `emitCapableExtendInstanceMethodDefIds` (extend form) — emission
+   *    eligibility, mirroring the handwritten extend-method rule;
+   *  - `topLevelDefIds` — the module's top-level function list.
+   *
+   * The maps held by a `ResolvedModule` are the NameBinder's live
+   * instances, so these merges are visible to every holder of the module
+   * environment (query cache, `this.resolvedModules`, surface results).
+   * The `topLevelDefIds` snapshot array is replaced in place on the same
+   * environment object.
+   *
+   * A synthesized method whose `${Type}::${method}` key already maps to a
+   * DIFFERENT, non-delegated method is a name collision under Master Plan
+   * §11.4.2: E0306 is emitted and the colliding merge is skipped (the
+   * delegation is not silently overriding an explicit method). A collision
+   * against the same delegation's earlier registration is the idempotent
+   * re-resolution path and merges silently.
+   */
+  private expandDelegationsIntoEnvs(): void {
+    if (this.checker === null) {
+      return;
+    }
+    this.checker.prepareDelegationExpansion();
+    const registrations: readonly DelegatedMethodRegistration[] =
+      this.checker.delegatedMethodRegistrations();
+    if (registrations.length === 0) {
+      return;
+    }
+    const modules: readonly ResolvedModule[] = this.analysisModules();
+    for (const rec of registrations) {
+      // The registration's captured `moduleScope` can be orphaned by the
+      // surface→final environment replacement: delegation blocks are
+      // registered while the surface env's scope object is live, and the
+      // final resolve pass re-binds the module with a fresh scope, so
+      // object identity matches NO environment and the synthesized
+      // method never joins its module's dispatch/emission tables (the
+      // vtable trampoline then references a function no phase ever
+      // emits). Recover the owner module from the TARGET type's DefId —
+      // a stable identity that survives re-binding — and keep the scope
+      // match as a fallback.
+      const ownerModuleId: ModuleId | undefined = this.defIdToModuleId.get(rec.targetDefId);
+      for (const env of modules) {
+        const matches: boolean =
+          (ownerModuleId !== undefined && env.moduleId === ownerModuleId) ||
+          env.moduleScope === rec.moduleScope;
+        if (!matches) {
+          continue;
+        }
+        this.mergeDelegatedRegistrationIntoEnv(rec, env);
+      }
+    }
+  }
+
+  /**
+   * Idempotently apply one delegation registration to one module
+   * environment. Called for every (registration, environment) pair whose
+   * module scopes match, on every delegation-merge pass — the operation
+   * is a no-op once applied (same DefId re-set into the same maps; the
+   * `topLevelDefIds` includes-guard skips the array replacement).
+   *
+   * @param rec - The synthesized-method registration.
+   * @param env - The owning module's environment.
+   */
+  private mergeDelegatedRegistrationIntoEnv(
+    rec: DelegatedMethodRegistration,
+    env: ResolvedModule,
+  ): void {
+    const key: string = `${rec.targetDefId as number}::${rec.name}`;
+    const existing: DefId | undefined = env.extendInstanceMethods.get(key);
+    if (existing !== undefined && existing !== rec.defId) {
+      const isEarlierDelegation: boolean = this.checker!.isDelegatedMethodDefId(existing);
+      const collisionKey: string = `${key}@${env.moduleId}`;
+      if (!isEarlierDelegation && !this.reportedDelegationCollisions.has(collisionKey)) {
+        this.reportedDelegationCollisions.add(collisionKey);
+        this.engine.emit(
+          makeDiagnostic(
+            "error",
+            "E0306",
+            `Redundant or conflicting delegated method signature "${rec.name}"`,
+            rec.decl.span,
+            env.moduleId,
+          ),
+        );
+      }
+      if (!isEarlierDelegation) {
+        return;
+      }
+    }
+    (env.extendInstanceMethodDecls as Map<DefId, FunDecl>).set(rec.defId, rec.decl);
+    (env.extendInstanceMethods as Map<string, DefId>).set(key, rec.defId);
+    (env.extendInstanceMethodToType as Map<number, DefId>).set(rec.defId, rec.targetDefId);
+    if (rec.kind === "conform") {
+      (env.conformanceMethodDefIds as unknown as Set<DefId>).add(rec.defId);
+      if (rec.interfaceQualifier !== null) {
+        (env.conformanceMethodToInterface as unknown as Map<number, string>).set(
+          rec.defId,
+          rec.interfaceQualifier,
+        );
+      }
+    } else {
+      (env.emitCapableExtendInstanceMethodDefIds as unknown as Set<DefId>).add(rec.defId);
+    }
+    if (!env.topLevelDefIds.includes(rec.defId)) {
+      (env as unknown as { topLevelDefIds: DefId[] }).topLevelDefIds = [
+        ...env.topLevelDefIds,
+        rec.defId,
+      ];
     }
   }
 
@@ -3919,6 +4772,10 @@ export class QueryOrchestrator {
       // Merge defining-package conformances so expansion-site existential
       // coercion can witness `Stdout: Writer` and similar (Spec §6.9.1).
       this.bodyChecker.mergeConformanceEnv(resolved.conformanceEnv);
+      // Master Plan §15.1 #4 / Spec §11.4.2 #4: register the module's
+      // per-declaration `using conform` directives so body typechecking
+      // replays the declaration site's lexical masks.
+      this.bodyChecker.registerModuleUsingConformMasks(resolved.usingConformMasksByDef);
       for (const rawMod of resolved.rawModules) {
         for (const decl of rawMod.decls) {
           if (decl.kind !== "Fun") {
@@ -3929,7 +4786,7 @@ export class QueryOrchestrator {
             continue;
           }
           const funName: string = funNameRes.value;
-          const defId: DefId | null = this.lookupDefId(resolved, funName);
+          const defId: DefId | null = this.lookupDefIdForDecl(resolved, decl, funName);
           if (defId !== null) {
             // Prefer the expanded FunDecl from funDeclByDefId when
             // available (Spec §11.7): expandBodyMacros rewrites
@@ -3954,6 +4811,8 @@ export class QueryOrchestrator {
                 resolved.conformanceEnv,
                 resolved.extendStaticMethods,
                 resolved.extendInstanceMethods,
+                resolved.moduleDefId,
+                this.rootScopeForDecl(resolved, funDeclToRegister),
               );
             }
           }
@@ -3967,6 +4826,8 @@ export class QueryOrchestrator {
           resolved.conformanceEnv,
           resolved.extendStaticMethods,
           resolved.extendInstanceMethods,
+          resolved.moduleDefId,
+          this.rootScopeForDecl(resolved, extDecl),
         );
       }
       for (const [instDefId, instDecl] of resolved.extendInstanceMethodDecls) {
@@ -3984,6 +4845,8 @@ export class QueryOrchestrator {
             resolved.conformanceEnv,
             resolved.extendStaticMethods,
             resolved.extendInstanceMethods,
+            resolved.moduleDefId,
+            this.rootScopeForDecl(resolved, instDecl),
           );
         }
       }
@@ -4017,7 +4880,7 @@ export class QueryOrchestrator {
             continue;
           }
           const funName: string = funNameRes.value;
-          const defId: DefId | null = this.lookupDefId(resolved, funName);
+          const defId: DefId | null = this.lookupDefIdForDecl(resolved, decl, funName);
           if (defId !== null) {
             // Prefer the expanded FunDecl from funDeclByDefId when
             // available (Spec §11.7): mirrors the same logic in
@@ -4031,6 +4894,7 @@ export class QueryOrchestrator {
               resolved.moduleScope,
               resolved.extendStaticMethods,
               resolved.extendInstanceMethods,
+              this.rootScopeForDecl(resolved, funDeclToRegister),
             );
           }
         }
@@ -4042,6 +4906,7 @@ export class QueryOrchestrator {
           resolved.moduleScope,
           resolved.extendStaticMethods,
           resolved.extendInstanceMethods,
+          this.rootScopeForDecl(resolved, extDecl),
         );
       }
       for (const [instDefId, instDecl] of resolved.extendInstanceMethodDecls) {
@@ -4058,6 +4923,7 @@ export class QueryOrchestrator {
             resolved.moduleScope,
             resolved.extendStaticMethods,
             resolved.extendInstanceMethods,
+            this.rootScopeForDecl(resolved, instDecl),
           );
         }
       }
@@ -4065,47 +4931,135 @@ export class QueryOrchestrator {
   }
 
   /**
+   * Root scope for a function's Phase 7 body scope chain (Spec §6.2
+   * file-scoped imports). A function resolves imported names through
+   * the import scope of the FILE that declared it — the scope's parent
+   * chain continues into the module scope for module-top declarations.
+   * Falls back to the module scope for synthetic/AMU-primed decls whose
+   * spans carry no source file.
+   *
+   * @param resolved - The declaring module's resolved environment.
+   * @param decl     - The function declaration (its span carries the file).
+   * @returns The root scope for the body scope chain.
+   */
+  private rootScopeForDecl(resolved: ResolvedModule, decl: FunDecl): Scope {
+    const fileScope: Scope | undefined = resolved.fileImportScopes.get(decl.span.file);
+    return fileScope ?? resolved.moduleScope;
+  }
+
+  /**
    * Construct the cross-module resolver callback.
+   *
+   * The callback returns the full {@link CrossModuleResolution}
+   * identity (defId + §6.1 visibility tier + defining namespace) so the
+   * CONSUMING site — import binding, qualified path, static-method lookup,
+   * or the SignatureChecker wrapper — can enforce the Namespace Firewall
+   * with its own consumer context. This raw resolver applies no gate
+   * itself; every consumer must route through `enforceFirewall`.
    *
    * @returns The cross-module resolver.
    */
   private makeCrossResolver(): CrossModuleResolver {
-    return (packageName: string, itemName: string, namespace: Namespace): DefId | null => {
+    return (
+      packageName: string,
+      itemName: string,
+      namespace: Namespace,
+    ): CrossModuleResolution | null => {
       // §1.3/§3.3: Build a `LookupResult<DefId>` internally and bridge back to
-      // `DefId | null` at the boundary so the callback still matches the
+      // `CrossModuleResolution | null` at the boundary so the callback still matches the
       // (not-yet-converted) `CrossModuleResolver` interface while eliminating
       // the `const absent: DefId | null = null; return absent;` eslint evasion.
-      const r: LookupResult<DefId> = (() => {
-        const scopes: readonly Scope[] | undefined = this.packageScopes.get(packageName);
-        if (scopes === undefined) {
-          return notFound<DefId>();
+      const r: LookupResult<CrossModuleResolution> = (() => {
+        const entries: readonly PackageScopeEntry[] | undefined =
+          this.packageScopes.get(packageName);
+        if (entries === undefined) {
+          return notFound<CrossModuleResolution>();
         }
-        for (const scope of scopes) {
-          const binding = scope.lookupLocal(namespace, itemName);
+        for (const entry of entries) {
+          const binding: ScopeBinding | null = entry.scope.lookupLocal(namespace, itemName);
           if (binding !== null) {
-            return ok<DefId, NotFound>(binding.defId);
+            return ok<CrossModuleResolution, NotFound>({
+              defId: binding.defId,
+              // Fail closed: a module-scope binding without a recorded
+              // tier is a wiring bug, treated as private.
+              visibility: binding.visibility ?? "private",
+              definingNamespace: entry.namespace,
+            });
           }
         }
-        return notFound<DefId>();
+        return notFound<CrossModuleResolution>();
       })();
-      const out: DefId | null = r.ok ? r.value : null;
+      const out: CrossModuleResolution | null = r.ok ? r.value : null;
       return out;
     };
+  }
+
+  /**
+   * §6.1 Namespace Firewall gate shared by every cross-module consumer.
+   * `consumerNamespace` is the FULL namespace of the module
+   * performing the resolution; `definingPackage` is the package the
+   * lookup path named. Refusals are reported as E0313 naming the item,
+   * its defining module, and the visibility tier that refused.
+   *
+   * @param res               - The resolution to test.
+   * @param consumerNamespace - Full namespace of the consuming module.
+   * @param definingPackage   - Package the lookup path named.
+   * @param itemName          - Item name (for the diagnostic).
+   * @param span              - Access-site span (SYNTHETIC when unknown).
+   * @returns `true` when the access is permitted.
+   */
+  private enforceFirewall(
+    res: CrossModuleResolution,
+    consumerNamespace: string,
+    definingPackage: string,
+    itemName: string,
+    span: SourceSpan,
+  ): boolean {
+    if (res.visibility === "public") {
+      return true;
+    }
+    // An empty consumer namespace (no current declaration context) fails
+    // closed: no package/module identity matches, so non-public tiers are
+    // refused with the precise diagnostic.
+    const consumerPackage: string = consumerNamespace.split(".")[0] ?? consumerNamespace;
+    if (res.visibility === "package") {
+      if (consumerPackage === (definingPackage || res.definingNamespace.split(".")[0])) {
+        return true;
+      }
+    } else if (consumerNamespace === res.definingNamespace) {
+      return true;
+    }
+    const reason: string =
+      res.visibility === "package"
+        ? `it is pub(package)-scoped to package "${res.definingNamespace.split(".")[0]}" and not visible outside it`
+        : `it is private to module "${res.definingNamespace}"`;
+    this.engine.emit(
+      makeDiagnostic(
+        "error",
+        E0313_NON_PUB_IMPORT,
+        `Cannot reference "${itemName}" from package "${definingPackage}": ${reason} (Spec §6.1)`,
+        span,
+        makeModuleId(0),
+      ),
+    );
+    return false;
   }
 
   /**
    * Register a module's scope under its package's first namespace
    * segment so subsequent downstream packages can resolve imports.
    *
-   * @param firstSeg - The first namespace segment (package name).
-   * @param scope    - The module's top-level scope.
+   * @param firstSeg  - The first namespace segment (package name).
+   * @param scope     - The module's top-level scope.
+   * @param namespace - The module's full namespace identity.
    */
-  private registerPackageScope(firstSeg: string, scope: Scope): void {
-    const existing: Scope[] | undefined = this.packageScopes.get(firstSeg);
+  private registerPackageScope(firstSeg: string, scope: Scope, namespace: string): void {
+    const entry: PackageScopeEntry = { scope, namespace };
+    const existing: PackageScopeEntry[] | undefined = this.packageScopes.get(firstSeg);
     if (existing === undefined) {
-      this.packageScopes.set(firstSeg, [scope]);
+      this.packageScopes.set(firstSeg, [entry]);
     } else {
-      existing.push(scope);
+      existing.push(entry);
     }
   }
 
@@ -4116,9 +5070,38 @@ export class QueryOrchestrator {
    */
   private setupSignatureChecker(): void {
     if (this.checker === null) {
-      const crossRes: CrossModuleResolver = this.crossResolver ?? this.makeCrossResolver();
-      this.crossResolver = crossRes;
-      this.checker = new SignatureChecker(this.defTable, this.interner, crossRes);
+      const rawRes: CrossModuleResolver = this.crossResolver ?? this.makeCrossResolver();
+      this.crossResolver = rawRes;
+      // The SignatureChecker resolves qualified type paths
+      // WITHOUT knowing the consuming module; the wrapper derives the
+      // consumer from the checker's current declaration and applies the
+      // §6.1 Namespace Firewall gate. Refusals report E0313 and resolve
+      // as unresolved type paths.
+      const gatedRes: CrossModuleResolver = (
+        packageName: string,
+        itemName: string,
+        namespace: Namespace,
+      ): CrossModuleResolution | null => {
+        const res: CrossModuleResolution | null = rawRes(packageName, itemName, namespace);
+        if (res === null) {
+          const absent: CrossModuleResolution | null = null;
+          return absent;
+        }
+        if (
+          !this.enforceFirewall(
+            res,
+            this.currentConsumerNamespace(),
+            packageName,
+            itemName,
+            SYNTHETIC_SPAN,
+          )
+        ) {
+          const refused: CrossModuleResolution | null = null;
+          return refused;
+        }
+        return res;
+      };
+      this.checker = new SignatureChecker(this.defTable, this.interner, gatedRes);
     }
     if (this.lastSigRegEpoch !== this.registrationEpoch) {
       this.registerAnalysisModulesOnSignatureChecker();
@@ -4128,7 +5111,7 @@ export class QueryOrchestrator {
 
   /**
    * Wire the SignatureChecker's type-level unquote evaluator hook to
-   * `ctfe_eval` (Issue 6, §11.1).
+   * `ctfe_eval` (§11.1).
    *
    * When `resolveTypeNode` encounters a type-position `#{...}`, the hook
    * evaluates the unquote's inner expression via the CtfeInterpreter. On
@@ -4285,13 +5268,32 @@ export class QueryOrchestrator {
         isGenericInstantiation = true;
       }
     }
+    // C-true reflection: the reflected size/align must be the
+    // C layout of the ACTUAL type the meta program is reflecting on, not
+    // the generic TEMPLATE's Phase-5 numbers (computed on unsubstituted
+    // TypeVars — size 0). For concrete self types (no free TypeVars),
+    // route through the same CTypeLayout the CTFE layout oracle uses, so
+    // reflection, the memcpy/spawn byte extents, and the emitted C all
+    // agree by construction. Generic templates keep the template-level
+    // numbers (there is no single C layout for an uninstantiated
+    // generic).
+    let size: number = sig.layout?.size ?? 0;
+    let align: number = sig.layout?.align ?? 1;
+    if (!isGenericInstantiation && this.checker !== null) {
+      const layout: CTypeLayout = new CTypeLayout(this.interner, this.checker, this.defTable);
+      if (!layout.isUnsubstitutedHole(typeId)) {
+        const record: CTypeRecord = layout.layoutOf(typeId);
+        size = record.sizeOf;
+        align = record.alignOf;
+      }
+    }
     // Bounds / where-clause count is reflected via size/align layout only
     // (read-only privacy: no foreign private mutability projection).
     return {
       name,
       typeId,
-      size: sig.layout?.size ?? 0,
-      align: sig.layout?.align ?? 1,
+      size,
+      align,
       fields,
       isGenericInstantiation,
       genericArgs,
@@ -4370,117 +5372,6 @@ export class QueryOrchestrator {
   }
 
   /**
-   * Build a field-name → declaration-order index map from all known
-   * struct/union signatures and install it on the CTFE interpreter.
-   * Ambiguous names (same field name at different indices on different
-   * types) are excluded so callers can apply layout-specific defaults.
-   *
-   * Span-shaped views (`Text` / `Bytes` under CTFE) expose `len` at
-   * field index 1 (Spec §4.1); that binding is installed explicitly so
-   * `parse_format`'s `bytes.len` does not collapse to index 0.
-   */
-  private wireCtfeFieldIndexResolver(): void {
-    if (this.ctfe === null || this.checker === null) {
-      return;
-    }
-    const indexByName: Map<string, number> = new Map();
-    const conflicted: Set<string> = new Set();
-    const consider = (name: string, index: number): void => {
-      if (conflicted.has(name)) {
-        return;
-      }
-      const existing: number | undefined = indexByName.get(name);
-      if (existing === undefined) {
-        indexByName.set(name, index);
-      } else if (existing !== index) {
-        indexByName.delete(name);
-        conflicted.add(name);
-      }
-    };
-    for (const [, resolved] of this.resolvedModules) {
-      for (const binding of resolved.moduleScope.types.values()) {
-        const sig: Signature = this.checker.signatureOf(binding.defId);
-        if (sig.kind === "struct" || sig.kind === "union") {
-          for (let i: number = 0; i < sig.fields.length; i++) {
-            consider(sig.fields[i]!.name, i);
-          }
-        }
-      }
-    }
-    // Spec §4.1: Text / Bytes are Span[U8]-shaped; CTFE MetaVm treats
-    // field 1 as the length. Prefer this over ambiguous struct `len`.
-    indexByName.set("len", 1);
-    conflicted.delete("len");
-    this.ctfe.setFieldIndexResolver((fieldName: string): number | null => {
-      // §1.3/§3.3: Build a `LookupResult<number>` internally and bridge back to
-      // `number | null` at the boundary so the callback still matches the
-      // (not-yet-converted) `setFieldIndexResolver` parameter type while
-      // eliminating the `const absent: number | null = null; return absent;`
-      // eslint evasion.
-      const r: LookupResult<number> = (() => {
-        if (conflicted.has(fieldName)) {
-          return notFound<number>();
-        }
-        const idx: number | undefined = indexByName.get(fieldName);
-        return idx === undefined ? notFound<number>() : ok<number, NotFound>(idx);
-      })();
-      const out: number | null = r.ok ? r.value : null;
-      return out;
-    });
-
-    const variantIndexByKey: Map<string, number> = new Map();
-    const variantConflicted: Set<string> = new Set();
-    const considerVariant = (key: string, index: number): void => {
-      if (variantConflicted.has(key) || key.length === 0) {
-        return;
-      }
-      const existing: number | undefined = variantIndexByKey.get(key);
-      if (existing === undefined) {
-        variantIndexByKey.set(key, index);
-      } else if (existing !== index) {
-        variantIndexByKey.delete(key);
-        variantConflicted.add(key);
-      }
-    };
-    for (const [, resolved] of this.resolvedModules) {
-      for (const rawMod of resolved.rawModules) {
-        for (const decl of rawMod.decls) {
-          if (decl.kind !== "Enum") {
-            continue;
-          }
-          const enumNameRes: LookupResult<string> = extractDeclName(decl);
-          if (!enumNameRes.ok) {
-            continue;
-          }
-          const enumName: string = enumNameRes.value;
-          for (let i: number = 0; i < decl.variants.length; i++) {
-            const vIdent = decl.variants[i]!.name;
-            const vName: string = vIdent.kind === "Name" ? vIdent.name : "_";
-            considerVariant(`${enumName}::${vName}`, i);
-            considerVariant(vName, i);
-          }
-        }
-      }
-    }
-    this.ctfe.setEnumVariantIndexResolver((key: string): number | null => {
-      // §1.3/§3.3: Build a `LookupResult<number>` internally and bridge back to
-      // `number | null` at the boundary so the callback still matches the
-      // (not-yet-converted) `setEnumVariantIndexResolver` parameter type while
-      // eliminating the `const absent: number | null = null; return absent;`
-      // eslint evasion.
-      const r: LookupResult<number> = (() => {
-        if (variantConflicted.has(key)) {
-          return notFound<number>();
-        }
-        const idx: number | undefined = variantIndexByKey.get(key);
-        return idx === undefined ? notFound<number>() : ok<number, NotFound>(idx);
-      })();
-      const out: number | null = r.ok ? r.value : null;
-      return out;
-    });
-  }
-
-  /**
    * Emit signature-typecheck diagnostics accumulated by nested
    * `signature_of` demands. Does not walk every DefId.
    */
@@ -4493,9 +5384,17 @@ export class QueryOrchestrator {
       for (const defId of resolved.topLevelDefIds) {
         const declAstRes: LookupResult<Decl> = findDeclForDefId(resolved, defId);
         if (declAstRes.ok) {
+          // Spec §13.2: the meta-package exemption for unknown attributes
+          // resolves the name in the owning module's macro namespace
+          // (imported `meta fun` declarations), via the scope chain.
+          const macroScope: Scope | undefined = resolved.moduleScope;
           const attrEval: AttributeEval = new AttributeEval(
             checker.errorsRef as unknown as import("../phase5_signature_type/SignatureCheck").SignatureError[],
             defId as unknown as bigint,
+            macroScope === undefined
+              ? undefined
+              : (attrName: string): boolean =>
+                  lookupInScopeChain(macroScope, "macro", attrName) !== null,
           );
           attrEval.validate(declAstRes.value);
         }
@@ -4632,9 +5531,18 @@ export class QueryOrchestrator {
         }
         // CTFE-handled const methods without `@intrinsic` (e.g. Text.as_slice
         // is an unsafe addr reinterpret that MetaVm implements directly).
+        // The previous bare-name match (`decl.name === "as_slice"`)
+        // intercepted ANY user method with that name as the core Text
+        // intrinsic. Identity is now structural: the method must be
+        // registered as an instance method of the CORE Text type (owner
+        // chain: extendMethodToType → Text's DefId → parent module
+        // namespace `core`).
         const declNameRes: LookupResult<string> = extractDeclName(decl);
         if (declNameRes.ok && declNameRes.value === "as_slice") {
-          return ok<string, NotFound>("as_slice");
+          const ownerTypeId: DefId | undefined = this.checker?.extendMethodToTypeMap.get(id);
+          if (ownerTypeId !== undefined && this.isCoreTextDefId(ownerTypeId)) {
+            return ok<string, NotFound>("as_slice");
+          }
         }
       }
       if (this.checker !== null) {
@@ -4707,6 +5615,34 @@ export class QueryOrchestrator {
       const out: string | null = r.ok ? r.value : null;
       return out;
     });
+    // Spec §11.5 (type-as-value): wire the DefId → nominal-type-name
+    // provider so a MIR `GlobalRef` operand naming a type in value
+    // position (a `type T` meta-call argument) synthesizes a TypeHandle
+    // in the MetaVm instead of evaluating to `Unit`. §1.3/§3.3: build a
+    // `LookupResult<string>` internally and bridge to `string | null` at
+    // the boundary so the callback matches the `setTypeEntryNameProvider`
+    // parameter type without a bare `return null` error sentinel.
+    this.ctfe.setTypeEntryNameProvider((defId: DefId): string | null => {
+      const r: LookupResult<string> = (() => {
+        const entry: SymbolEntry | undefined = this.defTable.lookup(defId);
+        if (entry === undefined) {
+          return notFound<string>();
+        }
+        const isNominalType: boolean =
+          entry.kind === "struct" ||
+          entry.kind === "enum" ||
+          entry.kind === "union" ||
+          entry.kind === "interface" ||
+          entry.kind === "typeAlias" ||
+          entry.kind === "opaqueType";
+        if (!isNominalType) {
+          return notFound<string>();
+        }
+        return ok<string, NotFound>(entry.name);
+      })();
+      const out: string | null = r.ok ? r.value : null;
+      return out;
+    });
     // Phase 9 item 1: capabilities from the package that defines the meta fun.
     this.ctfe.setCapabilitiesForDefProvider((defId: DefId) =>
       this.capabilitiesForDefiningPackage(defId),
@@ -4738,6 +5674,82 @@ export class QueryOrchestrator {
       const out: TypeRepr | null = r.ok ? r.value : null;
       return out;
     });
+    // Master Plan §17.24 / Spec §7.2.1: wire the enum variant-index resolver
+    // so CTFE Aggregate construction tags enum/Maybe values with their
+    // declaration-order variant index — the same index the match lowering
+    // compares via `Discriminant` and the C codegen stores in the enum's
+    // `._tag` field. Without it, a folded `match` on an enum value inside a
+    // `meta fun` cannot dispatch to the correct arm.
+    // §1.3/§3.3: build a `LookupResult<number>` internally and bridge to
+    // `number | null` at the boundary so the callback matches the resolver's
+    // nullable shape without a bare `return null` error sentinel.
+    this.ctfe.setEnumVariantIndexResolver(
+      (enumDefId: DefId, variantName: string): number | null => {
+        const r: LookupResult<number> = (() => {
+          const checker: SignatureChecker | null = this.checker;
+          if (checker === null) {
+            return notFound<number>();
+          }
+          const sig: Signature = checker.signatureOf(enumDefId);
+          const idx: number = sig.fields.findIndex((fi) => fi.name === variantName);
+          if (idx < 0) {
+            return notFound<number>();
+          }
+          return ok<number, NotFound>(idx);
+        })();
+        const out: number | null = r.ok ? r.value : null;
+        return out;
+      },
+    );
+    // Spec §2.1 line 52 / §6.3: wire the static type-layout oracle so CTFE
+    // `size_of(value)` / `align_of(value)` evaluate the operand's TYPE —
+    // the same quantity the C codegen emits as `sizeof(...)` /
+    // `_Alignof(...)`. Layout is computed lazily through Phase 10's
+    // CTypeLayout over the orchestrator's interner / checker / DefTable.
+    // §1.3/§3.3: the fallible walk returns a `LookupResult<CTypeLayoutInfo>`
+    // internally and bridges to the `TypeLayoutProvider`'s nullable shape at
+    // the boundary (no bare `return null` error sentinels).
+    const typeLayoutProvider: TypeLayoutProvider = (
+      baseType: TypeId,
+      projections: readonly Projection[],
+    ): { readonly size: number; readonly align: number } | null => {
+      const r: LookupResult<{ readonly size: number; readonly align: number }> = (() => {
+        if (this.interner === null || this.checker === null) {
+          return notFound<{ readonly size: number; readonly align: number }>();
+        }
+        let current: TypeId = baseType;
+        for (const proj of projections) {
+          const repr: TypeRepr = this.interner.resolve(current);
+          if (proj.kind === "Deref") {
+            if (repr.kind === "Ref" || repr.kind === "Ptr" || repr.kind === "MutBypass") {
+              current = repr.inner;
+              continue;
+            }
+            return notFound<{ readonly size: number; readonly align: number }>();
+          }
+          if (proj.kind === "Index") {
+            if (repr.kind === "Span" || repr.kind === "Array") {
+              current = repr.elem;
+              continue;
+            }
+            return notFound<{ readonly size: number; readonly align: number }>();
+          }
+          // Field / Subslice / Downcast require signature/layout queries
+          // that are not statically resolvable without the def table
+          // context of the defining module; treat as unknown.
+          return notFound<{ readonly size: number; readonly align: number }>();
+        }
+        const layout: CTypeLayout = new CTypeLayout(this.interner, this.checker, this.defTable);
+        const record: CTypeRecord = layout.layoutOf(current);
+        return ok<{ readonly size: number; readonly align: number }, NotFound>({
+          size: record.sizeOf,
+          align: record.alignOf,
+        });
+      })();
+      const out: { readonly size: number; readonly align: number } | null = r.ok ? r.value : null;
+      return out;
+    };
+    this.ctfe.setTypeLayoutProvider(typeLayoutProvider);
     // Phase 2 item 7 / Phase 11: no global DefId name resolver. Nested
     // MIR is demanded solely through QueryContext.demand("mir_of", …).
   }
@@ -4764,7 +5776,7 @@ export class QueryOrchestrator {
     });
     // Wire the const/static value demander so that CTFE can resolve
     // `GlobalRef` operands referencing other const/static declarations
-    // (PROJECT_STATUS_REPORT §4.3). Without this, an initializer like
+    //. Without this, an initializer like
     // `const T: Usize = S + 2` resolves `S` to Unit and emits `{0}` in C.
     // The demander demands `ctfe_eval` for the referenced DefId through
     // the active query context (demand-driven, memoized, cycle-safe).
@@ -4817,8 +5829,32 @@ export class QueryOrchestrator {
       const crossModuleTypeResolver: CrossModuleTypeResolver = (
         packageName: string,
         typeName: string,
-      ): DefId | null =>
-        (this.crossResolver ?? this.makeCrossResolver())(packageName, typeName, "type");
+      ): DefId | null => {
+        const res: CrossModuleResolution | null = (this.crossResolver ?? this.makeCrossResolver())(
+          packageName,
+          typeName,
+          "type",
+        );
+        if (res === null) {
+          const absent: DefId | null = null;
+          return absent;
+        }
+        // Qualified type paths resolved by the body checker pass
+        // the §6.1 gate with the module currently being typechecked.
+        if (
+          !this.enforceFirewall(
+            res,
+            this.currentConsumerNamespace(),
+            packageName,
+            typeName,
+            SYNTHETIC_SPAN,
+          )
+        ) {
+          const refused: DefId | null = null;
+          return refused;
+        }
+        return res.defId;
+      };
       this.bodyChecker = new BodyChecker(
         this.interner,
         checker,
@@ -4862,7 +5898,14 @@ export class QueryOrchestrator {
     }
     for (const be of this.bodyChecker.diagnosticsRef) {
       this.engine.emit(
-        makeDiagnostic("error", be.code, be.message, be.span, makeModuleId(0), be.related ?? []),
+        makeDiagnostic(
+          "error",
+          be.code,
+          be.message,
+          be.span,
+          makeModuleId(0),
+          bodyTypeErrorRelated(be),
+        ),
       );
     }
     for (const ee of this.bodyChecker.effectDiagnosticsRef) {
@@ -4939,7 +5982,7 @@ export class QueryOrchestrator {
               continue;
             }
             const funName: string = funNameRes.value;
-            const defId: DefId | null = this.lookupDefId(resolved, funName);
+            const defId: DefId | null = this.lookupDefIdForDecl(resolved, decl, funName);
             if (defId !== null) {
               const result = await ctx.demand<number, MirOfResult>("mir_of", defId);
               if (result.ok) {
@@ -5080,6 +6123,19 @@ export class QueryOrchestrator {
    * Demand `monomorphize` through the Driver, recording query/cache-hit
    * statistics (Master Plan §3.2.1).
    *
+   * Growth guard (recursion-guard half): a generic whose body
+   * instantiates itself at a NEW type each level (`f<Box<T>>` calling
+   * `f<Box<Box<T>>>` …) produces unbounded monomorphization growth — the
+   * demand chain grows without reaching a fixed point and would hang the
+   * compiler or exhaust memory. Because the demand DB memoizes by key, a
+   * fixed point is the ONLY correct outcome for a finite program; growth
+   * past these budgets is therefore never a "wait longer" condition but a
+   * compiler-level defect in the demand graph, and fails LOUDLY with
+   * fatal F0011. The budgets sit far beyond every real program
+   * (nesting depth ≈ generic-type nesting; distinct instantiations are
+   * bounded by the program's call graph × type lattice) so they can only
+   * fire on genuine non-termination.
+   *
    * @param ctx - The query context.
    * @param key - Compound interned key.
    * @returns The specialized result.
@@ -5089,6 +6145,29 @@ export class QueryOrchestrator {
     key: MonomorphizeKey,
   ): Promise<Result<MonoResult, readonly Diagnostic[]>> {
     const interned: string = internKey("monomorphize", key);
+    const inFlightMonoDepth: number = ctx.callStack.filter((k: string): boolean =>
+      k.startsWith("monomorphize:"),
+    ).length;
+    if (
+      inFlightMonoDepth >= MONO_DEPTH_BUDGET ||
+      this.demandedMonoInternKeys.size >= MONO_INSTANTIATION_BUDGET
+    ) {
+      const which: string =
+        inFlightMonoDepth >= MONO_DEPTH_BUDGET
+          ? `in-flight monomorphization depth ${inFlightMonoDepth} ≥ budget ${MONO_DEPTH_BUDGET}`
+          : `distinct demanded instantiations ${this.demandedMonoInternKeys.size} ≥ budget ${MONO_INSTANTIATION_BUDGET}`;
+      const diag: Diagnostic = makeDiagnostic(
+        "fatal",
+        "F0011",
+        `monomorphization growth budget exhausted (${which}) while instantiating ` +
+          `DefId ${key.defId} — the demand ` +
+          `chain never reaches a fixed point (recursive generic instantiation at novel types)`,
+        SYNTHETIC_SPAN,
+        null,
+      );
+      this.engine.emit(diag);
+      return err<readonly Diagnostic[], MonoResult>([diag]);
+    }
     this.monoQueryCount += 1;
     if (this.demandedMonoInternKeys.has(interned)) {
       this.monoCacheHitCount += 1;
@@ -5140,7 +6219,7 @@ export class QueryOrchestrator {
 
   /**
    * Demand `monomorphize(DefId, Substs)` for functions that will be emitted
-   * (Issue 1 / Master Plan §5). Executable packages start at `main`;
+   * (Master Plan §5). Executable packages start at `main`;
    * libraries demand each exported concrete function. Nested generic
    * callees are demanded by {@link monomorphizeProvider} and
    * {@link runCCodegen}.
@@ -5309,16 +6388,20 @@ export class QueryOrchestrator {
     if (existing !== undefined) {
       return ok<Monomorphizer, NotFound>(existing);
     }
-    if (this.checker === null || this.borrowChecker === null) {
+    if (this.checker === null || this.borrowChecker === null || this.bodyChecker === null) {
       return notFound<Monomorphizer>();
     }
+    const bodyChecker: BodyChecker = this.bodyChecker;
     const resolved: ResolvedModule | undefined = this.resolvedModules.get(moduleId);
     if (resolved === undefined) {
       return notFound<Monomorphizer>();
     }
     const lswrResolver: LswrResolver = new LswrResolver(resolved.conformanceEnv);
     this.lswrResolverByModule.set(moduleId, lswrResolver);
-    const sharedStamper: WitnessStamper = new WitnessStamper(this.interner);
+    const sharedStamper: WitnessStamper = new WitnessStamper(
+      this.interner,
+      (id: DefId): SymbolEntry | undefined => this.defTable.lookup(id),
+    );
     const monomorphizer: Monomorphizer = new Monomorphizer(
       this.interner,
       this.checker,
@@ -5327,19 +6410,59 @@ export class QueryOrchestrator {
       sharedStamper,
       resolved.conformanceEnv,
       this.driver.cacheManager,
+      resolved.usingConformMasksByDef,
+      // Spec §11.4.6 #4: deferred `using conform from m` carried-witness
+      // extractions registered by Phase 7 body checking, resolved and
+      // pinned per instantiation at stamp time.
+      bodyChecker.carriedWitnessExtractionsRef,
     );
-    monomorphizer.setAmuCache(this.driver.cacheManager, (d: DefId): bigint | null => {
-      const res: LookupResult<bigint> = this.packageHashForDefId(d);
-      const out: bigint | null = res.ok ? res.value : null;
-      return out;
-    });
+    monomorphizer.setAmuCache(
+      this.driver.cacheManager,
+      (d: DefId): { readonly hash: bigint; readonly amuBacked: boolean } | null => {
+        // Backedness first: a DefId imported from an AMU Sec3 row is
+        // AMU-backed — its reader/export MUST exist.
+        const backed: bigint | undefined = this.amuBackedDefIdPackageHash.get(d);
+        if (backed !== undefined) {
+          return { hash: backed, amuBacked: true };
+        }
+        const res: LookupResult<bigint> = this.packageHashForDefId(d);
+        return res.ok ? { hash: res.value, amuBacked: false } : null;
+      },
+      (d: DefId, detail: string): void => {
+        const ownerAmu2: ModuleId | undefined = this.defIdToModuleId.get(d);
+        this.engine.emit(
+          makeDiagnostic("error", "E0902", detail, SYNTHETIC_SPAN, ownerAmu2 ?? null),
+        );
+      },
+    );
     monomorphizer.setTypeRemapper(
       (
         mir: MirFunction,
         types: readonly AmuTypeNode[],
         liveDefId: DefId,
         reader?: AmuReader | null,
-      ): MirFunction => this.remapPortableMir(mir, types, liveDefId, this.interner, reader ?? null),
+      ): MirFunction => {
+        // Canonical-ID resolution needs the owning package's identity: the
+        // reader alone is ambiguous across packages.
+        const pkgHashRes: LookupResult<bigint> = this.packageHashForDefId(liveDefId);
+        const pkgHash: bigint | null = pkgHashRes.ok ? pkgHashRes.value : null;
+        let selfCanon: number | null = null;
+        if (reader !== undefined && reader !== null && pkgHash !== null) {
+          const expRes: LookupResult<AmuExportEntry> = this.findAmuExportForDef(reader, liveDefId);
+          if (expRes.ok && isLocalCanonicalId(expRes.value.canonicalId)) {
+            selfCanon = expRes.value.canonicalId >>> 0;
+          }
+        }
+        return this.remapPortableMir(
+          mir,
+          types,
+          liveDefId,
+          this.interner,
+          reader ?? null,
+          pkgHash,
+          selfCanon,
+        );
+      },
     );
     monomorphizer.setExportFinder((reader: AmuReader, d: DefId): AmuExportEntry | null => {
       const res: LookupResult<AmuExportEntry> = this.findAmuExportForDef(reader, d);
@@ -5369,6 +6492,17 @@ export class QueryOrchestrator {
       return { written: false, exportCount: 0, irBlockCount: 0 };
     }
     this.propagateTaint();
+    // §14.10 item 3: a package whose OWN modules are tainted (it, or one
+    // of its dependencies, produced an error) must never SERIALIZE. The
+    // MIR-collection demands below still run — they surface diagnostics
+    // for the package's own items — but the write is skipped.
+    let packageTainted: boolean = false;
+    for (const mid of pkg.moduleIds) {
+      if (this.engine.taintRegistry.isTainted(mid)) {
+        packageTainted = true;
+        break;
+      }
+    }
     // Collect the package's source file IDs for the single cohesive
     // Taint Barrier check inside CacheManager.writeAmu (§14.2 / §14.10).
     const packageSourceFileIds: number[] = [];
@@ -5406,7 +6540,7 @@ export class QueryOrchestrator {
             continue;
           }
           const funName: string = funNameRes.value;
-          const defId: DefId | null = this.lookupDefId(resolved, funName);
+          const defId: DefId | null = this.lookupDefIdForDecl(resolved, decl, funName);
           if (defId === null) {
             continue;
           }
@@ -5443,7 +6577,10 @@ export class QueryOrchestrator {
     );
     // Phase 7 item 9 / Phase 8 item 10: refuse to cache an empty or
     // linkage-failed module (Taint Barrier). Never write poison AMU bytes.
-    if (module === null) {
+    // §14.10 item 3: also refuse when any module of the package is
+    // tainted (dependency taint included) — the poisoned structures are
+    // never serialized.
+    if (module === null || packageTainted) {
       return { written: false, exportCount: 0, irBlockCount: 0 };
     }
     const moduleIdForCache = pkg.moduleIds[0] ?? (0 as ModuleId);
@@ -5503,7 +6640,7 @@ export class QueryOrchestrator {
 
   /**
    * Drop session checker maps for Canonical IDs whose Driver memo was
-   * invalidated (Issue 1). Driver memo is the cache; these maps must not
+   * invalidated. Driver memo is the cache; these maps must not
    * return a stale object after `invalidateKeysForCanonicalIds`.
    *
    * @param canonicalIds - DefIds whose query keys were deleted.
@@ -5566,7 +6703,18 @@ export class QueryOrchestrator {
     const stringSet: Set<string> = new Set();
     stringSet.add(pkg.name);
     const localDefIds: Set<number> = new Set();
-    const exportCandidates: Array<{ defId: DefId; name: string; kind: AmuItemKind }> = [];
+    // Every export candidate carries its DECLARING module — the
+    // identity input for the v7 Sec3 `moduleNamespaceStringIndex` field and
+    // the signature contract's module path. A def whose declaring module
+    // cannot be determined fails the AMU write loudly (E0902): a wrong
+    // namespace attribution would mangle every warm-consumer call symbol
+    // with a prefix no defining TU emits.
+    const exportCandidates: Array<{
+      defId: DefId;
+      name: string;
+      kind: AmuItemKind;
+      moduleId: ModuleId | undefined;
+    }> = [];
     // Phase 8 item 3/14: module namespaces as relative paths (never absolute).
     for (const modNs of pkg.modules) {
       stringSet.add(modNs);
@@ -5590,7 +6738,14 @@ export class QueryOrchestrator {
         const exportNameRes: LookupResult<string> = this.amuExportNameForDef(defId);
         const exportName: string = exportNameRes.ok ? exportNameRes.value : entry.name;
         stringSet.add(exportName);
-        exportCandidates.push({ defId, name: exportName, kind: itemKind });
+        // TRUE attribution: the walk is per-module, so moduleIdNum is the
+        // declaring module.
+        exportCandidates.push({
+          defId,
+          name: exportName,
+          kind: itemKind,
+          moduleId: makeModuleId(moduleIdNum),
+        });
       }
       for (const extDefId of resolved.extendStaticMethodDecls.keys()) {
         const entry = this.defTable.lookup(extDefId);
@@ -5601,7 +6756,12 @@ export class QueryOrchestrator {
         const exportNameRes: LookupResult<string> = this.amuExportNameForDef(extDefId);
         const exportName: string = exportNameRes.ok ? exportNameRes.value : entry.name;
         stringSet.add(exportName);
-        exportCandidates.push({ defId: extDefId, name: exportName, kind: "function" });
+        exportCandidates.push({
+          defId: extDefId,
+          name: exportName,
+          kind: "function",
+          moduleId: makeModuleId(moduleIdNum),
+        });
       }
       for (const extDefId of resolved.extendInstanceMethodDecls.keys()) {
         const entry = this.defTable.lookup(extDefId);
@@ -5612,11 +6772,50 @@ export class QueryOrchestrator {
         const exportNameRes: LookupResult<string> = this.amuExportNameForDef(extDefId);
         const exportName: string = exportNameRes.ok ? exportNameRes.value : entry.name;
         stringSet.add(exportName);
-        exportCandidates.push({ defId: extDefId, name: exportName, kind: "function" });
+        exportCandidates.push({
+          defId: extDefId,
+          name: exportName,
+          kind: "function",
+          moduleId: makeModuleId(moduleIdNum),
+        });
       }
     }
     for (const defId of irSessionDefIds) {
       stringSet.add(`fn#${defId as number}`);
+    }
+    // Interface associated types are Section 3 exports too: MIR type tables
+    // and signature contracts reference them, so they need package-local
+    // Canonical identity (Phase 7 item 8). Without this, associated-type
+    // references fall outside Canonical-ID space and a reading compiler
+    // could only resolve them by ambiguous name matching.
+    for (const ifaceCand of [...exportCandidates]) {
+      if (ifaceCand.kind !== "interface") {
+        continue;
+      }
+      const assocIds: readonly DefId[] =
+        this.checker !== null ? this.checker.associatedTypeDefIds(ifaceCand.defId) : [];
+      for (const assocDefId of assocIds) {
+        if (localDefIds.has(assocDefId)) {
+          continue;
+        }
+        const assocEntry = this.defTable.lookup(assocDefId);
+        if (assocEntry === undefined) {
+          continue;
+        }
+        localDefIds.add(assocDefId);
+        stringSet.add(assocEntry.name);
+        // An associated type is declared in its interface's module —
+        // inherit the interface candidate's attribution.
+        exportCandidates.push({
+          defId: assocDefId,
+          name: assocEntry.name,
+          kind: "associatedType",
+          moduleId: ifaceCand.moduleId,
+        });
+        if (!this.defIdToModuleId.has(assocDefId) && ifaceCand.moduleId !== undefined) {
+          this.defIdToModuleId.set(assocDefId, ifaceCand.moduleId);
+        }
+      }
     }
     for (const dep of pkg.dependencies) {
       stringSet.add(dep.name);
@@ -5760,7 +6959,12 @@ export class QueryOrchestrator {
       const exportNameRes: LookupResult<string> = this.amuExportNameForDef(defId);
       const exportName: string = exportNameRes.ok ? exportNameRes.value : entry.name;
       stringSet.add(exportName);
-      exportCandidates.push({ defId, name: exportName, kind: itemKind });
+      exportCandidates.push({
+        defId,
+        name: exportName,
+        kind: itemKind,
+        moduleId: this.defIdToModuleId.get(defId),
+      });
       if (!this.defIdToModuleId.has(defId) && pkg.moduleIds.length > 0) {
         this.defIdToModuleId.set(defId, pkg.moduleIds[0]!);
       }
@@ -5796,13 +7000,68 @@ export class QueryOrchestrator {
         const exportNameRes: LookupResult<string> = this.amuExportNameForDef(id);
         const exportName: string = exportNameRes.ok ? exportNameRes.value : entry.name;
         stringSet.add(exportName);
-        exportCandidates.push({ defId: id, name: exportName, kind: itemKind });
+        exportCandidates.push({
+          defId: id,
+          name: exportName,
+          kind: itemKind,
+          moduleId: this.defIdToModuleId.get(id),
+        });
         // Record module ownership for nested helpers so packageForDefId /
         // packageHashForDefId remain stable for intercepts and Sec2b harvest.
         if (!this.defIdToModuleId.has(id) && pkg.moduleIds.length > 0) {
           this.defIdToModuleId.set(id, pkg.moduleIds[0]!);
         }
       });
+    }
+    // Promote same-package conformance targets/interfaces into
+    // Sec3 before finalizing Sec3 order. Section 4 serializes every Σ
+    // witness's target/interface as partitioned Canonical IDs; a
+    // same-package target that never became a Sec3 export row (e.g. a
+    // non-pub struct conformed internally) would fail closed at encode
+    // time with E0902 on a legitimate AMU. Promotion mirrors the Sec5
+    // helper pass above. Foreign targets/interfaces are harvested into
+    // Sec2b after the Sec3 index map exists (see below).
+    for (const moduleIdNum of pkg.moduleIds) {
+      const resolvedForConform = this.resolvedModules.get(moduleIdNum);
+      if (resolvedForConform === undefined) {
+        continue;
+      }
+      for (const w of resolvedForConform.conformanceEnv.all) {
+        for (const defId of [w.targetType, w.interfaceType] as const) {
+          const n: number = defId;
+          if (n < 0 || localDefIds.has(n)) {
+            continue;
+          }
+          if (isBuiltinDefId(defId) || defId === AST_ARENA_CONSTRUCT_DEFID) {
+            continue;
+          }
+          const homePkgRes: LookupResult<WorkspaceDagPackage> = this.packageForDefId(defId);
+          if (!homePkgRes.ok || homePkgRes.value.name !== pkg.name) {
+            continue;
+          }
+          const entry = this.defTable.lookup(defId);
+          if (entry === undefined) {
+            continue;
+          }
+          const itemKindRes: LookupResult<AmuItemKind> = symbolKindToAmuItemKind(entry.kind);
+          if (!itemKindRes.ok) {
+            continue;
+          }
+          localDefIds.add(defId);
+          const exportNameRes: LookupResult<string> = this.amuExportNameForDef(defId);
+          const exportName: string = exportNameRes.ok ? exportNameRes.value : entry.name;
+          stringSet.add(exportName);
+          exportCandidates.push({
+            defId,
+            name: exportName,
+            kind: itemKindRes.value,
+            moduleId: this.defIdToModuleId.get(defId),
+          });
+          if (!this.defIdToModuleId.has(defId) && pkg.moduleIds.length > 0) {
+            this.defIdToModuleId.set(defId, pkg.moduleIds[0]!);
+          }
+        }
+      }
     }
     // Phase 7 item 11: deterministic unique Sec3 rows — one entry per DefId,
     // sorted by DefId.
@@ -5844,67 +7103,40 @@ export class QueryOrchestrator {
     for (let i: number = 0; i < exportCandidates.length; i++) {
       sec3IndexBySessionDefId.set(exportCandidates[i]!.defId, i);
     }
-    // Emit Sec3 and bind Local Canonical IDs before any Foreign harvest
-    // (Phase 7 items 3 / 8; Edit 4).
-    for (const cand of exportCandidates) {
-      const sig: Signature =
-        this.checker !== null
-          ? this.checker.signatureOf(cand.defId)
-          : this.placeholderSignatureForAmu(cand.defId, cand.kind);
-      const ownerMid: ModuleId | undefined = this.defIdToModuleId.get(cand.defId);
-      let modulePathIdx: number = 0;
-      if (ownerMid !== undefined) {
-        const modEntry = this.workspace.getModule(ownerMid);
-        if (modEntry !== undefined) {
-          const idx: number = stringsFinal.indexOf(modEntry.namespace);
-          modulePathIdx = idx >= 0 ? idx : 0;
-        }
-      }
-      const contract: AmuSignatureContract = this.signatureToAmuContract(
-        sig,
-        cand.name,
-        cand.kind,
-        modulePathIdx,
-      );
-      const blobBytes: Uint8Array = encodeAmuSignatureContract(contract);
-      const sigIdx: number = signatureBlobs.length;
-      const localCanon: number = encodeLocalCanonicalId(
-        sec3IndexBySessionDefId.get(cand.defId) ?? 0,
-      );
-      signatureBlobs.push({ canonicalId: localCanon, bytes: blobBytes });
-      const digest: Buffer = createHash("sha256").update(blobBytes).digest();
-      const signatureHash: bigint = digest.readBigUInt64LE(digest.length - 8);
-      const irIdx: number | undefined = irIndexByDefId.get(cand.defId);
-      const irBlockOffset: number = irIdx !== undefined ? irIdx : AMU_IR_BLOCK_SENTINEL;
-      const nameStringIndex: number = stringsFinal.indexOf(cand.name);
-      exports.push({
-        canonicalId: localCanon,
-        itemKind: cand.kind,
-        nameStringIndex: nameStringIndex >= 0 ? nameStringIndex : 0,
-        signatureHash,
-        signatureOffset: sigIdx,
-        irBlockOffset,
-      });
-      this.amuBackedDefIdPackageHash.set(cand.defId, moduleHash);
-      this.amuBackedDefIdLocalCanon.set(cand.defId, localCanon >>> 0);
-      this.amuLocalToSessionDefId.set(
-        this.amuLocalSessionKey(moduleHash, localCanon >>> 0),
-        cand.defId,
-      );
-    }
-    // Phase 7 items 3 / 7: Foreign Sec2b harvest only after this package's
-    // Sec3 Local bindings are recorded (Edit 4).
+    // Phase 7 items 3 / 7: Foreign Sec2b harvest runs BEFORE contract
+    // encoding so that nominal references inside signature contracts can
+    // be canonicalized (Local or Foreign space) — never raw session
+    // DefIds, which are meaningless in a reading compiler and would force
+    // ambiguous name-based remapping.
     for (const cand of exportCandidates) {
       const sig: Signature =
         this.checker !== null
           ? this.checker.signatureOf(cand.defId)
           : this.placeholderSignatureForAmu(cand.defId, cand.kind);
       this.collectForeignDefIdsFromType(sig.selfType, noteForeign);
+      for (const f of sig.fields) {
+        this.collectForeignDefIdsFromType(f.ty, noteForeign);
+      }
       for (const p of sig.params) {
         this.collectForeignDefIdsFromType(p.ty, noteForeign);
       }
       if (sig.returnType !== null) {
         this.collectForeignDefIdsFromType(sig.returnType, noteForeign);
+      }
+      for (const r of sig.raises) {
+        this.collectForeignDefIdsFromType(r, noteForeign);
+      }
+      // §11.2 / Phase 7 item 9: where-clause type positions are part of
+      // the signature contract (encoded via resolvedWhereClauseToAmu →
+      // mapSessionToCanonical), so their nominal references must be
+      // harvested into Sec2b too. A clause bound to a dependency-local
+      // interface (`T: Add[T]` on Add in core) is Foreign Space — an
+      // unharvested reference fails closed at encoding time with E0902.
+      for (const rc of sig.resolvedWhereClauses ?? []) {
+        if (rc.kind === "Bound" || rc.kind === "Equality") {
+          this.collectForeignDefIdsFromType(this.interner.resolve(rc.lhs), noteForeign);
+          this.collectForeignDefIdsFromType(this.interner.resolve(rc.rhs), noteForeign);
+        }
       }
     }
     for (const mir of sessionIrBlocks) {
@@ -5921,6 +7153,30 @@ export class QueryOrchestrator {
         }
         noteForeign(n);
       });
+    }
+    // Harvest conformance targets/interfaces bound to DEPENDENCY
+    // defs into Sec2b (same-package ones were promoted to Sec3 above;
+    // builtins encode via Intrinsic Space). Without this, a witness such
+    // as std's `conform Heap to Finalizer` (Finalizer ∈ core.ops.impls)
+    // has no Foreign row and the Sec-4 encode fails closed on a
+    // legitimate AMU.
+    for (const moduleIdNum of pkg.moduleIds) {
+      const resolvedForConform = this.resolvedModules.get(moduleIdNum);
+      if (resolvedForConform === undefined) {
+        continue;
+      }
+      for (const w of resolvedForConform.conformanceEnv.all) {
+        for (const defId of [w.targetType, w.interfaceType] as const) {
+          const n: number = defId;
+          if (n < 0 || localDefIds.has(n) || sec3IndexBySessionDefId.has(n)) {
+            continue;
+          }
+          if (isBuiltinDefId(defId) || defId === AST_ARENA_CONSTRUCT_DEFID) {
+            continue;
+          }
+          noteForeign(n);
+        }
+      }
     }
     const foreignIndexBySessionDefId: Map<number, number> = new Map();
     for (let i: number = 0; i < foreignSessionOrder.length; i++) {
@@ -5968,9 +7224,85 @@ export class QueryOrchestrator {
         return makeDefId(0);
       }
       const nm: string = this.defTable.lookup(id)?.name ?? `DefId(${n})`;
-      unresolvedLinkage.push(nm);
+      const kind: string = this.defTable.lookup(id)?.kind ?? "unknown";
+      unresolvedLinkage.push(`${nm}#${n}(${kind})`);
       return makeDefId(0);
     };
+    // Emit Sec3 and bind Local Canonical IDs (Phase 7 items 3 / 8; Edit 4).
+    // Signature contracts encode nominal type references as partitioned
+    // Canonical IDs (Local / Foreign / Intrinsic) so a reading compiler
+    // resolves them by identity via `resolveCanonicalIdToSession` — never
+    // by ambiguous name matching.
+    for (const cand of exportCandidates) {
+      const sig: Signature =
+        this.checker !== null
+          ? this.checker.signatureOf(cand.defId)
+          : this.placeholderSignatureForAmu(cand.defId, cand.kind);
+      // The declaring module is the candidate's TRUE attribution
+      // (per-module walk) — `defIdToModuleId` is only the fallback for
+      // promoted helpers. An unresolvable namespace fails the whole AMU
+      // write loudly (E0902, same unresolved-linkage discipline): writing
+      // index 0 ("the first pool string") or a guessed module would mangle
+      // every warm-consumer call symbol with a prefix no defining TU
+      // emits. Note `modulePathIdx` feeds BOTH the signature contract and
+      // the v7 Sec3 `moduleNamespaceStringIndex` row field.
+      const ownerMid: ModuleId | undefined = cand.moduleId ?? this.defIdToModuleId.get(cand.defId);
+      let modulePathIdx: number = -1;
+      if (ownerMid !== undefined) {
+        const modEntry = this.workspace.getModule(ownerMid);
+        if (modEntry !== undefined) {
+          const idx: number = stringsFinal.indexOf(modEntry.namespace);
+          if (idx >= 0) {
+            modulePathIdx = idx;
+          }
+        }
+      }
+      if (modulePathIdx < 0) {
+        unresolvedLinkage.push(
+          `export ${cand.name}#DefId(${cand.defId as number}) has no declaring-module namespace attribution`,
+        );
+        continue;
+      }
+      const contract: AmuSignatureContract = this.signatureToAmuContract(
+        sig,
+        cand.name,
+        cand.kind,
+        modulePathIdx,
+        mapSessionToCanonical,
+      );
+      const blobBytes: Uint8Array = encodeAmuSignatureContract(contract);
+      const sigIdx: number = signatureBlobs.length;
+      const localCanon: number = encodeLocalCanonicalId(
+        sec3IndexBySessionDefId.get(cand.defId) ?? 0,
+      );
+      signatureBlobs.push({ canonicalId: localCanon, bytes: blobBytes });
+      const digest: Buffer = createHash("sha256").update(blobBytes).digest();
+      const signatureHash: bigint = digest.readBigUInt64LE(digest.length - 8);
+      const irIdx: number | undefined = irIndexByDefId.get(cand.defId);
+      const irBlockOffset: number = irIdx !== undefined ? irIdx : AMU_IR_BLOCK_SENTINEL;
+      const nameStringIndex: number = stringsFinal.indexOf(cand.name);
+      if (nameStringIndex < 0) {
+        unresolvedLinkage.push(
+          `export ${cand.name}#DefId(${cand.defId as number}) name missing from Sec1 pool`,
+        );
+        continue;
+      }
+      exports.push({
+        canonicalId: localCanon,
+        itemKind: cand.kind,
+        nameStringIndex,
+        moduleNamespaceStringIndex: modulePathIdx,
+        signatureHash,
+        signatureOffset: sigIdx,
+        irBlockOffset,
+      });
+      this.amuBackedDefIdPackageHash.set(cand.defId, moduleHash);
+      this.amuBackedDefIdLocalCanon.set(cand.defId, localCanon >>> 0);
+      this.amuLocalToSessionDefId.set(
+        this.amuLocalSessionKey(moduleHash, localCanon >>> 0),
+        cand.defId,
+      );
+    }
     for (let i: number = 0; i < sessionIrBlocks.length; i++) {
       const sessionMir: MirFunction = sessionIrBlocks[i]!;
       const portable: { fn: MirFunction; types: AmuTypeNode[] } = this.toPortableMirCanonical(
@@ -6000,7 +7332,25 @@ export class QueryOrchestrator {
       const refused: MirModule | null = null;
       return refused;
     }
-    const packageStamper: WitnessStamper = new WitnessStamper(this.interner);
+    const packageStamper: WitnessStamper = new WitnessStamper(
+      this.interner,
+      (id: DefId): SymbolEntry | undefined => this.defTable.lookup(id),
+    );
+    // §18.2 Sec 4: per-witness IR hash — a deterministic hash
+    // over each conformance member's lowered MIR body (encoded exactly
+    // as Section 5 encodes bodies), folded in the conform block's source
+    // member order. Spec §11.4.5 grounds witness identity in the
+    // conform block's content; before this, every conformance
+    // serialized `irHash: 0n`, so `CacheManager.diffConformances` never
+    // observed a conform-body edit and such edits invalidated nothing
+    // downstream in source-free consumers.
+    // The member key is hashed via its CANONICAL
+    // reference (declaring-module namespace + source name), never the
+    // raw session DefId numeral — numerals renumber when any upstream
+    // declaration is added, which would make every warm rebuild observe
+    // a spurious irHash change and over-invalidate.
+    const witnessMemberRefLookup = (id: DefId): SymbolEntry | undefined => this.defTable.lookup(id);
+    const witnessIrHashes: Map<string, bigint> = new Map();
     for (const moduleIdNum of pkg.moduleIds) {
       const resolved = this.resolvedModules.get(moduleIdNum);
       if (resolved === undefined) {
@@ -6008,42 +7358,125 @@ export class QueryOrchestrator {
       }
       for (const w of resolved.conformanceEnv.all) {
         packageStamper.stamp(w.targetType, [], w.interfaceType, w.id);
+        const hasher = createHash("sha256");
+        for (const m of w.decl.members) {
+          if (m.kind !== "Fun") {
+            continue;
+          }
+          const memberNameRes: LookupResult<string> = extractDeclName(m);
+          if (!memberNameRes.ok) {
+            continue;
+          }
+          hasher.update(memberNameRes.value, "utf8");
+          hasher.update("\u0000");
+          const memberKey: string = `${w.targetType as number}::${memberNameRes.value}`;
+          const memberDefIdRes: LookupResult<DefId> = resolved.extendInstanceMethods.get(memberKey)
+            ? ok<DefId, NotFound>(resolved.extendInstanceMethods.get(memberKey)!)
+            : notFound<DefId>();
+          if (!memberDefIdRes.ok) {
+            // The member never resolved (the conform block is broken);
+            // the package is tainted in that case, so the AMU is not
+            // written — but keep the hash well-defined regardless.
+            hasher.update("\u0001unresolved\u0000", "utf8");
+            continue;
+          }
+          hasher.update(canonicalDefRef(memberDefIdRes.value, witnessMemberRefLookup), "utf8");
+          hasher.update("\u0000");
+          const memberMir: MirOfResult = this.borrowChecker!.mirOf(memberDefIdRes.value);
+          if (memberMir.mir.body === null) {
+            hasher.update("\u0001nobody\u0000", "utf8");
+            continue;
+          }
+          const bodyHash: bigint = computeIdentityBodyIrHash(memberMir.mir, {
+            defLookup: witnessMemberRefLookup,
+            typeResolve: (id: TypeId): TypeRepr => this.interner.resolve(id),
+          });
+          hasher.update(bodyHash.toString(16), "utf8");
+          hasher.update("\u0000");
+        }
+        const witnessDigest: Buffer = hasher.digest();
+        witnessIrHashes.set(String(w.id), witnessDigest.readBigUInt64LE(witnessDigest.length - 8));
       }
     }
     const conformances: AmuConformanceEntry[] = packageStamper.allInstances.map(
-      (inst: StampedInstance): AmuConformanceEntry => ({
-        // Phase 8 item 8: serialize conformance target/interface as Local
-        // Canonical IDs (not raw session DefIds) so the reading compiler can
-        // resolve them via `amuLocalToSessionDefId`. Without this, the
-        // reader silently skips conformances whose stored IDs are session
-        // DefIds (small numbers), breaking existential packaging (e.g.
-        // `Stdout` → `any Writer`) in source-free mode.
-        targetTypeId: this.defIdToAmuLocalCanon(inst.baseType),
-        interfaceId: this.defIdToAmuLocalCanon(inst.iface),
-        // Spec §11.4.5: "Every conform block parsed by the compiler is
-        // assigned a deterministic UUID derived from a cryptographic hash
-        // of its AST, its module path, and its constraints." The
-        // WitnessId (from `computeWitnessId` in ConformanceEnv.ts) is
-        // derived from `moduleNamespace + targetType + interfaceType +
-        // whereClauses + typeNodes` — exactly the conformance block's
-        // identity. Use it as the AMU witnessUuid instead of the
-        // instantiation stamp (which is derived from the 4-tuple
-        // `(baseType, args, iface, witness)` and would not change when
-        // the conform block's body is modified without changing its
-        // type signature).
-        witnessUuid: witnessIdToUuidBytes(inst.witness),
-        irHash: 0n,
-        // Master Plan §18.4 Issue 3: conformances carry no
-        // dedicated Section 5 signature blob in the current writer layout;
-        // the `signatureOffset` field must serialize as the
-        // `AMU_IR_BLOCK_SENTINEL` sentinel (never `0`, which the AmuWriter
-        // would otherwise treat as a valid index into `signatureBlobs` and
-        // patch to the first export's signature offset).
-        signatureOffset: AMU_IR_BLOCK_SENTINEL,
-        irBlockOffset: AMU_IR_BLOCK_SENTINEL,
-      }),
+      (inst: StampedInstance): AmuConformanceEntry => {
+        return {
+          // Serialize conformance target/interface as PARTITIONED
+          // Canonical IDs via the same mapper the rest of the AMU uses —
+          // Local Space (this Sec3), Foreign Space (this Sec2b, for
+          // dependency-owned interfaces like core's Finalizer in std's AMU),
+          // or Intrinsic Space (builtin primitives like Text). The previous
+          // encoding used `defIdToAmuLocalCanon`, which (a) mapped FOREIGN
+          // defs through their OWNING package's Sec3 index with no package
+          // qualifier — a reading compiler resolved the id against THIS
+          // AMU's Sec3 and silently reinterpreted core's Finalizer as a
+          // same-index std def (a meta function!) — and (b) fell back to raw
+          // session DefIds for builtins, which no reader could resolve.
+          // Unresolvable ids push into `unresolvedLinkage` and the write is
+          // refused below (Phase 7 item 9, fail closed).
+          targetTypeId: mapSessionToCanonical(inst.baseType),
+          interfaceId: mapSessionToCanonical(inst.iface),
+          // Spec §11.4.5: "Every conform block parsed by the compiler is
+          // assigned a deterministic UUID derived from a cryptographic hash
+          // of its AST, its module path, and its constraints." The
+          // WitnessId (from `computeWitnessId` in ConformanceEnv.ts) is
+          // derived from `moduleNamespace + targetType + interfaceType +
+          // whereClauses + typeNodes + canonical member signatures` —
+          // exactly the conformance block's identity. Use it as the AMU
+          // witnessUuid instead of the instantiation stamp (which is
+          // derived from the 4-tuple `(baseType, args, iface, witness)`
+          // and would not change when the conform block's body is
+          // modified without changing its type signature).
+          witnessUuid: witnessIdToUuidBytes(inst.witness),
+          irHash:
+            witnessIrHashes.get(String(inst.witness)) ??
+            (() => {
+              this.engine.emit(
+                makeDiagnostic(
+                  "fatal",
+                  "F0903",
+                  `internal compiler error: conformance instance has no witness IR hash (target=${inst.baseType as number}, iface=${inst.iface as number})`,
+                  SYNTHETIC_SPAN,
+                  makeModuleId(pkg.moduleIds[0] ?? 0),
+                ),
+              );
+              return 0n;
+            })(),
+          // Master Plan §18.4: conformances carry no
+          // dedicated Section 5 signature blob in the current writer layout;
+          // the `signatureOffset` field must serialize as the
+          // `AMU_IR_BLOCK_SENTINEL` sentinel (never `0`, which the AmuWriter
+          // would otherwise treat as a valid index into `signatureBlobs` and
+          // patch to the first export's signature offset).
+          signatureOffset: AMU_IR_BLOCK_SENTINEL,
+          irBlockOffset: AMU_IR_BLOCK_SENTINEL,
+        };
+      },
     );
-    // Master Plan §18.4 Issue 4: every query-dependency edge
+    // The Sec-4 encode above runs through `mapSessionToCanonical`
+    // AFTER the Section-5 unresolved-linkage gate, so a conformance whose
+    // target/interface cannot be encoded (dependency not yet bound in
+    // Sec2b/Sec3, ephemeral id, …) must refuse the write HERE — never emit
+    // poison Section-4 IDs into a cacheable AMU (Phase 7 item 9).
+    if (unresolvedLinkage.length > 0) {
+      const uniq: string[] = Array.from(new Set(unresolvedLinkage)).sort();
+      this.engine.emit(
+        makeDiagnostic(
+          "error",
+          "E0902",
+          `AMU write refused: unresolved Canonical ID linkage for ${uniq.join(", ")} (Phase 7 item 9)`,
+          SYNTHETIC_SPAN,
+          makeModuleId(pkg.moduleIds[0] ?? 0),
+        ),
+      );
+      // Taint so poisoned MIR is not cached (Phase 8 item 10 / Taint Barrier).
+      for (const mid of pkg.moduleIds) {
+        this.engine.taintRegistry.taint(mid);
+      }
+      const refused: MirModule | null = null;
+      return refused;
+    }
+    // Master Plan §18.4: every query-dependency edge
     // serialized into Section 6 must contain two positive, space-partitioned
     // Canonical IDs that resolve via this AMU's own Section-3 export table
     // (Local Space) or Foreign Symbol Table (Section 2b). The raw edges
@@ -6063,7 +7496,7 @@ export class QueryOrchestrator {
       if (isForeignCanonicalId(canonId)) {
         return canonicalPayload(canonId) < foreignCount;
       }
-      // Intrinsic / unmapped IDs are forbidden (Issue 4).
+      // Intrinsic / unmapped IDs are forbidden.
       return false;
     };
     const queryEdges: AmuQueryEdge[] = [];
@@ -6113,7 +7546,10 @@ export class QueryOrchestrator {
       if (pkg.sourceAvailable === false) {
         continue;
       }
-      for (const moduleId of pkg.moduleIds) {
+      // Demand (topological) order, not manifest order — a
+      // referencing module must resolve after the module owning the
+      // referenced item's namespace registration.
+      for (const moduleId of this.orderedModuleIdsForResolution(pkg)) {
         await ctx.demand<number, ResolvedModule>("resolve_module", moduleId);
       }
     }
@@ -6137,11 +7573,18 @@ export class QueryOrchestrator {
       outputDir,
       this.resolvedModules,
       this.constValuesByDefId,
-      // Finding 7: prune function definitions to the runtime closure of
+      // Prune function definitions to the runtime closure of
       // `main` only for self-contained binaries. `--emit c` / `obj` are
       // deliverables external consumers may link against, so they keep
       // whole-module emission.
       this.config.emit === "bin",
+      // §18.5 item 5: validated reusable dependency packages — their
+      // translation units are the recorded artifacts, not fresh emission.
+      this.reusedPackagesForCodegen(),
+      // `--panic abort|unwind` now reaches the codegen — it
+      // drives CPanicUnwind's setjmp-frame emission and the prelude's
+      // panic runtime (Spec §7.6.1).
+      this.config.panic,
     );
     let progress: boolean = true;
     while (progress) {
@@ -6172,53 +7615,105 @@ export class QueryOrchestrator {
     for (const constDefId of codegen.collectEmittedConstStaticDefIds()) {
       await this.demandCtfeEvalKey(ctx, constDefId);
     }
-    // Codegen improvement review Finding 2: CTFE-fold `const fun` calls
-    // with all-compile-time-known arguments at runtime call sites. The
-    // candidates come from the bodies Phase 10 is about to emit; each
-    // unique (callee, args) key is evaluated ONCE through the normal
-    // `ctfe_eval` query (quietly — a fold failure keeps the runtime call
-    // and must not surface diagnostics), and only scalar results that
-    // fit the callee's declared return type are installed. Rewriting
-    // then happens inside codegen on a clone of each body, so cached
-    // `mir_of` / AMU / CTFE MIR is never mutated.
-    const foldCandidates: readonly ConstFunFoldCandidate[] =
-      codegen.collectConstFunFoldCandidates();
-    if (foldCandidates.length > 0) {
-      const foldResults: Map<string, Constant> = new Map<string, Constant>();
-      for (const candidate of foldCandidates) {
-        const metaArgs: MetaValue[] = [];
-        let convertible: boolean = true;
-        for (const arg of candidate.args) {
-          const mvRes: Result<MetaValue, string> = constArgToMetaValue(arg);
-          if (!mvRes.ok) {
-            convertible = false;
-            break;
+    // CTFE-fold `const fun` calls with all-compile-time-known arguments
+    // at runtime call sites, iterating to a fixpoint so chains fold:
+    // each round collects candidates from the bodies Phase 10 is about
+    // to emit (through the per-block constant environment, which
+    // substitutes already-folded call results for chain arguments),
+    // evaluates each unique (callee, args) key ONCE through the normal
+    // `ctfe_eval` query (quietly — a fold failure keeps the runtime
+    // call and must not surface diagnostics), and installs the folded
+    // rvalues. The loop terminates: every key is evaluated at most
+    // once, and new keys only appear from constants that exist in the
+    // emitted bodies (a folded value substitutes into an existing call
+    // site's argument; it is never invented). The round cap is a
+    // defensive bound, not an expected path — exceeding it simply stops
+    // folding (the runtime call remains the correct output).
+    const foldResults: Map<string, FoldedCallValue> = new Map<string, FoldedCallValue>();
+    const foldConstants: Map<string, Constant> = new Map<string, Constant>();
+    const evaluatedKeys: Set<string> = new Set<string>();
+    const floatTypeIsF32 = (typeId: TypeId): boolean => {
+      const repr: TypeRepr = this.interner.resolve(typeId);
+      return repr.kind === "Primitive" && repr.prim === "F32";
+    };
+    const evaluateFoldCandidate = async (candidate: ConstFunFoldCandidate): Promise<void> => {
+      const key: string = constFunFoldKey(candidate.calleeDefId, candidate.args);
+      if (evaluatedKeys.has(key)) {
+        return;
+      }
+      evaluatedKeys.add(key);
+      const metaArgs: MetaValue[] = [];
+      for (const arg of candidate.args) {
+        if (arg.kind === "GlobalRef") {
+          // Immutable top-level `const` item (the collector's
+          // classifier guarantees the kind): the runtime call passes
+          // the const's compile-time value, so resolve it through the
+          // same `ctfe_eval` path the interpreter's
+          // `preResolveGlobalRefs` uses. Mutable `var static` storage,
+          // function items, and type references never reach this
+          // branch.
+          const constRes: Result<MetaValue | null, readonly Diagnostic[]> =
+            await this.demandCtfeEvalKey(ctx, arg.defId, [], null, "", true);
+          if (!constRes.ok || constRes.value === null) {
+            return;
           }
-          metaArgs.push(mvRes.value);
-        }
-        if (!convertible) {
+          metaArgs.push(constRes.value);
           continue;
         }
-        const evalRes: Result<MetaValue | null, readonly Diagnostic[]> =
-          await this.demandCtfeEvalKey(ctx, candidate.calleeDefId, metaArgs, null, "", true);
-        if (!evalRes.ok || evalRes.value === null) {
-          continue;
+        const mvRes: Result<MetaValue, string> = constArgToMetaValue(arg, floatTypeIsF32);
+        if (!mvRes.ok) {
+          return;
         }
-        const calleeSig: Signature = this.checker!.signatureOf(candidate.calleeDefId);
-        const retRepr: TypeRepr = calleeSig.returnType ?? { kind: "Void" };
-        const foldedRes: Result<Constant, string> = metaValueToFoldedConst(
-          evalRes.value,
-          this.interner.intern(retRepr),
-          this.interner,
-        );
-        if (!foldedRes.ok) {
-          continue;
-        }
-        foldResults.set(constFunFoldKey(candidate.calleeDefId, candidate.args), foldedRes.value);
+        metaArgs.push(mvRes.value);
       }
-      if (foldResults.size > 0) {
-        codegen.setConstFunFoldResults(foldResults);
+      const evalRes: Result<MetaValue | null, readonly Diagnostic[]> = await this.demandCtfeEvalKey(
+        ctx,
+        candidate.calleeDefId,
+        metaArgs,
+        null,
+        "",
+        true,
+      );
+      if (!evalRes.ok || evalRes.value === null) {
+        return;
       }
+      const calleeSig: Signature = this.checker!.signatureOf(candidate.calleeDefId);
+      const retRepr: TypeRepr = calleeSig.returnType ?? { kind: "Void" };
+      const foldedRes: Result<FoldedCallValue, string> = metaValueToFoldedConst(
+        evalRes.value,
+        this.interner.intern(retRepr),
+        this.interner,
+      );
+      if (!foldedRes.ok) {
+        return;
+      }
+      foldResults.set(key, foldedRes.value);
+      // Scalar folds also record their constant so the per-block
+      // constant environment can propagate chain arguments; an
+      // `Aggregate` rvalue (fixed-array fold) cannot serve as a call
+      // argument and is absent from the chain map.
+      const foldedRv: Rvalue = foldedRes.value.rvalue;
+      if (foldedRv.kind === "Use" && foldedRv.operand.kind === "Const") {
+        foldConstants.set(key, foldedRv.operand.value);
+      }
+    };
+    const MAX_FOLD_ROUNDS: number = 32;
+    for (let round: number = 0; round < MAX_FOLD_ROUNDS; round += 1) {
+      const beforeRound: number = foldResults.size;
+      const foldCandidates: readonly ConstFunFoldCandidate[] =
+        codegen.collectConstFunFoldCandidates();
+      for (const candidate of foldCandidates) {
+        await evaluateFoldCandidate(candidate);
+      }
+      if (foldResults.size === beforeRound) {
+        break;
+      }
+      codegen.setConstFunFoldResults(foldResults);
+      codegen.setConstFunFoldConstants(foldConstants);
+    }
+    if (foldResults.size > 0) {
+      codegen.setConstFunFoldResults(foldResults);
+      codegen.setConstFunFoldConstants(foldConstants);
     }
     return codegen.run();
   }
@@ -6250,9 +7745,9 @@ export class QueryOrchestrator {
    *
    * When `--c-opt` is given explicitly it wins; otherwise `--emit bin`
    * defaults to `-O2` (see {@link DEFAULT_BIN_C_OPT_LEVEL}) and every
-   * every other mode keeps the unoptimized invocation. This changes
+   * other mode keeps the unoptimized invocation. This changes
    * only the host toolchain flags — never the emitted C text and never
-   * Aster semantics (codegen improvement review Finding 3).
+   * Aster semantics.
    *
    * @returns The `-O` level string (e.g. `"2"`, `"s"`), never `null`.
    */
@@ -6261,44 +7756,251 @@ export class QueryOrchestrator {
   }
 
   /**
+   * The host C compiler family a configured `--cc` value belongs to
+   * (Master Plan §6.2.1: `--cc` selects `gcc`, `clang`, or `msvc`).
+   *
+   * The GCC/Clang family (including MinGW ports) shares GNU-style flag
+   * syntax; the MSVC driver `cl.exe` uses its own flag syntax. Family
+   * detection therefore drives both the flag builders and the candidate
+   * fallback policy: falling back from `cl` to `gcc` (or the reverse)
+   * would feed one family's flags to the other, so no cross-family
+   * fallback ever happens.
+   *
+   * @param configured - The `--cc` value, or the default.
+   * @returns `"msvc"` when the command names the MSVC driver, `"gcc"`
+   *          for the GCC/Clang family.
+   */
+  private hostCompilerFamily(configured: string): "gcc" | "msvc" {
+    const base: string = basename(configured)
+      .toLowerCase()
+      .replace(/\.exe$/, "");
+    return base === "msvc" || base === "cl" ? "msvc" : "gcc";
+  }
+
+  /**
+   * Candidate command names for the host C compiler, most-preferred
+   * first.
+   *
+   * An explicitly configured path (containing a directory separator) is
+   * honored verbatim with no fallback: the user pointed at a specific
+   * binary. A bare command name falls back across the GCC/Clang family
+   * and the POSIX `cc` symlink so a host without the first choice (for
+   * instance a GCC-only Linux box under the default `clang`) still
+   * builds instead of failing with F0013. Within the MSVC family the
+   * only candidate is the `cl` driver (`--cc msvc` names the family,
+   * not a binary) and there is deliberately no cross-family fallback.
+   *
+   * @param configured - The `--cc` value, or the default.
+   * @returns Candidate command names to try in order.
+   */
+  private hostCompilerCandidates(configured: string): readonly string[] {
+    if (configured.includes("/") || configured.includes("\\")) {
+      return [configured];
+    }
+    if (this.hostCompilerFamily(configured) === "msvc") {
+      const base: string = configured.toLowerCase().replace(/\.exe$/, "");
+      return [base === "msvc" ? "cl" : configured];
+    }
+    const family: readonly string[] = ["clang", "gcc", "cc"];
+    return [configured, ...family.filter((name: string) => name !== configured)];
+  }
+
+  /**
+   * Object-file path for an emitted `.c` file under the configured host
+   * compiler family: `.o` for the GCC/Clang family, `.obj` for MSVC
+   * (`cl /c` writes its output through `/Fo`, and `.obj` is the MSVC
+   * linker's conventional object extension). The compile and link steps
+   * must agree on the extension, so both derive it through this helper.
+   *
+   * @param cFile - The emitted `.c` file path.
+   * @returns The object-file path with the family-appropriate extension.
+   */
+  private hostObjectPath(cFile: string): string {
+    const family: "gcc" | "msvc" = this.hostCompilerFamily(this.config.cc ?? "clang");
+    const extension: string = family === "msvc" ? ".obj" : ".o";
+    return cFile.replace(/\.c$/i, extension);
+  }
+
+  /**
+   * Compile-step argument vector for one emitted `.c` file under the
+   * configured host compiler family.
+   *
+   * The GCC/Clang family receives `-std=c11` (the runtime headers are
+   * C11: `_Atomic`, `_Thread_local`) and `-fno-strict-aliasing` so
+   * MutBypass / interior mutability is defined under C TBAA (§17.17).
+   * MSVC receives `/std:c11` and `/utf-8` (the emitted C sources and
+   * runtime headers are UTF-8); `-fno-strict-aliasing` has no MSVC
+   * counterpart because MSVC does not perform TBAA-based reordering,
+   * and the optimization level maps onto MSVC's two optimization
+   * switches (`0` → none, `s`/`1` → `/O1`, `2` and above → `/O2`).
+   *
+   * @param family - The host compiler family (see {@link hostCompilerFamily}).
+   * @param optLevel - The resolved `-O` level (see {@link effectiveCOptLevel}).
+   * @param outputDir - The directory holding the emitted runtime headers.
+   * @param objPath - The object-file output path (see {@link hostObjectPath}).
+   * @param cFile - The emitted `.c` file to compile.
+   * @returns The full argument vector, excluding the program name.
+   */
+  private hostCompileArgs(
+    family: "gcc" | "msvc",
+    optLevel: string,
+    outputDir: string,
+    objPath: string,
+    cFile: string,
+  ): readonly string[] {
+    if (family === "msvc") {
+      const msvcOpt: readonly string[] =
+        optLevel === "0" ? [] : [optLevel === "s" || optLevel === "1" ? "/O1" : "/O2"];
+      return [
+        "/nologo",
+        "/c",
+        "/std:c11",
+        "/utf-8",
+        ...msvcOpt,
+        `/I${outputDir}`,
+        `/Fo${objPath}`,
+        cFile,
+      ];
+    }
+    return [
+      "-c",
+      "-std=c11",
+      "-fno-strict-aliasing",
+      `-O${optLevel}`,
+      `-I${outputDir}`,
+      "-o",
+      objPath,
+      cFile,
+    ];
+  }
+
+  /**
+   * Link-step argument vector for the configured host compiler family.
+   *
+   * The GCC/Clang family keeps the platform flag policy: `-static`
+   * applies only on Linux (a fully static userspace link cannot succeed
+   * on macOS, and the flag is meaningless to non-link drivers);
+   * `-pthread` applies on every POSIX host because glibc < 2.34 needs it
+   * to resolve `pthread_create`. MSVC links through the `cl` driver
+   * (start files and default libraries then match the objects' embedded
+   * CRT selection); the Win32 APIs the runtime uses (SRWLOCK,
+   * `CONDITION_VARIABLE`, `Interlocked*`, `Sleep`) live in kernel32,
+   * which the MSVC linker searches by default.
+   *
+   * @param family - The host compiler family (see {@link hostCompilerFamily}).
+   * @param binPath - The output binary path (with `.exe` on Windows).
+   * @param objFiles - The object files to link (see {@link hostObjectPath}).
+   * @returns The full argument vector, excluding the program name.
+   */
+  private hostLinkArgs(
+    family: "gcc" | "msvc",
+    binPath: string,
+    objFiles: readonly string[],
+  ): readonly string[] {
+    if (family === "msvc") {
+      return ["/nologo", ...objFiles, `/Fe${binPath}`];
+    }
+    const platformFlags: readonly string[] =
+      platform() === "linux" ? ["-static", "-pthread"] : platform() === "win32" ? [] : ["-pthread"];
+    return [
+      "-fno-strict-aliasing",
+      `-O${this.effectiveCOptLevel()}`,
+      ...platformFlags,
+      "-o",
+      binPath,
+      ...objFiles,
+    ];
+  }
+
+  /**
+   * Run the host C compiler once, trying each candidate command in turn
+   * while the failure is "command not installed" (spawn ENOENT).
+   *
+   * A candidate that exists but fails on its input is reported
+   * immediately — a working compiler's failure is a real build error,
+   * not a reason to try another compiler.
+   *
+   * @param args - The full argument vector, excluding the program name.
+   * @returns `ok` with the winning command name and its spawn result,
+   *          or `err` naming the failing command and the failure detail
+   *          for the caller's F0013 diagnostic.
+   */
+  private runHostCompiler(
+    args: readonly string[],
+  ): Result<{ cc: string; result: SpawnSyncReturns<string> }, { cc: string; detail: string }> {
+    const configured: string = this.config.cc ?? "clang";
+    const candidates: readonly string[] = this.hostCompilerCandidates(configured);
+    let notFoundDetail: string = `no usable host C compiler (tried ${candidates.map((c: string) => `"${c}"`).join(", ")})`;
+    for (const candidate of candidates) {
+      const result: SpawnSyncReturns<string> = spawnSync(candidate, [...args], {
+        encoding: "utf8",
+      });
+      if (result.error !== undefined && (result.error as NodeJS.ErrnoException).code === "ENOENT") {
+        notFoundDetail = result.error.message;
+        continue;
+      }
+      if (result.error === undefined && result.status === 0) {
+        return ok<{ cc: string; result: SpawnSyncReturns<string> }, { cc: string; detail: string }>(
+          {
+            cc: candidate,
+            result,
+          },
+        );
+      }
+      const detail: string =
+        result.error !== undefined
+          ? result.error.message
+          : (result.stderr ?? "").trim() || `exit status ${String(result.status)}`;
+      return err<{ cc: string; detail: string }, { cc: string; result: SpawnSyncReturns<string> }>({
+        cc: candidate,
+        detail,
+      });
+    }
+    return err<{ cc: string; detail: string }, { cc: string; result: SpawnSyncReturns<string> }>({
+      cc: configured,
+      detail: notFoundDetail,
+    });
+  }
+
+  /**
    * Invoke the host C compiler on every emitted `.c` file (`--emit obj` /
    * `--emit bin`, Master Plan §6.2.1).
    *
-   * Uses `config.cc` when set, otherwise `clang`. Injects
+   * Uses `config.cc` when set, otherwise `clang`, with GCC-family
+   * fallback per {@link hostCompilerCandidates}. The flag syntax is
+   * chosen per {@link hostCompilerFamily}: GCC/Clang receives
    * `-fno-strict-aliasing` so MutBypass / interior mutability is
-   * defined under C TBAA (§17.17). Failures emit `F0013`.
+   * defined under C TBAA (§17.17) and `-std=c11` because the runtime
+   * headers are C11 (`_Atomic`, `_Thread_local`); MSVC receives the
+   * `/std:c11` + `/utf-8` form per {@link hostCompileArgs}. `-static`
+   * is a link-time-only concern and is deliberately absent from
+   * compile steps. Failures emit `F0013`.
    *
    * @param codegenOutput - The Phase 10 codegen output (paths of `.c` files).
    */
   private compileEmittedCToObjects(codegenOutput: CCodegenOutput): void {
-    const cc: string = this.config.cc ?? "clang";
     const optLevel: string = this.effectiveCOptLevel();
+    const family: "gcc" | "msvc" = this.hostCompilerFamily(this.config.cc ?? "clang");
     // Phase 10 always runs after `load_workspace`; the DAG is present.
     const outputDir: string = this.defaultOutputDir(this.workspaceDag!);
     for (const cFile of codegenOutput.cFiles) {
-      const objPath: string = cFile.replace(/\.c$/i, ".o");
-      const args: readonly string[] = [
-        "-c",
-        "-fno-strict-aliasing",
-        "-static",
-        `-O${optLevel}`,
-        `-I${outputDir}`,
-        "-o",
+      const objPath: string = this.hostObjectPath(cFile);
+      const args: readonly string[] = this.hostCompileArgs(
+        family,
+        optLevel,
+        outputDir,
         objPath,
         cFile,
-      ];
-      const result: SpawnSyncReturns<string> = spawnSync(cc, [...args], {
-        encoding: "utf8",
-      });
-      if (result.error !== undefined || result.status !== 0) {
-        const detail: string =
-          result.error !== undefined
-            ? result.error.message
-            : (result.stderr ?? "").trim() || `exit status ${String(result.status)}`;
+      );
+      const run: Result<
+        { cc: string; result: SpawnSyncReturns<string> },
+        { cc: string; detail: string }
+      > = this.runHostCompiler(args);
+      if (!run.ok) {
         const diag: Diagnostic = makeDiagnostic(
           "fatal",
           "F0013",
-          `--emit ${this.config.emit}: host C compiler "${cc}" failed for "${cFile}": ${detail}`,
+          `--emit ${this.config.emit}: host C compiler "${run.error.cc}" failed for "${cFile}": ${run.error.detail}`,
           SYNTHETIC_SPAN,
           null,
         );
@@ -6309,41 +8011,41 @@ export class QueryOrchestrator {
   }
 
   /**
-   * Link all emitted `.o` files into a native binary (`--emit bin`).
+   * Link all emitted object files into a native binary (`--emit bin`).
    *
    * Spec `target: executable` packages must produce a runnable binary.
    * The output name is the root package's manifest name (with `.exe` on
-   * Windows). Failures emit `F0013`.
+   * Windows). The linker invocation is chosen per
+   * {@link hostCompilerFamily}: the GCC/Clang family keeps the platform
+   * flag policy (`-static` only on Linux, `-pthread` on every POSIX
+   * host, per {@link hostLinkArgs}); MSVC links through the `cl` driver
+   * against `.obj` files. Failures emit `F0013`.
    *
    * @param codegenOutput - The Phase 10 codegen output (paths of `.c` files).
    */
   private linkEmittedObjects(codegenOutput: CCodegenOutput): void {
-    const cc: string = this.config.cc ?? "clang";
     const outputDir: string = this.defaultOutputDir(this.workspaceDag!);
     const objFiles: string[] = codegenOutput.cFiles.map((c: string): string =>
-      c.replace(/\.c$/i, ".o"),
+      this.hostObjectPath(c),
     );
+    // Master Plan §18.5 item 5: merge the validated reused packages'
+    // recorded objects into the link inputs — the system linker is the
+    // only reuse boundary, exactly as the Plan prescribes.
+    objFiles.push(...this.reusedObjectPaths());
     const rootName: string = this.workspaceDag !== null ? this.workspaceDag.rootPackage : "a.out";
     const binName: string = platform() === "win32" ? `${rootName}.exe` : rootName;
     const binPath: string = join(outputDir, binName);
-    const args: string[] = [
-      "-fno-strict-aliasing",
-      "-static",
-      `-O${this.effectiveCOptLevel()}`,
-      "-o",
-      binPath,
-      ...objFiles,
-    ];
-    const result: SpawnSyncReturns<string> = spawnSync(cc, args, { encoding: "utf8" });
-    if (result.error !== undefined || result.status !== 0) {
-      const detail: string =
-        result.error !== undefined
-          ? result.error.message
-          : (result.stderr ?? "").trim() || `exit status ${String(result.status)}`;
+    const family: "gcc" | "msvc" = this.hostCompilerFamily(this.config.cc ?? "clang");
+    const args: readonly string[] = this.hostLinkArgs(family, binPath, objFiles);
+    const run: Result<
+      { cc: string; result: SpawnSyncReturns<string> },
+      { cc: string; detail: string }
+    > = this.runHostCompiler(args);
+    if (!run.ok) {
       const diag: Diagnostic = makeDiagnostic(
         "fatal",
         "F0013",
-        `--emit bin: host linker "${cc}" failed for "${binPath}": ${detail}`,
+        `--emit bin: host linker "${run.error.cc}" failed for "${binPath}": ${run.error.detail}`,
         SYNTHETIC_SPAN,
         null,
       );
@@ -6365,7 +8067,15 @@ export class QueryOrchestrator {
    * @param codegenOutput - The C codegen output (null if codegen did not run).
    * @returns The summary string.
    */
-  private buildSummary(codegenOutput: CCodegenOutput | null): string {
+  private buildSummary(
+    codegenOutput: CCodegenOutput | null,
+    // Honest status label for the null-codegen branch. The failure paths
+    // keep the default ("build incomplete" is accurate there); an emit
+    // mode whose whole purpose completed without codegen (e.g. `--emit
+    // amu`) passes its own label so a successful run no longer describes
+    // itself as incomplete.
+    statusLabel: string = "build incomplete",
+  ): string {
     const moduleCount: number = this.resolvedModules.size;
     const defCount: number = this.defTable.size;
     const sigCount: number = this.checker?.cachedCount ?? 0;
@@ -6377,9 +8087,14 @@ export class QueryOrchestrator {
     const intercepts = this.driver.cacheManager.interceptCounts;
     const pkgCount: number = this.workspaceDag?.packages.length ?? 0;
     const targetLabel: string = this.config.target ?? "(unknown)";
+    // §18.5 item 5: honest artifact-reuse accounting for C-emitting builds.
+    const artifactReusedCount: number =
+      this.config.emit === "c" || this.config.emit === "obj" || this.config.emit === "bin"
+        ? this.sessionReusableArtifacts.size
+        : 0;
     if (codegenOutput === null) {
       return [
-        `E9009: build incomplete — ${targetLabel}`,
+        `E9009: ${statusLabel} — ${targetLabel}`,
         `  modules: ${moduleCount}  defs: ${defCount}`,
         `  amu: resolve=${intercepts.resolve} signature=${intercepts.signature} mir=${intercepts.mir} mono=${intercepts.mono}  invalidations=${this.driver.cacheManager.invalidations}`,
       ].join("\n");
@@ -6393,6 +8108,7 @@ export class QueryOrchestrator {
       `  mono: ${this.monoGenericCallSiteCount} generic call site(s), ${this.monoQueryCount} monomorphization query/queries (${this.monoCacheHitCount} cache hit(s), ${this.monoAmuInterceptCount} AMU intercept(s)), ${this.monoStampedCount} stamped instantiation(s), ${this.lswrUniqueCount} LSWR unique resolution(s), ${this.lswrAmbiguousCount} ambiguous, ${this.lswrNoneCount} none, ${this.monoSubstitutedBlockCount} substituted block(s), ${this.monoSubstitutedInstrCount} substituted instr(s), ${this.monoNestedGenericCallCount} nested generic call(s)`,
       `  codegen: ${codegenOutput.functionCount} C function(s), ${codegenOutput.typedefCount} C typedef(s), ${codegenOutput.stringLiteralCount} string literal(s), ${codegenOutput.vtableCount} vtable(s), ${codegenOutput.trampolineCount} trampoline(s), ${codegenOutput.cFiles.length} .c file(s), ${codegenOutput.hFiles.length} .h file(s) emitted to ${outDir}`,
       `  amu: resolve=${intercepts.resolve} signature=${intercepts.signature} mir=${intercepts.mir} mono=${intercepts.mono}  invalidations=${this.driver.cacheManager.invalidations}`,
+      `  artifacts: ${artifactReusedCount} package(s) linked from validated recorded objects, ${codegenOutput.packageArtifacts.filter((a): boolean => a.cFiles.length > 0).length} package(s) emitted fresh`,
     ];
     // Phase 10 items 1–2: exact measured per-function totals, sorted by
     // canonical DefId; human lines here (JSON mode uses formatMetaProfileJson
@@ -6695,14 +8411,21 @@ export class QueryOrchestrator {
     liveSelf: DefId,
     selfLocalCanonicalId: number | null = null,
   ): DefId | null {
-    const localCanon: number = isLocalCanonicalId(exportEntry.canonicalId)
-      ? exportEntry.canonicalId >>> 0
-      : encodeLocalCanonicalId(canonicalPayload(exportEntry.canonicalId));
-    if (((localCanon >>> 0) & 0xc000_0000) !== 0x4000_0000 && localCanon === 0) {
-      // Not a Local-space ID and not a usable index.
-      const bad: DefId | null = null;
-      return bad;
+    const rawCanon: number = exportEntry.canonicalId >>> 0;
+    // Input-space validation: a Sec3 canonical ID is either already
+    // Local-space or a bare (untagged) Section 3 index that re-encodes
+    // into Local space. Foreign-space (and any other tagged) IDs must
+    // NOT be silently re-encoded as Local exports — that failure mode
+    // previously hid behind a dead guard (encodeLocalCanonicalId always
+    // sets the Local tag, so the old both-disjuncts-unreachable check
+    // could never fire). Fail closed to the caller's E0902 path.
+    if ((rawCanon & 0xc000_0000) !== 0x0000_0000 && !isLocalCanonicalId(rawCanon)) {
+      const rejected: DefId | null = null;
+      return rejected;
     }
+    const localCanon: number = isLocalCanonicalId(rawCanon)
+      ? rawCanon
+      : encodeLocalCanonicalId(canonicalPayload(rawCanon));
     const key: string = this.amuLocalSessionKey(packageHash, localCanon);
     const cached: DefId | undefined = this.amuLocalToSessionDefId.get(key);
     if (cached !== undefined) {
@@ -6730,7 +8453,13 @@ export class QueryOrchestrator {
       const contractRes = reader.readSignaturePayloadAt(exportEntry.signatureOffset);
       if (contractRes.ok) {
         const contract = contractRes.value;
-        const sig: Signature = this.amuContractToSignature(contract, fresh);
+        const sig: Signature = this.amuContractToSignature(
+          contract,
+          fresh,
+          reader,
+          packageHash,
+          localCanon >>> 0,
+        );
         this.checker.primeSignature(sig, contract.isVariadic, contract.funKind);
       }
     }
@@ -6808,8 +8537,22 @@ export class QueryOrchestrator {
       if ((defId as number) < 0) {
         return true;
       }
-      // Try AMU path via package hash lookup failures as deny for deps.
-      return true;
+      // FAIL CLOSED: a non-builtin, non-ephemeral DefId with NO
+      // home package has no integrity provenance at all. The previous
+      // behaviour returned `true` under a comment saying "deny" — the
+      // gate failed open and unvalidated MIR could execute. Deny loudly
+      // instead; every legitimate DefId must have a home (workspace
+      // package, AMU-backed hash map, builtin, or query-local).
+      this.engine.emit(
+        makeDiagnostic(
+          "fatal",
+          "E0305",
+          `dependency meta MIR execution denied: DefId ${defId as number} has no resolvable home package for SRI validation (Master Plan §14.6.5 / §17.19)`,
+          SYNTHETIC_SPAN,
+          null,
+        ),
+      );
+      return false;
     }
     const pkg: WorkspaceDagPackage = pkgRes.value;
     // Root package of this build: no dependency SRI required for its own MIR.
@@ -6837,6 +8580,10 @@ export class QueryOrchestrator {
       const depName: string = reader.readStringAt(amuDep.pathStringIndex);
       const workspaceDep = pkg.dependencies.find((d) => d.name === depName);
       if (workspaceDep === undefined) {
+        // A Sec-2 entry absent from the workspace DAG is an
+        // integrity failure, not a skip — the AMU was produced against
+        // a dependency surface the current workspace does not declare.
+        mismatch.name = depName;
         return;
       }
       const expectedStr: string = workspaceDep.hash.startsWith("0x")
@@ -6912,12 +8659,6 @@ export class QueryOrchestrator {
   }
 
   /**
-   * After `resolve_module`, validate Sec2 dependency hashes against the
-   * workspace DAG when a package AMU is present (§18.5 / E0305).
-   *
-   * @param moduleId - The just-resolved module.
-   */
-  /**
    * Whether the package owning `moduleId` has loadable `.aster` sources.
    *
    * AMU-only / source-denied packages return `false` (Phase 8 gate).
@@ -6977,8 +8718,24 @@ export class QueryOrchestrator {
     // Master Plan §18.4: zero-allocation production
     // path. Walk Section 3 via `forEachExport` instead of materializing
     // `readExports()`. The export entries are processed in-callback.
-    const scope: Scope = new Scope(null);
-    const topLevelDefIds: DefId[] = [];
+    //
+    // Every Sec3 row records its DECLARING module's
+    // namespace, so exports are partitioned into PER-MODULE scopes and
+    // top-level def lists — exactly mirroring what the source path does
+    // (each resolved module owns its own members and registers its own
+    // namespace). Package-wide attribution (all defs in every module's
+    // list, last-write-wins in the codegen namespace index) made every
+    // primed def's C symbol prefix depend on module iteration order and
+    // broke `resolveConcreteShadowTypeDefId`-class lookups in warm builds.
+    const namespaceToModuleId: Map<string, ModuleId> = new Map();
+    for (const moduleIdNum of pkg.moduleIds) {
+      const modEntry = this.workspace.getModule(makeModuleId(moduleIdNum));
+      if (modEntry !== undefined) {
+        namespaceToModuleId.set(modEntry.namespace, makeModuleId(moduleIdNum));
+      }
+    }
+    const moduleScopes: Map<number, Scope> = new Map();
+    const topLevelByModule: Map<number, DefId[]> = new Map();
     // Ensure SignatureChecker exists so sessionDefIdForAmuLocalExport can prime.
     this.ensureQueryDrivenAnalysis();
     // Track type-export names → DefIds so that type-associated static
@@ -7023,12 +8780,74 @@ export class QueryOrchestrator {
       if (handle === null) {
         return;
       }
-      topLevelDefIds.push(handle);
+      // Resolve the export's DECLARING module from the v7 Sec3
+      // namespace record. An unresolvable namespace (string missing from
+      // Sec1, or not one of this package's module namespaces) fails LOUD
+      // (E0902) and the export is not bound anywhere — never attributed to
+      // a guessed module (the old `pkg.moduleIds[0]` default), which would
+      // mangle warm-consumer call symbols with a prefix no defining TU
+      // emits.
+      const modNs: string = reader.readStringAt(exportEntry.moduleNamespaceStringIndex);
+      const homeModuleId: ModuleId | undefined =
+        modNs.length > 0 ? namespaceToModuleId.get(modNs) : undefined;
+      if (homeModuleId === undefined) {
+        const rawNs: string = modNs.length > 0 ? modNs : "<unreadable>";
+        this.engine.emit(
+          makeDiagnostic(
+            "error",
+            "E0902",
+            `AMU Sec3 export "${exportName}" declares unknown module namespace "${rawNs}" — not one of package "${pkg.name}"'s modules`,
+            SYNTHETIC_SPAN,
+            makeModuleId(0),
+          ),
+        );
+        return;
+      }
+      const homeModuleNum: number = homeModuleId;
+      let moduleScope: Scope | undefined = moduleScopes.get(homeModuleNum);
+      if (moduleScope === undefined) {
+        moduleScope = new Scope(null);
+        moduleScopes.set(homeModuleNum, moduleScope);
+        topLevelByModule.set(homeModuleNum, []);
+      }
+      const moduleTopLevelDefIds: DefId[] = topLevelByModule.get(homeModuleNum)!;
+      moduleTopLevelDefIds.push(handle);
       // Record in amuBackedDefIdPackageHash so that mirOfModuleProvider
       // (the read-side of Phase 8 item 1) can identify this DefId as
       // AMU-backed and demand mir_of for it, exercising
       // tryMirOfAmuIntercept and incrementing intercepts.mir.
       this.amuBackedDefIdPackageHash.set(handle, packageHash);
+      // Record the compile-time AST `Expr` handle's DefId so
+      // `isAstExprTypeRepr` can identify it structurally in AMU mode
+      // (the remapped symbol has a null parent module, so the
+      // workspace-mode module-chain identity cannot see it).
+      if (modNs === "core.meta_ast" && bareName === "Expr") {
+        this.metaAstExprDefIds.add(handle);
+        this.metaAstExprDefIds.add(liveSelf);
+      }
+      // Decode the contract's §6.1 import-visibility tag for
+      // EVERY export (independent of signature priming). Only `public`
+      // exports are importable as module-namespace names by downstream
+      // packages; `non_importable` rows exist solely for Local-Space
+      // Canonical ID addressing. The tier is recorded on the primed
+      // scope binding and in `amuPrimedExportTiers` so the cross-module
+      // gates refuse non-pub imports with the SAME identity the source
+      // path refuses them (cold/warm parity).
+      let primedTier: DeclVisibilityTier = "private";
+      if (exportEntry.signatureOffset > 0) {
+        const visContractRes: LookupResult<AmuSignatureContract> = reader.readSignaturePayloadAt(
+          exportEntry.signatureOffset,
+        );
+        if (visContractRes.ok) {
+          primedTier =
+            visContractRes.value.visibility === "public"
+              ? "public"
+              : visContractRes.value.visibility === "package"
+                ? "package"
+                : "private";
+        }
+      }
+      this.amuPrimedExportTiers.set(handle, primedTier);
       // Eagerly prime the signature for this AMU export into the
       // SignatureChecker cache. In source-free mode, the body typechecker
       // calls `checker.signatureOf(defId)` directly (not via the query
@@ -7043,13 +8862,21 @@ export class QueryOrchestrator {
         );
         if (contractRes.ok) {
           const contract = contractRes.value;
-          const sig: Signature = this.amuContractToSignature(contract, handle);
+          const sig: Signature = this.amuContractToSignature(
+            contract,
+            handle,
+            reader,
+            packageHash,
+            isLocalCanonicalId(exportEntry.canonicalId) ? exportEntry.canonicalId >>> 0 : null,
+          );
           this.checker.primeSignature(sig, contract.isVariadic, contract.funKind);
         }
       }
-      // Bind into the first module of the package for cross-module imports.
-      const moduleIdNum: number = pkg.moduleIds.length > 0 ? pkg.moduleIds[0]! : 0;
-      this.defIdToModuleId.set(handle, makeModuleId(moduleIdNum));
+      // Bind the def to its DECLARING module (v7 Sec3 attribution) so
+      // package/module lookups (`packageForModuleId` family, contract
+      // module paths on re-export) derive the true home — not
+      // `pkg.moduleIds[0]`.
+      this.defIdToModuleId.set(handle, homeModuleId);
       this.nameToDefId.set(bareName, handle);
       const ns: Namespace = this.namespaceForAmuExport(reader, exportEntry);
       // Track type exports by their bare name for type-associated-method
@@ -7088,6 +8915,29 @@ export class QueryOrchestrator {
               ownerDefId = builtinLookup.defId;
             }
           }
+          // Intrinsic-repr builtins: `Task`, `Maybe`, `Span`, and
+          // `MutBypass` have DEDICATED TypeRepr variants — a consumer's
+          // values of these types carry the INTRINSIC repr (kind
+          // "Task"/"Maybe"/…), and Phase 7's `typeDefIdOfRepr` maps that
+          // repr to the BUILTIN's reserved DefId, never to the
+          // dependency's AMU type-export handle (core declares
+          // `pub struct Task[T]`, so the AMU exports "Task" as an
+          // ordinary type). Registering `Task.cancel` under the AMU
+          // handle would leave Tier 1's `${builtinTaskDefId}::cancel`
+          // lookup empty in source-free mode — previously silent (the
+          // Phase 7 terminal fallback faked the receiver type), now a
+          // loud E0421. Register intrinsic-repr owners under the
+          // BUILTIN DefId, matching the receiver side exactly.
+          if (ownerDefId !== undefined) {
+            const intrinsicBuiltin: BuiltinEntry | undefined = INTRINSIC_REPR_BUILTIN_NAMES.has(
+              ownerTypeName,
+            )
+              ? BUILTINS_BY_NAME.get(ownerTypeName)
+              : undefined;
+            if (intrinsicBuiltin !== undefined) {
+              ownerDefId = intrinsicBuiltin.defId;
+            }
+          }
           if (ownerDefId !== undefined) {
             const key: string = `${ownerDefId as number}::${methodName}`;
             extendStaticMethods.set(key, handle);
@@ -7101,15 +8951,92 @@ export class QueryOrchestrator {
             extendInstanceMethods.set(key, handle);
             extendInstanceMethodToType.set(handle, ownerDefId);
             conformanceMethodDefIds.add(handle);
+            // Intrinsic-repr owners need BOTH keys: method-call
+            // receivers (`task.cancel()`) resolve the owner through the
+            // builtin DefId (`typeDefIdOfRepr` on the intrinsic repr),
+            // while QUALIFIED static calls (`core.MutBypass.new(...)`)
+            // resolve the owner through the module namespace, which
+            // names the AMU type-export handle. Registering only one
+            // side leaves the other call form unresolved.
+            const amuOwner: DefId | undefined = typeExportDefIds.get(ownerTypeName);
+            const isIntrinsicOwner: boolean =
+              INTRINSIC_REPR_BUILTIN_NAMES.has(ownerTypeName) &&
+              BUILTINS_BY_NAME.has(ownerTypeName);
+            if (
+              isIntrinsicOwner &&
+              amuOwner !== undefined &&
+              (amuOwner as number) !== (ownerDefId as number)
+            ) {
+              const amuKey: string = `${amuOwner as number}::${methodName}`;
+              extendStaticMethods.set(amuKey, handle);
+              extendInstanceMethods.set(amuKey, handle);
+              extendInstanceMethodToType.set(handle, amuOwner);
+            }
           }
         }
       }
-      scope.overwrite(ns, bareName, handle, SYNTHETIC_SPAN);
-      // Meta functions also appear in value namespace for some resolvers.
-      if (ns === "macro") {
-        scope.overwrite("value", bareName, handle, SYNTHETIC_SPAN);
+      // Bind into the DECLARING module's own scope (v7 attribution) with
+      // the §6.1 tier from the contract. Dotted method exports
+      // ("Type.method") are NOT module-namespace names — the source path
+      // never binds them into the module scope (they live in the
+      // extend/conform method tables registered above) — so priming must
+      // not bind them either (parity), otherwise a bare name like `fmt`
+      // would resolve cross-package warm but not cold.
+      if (!exportName.includes(".")) {
+        moduleScope.overwrite(
+          ns,
+          bareName,
+          handle,
+          SYNTHETIC_SPAN,
+          undefined,
+          undefined,
+          primedTier,
+        );
+        // Meta functions also appear in value namespace for some resolvers.
+        if (ns === "macro") {
+          moduleScope.overwrite(
+            "value",
+            bareName,
+            handle,
+            SYNTHETIC_SPAN,
+            undefined,
+            undefined,
+            primedTier,
+          );
+        }
       }
     });
+    // Restore the source-path interface-method identity invariant on
+    // primed entries (source-free F0907 on `ref Self` layout): in source
+    // mode, `SignatureCheck.lookupInterfaceMethod` allocates every
+    // interface method's SymbolEntry with `parentModule` = the INTERFACE's
+    // DefId, and Phase 9's `rewriteInterfaceCallsToWitnesses` relies on
+    // that parent relationship (`parent.kind === "interface"`) to rebind
+    // an interface-method callee to the concrete witness method during
+    // monomorphization. The Sec-3 replay allocates dotted method exports
+    // with `parentModule = null`, so an AMU-primed generic body's
+    // `Iface.method(...)` call survived the rewrite unbound and codegen
+    // laid out the UNSUBSTITUTED `ref Self` receiver (fatal F0907) —
+    // A/B-proven on a two-module conform/generic probe. After the export
+    // walk, `extendInstanceMethodToType` knows each method handle's owner;
+    // when that owner is an interface-kind export, the method entry is
+    // re-registered with the interface DefId as its parent — the same
+    // identity the source path records, so the replay behaves identically
+    // to source binding. Methods whose owner is an extend-target type
+    // (struct) keep the source-path shape for those too (extend methods
+    // have no interface parent; their Tier 1 dispatch keys already carry
+    // the owner).
+    for (const [methodHandle, ownerHandle] of extendInstanceMethodToType) {
+      const ownerEntry: SymbolEntry | undefined = this.defTable.lookup(ownerHandle);
+      if (ownerEntry === undefined || ownerEntry.kind !== "interface") {
+        continue;
+      }
+      const methodEntry: SymbolEntry | undefined = this.defTable.lookup(methodHandle);
+      if (methodEntry === undefined || methodEntry.parentModule !== null) {
+        continue;
+      }
+      this.defTable.registerPreallocated({ ...methodEntry, parentModule: ownerHandle });
+    }
     // Load AMU Section 4 conformances and register in conformanceEnv
     // so that Tier 1.5 conformance-based method resolution works in
     // source-free mode (Spec §6.10, §8.4).
@@ -7118,24 +9045,69 @@ export class QueryOrchestrator {
     // path. Walk Section 4 via `forEachConformance` instead of
     // materializing `readConformances()`.
     reader.forEachConformance((_index: number, conf: AmuConformanceEntry): void => {
-      // Map canonical IDs to session DefIds.
-      const targetSessionDefId: DefId | undefined = this.amuLocalToSessionDefId.get(
-        this.amuLocalSessionKey(packageHash, conf.targetTypeId >>> 0),
+      // Resolve the stored partitioned Canonical IDs via the
+      // identity-based decoder the rest of the AMU uses — Local Space
+      // through this AMU's Sec3 rows, Foreign Space through Sec2b → the
+      // DEPENDENCY AMU's Sec3 (a conformance may be bound to a
+      // dependency-owned interface, e.g. std's `conform Heap to
+      // Finalizer` with Finalizer ∈ core.ops.impls), Intrinsic Space
+      // through the builtin table. The previous lookup keyed a
+      // package-local map with an unqualified id, so a Foreign-space or
+      // unqualified cross-package id silently resolved to (or silently
+      // dropped) the WRONG def. The resolver fails LOUD (E0902) — the
+      // witness is then skipped fail-closed, never misregistered.
+      const inputTargetCanon: DefId = makeDefId(conf.targetTypeId >>> 0);
+      const inputIfaceCanon: DefId = makeDefId(conf.interfaceId >>> 0);
+      const targetSessionDefId: DefId = this.resolveCanonicalIdToSession(
+        inputTargetCanon,
+        reader,
+        makeDefId(0),
+        packageHash,
+        null,
       );
-      const interfaceSessionDefId: DefId | undefined = this.amuLocalToSessionDefId.get(
-        this.amuLocalSessionKey(packageHash, conf.interfaceId >>> 0),
+      const interfaceSessionDefId: DefId = this.resolveCanonicalIdToSession(
+        inputIfaceCanon,
+        reader,
+        makeDefId(0),
+        packageHash,
+        null,
       );
-      if (targetSessionDefId === undefined || interfaceSessionDefId === undefined) {
+      // The resolver returns the input unchanged ONLY on a failure path
+      // (where it has already emitted E0902 loudly); a resolved pair must
+      // have changed at least the target or the interface id.
+      const targetResolved: boolean =
+        (targetSessionDefId as number) !== (inputTargetCanon as number);
+      const ifaceResolved: boolean =
+        (interfaceSessionDefId as number) !== (inputIfaceCanon as number);
+      if (!targetResolved || !ifaceResolved) {
         return;
       }
-      // Create a synthetic witness with a deterministic witness ID based on
-      // the canonical IDs (mirrors computeWitnessId for determinism).
-      const witnessId: WitnessId = computeWitnessId(
-        pkg.name,
-        targetSessionDefId,
-        interfaceSessionDefId,
-        [],
-      );
+      // Create a synthetic witness carrying the PRODUCER's recorded
+      // WitnessId. Sec-4 producer/consumer UUID
+      // agreement: the UUID bytes in this row were derived by the
+      // writing compiler from the conform block's full identity (module
+      // namespace + canonical type refs + where clauses + type nodes +
+      // canonical member signatures, §11.4.5). The replay side has NO
+      // conform AST, NO declaring-module namespace, and NO where clauses
+      // — re-deriving here from `pkg.name` + empty clauses produced a
+      // DIFFERENT identity than the source-side registration, so witness
+      // stamps and carried-witness equality disagreed between cold and
+      // warm builds. Decode the recorded bytes instead; the only failure
+      // mode is a poison all-zero row (never a real digest), which fails
+      // closed loudly.
+      if (isZeroWitnessUuid(conf.witnessUuid)) {
+        this.engine.emit(
+          makeDiagnostic(
+            "fatal",
+            "E0902",
+            `AMU Section 4 conformance at index ${_index} carries an all-zero witness UUID (poison row; the writer must record the §11.4.5 identity digest)`,
+            SYNTHETIC_SPAN,
+            makeModuleId(pkg.moduleIds[0] ?? 0),
+          ),
+        );
+        return;
+      }
+      const witnessId: WitnessId = uuidBytesToWitnessId(conf.witnessUuid);
       conformanceEnv.register({
         id: witnessId,
         targetType: targetSessionDefId,
@@ -7206,6 +9178,11 @@ export class QueryOrchestrator {
         if (ifaceDefId === undefined) {
           return;
         }
+        // Canonical-ID resolver for nominal references inside the
+        // interface contract (selfType / method signatures) — identity
+        // based, never name matching (Master Plan §14.3.1).
+        const resolveIfaceCanon = (d: DefId): DefId =>
+          this.resolveCanonicalIdToSession(d, reader, ifaceDefId, packageHash, null);
         const liveIfaceSig: Signature = checker.signatureOf(ifaceDefId);
         const typeVarRemap: Map<number, DefId> = new Map();
         for (let gi = 0; gi < ifaceContract.genericParams.length; gi += 1) {
@@ -7237,38 +9214,62 @@ export class QueryOrchestrator {
           conformanceMethodDefIds.add(methodHandle);
           // Prime a minimal function signature for the method so
           // signatureOf does not fall through to errorSignature.
-          const fnTyParams: readonly AmuTypeNode[] = (
-            field.ty as { readonly kind: "Fn"; readonly params: readonly AmuTypeNode[] }
-          ).params;
-          const fnTyRet: AmuTypeNode = (
-            field.ty as { readonly kind: "Fn"; readonly ret: AmuTypeNode }
-          ).ret;
-          const fnTyRaises: readonly AmuTypeNode[] = (
-            field.ty as { readonly kind: "Fn"; readonly raises: readonly AmuTypeNode[] }
-          ).raises;
+          const fnTyNode: Extract<AmuTypeNode, { readonly kind: "Fn" }> = field.ty;
+          const fnTyParams: readonly AmuTypeNode[] = fnTyNode.params;
+          const fnTyRet: AmuTypeNode = fnTyNode.ret;
+          const fnTyRaises: readonly AmuTypeNode[] = fnTyNode.raises;
+          // Method-level generic parameters (AMU format v3): allocate a
+          // fresh parameter DefId per entry and seed a decode-scope remap
+          // so the method's TypeVar references resolve by identity. The
+          // method's signature carries interface params ++ its own params
+          // (mirroring the source-mode AST walk in
+          // SignatureCheck.lookupInterfaceMethod).
+          const methodGpIds: DefId[] = [];
+          const methodRemap: Map<number, DefId> = new Map(typeVarRemap);
+          for (const gp of fnTyNode.genericParams) {
+            const fresh: DefId = this.defTable.allocDefId(
+              "genericParam",
+              gp.name,
+              SYNTHETIC_SPAN,
+              ifaceDefId,
+            );
+            methodGpIds.push(fresh);
+            methodRemap.set(gp.id, fresh);
+          }
           const methodSig: Signature = {
             defId: methodHandle,
             kind: "function",
-            selfType: this.amuTypeNodeToTypeRepr(
+            selfType: this.amuTypeNodeToTypeReprCanonical(
               ifaceContract.selfType,
               this.interner,
               typeVarRemap,
+              resolveIfaceCanon,
             ),
             fields: [],
             params: fnTyParams.map((p, i) => ({
               // Interface methods always take `self` first (Spec §8.4).
               name: i === 0 ? "self" : `p${i}`,
-              ty: this.amuTypeNodeToTypeRepr(p, this.interner, typeVarRemap),
+              ty: this.amuTypeNodeToTypeReprCanonical(
+                p,
+                this.interner,
+                methodRemap,
+                resolveIfaceCanon,
+              ),
               hasDefault: false,
               isTypeParam: false,
               isConst: false,
               span: SYNTHETIC_SPAN,
             })),
-            returnType: this.amuTypeNodeToTypeRepr(fnTyRet, this.interner, typeVarRemap),
-            raises: fnTyRaises.map((r) =>
-              this.amuTypeNodeToTypeRepr(r, this.interner, typeVarRemap),
+            returnType: this.amuTypeNodeToTypeReprCanonical(
+              fnTyRet,
+              this.interner,
+              methodRemap,
+              resolveIfaceCanon,
             ),
-            genericParams: [...liveIfaceSig.genericParams],
+            raises: fnTyRaises.map((r) =>
+              this.amuTypeNodeToTypeReprCanonical(r, this.interner, methodRemap, resolveIfaceCanon),
+            ),
+            genericParams: [...liveIfaceSig.genericParams, ...methodGpIds],
             whereClauses: [],
             attributes: [],
             layout: null,
@@ -7278,35 +9279,96 @@ export class QueryOrchestrator {
         }
       });
     }
-    this.registerPackageScope(pkg.name, scope);
-    // Also register under each module namespace first segment.
-    for (const modNs of pkg.modules) {
-      const firstSeg: string = modNs.split(".", 1)[0] ?? modNs;
-      if (firstSeg !== pkg.name) {
-        this.registerPackageScope(firstSeg, scope);
+    // Recover the conformance-method interface qualifiers for
+    // the replayed handles. Source-resolved modules record
+    // `conformanceMethodToInterface` during binding (NameBinder); the
+    // AMU replay must recover the same mapping from the replayed Σ
+    // (target, interface) pairs plus each interface's replayed method
+    // names. Without it, interface-method call sites in THIS primed
+    // module mangle callee names WITHOUT the qualifier
+    // (`Type__method`) while the defining module's TU defines the
+    // qualified `Type__method__Interface` symbol — an undefined
+    // reference at link time whose direction depends on which module
+    // resolved from source.
+    const conformanceMethodToInterface: Map<DefId, string> = new Map();
+    if (this.checker !== null) {
+      for (const w of conformanceEnv.all) {
+        const ifaceEntry: SymbolEntry | undefined = this.defTable.lookup(w.interfaceType);
+        if (ifaceEntry === undefined) {
+          continue;
+        }
+        const ifaceSig: Signature = this.checker.signatureOf(w.interfaceType);
+        for (const field of ifaceSig.fields) {
+          if (field.ty.kind !== "Fn") {
+            continue;
+          }
+          const methodDefId: DefId | undefined = extendInstanceMethods.get(
+            `${w.targetType as number}::${field.name}`,
+          );
+          if (methodDefId !== undefined) {
+            conformanceMethodToInterface.set(methodDefId, ifaceEntry.name);
+          }
+        }
       }
     }
+    // Register each primed module exactly the way the SOURCE
+    // path registers a resolved module — its own scope under the package
+    // name (+ first namespace segment) via `registerPackageScope`, and
+    // its namespace → scope binding in the DefTable's
+    // `moduleScopesByNamespace` (the same registration
+    // NameBinder.buildSurfaceDefTable performs for source modules).
+    // With the v7 per-export home-module attribution, this is identity-
+    // sound: `resolveConcreteShadowTypeDefId("Task")` now finds core's
+    // OWN `Task` export (namespace `core`), so `makeTaskType` produces
+    // the concrete struct encoding matching the Finalizer method's
+    // `mut Self` and the defining TU's symbols — instead of drifting
+    // onto the builtin repr (the warm divergence this fixes). The
+    // earlier attempt registered namespaces
+    // WITHOUT per-export attribution, so it minted wrong-namespace
+    // merged-copy symbols; that root cause is gone.
     for (const moduleId of pkg.moduleIds) {
       const modEntry = this.workspace.getModule(moduleId);
       const namespace: string =
         modEntry !== undefined ? modEntry.namespace : (pkg.modules[0] ?? pkg.name);
       const moduleIdNum: number = moduleId;
+      let moduleScope: Scope | undefined = moduleScopes.get(moduleIdNum);
+      if (moduleScope === undefined) {
+        moduleScope = new Scope(null);
+        moduleScopes.set(moduleIdNum, moduleScope);
+      }
+      let moduleTopLevelDefIds: DefId[] | undefined = topLevelByModule.get(moduleIdNum);
+      if (moduleTopLevelDefIds === undefined) {
+        moduleTopLevelDefIds = [];
+        topLevelByModule.set(moduleIdNum, moduleTopLevelDefIds);
+      }
+      this.registerPackageScope(pkg.name, moduleScope, namespace);
+      const firstSeg: string = namespace.split(".", 1)[0] ?? namespace;
+      if (firstSeg !== pkg.name) {
+        this.registerPackageScope(firstSeg, moduleScope, namespace);
+      }
+      // Namespace parity with the source path (NameBinder
+      // buildSurfaceDefTable): enables qualified-path resolution
+      // (`resolveCrossModulePath`) and prelude-shadow concrete lookups
+      // (`resolveConcreteShadowTypeDefId`) against the primed module's
+      // OWN scope.
+      this.defTable.registerModuleNamespace(namespace, moduleScope);
       const surface: ResolvedModule = this.makeAmuPrimedResolvedModule(
         moduleIdNum,
         namespace,
-        scope,
-        topLevelDefIds,
+        moduleScope,
+        moduleTopLevelDefIds,
         extendStaticMethods,
         extendStaticMethodDecls,
         extendInstanceMethods,
         extendInstanceMethodToType,
         conformanceMethodDefIds,
+        conformanceMethodToInterface,
         conformanceEnv,
       );
       const result: SurfaceDefTableResult = {
         moduleId: moduleIdNum,
         rawModules: [],
-        topLevelDefIds,
+        topLevelDefIds: moduleTopLevelDefIds,
         surface,
         declByDefId: new Map(),
       };
@@ -7333,7 +9395,8 @@ export class QueryOrchestrator {
       kind === "union" ||
       kind === "interface" ||
       kind === "typeAlias" ||
-      kind === "opaqueType"
+      kind === "opaqueType" ||
+      kind === "associatedType"
     ) {
       return "type";
     }
@@ -7357,6 +9420,8 @@ export class QueryOrchestrator {
    *   `Type.method()` resolution in source-free mode.
    * @param extendStaticMethodDecls - Companion `DefId → FunDecl` map (empty
    *   for AMU-only modules; FunDecls are not available without source).
+   * @param conformanceMethodToInterface - Conform-method handle → interface
+   *   qualifier, recovered from the replayed Σ.
    * @returns Synthetic resolved module (no AST).
    */
   private makeAmuPrimedResolvedModule(
@@ -7369,14 +9434,19 @@ export class QueryOrchestrator {
     extendInstanceMethods: ReadonlyMap<string, DefId>,
     extendInstanceMethodToType: ReadonlyMap<DefId, DefId>,
     conformanceMethodDefIds: ReadonlySet<DefId>,
+    conformanceMethodToInterface: ReadonlyMap<DefId, string>,
     conformanceEnv: ConformanceEnv,
   ): ResolvedModule {
     return {
       moduleId: makeModuleId(moduleId),
       namespace,
+      // AMU-primed modules have no source AST: no module symbol DefId
+      // exists and no Phase 7 body binding will run for them.
+      moduleDefId: null,
       rawModules: [],
       moduleScope: scope,
       fileScopes: [],
+      fileImportScopes: new Map<number, Scope>(),
       conformanceEnv,
       topLevelDefIds: [...topLevelDefIds],
       extendStaticMethods,
@@ -7385,10 +9455,12 @@ export class QueryOrchestrator {
       extendInstanceMethods,
       extendInstanceMethodDecls: new Map(),
       extendInstanceMethodToType,
+      extendMethodWhereClauses: new Map(),
       conformanceMethodDefIds,
-      conformanceMethodToInterface: new Map(),
+      conformanceMethodToInterface,
       emitCapableExtendInstanceMethodDefIds: new Set(),
       desugaredOpenRecords: [],
+      usingConformMasksByDef: new Map(),
       importErrors: [],
       bindingErrors: [],
     };
@@ -7413,6 +9485,7 @@ export class QueryOrchestrator {
       new Map(),
       new Map(),
       new Set(),
+      new Map(),
       new ConformanceEnv(),
     );
     return {
@@ -7425,6 +9498,15 @@ export class QueryOrchestrator {
   }
 
   private tryResolveModuleAmuIntercept(moduleId: number): void {
+    // §18.5 duty: verify the package AMU's Section 2 dependency SRI
+    // locks (E0305 on mismatch) — a verification pass, NOT an intercept.
+    // This method deliberately does NOT touch the intercept counters:
+    // it runs even after a pure SOURCE resolve (when a reader merely
+    // exists because this process wrote the package's AMU), and
+    // counting there over-claimed `resolve=N` while the module was
+    // parsed from source. The counter records only at the
+    // genuine AMU-primed resolve sites (resolveModuleProvider's
+    // source-free and dependency-prime branches).
     const pkgRes: LookupResult<WorkspaceDagPackage> = this.packageForModuleId(moduleId);
     if (!pkgRes.ok) {
       return;
@@ -7448,6 +9530,10 @@ export class QueryOrchestrator {
       const depName: string = reader.readStringAt(amuDep.pathStringIndex);
       const workspaceDep = pkg.dependencies.find((d) => d.name === depName);
       if (workspaceDep === undefined) {
+        // A Sec-2 entry absent from the workspace DAG is an
+        // integrity failure, not a skip — the AMU was produced against
+        // a dependency surface the current workspace does not declare.
+        mismatch.name = depName;
         return;
       }
       const expectedStr: string = workspaceDep.hash.startsWith("0x")
@@ -7470,7 +9556,6 @@ export class QueryOrchestrator {
       );
       return;
     }
-    this.driver.cacheManager.recordIntercept("resolve");
   }
 
   /**
@@ -7511,6 +9596,11 @@ export class QueryOrchestrator {
       const workspaceDep: { name: string; version: string; hash: string } | undefined =
         pkg.dependencies.find((d) => d.name === depName);
       if (workspaceDep === undefined) {
+        // A Sec-2 entry absent from the workspace DAG is an
+        // integrity failure, not a skip — the AMU was produced against
+        // a dependency surface the current workspace does not declare,
+        // so the package is dirty and must take the source path.
+        sriMismatch = true;
         return;
       }
       const expectedStr: string = workspaceDep.hash.startsWith("0x")
@@ -7535,10 +9625,9 @@ export class QueryOrchestrator {
    * Returns `true` only when all of the following hold:
    *  1. The workspace DAG is loaded.
    *  2. The module belongs to a non-root package (the root package is
-   *     never intercepted per the scope note in the audit report:
-   *     "Interception that bypasses parse/bind/typecheck is specified
+   *     never intercepted: parse/bind/typecheck bypass is specified
    *     for cached dependencies, not as a requirement that the root
-   *     package skip its own parse/bind by reading its own AMU.").
+   *     package skip its own parse/bind by reading its own AMU.).
    *  3. The package has source available (source-denied packages are
    *     already handled by {@link primeAmuOnlyPackages}).
    *  4. A valid AMU reader exists for the package hash.
@@ -7568,31 +9657,400 @@ export class QueryOrchestrator {
       return false;
     }
     // Source-denied packages are already handled by primeAmuOnlyPackages.
-    // Only intercept dependencies that have source available — the new
-    // case introduced by issues 3.1–3.3.
+    // Only intercept dependencies that have source available, so the
+    // AMU-backed surface never hides a missing or unloadable source tree.
     if (pkg.sourceAvailable !== true) {
       return false;
     }
-    // §18.5 / Issue 3 regression guard: when the build target requires
-    // C codegen (--emit c / obj / bin), do NOT intercept dependency
-    // resolve_module from AMU.  AMU Section 5 only stores MIR for
+    // §18.5 item 5 (artifact-reuse layer): for the three C-emitting
+    // modes, resolve_module IS intercepted from the AMU — but only when
+    // the package's codegen deliverable is proven available as a
+    // validated artifact. AMU Section 5 only stores MIR for
     // const/meta/generic/@inline functions; ordinary runtime functions
-    // have no IR block in the AMU.  If resolve is intercepted, the
-    // source AST is never parsed, so BorrowChecker.mirOf(defId) returns
-    // null for those functions, and CCodegen.emitFunctionDefinition
-    // silently skips them — producing nearly-empty C files for
-    // dependency modules.  By forcing source compilation when C
-    // codegen is needed, all function MIR is available and C emission
-    // is complete.  The AMU intercept still fires for --emit amu
-    // builds, which is the primary use case per the master plan.
-    // Signature/mir intercepts (trySignatureOfAmuIntercept /
-    // tryMirOfAmuIntercept) are NOT affected — they fire inside the
-    // per-query providers regardless of whether resolve was
-    // intercepted.
+    // have no IR block in the AMU (the sentinel rule), so an intercepted
+    // package cannot have its C re-emitted. The artifact manifest closes
+    // that gap the Plan-conformant way: when the manifest proves the
+    // package's previously emitted `.c`/`.o` files are the exact output
+    // of compiling the package's current AMU bytes with this compiler
+    // generation and host toolchain, the package is intercepted and its
+    // recorded artifacts feed the deliverable (link inputs for obj/bin,
+    // verified on-disk C text for c). When ANY check fails, the package
+    // compiles fully from source exactly as before — fail-closed, never
+    // reusing on doubt. Signature/mir intercepts
+    // (trySignatureOfAmuIntercept / tryMirOfAmuIntercept) are NOT
+    // affected — they fire inside the per-query providers regardless of
+    // whether resolve was intercepted.
     if (this.config.emit === "c" || this.config.emit === "obj" || this.config.emit === "bin") {
-      return false;
+      return this.isDependencyPackageWithValidAmu(pkg) && this.isPackageArtifactReusable(pkg);
     }
     return this.isDependencyPackageWithValidAmu(pkg);
+  }
+
+  /**
+   * Whether the package's codegen deliverable is proven available as a
+   * validated recorded artifact (Master Plan §18.5 item 5).
+   *
+   * Memoized per package for the process lifetime (see the
+   * {@link artifactReuseMemo} field doc for the soundness argument).
+   *
+   * @param pkg - The workspace DAG package.
+   * @returns `true` only when every fail-closed validation check passes.
+   */
+  private isPackageArtifactReusable(pkg: WorkspaceDagPackage): boolean {
+    return this.reusableArtifactForPackage(pkg).ok;
+  }
+
+  /**
+   * Validate the package's recorded artifacts for reuse in this build.
+   *
+   * Checks (all fail-closed — any anomaly means `notFound`):
+   *
+   *  1. the artifact manifest in the output directory is readable and
+   *     structurally valid;
+   *  2. an entry exists for the package's canonical cache key;
+   *  3. the entry was produced by the running compiler generation
+   *     (`compilerBuildStamp`);
+   *  4. the entry's host toolchain fingerprint matches the configured
+   *     `--cc` / family / effective `-O` level;
+   *  5. the entry's emit mode equals the running mode (`--emit bin`
+   *     prunes to `main`'s runtime closure, so its artifacts are not
+   *     whole-module `c`/`obj` deliverables and vice versa);
+   *  6. the on-disk `module.amu` bytes hash to the recorded value —
+   *     content identity of the resolve output the artifacts came from;
+   *  7. every artifact file this mode consumes exists and hashes to the
+   *     recorded value (`c` text for `--emit c`; objects for obj/bin).
+   *
+   * @param pkg - The workspace DAG package.
+   * @returns `ok(artifact)` when reusable; `err(notFound)` otherwise.
+   */
+  private reusableArtifactForPackage(
+    pkg: WorkspaceDagPackage,
+  ): LookupResult<ReusablePackageArtifact> {
+    if (this.config.emit !== "c" && this.config.emit !== "obj" && this.config.emit !== "bin") {
+      return notFound<ReusablePackageArtifact>();
+    }
+    const dag: WorkspaceDag | null = this.workspaceDag;
+    if (dag === null) {
+      return notFound<ReusablePackageArtifact>();
+    }
+    const packageHash: bigint = this.parsePackageHash(pkg);
+    const cache: CacheManager = this.driver.cacheManager;
+    const cacheKey: string = cache.cacheKeyFor(packageHash);
+    const memo: LookupResult<ReusablePackageArtifact> | undefined =
+      this.artifactReuseMemo.get(cacheKey);
+    if (memo !== undefined) {
+      return memo;
+    }
+    const result: LookupResult<ReusablePackageArtifact> = this.validatePackageArtifacts(
+      packageHash,
+      cacheKey,
+    );
+    this.artifactReuseMemo.set(cacheKey, result);
+    return result;
+  }
+
+  /**
+   * The uncached §18.5 item 5 validation for one package (see
+   * {@link reusableArtifactForPackage} for the check list).
+   */
+  private validatePackageArtifacts(
+    packageHash: bigint,
+    cacheKey: string,
+  ): LookupResult<ReusablePackageArtifact> {
+    const outputDir: string = this.defaultOutputDir(this.workspaceDag!);
+    const manifestRes: LookupResult<ArtifactManifestFile> = readArtifactManifest(outputDir);
+    if (!manifestRes.ok) {
+      return notFound<ReusablePackageArtifact>();
+    }
+    const entry: ArtifactPackageEntry | undefined = manifestRes.value.packages[cacheKey];
+    if (entry === undefined) {
+      return notFound<ReusablePackageArtifact>();
+    }
+    const amuPathRes: LookupResult<string> = this.driver.cacheManager.amuFileForHash(packageHash);
+    if (!amuPathRes.ok) {
+      return notFound<ReusablePackageArtifact>();
+    }
+    const reusable: boolean = isPackageArtifactEntryReusable(
+      outputDir,
+      entry,
+      amuPathRes.value,
+      this.config.emit as "c" | "obj" | "bin",
+      this.hostToolchainFingerprint(),
+      compilerBuildStamp(),
+      this.artifactConsumedRoles(),
+    );
+    if (!reusable) {
+      return notFound<ReusablePackageArtifact>();
+    }
+    return ok<ReusablePackageArtifact, NotFound>({
+      cacheKey,
+      entry,
+      manifestDir: outputDir,
+    });
+  }
+
+  /**
+   * The host toolchain fingerprint recorded with (and validated against)
+   * artifact manifest entries: the configured `--cc` verbatim, its
+   * family, and the effective `-O` level.
+   */
+  private hostToolchainFingerprint(): ArtifactHostFingerprint {
+    const cc: string = this.config.cc ?? "clang";
+    return {
+      cc,
+      family: this.hostCompilerFamily(cc),
+      optLevel: this.effectiveCOptLevel(),
+    };
+  }
+
+  /**
+   * Which artifact file roles the running emit mode consumes:
+   * the C text is the deliverable for `--emit c`; the objects are the
+   * link inputs for `--emit obj` / `--emit bin`.
+   */
+  private artifactConsumedRoles(): readonly ("c" | "o")[] {
+    return this.config.emit === "c" ? ["c"] : ["o"];
+  }
+
+  /**
+   * Compute the validated reusable dependency packages for the running
+   * build (once, right after `load_workspace`).
+   *
+   * Mirrors {@link isDependencyWithValidAmu} exactly — a package enters
+   * the reuse set iff the gate will intercept it — so Phase 10's
+   * translation-unit skip can never disagree with the interception
+   * decision made during resolution.
+   *
+   * @param dag - The loaded workspace DAG.
+   */
+  private collectReusablePackageArtifacts(dag: WorkspaceDag): void {
+    const reused: Map<string, ReusablePackageArtifact> = new Map();
+    for (const pkg of dag.packages) {
+      if (pkg.name === dag.rootPackage) {
+        continue;
+      }
+      if (this.config.emit !== "c" && this.config.emit !== "obj" && this.config.emit !== "bin") {
+        continue;
+      }
+      // Source-denied packages are primed from AMU regardless of mode
+      // (primeAmuOnlyPackages); their translation units can only come
+      // from validated artifacts.
+      if (pkg.sourceAvailable !== true) {
+        if (this.isDependencyPackageWithValidAmu(pkg)) {
+          const artifact: LookupResult<ReusablePackageArtifact> =
+            this.reusableArtifactForPackage(pkg);
+          if (artifact.ok) {
+            reused.set(pkg.name, artifact.value);
+          }
+        }
+        continue;
+      }
+      if (this.isDependencyPackageWithValidAmu(pkg) && this.isPackageArtifactReusable(pkg)) {
+        const artifact: LookupResult<ReusablePackageArtifact> =
+          this.reusableArtifactForPackage(pkg);
+        if (artifact.ok) {
+          reused.set(pkg.name, artifact.value);
+        }
+      }
+    }
+    this.sessionReusableArtifacts = reused;
+  }
+
+  /**
+   * Persist the §18.5 item 5 artifact manifest after a fully successful
+   * `--emit c|obj|bin` build.
+   *
+   * For every package: record the on-disk AMU's content hash (the
+   * content identity of the resolve output the artifacts were compiled
+   * from), the emitting generation, the host toolchain, the emit mode,
+   * the package's emitted files with content hashes, and the
+   * monomorphized / vtable instance symbols its translation units
+   * define (the specialization-routing knowledge a reuse build needs).
+   *
+   * The caller guarantees no error diagnostics are present, so every
+   * recorded AMU is a fresh, untainted serialization (taint barrier).
+   *
+   * @param dag           - The workspace DAG.
+   * @param codegenOutput - The Phase 10 output (per-package metadata).
+   */
+  private recordArtifactManifest(dag: WorkspaceDag, codegenOutput: CCodegenOutput): void {
+    const outputDir: string = this.defaultOutputDir(dag);
+    const cache: CacheManager = this.driver.cacheManager;
+    const host: ArtifactHostFingerprint = this.hostToolchainFingerprint();
+    const stamp: string = compilerBuildStamp();
+    const packages: Record<string, ArtifactPackageEntry> = {};
+    for (const pkg of dag.packages) {
+      const packageHash: bigint = this.parsePackageHash(pkg);
+      const cacheKey: string = cache.cacheKeyFor(packageHash);
+      // §18.5 item 5: a package reused this build produced NO fresh
+      // artifacts — its validated manifest entry (files, hashes, defined
+      // symbols) is carried forward verbatim so the next build's reuse
+      // validation still sees them. Rebuilding the entry from the fresh
+      // codegen output here would erase the recorded knowledge and break
+      // the reuse chain after one warm build.
+      const reused: LookupResult<ReusablePackageArtifact> = this.reusableArtifactForPackage(pkg);
+      if (reused.ok && reused.value.cacheKey === cacheKey) {
+        packages[cacheKey] = reused.value.entry;
+        continue;
+      }
+      const amuPathRes: LookupResult<string> = cache.amuFileForHash(packageHash);
+      if (!amuPathRes.ok) {
+        // No AMU on disk → no content identity → no entry (fail-closed).
+        continue;
+      }
+      const amuSha256Res: LookupResult<string> = sha256File(amuPathRes.value);
+      if (!amuSha256Res.ok) {
+        continue;
+      }
+      const emitted: CCodegenOutput["packageArtifacts"][number] | undefined =
+        codegenOutput.packageArtifacts.find((a): boolean => a.packageName === pkg.name);
+      const files: { path: string; role: "c" | "o"; sha256: string }[] = [];
+      if (emitted !== undefined) {
+        for (const cFile of emitted.cFiles) {
+          const cHash: LookupResult<string> = sha256File(cFile);
+          if (cHash.ok) {
+            files.push({
+              path: this.artifactRelativePath(outputDir, cFile),
+              role: "c",
+              sha256: cHash.value,
+            });
+          }
+          if (this.config.emit === "obj" || this.config.emit === "bin") {
+            const objPath: string = this.hostObjectPath(cFile);
+            const objHash: LookupResult<string> = sha256File(objPath);
+            if (objHash.ok) {
+              files.push({
+                path: this.artifactRelativePath(outputDir, objPath),
+                role: "o",
+                sha256: objHash.value,
+              });
+            }
+          }
+        }
+      }
+      packages[cacheKey] = {
+        version: ARTIFACT_MANIFEST_VERSION,
+        emitMode: this.config.emit as "c" | "obj" | "bin",
+        amuSha256: amuSha256Res.value,
+        compilerStamp: stamp,
+        host,
+        files,
+        monoSymbols: emitted !== undefined ? [...emitted.monoSymbols] : [],
+        vtableSymbols: emitted !== undefined ? [...emitted.vtableSymbols] : [],
+      };
+    }
+    writeArtifactManifestAtomic(outputDir, { version: ARTIFACT_MANIFEST_VERSION, packages });
+  }
+
+  /**
+   * Render an absolute artifact path relative to the manifest directory
+   * (POSIX separators) so the manifest survives directory moves.
+   *
+   * @param manifestDir - The manifest (output) directory.
+   * @param absolute    - The absolute artifact path.
+   * @returns The manifest-relative path.
+   */
+  private artifactRelativePath(manifestDir: string, absolute: string): string {
+    const resolvedDir: string = resolve(manifestDir);
+    const resolvedAbs: string = resolve(absolute);
+    if (resolvedAbs.startsWith(`${resolvedDir}/`)) {
+      return resolvedAbs
+        .slice(resolvedDir.length + 1)
+        .split("\\")
+        .join("/");
+    }
+    // Outside the manifest dir (should not happen — all emission goes to
+    // the output dir): store the absolute path so validation still works.
+    return resolvedAbs.split("\\").join("/");
+  }
+
+  /**
+   * The Phase 10 view of the validated reusable packages: per package,
+   * the §19 specialization symbols and §17.8 vtable-instance symbols its
+   * recorded translation units define (duplicate-definition routing).
+   */
+  private reusedPackagesForCodegen(): ReadonlyMap<string, ReusedPackageArtifact> {
+    const out: Map<string, ReusedPackageArtifact> = new Map();
+    for (const [name, artifact] of this.sessionReusableArtifacts) {
+      out.set(name, {
+        monoSymbols: new Set<string>(artifact.entry.monoSymbols),
+        vtableSymbols: new Set<string>(artifact.entry.vtableSymbols),
+      });
+    }
+    return out;
+  }
+
+  /**
+   * The absolute object-file paths of every validated reused package's
+   * recorded `o`-role artifacts — the §18.5 item 5 link-input
+   * substitution: the system linker merges the reused objects with the
+   * freshly compiled ones.
+   *
+   * @returns The reused object paths (validated on disk at gate time).
+   */
+  private reusedObjectPaths(): readonly string[] {
+    const paths: string[] = [];
+    for (const artifact of this.sessionReusableArtifacts.values()) {
+      for (const file of artifact.entry.files) {
+        if (file.role !== "o") {
+          continue;
+        }
+        paths.push(join(artifact.manifestDir, ...file.path.split("/")));
+      }
+    }
+    return paths;
+  }
+
+  /**
+   * Source-denied satisfiability precheck for `--emit bin`.
+   *
+   * Every dependency package whose source is DENIED (`sourceAvailable
+   * === false`) contributes its ordinary function bodies to the final
+   * link ONLY through §18.5 item 5's validated recorded objects — the
+   * AMU itself deliberately carries no ordinary MIR (§18.5
+   * selective-IR policy). A source-denied dependency without validated
+   * recorded objects is therefore architecturally unsatisfiable: the
+   * link cannot succeed. This precheck names every such dependency
+   * with a package-level E0902-family fatal BEFORE codegen invokes the
+   * host compiler, replacing the previous late raw `undefined
+   * reference` linker errors.
+   *
+   * Dependencies WITH available source are always satisfiable (fresh
+   * compilation emits their bodies). The source-denied + no-valid-AMU
+   * shape is already a loud E0902 at prime time and is not re-checked
+   * here.
+   *
+   * @param dag - The workspace DAG.
+   * @returns `true` when the build is satisfiable; `false` after
+   *          emitting a fatal diagnostic for each unsatisfiable
+   *          dependency.
+   */
+  private checkSourceDeniedArtifactSatisfiability(dag: WorkspaceDag): boolean {
+    let satisfiable: boolean = true;
+    for (const pkg of dag.packages) {
+      if (pkg.sourceAvailable !== false) {
+        continue;
+      }
+      // A source-denied package with a valid AMU has already been
+      // primed by this point; its bodies need recorded objects. The
+      // `reusableArtifactForPackage` gate validates the manifest entry,
+      // the AMU content identity, the host toolchain provenance, AND
+      // every consumed file's on-disk existence + content hash.
+      const artifact: LookupResult<ReusablePackageArtifact> = this.reusableArtifactForPackage(pkg);
+      if (!artifact.ok) {
+        satisfiable = false;
+        this.engine.emit(
+          makeDiagnostic(
+            "fatal",
+            "E0902",
+            `unsatisfiable source-denied dependency "${pkg.name}": source denied + no recorded objects; ordinary bodies unavailable (§18.5 selective-IR stores only const/meta/generic/@inline MIR in the AMU — build the dependency with source available once to record its artifacts, or grant source access)`,
+            SYNTHETIC_SPAN,
+            pkg.moduleIds.length > 0 ? makeModuleId(pkg.moduleIds[0]!) : null,
+          ),
+        );
+      }
+    }
+    return satisfiable;
   }
 
   /**
@@ -7681,7 +10139,13 @@ export class QueryOrchestrator {
       return notFound<Signature>();
     }
     const contract = contractRes.value;
-    const sig: Signature = this.amuContractToSignature(contract, defId);
+    const sig: Signature = this.amuContractToSignature(
+      contract,
+      defId,
+      readerResult.value,
+      packageHash,
+      isLocalCanonicalId(exportEntry.canonicalId) ? exportEntry.canonicalId >>> 0 : null,
+    );
     this.checker.primeSignature(sig, contract.isVariadic, contract.funKind);
     this.driver.cacheManager.recordIntercept("signature");
     return ok<Signature, NotFound>(sig);
@@ -7704,6 +10168,8 @@ export class QueryOrchestrator {
     if (!this.validateSriBeforeMetaMir(defId)) {
       return notFound<MirOfResult>();
     }
+    const ownerAmu: ModuleId | undefined = this.defIdToModuleId.get(defId);
+    const ownerModule: ModuleId | null = ownerAmu ?? null;
     const packageHashRes: LookupResult<bigint> = this.packageHashForDefId(defId);
     if (!packageHashRes.ok) {
       return notFound<MirOfResult>();
@@ -7712,19 +10178,77 @@ export class QueryOrchestrator {
     const readerResult: Result<AmuReader, AmuReaderLookupError> =
       this.readerForAmuIdentity(packageHash);
     if (!readerResult.ok) {
+      // AMU intercept: for a DefId the session imported
+      // FROM an AMU (`amuBackedDefIdPackageHash`), the reader must exist.
+      // Missing/invalid-header data means the package's cache entry is
+      // absent or corrupt — silently falling through would diverge the
+      // build from the AMU contract (and for source-free packages there
+      // IS no source fallback downstream, so the miss would resurface as
+      // a confusing unrelated failure). Report E0902 loudly, then fall
+      // through; the error diagnostic fails the build either way.
+      if (this.amuBackedDefIdPackageHash.has(defId)) {
+        this.engine.emit(
+          makeDiagnostic(
+            "error",
+            "E0902",
+            `AMU-backed DefId ${defId as number}: package reader unavailable for hash ` +
+              `0x${packageHash.toString(16)} (${readerResult.error}) — AMU cache entry ` +
+              `missing or corrupt`,
+            SYNTHETIC_SPAN,
+            ownerModule,
+          ),
+        );
+      }
       return notFound<MirOfResult>();
     }
     const exportEntryRes: LookupResult<AmuExportEntry> = this.findAmuExportForDef(
       readerResult.value,
       defId,
     );
-    if (!exportEntryRes.ok || exportEntryRes.value.irBlockOffset === AMU_IR_BLOCK_SENTINEL) {
+    if (!exportEntryRes.ok) {
+      // Same discipline: an AMU-backed DefId always has a Sec3 export row
+      // (the producer writes the row and the backed-hash map together), so
+      // a miss is corrupt/truncated AMU data, never a legitimate miss.
+      if (this.amuBackedDefIdPackageHash.has(defId)) {
+        this.engine.emit(
+          makeDiagnostic(
+            "error",
+            "E0902",
+            `AMU-backed DefId ${defId as number}: no Sec3 export row in the package AMU ` +
+              `for hash 0x${packageHash.toString(16)} — corrupt or incomplete AMU`,
+            SYNTHETIC_SPAN,
+            ownerModule,
+          ),
+        );
+      }
+      return notFound<MirOfResult>();
+    }
+    if (exportEntryRes.value.irBlockOffset === AMU_IR_BLOCK_SENTINEL) {
+      // Sentinel = the producer selectively did not serialize this body's
+      // IR for this session (CacheManager hash-compare skips sentinels for
+      // the same reason): the designed fall-through to source MIR.
       return notFound<MirOfResult>();
     }
     const exportEntry: AmuExportEntry = exportEntryRes.value;
     const decodedRes: LookupResult<{ mir: MirFunction; types: AmuTypeNode[] }> =
       readerResult.value.readIrBlockAt(exportEntry.irBlockOffset);
     if (!decodedRes.ok) {
+      // A non-sentinel offset that fails to decode is genuine AMU
+      // corruption (offset out of range, wrong section kind, or a
+      // structurally invalid payload within THIS file's own section
+      // table) — loud regardless of backedness.
+      this.engine.emit(
+        makeDiagnostic(
+          "error",
+          "E0902",
+          `AMU IR block for DefId ${defId as number} unreadable at offset ` +
+            `${exportEntry.irBlockOffset} (hash 0x${packageHash.toString(16)}): ` +
+            `offset out of range, wrong section kind, or structurally invalid payload — ` +
+            `corrupt AMU`,
+          SYNTHETIC_SPAN,
+          ownerModule,
+        ),
+      );
       return notFound<MirOfResult>();
     }
     const decoded = decodedRes.value;
@@ -7987,40 +10511,63 @@ export class QueryOrchestrator {
     repr: TypeRepr,
     interner: TypeInterner,
     mapDef: (id: DefId) => DefId = (d: DefId): DefId => d,
+    genericParamIds?: ReadonlySet<number>,
   ): AmuTypeNode {
     const nest = (tid: TypeId): AmuTypeNode =>
-      this.typeReprToAmuTypeNode(interner.resolve(tid), interner, mapDef);
+      this.typeReprToAmuTypeNode(interner.resolve(tid), interner, mapDef, genericParamIds);
+    // A generic parameter may surface as a nominal `Opaque` repr (e.g. an
+    // associated type like `Iterator::Item` used in a parameter position).
+    // Encode it as a `TypeVar` node so the reading compiler unifies it
+    // with the contract's `genericParams` via `typeVarRemap` — the
+    // semantically correct identity for a parameter, not a nominal one.
+    // (Checked inline in each nominal case below.)
     switch (repr.kind) {
       case "Primitive":
         return { kind: "Primitive", prim: repr.prim };
-      case "Struct":
+      case "Struct": {
+        if (genericParamIds !== undefined && genericParamIds.has(repr.defId)) {
+          return { kind: "TypeVar", id: repr.defId, name: this.defName(repr.defId) };
+        }
         return {
           kind: "Struct",
           defId: mapDef(repr.defId),
           name: this.defName(repr.defId),
           args: repr.args.map((a) => nest(a)),
         };
-      case "Enum":
+      }
+      case "Enum": {
+        if (genericParamIds !== undefined && genericParamIds.has(repr.defId)) {
+          return { kind: "TypeVar", id: repr.defId, name: this.defName(repr.defId) };
+        }
         return {
           kind: "Enum",
           defId: mapDef(repr.defId),
           name: this.defName(repr.defId),
           args: repr.args.map((a) => nest(a)),
         };
-      case "Union":
+      }
+      case "Union": {
+        if (genericParamIds !== undefined && genericParamIds.has(repr.defId)) {
+          return { kind: "TypeVar", id: repr.defId, name: this.defName(repr.defId) };
+        }
         return {
           kind: "Union",
           defId: mapDef(repr.defId),
           name: this.defName(repr.defId),
           args: repr.args.map((a) => nest(a)),
         };
-      case "Opaque":
+      }
+      case "Opaque": {
+        if (genericParamIds !== undefined && genericParamIds.has(repr.defId)) {
+          return { kind: "TypeVar", id: repr.defId, name: this.defName(repr.defId) };
+        }
         return {
           kind: "Opaque",
           defId: mapDef(repr.defId),
           name: this.defName(repr.defId),
           args: repr.args.map((a) => nest(a)),
         };
+      }
       case "Ref":
         return {
           kind: "Ref",
@@ -8054,6 +10601,13 @@ export class QueryOrchestrator {
           params: repr.params.map((p) => nest(p)),
           ret: nest(repr.ret),
           raises: repr.raises.map((r) => nest(r)),
+          // Method-level generic parameters are attached by the caller
+          // (signatureToAmuContract) when the Fn encodes an interface
+          // method — the bare Fn TypeRepr does not carry them. Default
+          // is the empty list; the writer-side containment audit below
+          // fails the compile loudly if a Fn body then references a
+          // TypeVar outside the contract's reach.
+          genericParams: [],
         };
       case "Sum":
         return {
@@ -8297,6 +10851,11 @@ export class QueryOrchestrator {
             defId: nom(i.defId, i.name, ["interface"]),
             args: i.args.map((a) => nest(a)),
           })),
+          // Scope note: the §14.3 AmuTypeNode schema
+          // has no assocBounds field, so the remap cannot carry bounds it
+          // never decoded; bounded existentials are an in-session type-
+          // system quantity (the §14.3.2 canonical-type-text fingerprint
+          // DOES include bounds, so signature hashes stay bound-sensitive).
           assocBounds: [],
         };
       case "StructRecord": {
@@ -8325,6 +10884,14 @@ export class QueryOrchestrator {
   /**
    * Remap an encode-time DefId to the live DefTable entry for `name`.
    *
+   * This is the **legacy fallback** for AMU contracts that predate
+   * Canonical-ID nominal references. Identity-based resolution
+   * (`resolveCanonicalIdToSession`) always runs first. Because a
+   * name-only match can be ambiguous when multiple packages export the
+   * same name (e.g. two packages each exporting `struct Target`), an
+   * ambiguous lookup is a hard, loud failure — it must never silently
+   * bind the first match, which would corrupt cross-package types.
+   *
    * @param storedId - The DefId captured when the AMU was written.
    * @param name     - The source name stored alongside it.
    * @param kinds    - Acceptable {@link SymbolKind} values.
@@ -8335,38 +10902,45 @@ export class QueryOrchestrator {
     if (exact !== undefined && exact.name === name) {
       return storedId as DefId;
     }
+    const kindMatches: DefId[] = [];
+    const anyMatches: DefId[] = [];
     for (const e of this.defTable.allEntries) {
-      if (e.name === name && kinds.includes(e.kind)) {
-        return e.defId;
+      if (e.name !== name) {
+        continue;
+      }
+      if (kinds.includes(e.kind)) {
+        kindMatches.push(e.defId);
+      } else {
+        anyMatches.push(e.defId);
       }
     }
-    for (const e of this.defTable.allEntries) {
-      if (e.name === name) {
-        return e.defId;
-      }
+    const candidates: readonly DefId[] = kindMatches.length > 0 ? kindMatches : anyMatches;
+    if (candidates.length > 1) {
+      // Ambiguous name-only remap: the contract lacks identity
+      // information for this reference. Fail loudly — silently choosing
+      // one candidate would bind the wrong declaration and corrupt
+      // every downstream type that mentions it.
+      this.engine.emit(
+        makeDiagnostic(
+          "fatal",
+          "E0902",
+          `AMU nominal reference "${name}" (stored DefId ${storedId}) is ambiguous: ` +
+            `${candidates.length} live declarations share the name ` +
+            `(DefIds ${candidates
+              .slice(0, 8)
+              .map((d) => String(d))
+              .join(", ")}). ` +
+            `The AMU predates Canonical-ID nominal references — clear the cache and rebuild.`,
+          SYNTHETIC_SPAN,
+          makeModuleId(0),
+        ),
+      );
+      return storedId as DefId;
+    }
+    if (candidates.length === 1) {
+      return candidates[0]!;
     }
     return storedId as DefId;
-  }
-
-  /**
-   * Convert a session DefId to an AMU Local Canonical ID for serialization.
-   *
-   * Phase 8 item 8: conformance target/interface IDs must be stored as
-   * Local Canonical IDs (not raw session DefIds) so the reading compiler
-   * can resolve them via `amuLocalToSessionDefId`. Falls back to the raw
-   * DefId if no mapping exists (e.g. for builtin/intrinsic DefIds that are
-   * not exported in Section 3 but are stable across sessions).
-   *
-   * @param defId      - The session DefId to convert.
-   * @returns The Local Canonical ID, or the raw DefId as fallback.
-   */
-  private defIdToAmuLocalCanon(defId: DefId): number {
-    const localCanon: number | undefined = this.amuBackedDefIdLocalCanon.get(defId);
-    if (localCanon !== undefined) {
-      return localCanon >>> 0;
-    }
-    // Builtin/intrinsic DefIds are stable across sessions — return as-is.
-    return defId;
   }
 
   /**
@@ -8384,7 +10958,13 @@ export class QueryOrchestrator {
     name: string,
     kind: AmuItemKind,
     definingModulePathStringIndex: number = 0,
+    mapDef: (id: DefId) => DefId = (d: DefId): DefId => d,
   ): AmuSignatureContract {
+    // This signature's own generic parameters: nominal-looking reprs that
+    // reference them encode as TypeVar nodes (see typeReprToAmuTypeNode).
+    const genericParamIds: ReadonlySet<number> = new Set<number>(
+      sig.genericParams.map((g) => g as number),
+    );
     const layout: AmuSigLayout | null =
       sig.layout === null
         ? null
@@ -8394,11 +10974,46 @@ export class QueryOrchestrator {
             reprKind: sig.layout.repr.kind,
             alignN: sig.layout.repr.kind === "Align" ? sig.layout.repr.n : 0,
           };
+    // Where clauses are encoded from the RESOLVED form captured at
+    // signature-resolution time (type positions resolved in the
+    // declaring scope, generic parameters bound). Resolving the raw AST
+    // here instead — outside the declaration's scope — cannot recover
+    // the generic-parameter identity and degrades to first-name-match
+    // over the whole DefTable, which is ambiguous and silently wrong.
+    // A source-resolved signature with type-carrying clauses but no
+    // resolved form is a resolution-contract violation: fail loudly.
     const whereClauses: AmuWhereClause[] = [];
-    for (const wc of sig.whereClauses) {
-      const encoded: AmuWhereClause | null = this.whereClauseToAmu(wc);
-      if (encoded !== null) {
-        whereClauses.push(encoded);
+    if (sig.resolvedWhereClauses !== undefined) {
+      for (const rc of sig.resolvedWhereClauses) {
+        const encoded: AmuWhereClause | null = this.resolvedWhereClauseToAmu(
+          rc,
+          mapDef,
+          genericParamIds,
+        );
+        if (encoded !== null) {
+          whereClauses.push(encoded);
+        }
+      }
+    } else {
+      for (const wc of sig.whereClauses) {
+        if (wc.kind === "Bound" || wc.kind === "Equality") {
+          this.engine.emit(
+            makeDiagnostic(
+              "fatal",
+              "E0902",
+              `AMU contract "${name}" (${kind}): where clause of kind ${wc.kind} has no ` +
+                `scope-resolved form — it cannot be encoded with portable type identity ` +
+                `(the signature must be resolved from source, not synthesized)`,
+              SYNTHETIC_SPAN,
+              makeModuleId(0),
+            ),
+          );
+          continue;
+        }
+        const encoded: AmuWhereClause | null = this.whereClauseToAmu(wc);
+        if (encoded !== null) {
+          whereClauses.push(encoded);
+        }
       }
     }
     const attributes: AmuAttributeEntry[] = sig.attributes.map(
@@ -8428,26 +11043,31 @@ export class QueryOrchestrator {
           network: homePkgRes.value.metaCapabilities.network,
         }
       : { readEnv: false, filesystem: false, network: false };
-    return {
+    let contract: AmuSignatureContract = {
       defId: sig.defId,
       itemKind: kind,
       signatureKind: sig.kind,
       name,
-      selfType: this.typeReprToAmuTypeNode(sig.selfType, this.interner),
+      selfType: this.typeReprToAmuTypeNode(sig.selfType, this.interner, mapDef, genericParamIds),
       fields: sig.fields.map((f) => ({
         name: f.name,
-        ty: this.typeReprToAmuTypeNode(f.ty, this.interner),
+        ty: this.typeReprToAmuTypeNode(f.ty, this.interner, mapDef, genericParamIds),
         offset: f.offset,
         hasDefault: f.hasDefault,
+        isPublic: f.isPublic,
       })),
       params: sig.params.map((p) => ({
         name: p.name,
-        ty: this.typeReprToAmuTypeNode(p.ty, this.interner),
+        ty: this.typeReprToAmuTypeNode(p.ty, this.interner, mapDef, genericParamIds),
         hasDefault: p.hasDefault,
       })),
       returnType:
-        sig.returnType === null ? null : this.typeReprToAmuTypeNode(sig.returnType, this.interner),
-      raises: sig.raises.map((r) => this.typeReprToAmuTypeNode(r, this.interner)),
+        sig.returnType === null
+          ? null
+          : this.typeReprToAmuTypeNode(sig.returnType, this.interner, mapDef, genericParamIds),
+      raises: sig.raises.map((r) =>
+        this.typeReprToAmuTypeNode(r, this.interner, mapDef, genericParamIds),
+      ),
       genericParams: sig.genericParams.map((g) => ({
         id: g,
         name: this.defName(g),
@@ -8463,6 +11083,196 @@ export class QueryOrchestrator {
       definingModulePathStringIndex,
       definingCapabilities,
     };
+    // Interface contracts: attach each method's own generic parameters to
+    // its Fn-typed field so a reading compiler can resolve the method's
+    // TypeVar references by identity (AMU format v3). The method-level
+    // parameters are derived structurally from the resolved field type —
+    // the TypeVars reachable from the method's signature that are not the
+    // interface's own parameters (Spec §6.10 permits methods to declare
+    // additional params). This is the exact dual of the reader-side
+    // derivation and never re-walks the interface AST with an incomplete
+    // method scope.
+    if (kind === "interface") {
+      const ifaceParamIds: ReadonlySet<number> = new Set<number>(
+        sig.genericParams.map((g) => g as number),
+      );
+      const withMethodParams: AmuSigField[] = contract.fields.map((field, fi) => {
+        const sigField: FieldInfo | undefined = sig.fields[fi];
+        if (sigField === undefined || sigField.ty.kind !== "Fn" || field.ty.kind !== "Fn") {
+          return field;
+        }
+        const methodLevelIds: number[] = [];
+        const seenIds: Set<number> = new Set<number>();
+        const collect = (tid: TypeId): void => {
+          const repr: TypeRepr = this.interner.resolve(tid);
+          switch (repr.kind) {
+            case "TypeVar":
+              if (!seenIds.has(repr.id)) {
+                seenIds.add(repr.id);
+                if (!ifaceParamIds.has(repr.id)) {
+                  methodLevelIds.push(repr.id);
+                }
+              }
+              break;
+            case "Struct":
+            case "Enum":
+            case "Union":
+            case "Opaque":
+            case "EnumVariant":
+              for (const a of repr.args) collect(a);
+              break;
+            case "Ref":
+            case "Ptr":
+            case "MutBypass":
+            case "Maybe":
+              collect(repr.inner);
+              break;
+            case "Tuple":
+              for (const e of repr.elems) collect(e);
+              break;
+            case "Array":
+            case "Span":
+              collect(repr.elem);
+              break;
+            case "Fn":
+              for (const p of repr.params) collect(p);
+              collect(repr.ret);
+              for (const r of repr.raises) collect(r);
+              break;
+            case "Sum":
+              for (const a of repr.arms) collect(a);
+              break;
+            case "Task":
+              collect(repr.result);
+              break;
+            case "Any":
+              for (const i of repr.interfaces) {
+                for (const a of i.args) collect(a);
+              }
+              break;
+            case "StructRecord":
+              for (const [, fty] of repr.fields) collect(fty);
+              break;
+            case "Primitive":
+            case "Never":
+            case "Void":
+            case "Error":
+              break;
+          }
+        };
+        for (const p of sigField.ty.params) collect(p);
+        collect(sigField.ty.ret);
+        for (const r of sigField.ty.raises) collect(r);
+        return {
+          ...field,
+          ty: {
+            ...field.ty,
+            genericParams: methodLevelIds.map((id) => ({
+              id,
+              name: this.defName(id as DefId),
+            })),
+          },
+        };
+      });
+      contract = { ...contract, fields: withMethodParams };
+    }
+    // Fail-closed containment invariant: every TypeVar reachable from this
+    // contract must resolve through the contract's own genericParams or a
+    // Fn field's method-level genericParams. An unresolvable TypeVar would
+    // force the reading compiler into name matching — which is ambiguous
+    // for common parameter names (e.g. "T") and silently corrupts types.
+    {
+      const gpIds: Set<number> = new Set(contract.genericParams.map((g) => g.id));
+      const tvIds: Set<number> = new Set();
+      const walk = (n: AmuTypeNode): void => {
+        switch (n.kind) {
+          case "TypeVar":
+            tvIds.add(n.id);
+            break;
+          case "Struct":
+          case "Enum":
+          case "Union":
+          case "Opaque":
+          case "EnumVariant":
+            for (const a of n.args) walk(a);
+            break;
+          case "Ref":
+          case "Ptr":
+          case "MutBypass":
+          case "Maybe":
+            walk(n.inner);
+            break;
+          case "Tuple":
+            for (const e of n.elems) walk(e);
+            break;
+          case "Task":
+            walk(n.result);
+            break;
+          case "Span":
+          case "Array":
+            walk(n.elem);
+            break;
+          case "Fn":
+            for (const p of n.params) walk(p);
+            walk(n.ret);
+            for (const r of n.raises) walk(r);
+            for (const gp of n.genericParams) {
+              // Fn-level parameters are part of the contract's resolvable
+              // identity space (matched blob-locally by the reader).
+              gpIds.add(gp.id);
+            }
+            break;
+          case "Sum":
+            for (const a of n.arms) walk(a);
+            break;
+          case "Any":
+            for (const i of n.interfaces) for (const a of i.args) walk(a);
+            break;
+          case "StructRecord":
+            for (const f of n.fields) walk(f.ty);
+            break;
+          case "Primitive":
+          case "Never":
+          case "Void":
+          case "Error":
+            break;
+        }
+      };
+      walk(contract.selfType);
+      for (const f of contract.fields) walk(f.ty);
+      for (const p of contract.params) walk(p.ty);
+      if (contract.returnType !== null) {
+        walk(contract.returnType);
+      }
+      for (const r of contract.raises) walk(r);
+      for (const wc of contract.whereClauses) {
+        if (wc.kind === "ReturnDepends") {
+          continue;
+        }
+        walk(wc.lhs);
+        walk(wc.rhs);
+      }
+      for (const id of tvIds) {
+        if (!gpIds.has(id)) {
+          const entry: SymbolEntry | undefined = this.defTable.lookup(id as DefId);
+          // Fail the compile loudly: an escaping TypeVar would decode as an
+          // ambiguous name reference in the reading compiler.
+          this.engine.emit(
+            makeDiagnostic(
+              "fatal",
+              "E0902",
+              `AMU contract "${name}" (${kind}) references TypeVar id=${id} ` +
+                `(${entry ? `${entry.kind} "${entry.name}"` : "no DefTable entry"}) that is not ` +
+                `covered by the contract's generic parameters or any method-level Fn parameter — ` +
+                `the reference could not be encoded with portable identity`,
+              SYNTHETIC_SPAN,
+              makeModuleId(0),
+            ),
+          );
+        }
+      }
+    }
+    return contract;
   }
 
   /**
@@ -8510,8 +11320,24 @@ export class QueryOrchestrator {
   /**
    * Classify Section 3 visibility for a DefId (Phase 8 item 3).
    *
-   * Public exports are importable; Local-Space helpers needed only for
-   * Canonical ID addressing are `non_importable`.
+   * The tag means "importable as a module-namespace name from another
+   * package": only a declaration whose own §6.1 tier is `pub` qualifies.
+   * Non-`pub` helpers still receive Section 3 records solely for
+   * Local-Space Canonical ID addressing.
+   *
+   * - Extend/conform static+instance methods (dotted `Type.method`
+   *   exports): the tier is the METHOD declaration's own `pub` modifier
+   *   for extend methods — they are reachable only via the owner type,
+   *   never as a module-namespace name. Conform methods implement
+   *   interface members; their reachability is governed by the interface
+   *   (which is gated separately), so they are recorded importable.
+   * - Top-level module-namespace declarations: the tier is the
+   *   declaration's own §6.1 visibility; `pub(...)` and unmodified
+   *   declarations are NOT importable cross-package.
+   * - Everything else (nested/local helpers, macro internals):
+   *   `non_importable`.
+   *
+   * A missing declaration AST fails closed (`non_importable`).
    *
    * @param defId - Item DefId.
    * @returns Visibility tag.
@@ -8521,23 +11347,120 @@ export class QueryOrchestrator {
     if (entry === undefined) {
       return "non_importable";
     }
-    // Top-level package exports are public; nested/local helpers are not.
-    for (const resolved of this.resolvedModules.values()) {
-      if (resolved.topLevelDefIds.includes(defId)) {
+    // Extend-block methods carry their FunDecl on the resolved surface.
+    const methodDecl: FunDecl | null = this.lookupExtendMethodDeclForAmu(defId);
+    if (methodDecl !== null) {
+      return declVisibilityTierOf(methodDecl.modifiers) === "public" ? "public" : "non_importable";
+    }
+    // Interface members (dotted "Display.fmt" exports): the method DefId's
+    // parent is the INTERFACE (the source-path identity invariant), so its
+    // reachability is governed by the interface — which the consuming gate
+    // checks separately — never by a module-namespace import.
+    if (entry.parentModule !== null) {
+      const parentEntry = this.defTable.lookup(entry.parentModule);
+      if (parentEntry !== undefined && parentEntry.kind === "interface") {
         return "public";
       }
     }
-    return "non_importable";
+    // Conform methods implement interface members — reachability follows
+    // the interface, never a module-namespace import.
+    for (const resolved of this.resolvedModules.values()) {
+      if (resolved.conformanceMethodDefIds.has(defId)) {
+        return "public";
+      }
+    }
+    // Top-level package exports: public only when the declaration itself
+    // is `pub`; `pub(...)` is package-scoped and private is module-scoped
+    // (Spec §6.1) — neither is importable from ANOTHER package, and AMU
+    // consumers are always other packages.
+    let isTopLevel = false;
+    for (const resolved of this.resolvedModules.values()) {
+      if (resolved.topLevelDefIds.includes(defId)) {
+        isTopLevel = true;
+        break;
+      }
+    }
+    if (!isTopLevel) {
+      return "non_importable";
+    }
+    const decl = this.lookupDeclByDefId(defId);
+    if (decl === undefined) {
+      // Fail closed: a top-level def with no declaration AST must not be
+      // recorded importable.
+      return "non_importable";
+    }
+    if (!("modifiers" in decl) || !Array.isArray(decl.modifiers)) {
+      return "non_importable";
+    }
+    const tier: DeclVisibilityTier = declVisibilityTierOf(decl.modifiers);
+    if (tier === "public") {
+      return "public";
+    }
+    // `pub(...)` keeps its distinct tier on the wire (v8) so a warm
+    // consumer's refusal diagnostic names `pub(package)` exactly like the
+    // cold path; it is still NOT importable cross-package.
+    return tier === "package" ? "package" : "non_importable";
+  }
+
+  /**
+   * Find the FunDecl of an extend-block static/instance method by DefId
+   * across all resolved surfaces (visibility classification).
+   *
+   * @param defId - Candidate method DefId.
+   * @returns The FunDecl, or `null` when the DefId is not an extend method.
+   */
+  private lookupExtendMethodDeclForAmu(defId: DefId): FunDecl | null {
+    for (const resolved of this.resolvedModules.values()) {
+      const staticDecl: FunDecl | undefined = resolved.extendStaticMethodDecls.get(defId);
+      if (staticDecl !== undefined) {
+        return staticDecl;
+      }
+      const instanceDecl: FunDecl | undefined = resolved.extendInstanceMethodDecls.get(defId);
+      if (instanceDecl !== undefined) {
+        return instanceDecl;
+      }
+    }
+    const missing: FunDecl | null = null;
+    return missing;
   }
 
   /**
    * Reconstruct a {@link Signature} from an AMU contract for intercept priming.
    *
+   * Nominal type references inside the contract are resolved by
+   * **identity** (partitioned Canonical IDs via
+   * {@link resolveCanonicalIdToSession}) — never by name matching —
+   * whenever the caller can supply the owning AMU reader and package
+   * hash. Contracts written before canonicalization carry raw session
+   * DefIds; those fall back to `remapNominalDefId`, which now fails
+   * loudly on ambiguous names.
+   *
    * @param contract  - The decoded AMU signature contract.
    * @param liveDefId - The live DefId being demanded (not the encode-time id).
+   * @param reader - AMU reader owning the Local/Foreign tables (identity
+   *   resolution; `null` keeps the legacy name-based path).
+   * @param packageHash - Identity hash of `reader`'s package.
+   * @param selfLocalCanonicalId - Local Canonical ID of `liveDefId` (self-reference support).
    * @returns The compiler signature.
    */
-  private amuContractToSignature(contract: AmuSignatureContract, liveDefId: DefId): Signature {
+  private amuContractToSignature(
+    contract: AmuSignatureContract,
+    liveDefId: DefId,
+    reader: AmuReader | null = null,
+    packageHash: bigint | null = null,
+    selfLocalCanonicalId: number | null = null,
+  ): Signature {
+    const resolveCanon =
+      reader === null || packageHash === null
+        ? (d: DefId): DefId => d
+        : (d: DefId): DefId =>
+            this.resolveCanonicalIdToSession(
+              d,
+              reader,
+              liveDefId,
+              packageHash,
+              selfLocalCanonicalId,
+            );
     const layout: LayoutInfo | null =
       contract.layout === null
         ? null
@@ -8557,6 +11480,26 @@ export class QueryOrchestrator {
       );
       typeVarRemap.set(g.id, fresh);
       genericParams.push(fresh);
+    }
+    // Interface contracts: method-level generic parameters travel on each
+    // Fn-typed field (AMU format v3). Seed their identity entries before
+    // decoding so a method's TypeVar references resolve to fresh parameter
+    // DefIds — never to ambiguous name matching.
+    if (contract.signatureKind === "interface") {
+      for (const field of contract.fields) {
+        if (field.ty.kind !== "Fn") {
+          continue;
+        }
+        for (const gp of field.ty.genericParams) {
+          const fresh: DefId = this.defTable.allocDefId(
+            "genericParam",
+            gp.name,
+            SYNTHETIC_SPAN,
+            liveDefId,
+          );
+          typeVarRemap.set(gp.id, fresh);
+        }
+      }
     }
     const whereClauses: WhereClause[] = contract.whereClauses.map(
       (wc: AmuWhereClause): WhereClause => {
@@ -8642,17 +11585,23 @@ export class QueryOrchestrator {
     return {
       defId: liveDefId,
       kind: parseSignatureKind(contract.signatureKind, contract.itemKind),
-      selfType: this.amuTypeNodeToTypeRepr(contract.selfType, this.interner, typeVarRemap),
+      selfType: this.amuTypeNodeToTypeReprCanonical(
+        contract.selfType,
+        this.interner,
+        typeVarRemap,
+        resolveCanon,
+      ),
       fields: contract.fields.map((f) => ({
         name: f.name,
-        ty: this.amuTypeNodeToTypeRepr(f.ty, this.interner, typeVarRemap),
+        ty: this.amuTypeNodeToTypeReprCanonical(f.ty, this.interner, typeVarRemap, resolveCanon),
         offset: f.offset,
         span: SYNTHETIC_SPAN,
         hasDefault: f.hasDefault,
+        isPublic: f.isPublic,
       })),
       params: contract.params.map((p) => ({
         name: p.name,
-        ty: this.amuTypeNodeToTypeRepr(p.ty, this.interner, typeVarRemap),
+        ty: this.amuTypeNodeToTypeReprCanonical(p.ty, this.interner, typeVarRemap, resolveCanon),
         hasDefault: p.hasDefault,
         span: SYNTHETIC_SPAN,
         // AMU Sec3 contracts do not yet serialize type/const param flags;
@@ -8663,9 +11612,14 @@ export class QueryOrchestrator {
       returnType:
         contract.returnType === null
           ? null
-          : this.amuTypeNodeToTypeRepr(contract.returnType, this.interner, typeVarRemap),
+          : this.amuTypeNodeToTypeReprCanonical(
+              contract.returnType,
+              this.interner,
+              typeVarRemap,
+              resolveCanon,
+            ),
       raises: contract.raises.map((r) =>
-        this.amuTypeNodeToTypeRepr(r, this.interner, typeVarRemap),
+        this.amuTypeNodeToTypeReprCanonical(r, this.interner, typeVarRemap, resolveCanon),
       ),
       genericParams,
       layout,
@@ -8758,6 +11712,9 @@ export class QueryOrchestrator {
       case "Any":
         for (const i of repr.interfaces) {
           note(i.defId);
+          for (const a of i.args) {
+            this.collectForeignDefIdsFromType(this.interner.resolve(a), note);
+          }
         }
         break;
       case "StructRecord":
@@ -8803,36 +11760,74 @@ export class QueryOrchestrator {
           return notFound<DefId>();
         }
         if (typeName === "") {
-          const fnDefId: DefId | null = (this.crossResolver ?? this.makeCrossResolver())(
-            packageName,
-            methodName,
-            "value",
-          );
-          return fnDefId === null ? notFound<DefId>() : ok<DefId, NotFound>(fnDefId);
+          // Package-qualified free function (`core::open`). The
+          // §6.1 gate applies to qualified FREE-function calls exactly as
+          // to imports; the consumer is the module currently compiling
+          // (derivable from the checker's current declaration).
+          const fnRes: CrossModuleResolution | null = (
+            this.crossResolver ?? this.makeCrossResolver()
+          )(packageName, methodName, "value");
+          if (fnRes === null) {
+            return notFound<DefId>();
+          }
+          if (
+            !this.enforceFirewall(
+              fnRes,
+              this.currentConsumerNamespace(),
+              packageName,
+              methodName,
+              SYNTHETIC_SPAN,
+            )
+          ) {
+            return notFound<DefId>();
+          }
+          return ok<DefId, NotFound>(fnRes.defId);
         }
-        const typeDefId: DefId | null = (this.crossResolver ?? this.makeCrossResolver())(
-          packageName,
-          typeName,
-          "type",
-        );
-        if (typeDefId === null) {
+        const typeRes: CrossModuleResolution | null = (
+          this.crossResolver ?? this.makeCrossResolver()
+        )(packageName, typeName, "type");
+        if (typeRes === null) {
           return notFound<DefId>();
         }
+        // The owner type itself must be visible to this
+        // consumer before any of its methods can be referenced.
+        if (
+          !this.enforceFirewall(
+            typeRes,
+            this.currentConsumerNamespace(),
+            packageName,
+            typeName,
+            SYNTHETIC_SPAN,
+          )
+        ) {
+          return notFound<DefId>();
+        }
+        const typeDefId: DefId = typeRes.defId;
         const lookupKey: string = `${typeDefId as number}::${methodName}`;
         for (const [, resolved] of this.resolvedModules) {
           const staticMethodDefId: DefId | undefined = resolved.extendStaticMethods.get(lookupKey);
           if (staticMethodDefId !== undefined) {
+            if (!this.methodVisibleToCurrentConsumer(staticMethodDefId, packageName, methodName)) {
+              return notFound<DefId>();
+            }
             return ok<DefId, NotFound>(staticMethodDefId);
           }
           // Instance/conform methods on the type (e.g. U32::fmt via Display).
           const instanceMethodDefId: DefId | undefined =
             resolved.extendInstanceMethods.get(lookupKey);
           if (instanceMethodDefId !== undefined) {
+            if (
+              !this.methodVisibleToCurrentConsumer(instanceMethodDefId, packageName, methodName)
+            ) {
+              return notFound<DefId>();
+            }
             return ok<DefId, NotFound>(instanceMethodDefId);
           }
         }
         // Interface type: bind the interface method DefId so MIR Call sites
         // such as `std::Display::fmt(...)` never lower to Const(Null).
+        // Interface members' reachability follows the (already-gated)
+        // interface — no per-method tier applies.
         if (this.checker !== null) {
           const typeSig = this.checker.signatureOf(typeDefId);
           if (typeSig.kind === "interface") {
@@ -8850,23 +11845,131 @@ export class QueryOrchestrator {
   }
 
   /**
-   * Look up a DefId by name in a resolved module's scope.
+   * The FULL namespace of the module whose declaration is currently being
+   * resolved/typechecked (Namespace Firewall consumer identity), or the
+   * empty string when no declaration context is active. Derived from the
+   * SignatureChecker's current declaration DefId; the empty string makes
+   * the gate fail closed for non-public tiers (no package/module matches).
    *
-   * @param resolved - The resolved module.
-   * @param name     - The declaration name.
-   * @returns The DefId, or `null` if not found.
+   * @returns The consumer namespace, or `""` when unknown.
    */
-  private lookupDefId(resolved: ResolvedModule, name: string): DefId | null {
+  private currentConsumerNamespace(): string {
+    if (this.checker === null) {
+      return "";
+    }
+    const cur: DefId | null = this.checker.currentDefId;
+    if (cur === null) {
+      return "";
+    }
+    const moduleId: ModuleId | undefined = this.defIdToModuleId.get(cur);
+    if (moduleId === undefined) {
+      return "";
+    }
+    const modEntry = this.workspace.getModule(moduleId);
+    return modEntry !== undefined ? modEntry.namespace : "";
+  }
+
+  /**
+   * §6.1 visibility of a method under qualified `pkg.Type.method(...)`
+   * call resolution. Extend methods carry their FunDecl on a
+   * resolved surface (source) or a decoded AMU tier (primed); methods
+   * with NO determinable tier (interface/conform members resolved via
+   * these tables) are governed by their owner type/interface — which the
+   * caller has already gated — and are permitted.
+   *
+   * @param methodDefId - The method DefId.
+   * @param packageName - Package the call path named.
+   * @param methodName  - Method name (for the diagnostic).
+   * @returns `true` when the reference is permitted.
+   */
+  private methodVisibleToCurrentConsumer(
+    methodDefId: DefId,
+    packageName: string,
+    methodName: string,
+  ): boolean {
+    let tier: DeclVisibilityTier | null = null;
+    for (const resolved of this.resolvedModules.values()) {
+      const staticDecl: FunDecl | undefined = resolved.extendStaticMethodDecls.get(methodDefId);
+      if (staticDecl !== undefined) {
+        tier = declVisibilityTierOf(staticDecl.modifiers);
+        break;
+      }
+      const instanceDecl: FunDecl | undefined = resolved.extendInstanceMethodDecls.get(methodDefId);
+      if (instanceDecl !== undefined) {
+        tier = declVisibilityTierOf(instanceDecl.modifiers);
+        break;
+      }
+    }
+    if (tier === null) {
+      const primed: DeclVisibilityTier | undefined = this.amuPrimedExportTiers.get(methodDefId);
+      if (primed !== undefined) {
+        tier = primed;
+      }
+    }
+    if (tier === null || tier === "public") {
+      // Interface/conform members (no decl, no primed row) follow the
+      // already-gated owner; `pub` methods are globally visible.
+      return true;
+    }
+    const consumerNamespace: string = this.currentConsumerNamespace();
+    const consumerPackage: string = consumerNamespace.split(".")[0] ?? consumerNamespace;
+    const ownerModuleId: ModuleId | undefined = this.defIdToModuleId.get(methodDefId);
+    const ownerNs: string =
+      ownerModuleId !== undefined
+        ? (this.workspace.getModule(ownerModuleId)?.namespace ?? packageName)
+        : packageName;
+    if (tier === "package" && consumerPackage === (ownerNs.split(".")[0] ?? ownerNs)) {
+      return true;
+    }
+    if (tier === "private" && consumerNamespace === ownerNs) {
+      return true;
+    }
+    const reason: string =
+      tier === "package"
+        ? `it is pub(package)-scoped to package "${ownerNs.split(".")[0] ?? ownerNs}" and not visible outside it`
+        : `it is private to module "${ownerNs}"`;
+    this.engine.emit(
+      makeDiagnostic(
+        "error",
+        E0313_NON_PUB_IMPORT,
+        `Cannot reference "${methodName}" from package "${packageName}": ${reason} (Spec §6.1)`,
+        SYNTHETIC_SPAN,
+        makeModuleId(0),
+      ),
+    );
+    return false;
+  }
+
+  /**
+   * Resolve a declaration's DefId through the namespace the declaration
+   * actually binds into.
+   *
+   * A bare name-first lookup (the previous behavior at every Fun call
+   * site) consulted the type namespace first, so when a legal same-named
+   * type coexists with the function (Spec §4.6: a name may exist in
+   * multiple namespaces simultaneously), the type's DefId hijacked the
+   * Fun's identity: `mir_of_module` demanded the STRUCT's body (E0001
+   * "no FunDecl registered") and the function itself was never lowered.
+   * `resolveDeclBindingDefId` carries the canonical precedence (Fun →
+   * value, `meta fun` → macro, Const/Static → value, nominal types →
+   * type).
+   *
+   * @param resolved - The resolved module (for scope lookups).
+   * @param decl     - The declaration whose DefId is being resolved.
+   * @param name     - The declaration's source name.
+   * @returns The declaration's DefId, or `null` when unbound.
+   */
+  private lookupDefIdForDecl(resolved: ResolvedModule, decl: Decl, name: string): DefId | null {
     const typeBinding = resolved.moduleScope.lookupLocal("type", name);
     const valueBinding = resolved.moduleScope.lookupLocal("value", name);
     const macroBinding = resolved.moduleScope.lookupLocal("macro", name);
-    return typeBinding !== null
-      ? typeBinding.defId
-      : valueBinding !== null
-        ? valueBinding.defId
-        : macroBinding !== null
-          ? macroBinding.defId
-          : null;
+    const defIdRes: LookupResult<DefId> = resolveDeclBindingDefId(
+      decl,
+      typeBinding,
+      valueBinding,
+      macroBinding,
+    );
+    return defIdRes.ok ? defIdRes.value : null;
   }
 
   /**
@@ -9122,11 +12225,30 @@ export class QueryOrchestrator {
       if (builtinRes.ok) {
         return builtinRes.value;
       }
-      // Unknown intrinsic: hard fail closed (Phase 7 item 9).
+      // Unknown intrinsic: hard fail closed (Phase 7 item 9) — LOUD, never a
+      // silent return of the poison id.
+      this.engine.emit(
+        makeDiagnostic(
+          "error",
+          "E0902",
+          `AMU Intrinsic Canonical ID 0x${raw.toString(16)}: unknown intrinsic payload ${payload} (Phase 7 item 9)`,
+          SYNTHETIC_SPAN,
+          makeModuleId(0),
+        ),
+      );
       return canon;
     }
     if (isLocalCanonicalId(raw)) {
       if (reader === null || packageHash === null) {
+        this.engine.emit(
+          makeDiagnostic(
+            "error",
+            "E0902",
+            `AMU Local Canonical ID 0x${raw.toString(16)} cannot be resolved: no AMU reader/package hash context supplied [${new Error().stack?.split("\n").slice(1, 5).join(" | ")}]`,
+            SYNTHETIC_SPAN,
+            makeModuleId(0),
+          ),
+        );
         return canon;
       }
       const idx: number = canonicalPayload(raw);
@@ -9135,6 +12257,15 @@ export class QueryOrchestrator {
       // materializing `readExports()`.
       const exportEntryRes: LookupResult<AmuExportEntry> = reader.readExportAt(idx);
       if (!exportEntryRes.ok) {
+        this.engine.emit(
+          makeDiagnostic(
+            "error",
+            "E0902",
+            `AMU Local Canonical ID 0x${raw.toString(16)}: Section 3 index ${idx} is missing (exportCount=${reader.exportCount})`,
+            SYNTHETIC_SPAN,
+            makeModuleId(0),
+          ),
+        );
         return canon;
       }
       const exportEntry = exportEntryRes.value;
@@ -9146,6 +12277,15 @@ export class QueryOrchestrator {
         selfLocalCanonicalId,
       );
       if (resolved === null) {
+        this.engine.emit(
+          makeDiagnostic(
+            "error",
+            "E0902",
+            `AMU Local Canonical ID 0x${raw.toString(16)}: Section 3 index ${idx} is malformed`,
+            SYNTHETIC_SPAN,
+            makeModuleId(0),
+          ),
+        );
         return canon;
       }
       return resolved;
@@ -9233,7 +12373,17 @@ export class QueryOrchestrator {
       );
       return canon;
     }
-    // Non-partitioned IDs are not valid portable Canonical IDs.
+    // Non-partitioned IDs are not valid portable Canonical IDs — LOUD,
+    // never a silent return of the poison id (Phase 7 item 9).
+    this.engine.emit(
+      makeDiagnostic(
+        "error",
+        "E0902",
+        `AMU Canonical ID 0x${raw.toString(16)} is not a partitioned Local/Foreign/Intrinsic ID (Phase 7 item 9)`,
+        SYNTHETIC_SPAN,
+        makeModuleId(0),
+      ),
+    );
     return canon;
   }
 
@@ -9724,6 +12874,61 @@ export class QueryOrchestrator {
    * @param clause - The AST where-clause.
    * @returns The AMU clause, or `null` when the clause has no AMU encoding.
    */
+  /**
+   * Encode a **scope-resolved** where clause into its AMU form. Type
+   * positions are canonical {@link TypeId}s resolved in the declaring
+   * scope, so they encode through {@link typeReprToAmuTypeNode} with the
+   * contract's generic-parameter identity set — the generic parameters
+   * become `TypeVar` nodes matched blob-locally by the reader.
+   *
+   * @param rc              - The resolved where-clause.
+   * @param mapDef          - Session DefId → Canonical ID mapping.
+   * @param genericParamIds - The contract's own generic parameter DefIds.
+   * @returns The AMU clause, or `null` when the clause has no AMU encoding.
+   */
+  private resolvedWhereClauseToAmu(
+    rc: ResolvedWhereClause,
+    mapDef: (id: DefId) => DefId,
+    genericParamIds: ReadonlySet<number>,
+  ): AmuWhereClause | null {
+    switch (rc.kind) {
+      case "Bound":
+        return {
+          kind: "Bound",
+          lhs: this.typeReprToAmuTypeNode(
+            this.interner.resolve(rc.lhs),
+            this.interner,
+            mapDef,
+            genericParamIds,
+          ),
+          rhs: this.typeReprToAmuTypeNode(
+            this.interner.resolve(rc.rhs),
+            this.interner,
+            mapDef,
+            genericParamIds,
+          ),
+        };
+      case "Equality":
+        return {
+          kind: "Equality",
+          lhs: this.typeReprToAmuTypeNode(
+            this.interner.resolve(rc.lhs),
+            this.interner,
+            mapDef,
+            genericParamIds,
+          ),
+          rhs: this.typeReprToAmuTypeNode(
+            this.interner.resolve(rc.rhs),
+            this.interner,
+            mapDef,
+            genericParamIds,
+          ),
+        };
+      case "ReturnDepends":
+        return { kind: "ReturnDepends", names: [...rc.names] };
+    }
+  }
+
   private whereClauseToAmu(clause: WhereClause): AmuWhereClause | null {
     switch (clause.kind) {
       case "Bound":
@@ -9834,6 +13039,7 @@ export class QueryOrchestrator {
           params: ty.params.map((p: TypeNode) => this.typeNodeToAmuTypeNode(p)),
           ret: this.typeNodeToAmuTypeNode(ty.ret),
           raises: ty.raises.map((r: TypeNode) => this.typeNodeToAmuTypeNode(r)),
+          genericParams: [],
         };
       case "Sum":
         return {
@@ -10069,179 +13275,65 @@ export class QueryOrchestrator {
  * @returns A single merged `RawModule`.
  */
 /**
- * Convert a {@link WitnessId} (the conformance-block UUID from
- * `computeWitnessId` per Spec §11.4.5) into the 16-byte Witness UUID
- * stored in AMU Section 4 (Master Plan §18.2).
+ * Clone one declaration (and the signature-level
+ * containers the Phase 4 open-record desugar rewrites) into a
+ * build-private object.
  *
- * The WitnessId is a branded string like `0x<32 hex chars>` (128 bits),
- * derived from `SHA-256(moduleNamespace + targetType + interfaceType +
- * whereClauses + typeNodes)`. This function parses the hex into 16 raw
- * bytes for the `witnessUuid` field of {@link AmuConformanceEntry}.
+ * The memoized `parse_file` result is shared by every consumer in the
+ * process; §12.2.1's own contract is "never mutate the memoized
+ * `parse_file` result". The previous array-only clone still shared every
+ * DECL object, so the desugar's writes (`p.ty`, `generics.params`,
+ * `whereClauses`) and any property stamp landed on the memoized AST and
+ * leaked into `--emit ast-json` and any re-parse observer. The clone
+ * covers exactly the containers those writes touch — function parameter
+ * objects, generic-parameter arrays, and the nested Fun members of
+ * Extern / Extend / Conform / Interface declarations — and stops there:
+ * bodies are never rewritten, so they stay shared (the DefId identity
+ * they need lives in the DefTable's WeakMap side table, not on the
+ * nodes).
  *
- * @param id - The branded WitnessId hex string.
- * @returns A 16-byte UUID buffer.
+ * @param decl - The declaration to clone.
+ * @returns A build-private shallow clone with cloned signature containers.
  */
-function witnessIdToUuidBytes(id: WitnessId): Uint8Array {
-  const hex: string = id.startsWith("0x") ? id.slice(2) : id;
-  const bytes: Uint8Array = new Uint8Array(16);
-  for (let i: number = 0; i < 16; i++) {
-    bytes[i] = Number.parseInt(hex.slice(i * 2, i * 2 + 2), 16);
-  }
-  return bytes;
-}
-
-/**
- * Map a DefTable {@link SymbolKind} to an AMU Section 3 {@link AmuItemKind}.
- *
- * @param kind - The symbol kind.
- * @returns `LookupResult<AmuItemKind>` — succeeds with the AMU item kind,
- *   or fails with `NotFound` if the symbol is not exportable.
- */
-function symbolKindToAmuItemKind(kind: SymbolKind): LookupResult<AmuItemKind> {
-  switch (kind) {
-    case "function":
-      return ok<AmuItemKind, NotFound>("function");
-    case "struct":
-      return ok<AmuItemKind, NotFound>("struct");
-    case "enum":
-      return ok<AmuItemKind, NotFound>("enum");
-    case "union":
-      return ok<AmuItemKind, NotFound>("union");
-    case "interface":
-      return ok<AmuItemKind, NotFound>("interface");
-    case "typeAlias":
-      return ok<AmuItemKind, NotFound>("typeAlias");
-    case "opaqueType":
-      return ok<AmuItemKind, NotFound>("opaqueType");
-    case "constant":
-      return ok<AmuItemKind, NotFound>("constant");
-    case "static":
-      return ok<AmuItemKind, NotFound>("static");
-    case "ffiDecl":
-      return ok<AmuItemKind, NotFound>("ffiDecl");
-    case "module":
-    case "local":
-    case "field":
-    case "enumVariant":
-    case "genericParam":
-    case "associatedType":
-    case "intrinsic": {
-      return notFound<AmuItemKind>();
+function cloneDeclForBuild(decl: Decl): Decl {
+  const copy: Decl = { ...decl };
+  if (copy.kind === "Fun") {
+    const fun: FunDecl = copy;
+    // The AST nodes declare these containers readonly; the Phase 4
+    // desugar writes them through the same cast style, so the clone
+    // replaces them the same way — on the private copy only.
+    (fun as { params: FunDecl["params"] }).params = {
+      ...fun.params,
+      params: fun.params.params.map((p) => ({ ...p })),
+    };
+    if (fun.generics !== null) {
+      (fun as { generics: FunDecl["generics"] }).generics = {
+        ...fun.generics,
+        params: [...fun.generics.params],
+      };
     }
+  } else if (copy.kind === "Extern") {
+    (copy as unknown as { decls: Decl[] }).decls = copy.decls.map(cloneDeclForBuild);
+  } else if (copy.kind === "Extend" || copy.kind === "Conform" || copy.kind === "Interface") {
+    (copy as unknown as { members: readonly unknown[] }).members = copy.members.map((m) =>
+      m.kind === "Fun" ? cloneDeclForBuild(m) : m,
+    );
   }
+  return copy;
 }
 
 /**
- * Map an AMU Section 3 {@link AmuItemKind} back to a DefTable {@link SymbolKind}
- * for process-local handle DefIds allocated from Sec3 rows (rule 8: index
- * identity only — the name string is table metadata, not linkage).
+ * Clone a memoized parse result's raw modules into build-private objects
+ * (see {@link cloneDeclForBuild} for the mutation-channel rationale).
  *
- * @param kind - The AMU item kind.
- * @returns The corresponding symbol kind.
+ * @param modules - The memoized `parse_file` value.
+ * @returns Raw modules whose decl arrays AND decl objects are private.
  */
-function amuItemKindToSymbolKind(kind: AmuItemKind): SymbolKind {
-  switch (kind) {
-    case "function":
-      return "function";
-    case "struct":
-      return "struct";
-    case "enum":
-      return "enum";
-    case "union":
-      return "union";
-    case "interface":
-      return "interface";
-    case "typeAlias":
-      return "typeAlias";
-    case "opaqueType":
-      return "opaqueType";
-    case "constant":
-      return "constant";
-    case "static":
-      return "static";
-    case "ffiDecl":
-      return "ffiDecl";
-  }
-}
-
-/**
- * Map an {@link AmuItemKind} to a {@link SignatureKind}.
- *
- * @param kind - The AMU item kind.
- * @returns The signature kind.
- */
-function amuItemKindToSignatureKind(kind: AmuItemKind): SignatureKind {
-  switch (kind) {
-    case "function":
-      return "function";
-    case "struct":
-      return "struct";
-    case "enum":
-      return "enum";
-    case "union":
-      return "union";
-    case "interface":
-      return "interface";
-    case "typeAlias":
-      return "typeAlias";
-    case "opaqueType":
-      return "typeAlias";
-    case "constant":
-      return "const";
-    case "static":
-      return "static";
-    case "ffiDecl":
-      return "extern";
-  }
-}
-
-/**
- * Parse a stored {@link SignatureKind} string, falling back to
- * {@link amuItemKindToSignatureKind} when the string is unrecognized.
- *
- * @param signatureKind - The stored kind string.
- * @param itemKind      - Fallback AMU item kind.
- * @returns A validated SignatureKind.
- */
-function parseSignatureKind(signatureKind: string, itemKind: AmuItemKind): SignatureKind {
-  switch (signatureKind) {
-    case "struct":
-    case "enum":
-    case "union":
-    case "interface":
-    case "typeAlias":
-    case "function":
-    case "const":
-    case "static":
-    case "conform":
-    case "extend":
-    case "extern":
-      return signatureKind;
-    default:
-      return amuItemKindToSignatureKind(itemKind);
-  }
-}
-
-/**
- * Reconstruct a {@link LayoutInfo} `repr` from an AMU layout `reprKind` string.
- *
- * @param reprKind - The serialized layout discriminant.
- * @param alignN   - Optional `@align(N)` value.
- * @returns The layout representation.
- */
-function layoutReprFromKind(reprKind: string, alignN: number): LayoutRepr {
-  switch (reprKind) {
-    case "C":
-      return { kind: "C" };
-    case "Transparent":
-      return { kind: "Transparent" };
-    case "Packed":
-      return { kind: "Packed" };
-    case "Align":
-      return { kind: "Align", n: alignN };
-    default:
-      return { kind: "Default" };
-  }
+function cloneRawModulesForBuild(modules: readonly RawModule[]): RawModule[] {
+  return modules.map((mod: RawModule): RawModule => ({
+    ...mod,
+    decls: mod.decls.map(cloneDeclForBuild),
+  }));
 }
 
 function mergeRawModules(modules: readonly RawModule[]): RawModule {
@@ -10502,7 +13594,7 @@ function findDeclForDefId(resolved: ResolvedModule, defId: DefId): LookupResult<
  * @param decl - The struct/enum/union carrying `@derive`.
  * @returns A bare path type naming the aggregate (no generic args).
  */
-function buildTargetType(decl: StructDecl | EnumDecl | UnionDecl): TypeNode {
+function buildTargetType(decl: StructDecl | EnumDecl | UnionDecl | TypeAliasDecl): TypeNode {
   const typeName = decl.name.kind === "Name" ? decl.name.name : "";
   // Bare path — no generic args (Spec §6.10 implicit generic inheritance).
   return {
@@ -10522,254 +13614,17 @@ function buildTargetType(decl: StructDecl | EnumDecl | UnionDecl): TypeNode {
 }
 
 /**
- * Collect type-position `Unquote` inner expressions from a TypeNode tree.
+ * Collect the `Decl` nodes carried by a {@link MetaValue}.
  *
- * @param ty  - The type node to walk.
- * @param out - Destination list of unquote inner expressions.
- */
-function collectTypePositionUnquotes(ty: TypeNode, out: Expr[]): void {
-  switch (ty.kind) {
-    case "Unquote":
-      out.push(ty.expr);
-      for (const g of ty.generics) {
-        if (g.kind === "Type") {
-          collectTypePositionUnquotes(g.ty, out);
-        }
-      }
-      return;
-    case "Path":
-      for (const seg of ty.path.segments) {
-        for (const g of seg.generics) {
-          if (g.kind === "Type") {
-            collectTypePositionUnquotes(g.ty, out);
-          }
-        }
-      }
-      return;
-    case "Tuple":
-      for (const elem of ty.elems) {
-        collectTypePositionUnquotes(elem, out);
-      }
-      return;
-    case "Array":
-      collectTypePositionUnquotes(ty.elem, out);
-      return;
-    case "Ref":
-    case "Ptr":
-    case "Any":
-      collectTypePositionUnquotes(ty.inner, out);
-      return;
-    case "Fn":
-      for (const p of ty.params) {
-        collectTypePositionUnquotes(p, out);
-      }
-      collectTypePositionUnquotes(ty.ret, out);
-      for (const r of ty.raises) {
-        collectTypePositionUnquotes(r, out);
-      }
-      return;
-    case "Sum":
-    case "Intersection":
-      for (const arm of ty.arms) {
-        collectTypePositionUnquotes(arm, out);
-      }
-      return;
-    case "StructRecord":
-      for (const f of ty.fields) {
-        collectTypePositionUnquotes(f.ty, out);
-      }
-      return;
-    case "Where":
-      collectTypePositionUnquotes(ty.base, out);
-      return;
-    case "Infer":
-    case "ErrorType":
-      return;
-  }
-}
-
-/**
- * Collect type-position unquotes from a FunDecl boundary (params, return,
- * raises, where clauses) — never from the body.
+ * Declaration handles (and handle lists) reference AST declarations that
+ * were interned during expansion; `collectDecls` dereferences them via
+ * the CTFE interpreter so the declarations can be spliced into the
+ * enclosing module's binding structures.
  *
- * @param decl - The function declaration.
- * @param out  - Destination list.
+ * @param mv   - The meta value to collect from.
+ * @param ctfe - The CTFE interpreter used to dereference AST handles.
+ * @returns The collected declarations (empty for non-handle values).
  */
-function collectTypePositionUnquotesFromFun(decl: FunDecl, out: Expr[]): void {
-  for (const p of decl.params.params) {
-    if (p.kind === "Regular") {
-      collectTypePositionUnquotes(p.ty, out);
-    }
-  }
-  if (decl.retType !== null) {
-    collectTypePositionUnquotes(decl.retType, out);
-  }
-  for (const r of decl.raises) {
-    collectTypePositionUnquotes(r, out);
-  }
-  if (decl.givenParams !== null) {
-    for (const p of decl.givenParams.params) {
-      if (p.kind === "Regular") {
-        collectTypePositionUnquotes(p.ty, out);
-      }
-    }
-  }
-}
-
-/**
- * Collect type-position unquotes from const-generic parameter type bounds.
- *
- * @param generics - The generic params to walk.
- * @param out      - Destination list.
- */
-function collectTypePositionUnquotesFromGenericParams(generics: GenericParams, out: Expr[]): void {
-  for (const p of generics.params) {
-    if (p.kind === "Const") {
-      collectTypePositionUnquotes(p.ty, out);
-    }
-  }
-}
-
-/**
- * Collect type-position unquotes from a StructDecl — walks tuple fields
- * and named field types, plus const-generic parameter type bounds.
- *
- * @param decl - The struct declaration.
- * @param out  - Destination list.
- */
-function collectTypePositionUnquotesFromStruct(decl: StructDecl, out: Expr[]): void {
-  if (decl.generics !== null) {
-    collectTypePositionUnquotesFromGenericParams(decl.generics, out);
-  }
-  if (decl.tupleFields !== null) {
-    for (const ty of decl.tupleFields) {
-      collectTypePositionUnquotes(ty, out);
-    }
-  }
-  if (decl.fields !== null) {
-    for (const f of decl.fields) {
-      collectTypePositionUnquotes(f.ty, out);
-    }
-  }
-}
-
-/**
- * Collect type-position unquotes from an EnumDecl — walks variant payload
- * types (both tuple and struct forms), plus const-generic parameter type
- * bounds.
- *
- * @param decl - The enum declaration.
- * @param out  - Destination list.
- */
-function collectTypePositionUnquotesFromEnum(decl: EnumDecl, out: Expr[]): void {
-  if (decl.generics !== null) {
-    collectTypePositionUnquotesFromGenericParams(decl.generics, out);
-  }
-  for (const v of decl.variants) {
-    if (v.payload !== null) {
-      collectTypePositionUnquotesFromVariantPayload(v.payload, out);
-    }
-  }
-}
-
-/**
- * Collect type-position unquotes from an enum variant payload.
- *
- * @param payload - The variant payload.
- * @param out     - Destination list.
- */
-function collectTypePositionUnquotesFromVariantPayload(
-  payload: EnumVariantPayload,
-  out: Expr[],
-): void {
-  if (payload.kind === "Tuple") {
-    for (const ty of payload.types) {
-      collectTypePositionUnquotes(ty, out);
-    }
-  } else {
-    for (const f of payload.fields) {
-      collectTypePositionUnquotes(f.ty, out);
-    }
-  }
-}
-
-/**
- * Collect type-position unquotes from a UnionDecl — walks union field
- * types, plus const-generic parameter type bounds.
- *
- * @param decl - The union declaration.
- * @param out  - Destination list.
- */
-function collectTypePositionUnquotesFromUnion(decl: UnionDecl, out: Expr[]): void {
-  if (decl.generics !== null) {
-    collectTypePositionUnquotesFromGenericParams(decl.generics, out);
-  }
-  for (const f of decl.fields) {
-    collectTypePositionUnquotes(f.ty, out);
-  }
-}
-
-/**
- * Collect type-position unquotes from an InterfaceDecl — walks member
- * signatures (FunDecl boundaries), associated type bounds, and
- * interface const types, plus const-generic parameter type bounds.
- *
- * @param decl - The interface declaration.
- * @param out  - Destination list.
- */
-function collectTypePositionUnquotesFromInterface(decl: InterfaceDecl, out: Expr[]): void {
-  if (decl.generics !== null) {
-    collectTypePositionUnquotesFromGenericParams(decl.generics, out);
-  }
-  for (const m of decl.members) {
-    collectTypePositionUnquotesFromInterfaceMember(m, out);
-  }
-}
-
-/**
- * Collect type-position unquotes from a single interface member.
- *
- * @param m   - The interface member.
- * @param out - Destination list.
- */
-function collectTypePositionUnquotesFromInterfaceMember(m: InterfaceMember, out: Expr[]): void {
-  switch (m.kind) {
-    case "Fun":
-      collectTypePositionUnquotesFromFun(m, out);
-      break;
-    case "TypeAlias":
-      if (m.aliased !== null) {
-        collectTypePositionUnquotes(m.aliased, out);
-      }
-      break;
-    case "InterfaceConst":
-      collectTypePositionUnquotes(m.ty, out);
-      break;
-    case "AssociatedType":
-      // Associated types have no type-position unquotes in their
-      // declaration (they are abstract type slots).
-      break;
-    case "ErrorDecl":
-      break;
-  }
-}
-
-/**
- * Collect type-position unquotes from a TypeAliasDecl — walks the
- * aliased type, plus const-generic parameter type bounds.
- *
- * @param decl - The type-alias declaration.
- * @param out  - Destination list.
- */
-function collectTypePositionUnquotesFromTypeAlias(decl: TypeAliasDecl, out: Expr[]): void {
-  if (decl.generics !== null) {
-    collectTypePositionUnquotesFromGenericParams(decl.generics, out);
-  }
-  if (decl.aliased !== null) {
-    collectTypePositionUnquotes(decl.aliased, out);
-  }
-}
-
 function collectDecls(mv: MetaValue, ctfe: CtfeInterpreter): Decl[] {
   if (mv.kind === "DeclHandle") {
     const entryRes = ctfe.derefAst(mv.id);

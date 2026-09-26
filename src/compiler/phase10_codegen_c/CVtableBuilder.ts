@@ -42,9 +42,17 @@ import {
   mangleTrampolineName,
   mangleVtableInstanceName,
   mangleResultTypeName,
+  escapeUnderscoreRuns,
 } from "./CMangler";
 import { sanitizeCIdent } from "./CTypeLayout";
 import { getSharedIntrinsicRegistry, type IntrinsicRegistry } from "./IntrinsicRegistry";
+import type { CodegenIceReporter } from "./CodegenIce";
+import {
+  CHECKED_ARITH_INTRINSICS,
+  isFloatOperandType,
+  lowerCheckedArithHelper,
+  valueTypeIdOf,
+} from "./CheckedArith";
 
 /**
  * A single (ConcreteType, Interface) conformance pair awaiting vtable
@@ -53,12 +61,23 @@ import { getSharedIntrinsicRegistry, type IntrinsicRegistry } from "./IntrinsicR
  * The codegen orchestrator collects one of these per `conform` block
  * in the source program. The vtable builder emits the trampoline
  * functions and the static vtable instance for each pair.
+ *
+ * `ownerNamespace` is the namespace of the module that DECLARES the
+ * conformance (the `conform` block's own module). Emission
+ * is ownership-scoped: a pair is emitted only into its owner module's
+ * translation unit, so a root-package TU can never steal a
+ * dependency-owned vtable definition (whose trampolines call method
+ * symbols only the owner TU defines). Module TU emission order is
+ * nondeterministic (async resolution order), so without ownership the
+ * same build could link or fail at the linker run-to-run.
  */
 export interface ConformancePair {
   /** The DefId of the concrete type (struct, enum, union, etc.). */
   readonly concreteDefId: DefId;
   /** The DefId of the interface. */
   readonly interfaceDefId: DefId;
+  /** Namespace of the module that declares this conformance. */
+  readonly ownerNamespace: string;
 }
 
 /**
@@ -96,6 +115,16 @@ export class CVtableBuilder {
   /** The total number of vtable instances emitted. */
   private vtableCount: number = 0;
   /**
+   * Mangled vtable-instance symbols DEFINED by emission so far, in
+   * emission order (§17.8 external-linkage `const` instances).
+   *
+   * The §18.5 item 5 artifact manifest records these per emitting
+   * package: a reuse build marks a re-registered pair whose instance
+   * already lives inside a reused package's `.o` as emitted, so the
+   * fresh translation units never duplicate the definition.
+   */
+  private readonly emittedInstanceSymbols: string[] = [];
+  /**
    * The shared intrinsic-emission registry (§17.20). Consulted by
    * {@link emitPair} when a concrete conformance method carries an
    * `@intrinsic("…")` attribute, so the trampoline body emits the
@@ -107,6 +136,15 @@ export class CVtableBuilder {
   private readonly intrinsics: IntrinsicRegistry;
 
   /**
+   * Optional fatal-ICE reporter (CodegenIce contract). Fired when an
+   * `@intrinsic` arithmetic trampoline cannot resolve a checked-helper
+   * operand type — emitting the registry's raw operator would be the
+   * exact silent-wrong-arithmetic class, so §17.20's
+   * no-fallback rule applies: fail closed.
+   */
+  private readonly reportFatal: CodegenIceReporter | null;
+
+  /**
    * Construct a vtable builder.
    *
    * @param defTable         - The DefTable.
@@ -116,6 +154,10 @@ export class CVtableBuilder {
    * @param layout           - Optional CTypeLayout helper.
    * @param functionNameMangler - Optional function name mangler callback.
    * @param extendInstanceMethods - Optional map of instance method DefIds.
+   * @param reportFatal - Optional fatal-ICE reporter (CodegenIce contract:
+   *   halt immediately, write no translation units). Consulted when an
+   *   `@intrinsic` arithmetic trampoline cannot resolve a checked-helper
+   *   operand type — §17.20 forbids a silent raw-operator fallback.
    */
   public constructor(
     defTable: DefTable,
@@ -124,6 +166,7 @@ export class CVtableBuilder {
     layout: CTypeLayout | null = null,
     functionNameMangler: FunctionNameMangler | null = null,
     extendInstanceMethods: ReadonlyMap<string, DefId> = new Map(),
+    reportFatal: CodegenIceReporter | null = null,
   ) {
     this.defTable = defTable;
     this.checker = checker;
@@ -131,6 +174,7 @@ export class CVtableBuilder {
     this.layout = layout;
     this.functionNameMangler = functionNameMangler;
     this.extendInstanceMethods = extendInstanceMethods;
+    this.reportFatal = reportFatal;
     this.intrinsics = getSharedIntrinsicRegistry();
   }
 
@@ -139,13 +183,42 @@ export class CVtableBuilder {
    *
    * @param concreteDefId - The concrete type's DefId.
    * @param interfaceDefId - The interface's DefId.
+   * @param ownerNamespace - Namespace of the module declaring the
+   *   conformance (emission ownership).
    */
-  public registerConformance(concreteDefId: DefId, interfaceDefId: DefId): void {
+  public registerConformance(
+    concreteDefId: DefId,
+    interfaceDefId: DefId,
+    ownerNamespace: string,
+  ): void {
     const key: string = `${concreteDefId}|${interfaceDefId}`;
     if (this.emitted.has(key)) {
       return;
     }
-    this.pairs.push({ concreteDefId, interfaceDefId });
+    for (const p of this.pairs) {
+      if (p.concreteDefId === concreteDefId && p.interfaceDefId === interfaceDefId) {
+        // Already registered — the first registration owns emission.
+        return;
+      }
+    }
+    this.pairs.push({ concreteDefId, interfaceDefId, ownerNamespace });
+  }
+
+  /**
+   * Mark a conformance pair as already DEFINED outside this session's
+   * translation units (Master Plan §18.5 item 5).
+   *
+   * Used when a reuse build proves the pair's vtable instance lives
+   * inside a reused package's object file: `emitPair` then skips the
+   * definition (no duplicate symbol at link time) while `pairs`
+   * registration, `vtableInstanceName` lookups, and the workspace
+   * header's `extern` declaration keep working.
+   *
+   * @param concreteDefId  - The concrete type's DefId.
+   * @param interfaceDefId - The interface's DefId.
+   */
+  public markPairExternallyEmitted(concreteDefId: DefId, interfaceDefId: DefId): void {
+    this.emitted.add(`${concreteDefId}|${interfaceDefId}`);
   }
 
   /**
@@ -192,9 +265,11 @@ export class CVtableBuilder {
   }
 
   /**
-   * Emit all accumulated vtables and trampolines into the given emitter.
+   * Emit all vtables and trampolines OWNED by the given module into the
+   * given emitter.
    *
-   * Emits, for each (concrete, interface) pair:
+   * Emits, for each (concrete, interface) pair owned by
+   * `ownerNamespace`:
    *
    *  1. The vtable typedef (if not already emitted for this interface).
    *  2. A static trampoline function per interface method.
@@ -202,10 +277,22 @@ export class CVtableBuilder {
    *     existential coercion sites in other TUs can take its address
    *     (Master Plan §17.8).
    *
+   * Pairs owned by OTHER modules are skipped here and emitted into
+   * their own module's translation unit. The concrete-method symbols a
+   * trampoline calls are defined by the owner module's TU; emitting a
+   * dependency-owned pair into a foreign TU references symbols that TU
+   * never defines (and may be pruned from the dependency's own
+   * runtime-closure computation), which is a nondeterministic link
+   * failure whose direction depends on module emission order.
+   *
    * @param emitter - The C emitter to write to.
+   * @param ownerNamespace - Namespace of the module whose pairs to emit.
    */
-  public emitAll(emitter: CEmitter): void {
+  public emitAll(emitter: CEmitter, ownerNamespace: string): void {
     for (const pair of this.pairs) {
+      if (pair.ownerNamespace !== ownerNamespace) {
+        continue;
+      }
       this.emitPair(emitter, pair);
     }
   }
@@ -251,7 +338,7 @@ export class CVtableBuilder {
     // Generic operator interfaces (`Add[Rhs]` + associated `Output`) are
     // unspecialized templates. Do not emit trampolines that would demand
     // C layout of unsubstituted associated types (Master Plan §15.4 /
-    // §17.8). Operator calls lower to mangled concrete methods (Issue 5).
+    // §17.8). Operator calls lower to mangled concrete methods.
     if (this.layout !== null && !this.layout.interfaceVtableIsCRepresentable(interfaceSig)) {
       return;
     }
@@ -336,7 +423,15 @@ export class CVtableBuilder {
       const mangledConcreteFn: string =
         methodDefId !== undefined && this.functionNameMangler !== null
           ? this.functionNameMangler(methodDefId, this.modulePathOf(methodDefId), methodName)
-          : `_aster_${concreteModulePath.split(/\.|::/).join("__")}__${concreteName}__${methodName}`;
+          : // §19 uniqueness: escape each component of the fallback
+            // composition so a `__`-run inside a user identifier cannot
+            // forge a separator (matches the wired-mangler discipline).
+            `_aster_${concreteModulePath
+              .split(/\.|::/)
+              .map((s) => escapeUnderscoreRuns(s))
+              .join(
+                "__",
+              )}__${escapeUnderscoreRuns(concreteName)}__${escapeUnderscoreRuns(methodName)}`;
 
       if (this.layout !== null && fieldRepr.kind === "Fn") {
         const retCTypeName = this.layout.vtableOperandCType(fieldRepr.ret);
@@ -436,7 +531,7 @@ export class CVtableBuilder {
       }
 
       emitter.beginBlock(
-        `static inline __attribute__((unused)) ${retCType} ${trampolineName}(${paramDecls.join(", ")})`,
+        `static inline ASTER_UNUSED ${retCType} ${trampolineName}(${paramDecls.join(", ")})`,
       );
       const argsStr: string = forwardArgs.length > 0 ? `, ${forwardArgs.join(", ")}` : "";
       // Spec §17.20: `@intrinsic("…")` conformance methods (generated by
@@ -450,7 +545,7 @@ export class CVtableBuilder {
       const intrinsicName: string | undefined =
         concreteSig !== null ? this.findIntrinsicName(concreteSig) : undefined;
       let callExpr: string;
-      if (intrinsicName !== undefined) {
+      if (intrinsicName !== undefined && concreteSig !== null) {
         const intrinsicCallback = this.intrinsics.lookup(intrinsicName);
         if (intrinsicCallback !== undefined) {
           // Build a dereferenced self lvalue so both binary ops (return
@@ -461,7 +556,49 @@ export class CVtableBuilder {
             concreteSelfCType !== null && concreteSelfCType !== "void" ? concreteSelfCType : "void";
           const intrinsicSelf: string =
             pointee !== "void" ? `(*(${pointee}*)_self)` : `(*(void**)_self)`;
-          callExpr = intrinsicCallback([intrinsicSelf, ...intrinsicFwdArgs]);
+          const intrinsicArgs: readonly string[] = [intrinsicSelf, ...intrinsicFwdArgs];
+          // §17.11 / §17.20 no-fallback: arithmetic operator
+          // intrinsics MUST dispatch through the shared checked-helper
+          // lowering BEFORE the registry callback — the registry emits raw
+          // C operators (no overflow/div/shift traps) and 64-bit-hardcoded
+          // wrap casts for `+%`/`-%`/`*%`, both silent-wrong for integer
+          // widths (i128/u128 included) when reached through an existential
+          // vtable slot. The operand VALUE TypeIds come from the CONCRETE
+          // method's signature (self + params), borrow/pointer-stripped.
+          const checkedRes: LookupResult<string> | null =
+            this.layout !== null && CHECKED_ARITH_INTRINSICS.has(intrinsicName)
+              ? this.lowerCheckedTrampolineArith(intrinsicName, concreteSig, intrinsicArgs)
+              : null;
+          if (checkedRes !== null) {
+            if (checkedRes.ok) {
+              callExpr = checkedRes.value;
+            } else {
+              // No dedicated integer helper for the operand type. The ONLY
+              // legitimate registry fall-through is a float operand (IEEE
+              // semantics; §17.11 mandates traps for integer arithmetic
+              // only). Anything else is the silent-wrong-arithmetic class —
+              // fail closed per the CodegenIce contract.
+              const selfRepr = concreteSig.params[0]?.ty;
+              const isFloat: boolean =
+                selfRepr !== undefined &&
+                isFloatOperandType(
+                  this.checker.internerRef,
+                  valueTypeIdOf(
+                    this.checker.internerRef,
+                    this.checker.internerRef.intern(selfRepr),
+                  ),
+                );
+              if (!isFloat) {
+                this.reportFatal?.(
+                  "F0904",
+                  `vtable trampoline for @intrinsic("${intrinsicName}") cannot resolve a checked-helper operand type (§17.20 no fallback)`,
+                );
+              }
+              callExpr = intrinsicCallback(intrinsicArgs);
+            }
+          } else {
+            callExpr = intrinsicCallback(intrinsicArgs);
+          }
         } else {
           // Unknown intrinsic: fall back to the mangled call. This will
           // fail at link time if the vtable slot is ever instantiated,
@@ -536,11 +673,9 @@ export class CVtableBuilder {
       interfaceName,
     );
     if (trampolineNames.length === 0) {
-      emitter.appendLine(
-        `const ${vtableTypeName} ${vtableInstance} __attribute__((unused)) = { 0 };`,
-      );
+      emitter.appendLine(`const ${vtableTypeName} ${vtableInstance} ASTER_UNUSED = { 0 };`);
     } else {
-      emitter.appendLine(`const ${vtableTypeName} ${vtableInstance} __attribute__((unused)) = {`);
+      emitter.appendLine(`const ${vtableTypeName} ${vtableInstance} ASTER_UNUSED = {`);
       emitter.pushIndent();
       for (const tn of trampolineNames) {
         emitter.appendLine(`${tn},`);
@@ -548,7 +683,18 @@ export class CVtableBuilder {
       emitter.popIndent();
       emitter.appendLine("};");
     }
+    this.emittedInstanceSymbols.push(vtableInstance);
     this.vtableCount += 1;
+  }
+
+  /**
+   * The mangled vtable-instance symbols DEFINED by emission so far, in
+   * emission order (see the field doc for the §18.5 item 5 consumer).
+   *
+   * @returns The emitted instance symbol names.
+   */
+  public get definedInstanceSymbols(): readonly string[] {
+    return this.emittedInstanceSymbols;
   }
 
   /**
@@ -590,6 +736,55 @@ export class CVtableBuilder {
    */
   public get emittedVtableCount(): number {
     return this.vtableCount;
+  }
+
+  /**
+   * Attempt the §17.11 checked-helper lowering for an arithmetic
+   * `@intrinsic` trampoline body (single-dispatch rule).
+   *
+   * Builds the operand VALUE TypeIds from the CONCRETE method's
+   * signature — `params[0]` is the self operand, `params[i]` the i-th
+   * argument — borrow/pointer-stripped via {@link valueTypeIdOf} so the
+   * helper width is selected from the value type, not the `ref T` C
+   * pointer form the conformance signature declares.
+   *
+   * @param intrinsicName - The `@intrinsic("…")` token (an arithmetic
+   *   operator — the caller has checked {@link CHECKED_ARITH_INTRINSICS}).
+   * @param concreteSig   - The concrete method's signature.
+   * @param args          - The dereferenced value arguments (self first).
+   * @returns The checked helper expression, or `NotFound` when no
+   *   dedicated integer helper exists for the operand type (the caller
+   *   then applies the float-only registry fall-through, else fails
+   *   closed).
+   */
+  private lowerCheckedTrampolineArith(
+    intrinsicName: string,
+    concreteSig: Signature,
+    args: readonly string[],
+  ): LookupResult<string> {
+    // `this.layout` is non-null at every call site (guarded by the
+    // caller), but the helper requires it directly.
+    if (this.layout === null) {
+      return notFound<string>();
+    }
+    const argTypeIds: TypeId[] = [];
+    for (let i = 0; i < args.length; i++) {
+      // `ParamInfo.ty` is the canonical `TypeRepr`; intern it to the
+      // TypeId the helper dispatch operates on.
+      const paramRepr = concreteSig.params[i]?.ty;
+      if (paramRepr === undefined) {
+        return notFound<string>();
+      }
+      const paramTid: TypeId = this.checker.internerRef.intern(paramRepr);
+      argTypeIds.push(valueTypeIdOf(this.checker.internerRef, paramTid));
+    }
+    return lowerCheckedArithHelper(
+      this.checker.internerRef,
+      this.layout,
+      intrinsicName,
+      args,
+      argTypeIds,
+    );
   }
 
   /**

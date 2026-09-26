@@ -63,3 +63,6 @@ server.log
 /skills/
 # Tool result scratch files (never commit)
 /tool-results/
+
+# probe workspaces (session-local, never committed)
+/tmp-probes/

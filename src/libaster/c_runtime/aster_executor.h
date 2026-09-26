@@ -104,8 +104,36 @@ void aster_thread_yield(void);
 #ifdef ASTER_EXECUTOR_IMPL
 
 #include <stdlib.h>
-#include <stdatomic.h>
+#include <stdio.h>
+#include "aster_atomics.h" /* C11 atomic surface: <stdatomic.h> on GCC/Clang/MinGW; Win32 Interlocked emulation on MSVC. Self-contained; its guard makes the later per-TU include a no-op. */
 #include <string.h>
+
+// ----------------------------------------------------------------------------
+// Fail-Fast Allocation Helpers
+// ----------------------------------------------------------------------------
+// The executor's control buffers (worker arrays, deques, the global queue,
+// and the join registry) are existential resources: every worker dereferences
+// them within one scheduling step, so a NULL return from the allocator would
+// surface as an undebuggable segfault instead of a diagnostic. These helpers
+// abort with a message the instant the OS refuses an allocation.
+
+static inline void* aster_xmalloc(size_t size) {
+    void* p = malloc(size);
+    if (p == NULL) {
+        fprintf(stderr, "aster executor: out of memory (%zu bytes)\n", size);
+        abort();
+    }
+    return p;
+}
+
+static inline void* aster_xcalloc(size_t count, size_t size) {
+    void* p = calloc(count, size);
+    if (p == NULL) {
+        fprintf(stderr, "aster executor: out of memory (%zu x %zu bytes)\n", count, size);
+        abort();
+    }
+    return p;
+}
 
 // ----------------------------------------------------------------------------
 // Cross-Platform Threading Abstractions
@@ -127,10 +155,10 @@ void aster_thread_yield(void);
     static inline void os_cond_wait(os_cond_t* c, os_mutex_t* m) { SleepConditionVariableSRW(c, m, INFINITE, 0); }
     static inline void os_cond_signal(os_cond_t* c) { WakeConditionVariable(c); }
     static inline void os_cond_broadcast(os_cond_t* c) { WakeAllConditionVariable(c); }
-    static inline void os_yield() { YieldProcessor(); }
+    static inline void os_yield(void) { YieldProcessor(); }
     static inline void os_sleep_ms(uint32_t ms) { Sleep(ms); }
     
-    static inline uint32_t os_get_core_count() {
+    static inline uint32_t os_get_core_count(void) {
         SYSTEM_INFO sysinfo;
         GetSystemInfo(&sysinfo);
         return sysinfo.dwNumberOfProcessors;
@@ -141,6 +169,7 @@ void aster_thread_yield(void);
     #include <unistd.h>
     #include <sched.h>
     #include <time.h>
+    #include <errno.h>
     
     typedef pthread_t os_thread_t;
     typedef pthread_mutex_t os_mutex_t;
@@ -155,11 +184,17 @@ void aster_thread_yield(void);
     static inline void os_cond_wait(os_cond_t* c, os_mutex_t* m) { pthread_cond_wait(c, m); }
     static inline void os_cond_signal(os_cond_t* c) { pthread_cond_signal(c); }
     static inline void os_cond_broadcast(os_cond_t* c) { pthread_cond_broadcast(c); }
-    static inline void os_yield() { sched_yield(); }
-    int usleep(unsigned int usec);
-    static inline void os_sleep_ms(uint32_t ms) { usleep(ms * 1000); }
+    static inline void os_yield(void) { sched_yield(); }
+    static inline void os_sleep_ms(uint32_t ms) {
+        struct timespec ts;
+        ts.tv_sec = (time_t)(ms / 1000u);
+        ts.tv_nsec = (long)((uint64_t)(ms % 1000u) * 1000000u);
+        while (nanosleep(&ts, &ts) == -1 && errno == EINTR) {
+            // Interrupted by a signal: retry with the remaining interval.
+        }
+    }
     
-    static inline uint32_t os_get_core_count() {
+    static inline uint32_t os_get_core_count(void) {
         long cores = sysconf(_SC_NPROCESSORS_ONLN);
         return cores > 0 ? (uint32_t)cores : 4;
     }
@@ -225,7 +260,7 @@ static inline size_t join_reg_hash(void* key, size_t capacity) {
 static void join_registry_init() {
     os_mutex_init(&g_join_reg.lock);
     g_join_reg.capacity = GLOBAL_QUEUE_CAPACITY; // Must be power of 2
-    g_join_reg.entries = (join_node_t*)calloc(g_join_reg.capacity, sizeof(join_node_t));
+    g_join_reg.entries = (join_node_t*)aster_xcalloc(g_join_reg.capacity, sizeof(join_node_t));
     g_join_reg.count = 0;
     g_join_reg.occupied_slots = 0;
 }
@@ -240,7 +275,7 @@ static void aster_registry_mark_spawned(void* coro_ptr, void* vtable_ptr, uint64
         size_t old_cap = g_join_reg.capacity;
         size_t new_cap = (g_join_reg.count * 10 >= old_cap * 5) ? old_cap * 2 : old_cap;
         join_node_t* old_entries = g_join_reg.entries;
-        join_node_t* new_entries = (join_node_t*)calloc(new_cap, sizeof(join_node_t));
+        join_node_t* new_entries = (join_node_t*)aster_xcalloc(new_cap, sizeof(join_node_t));
         
         for (size_t i = 0; i < old_cap; i++) {
             if (old_entries[i].coro_ptr != NULL && old_entries[i].coro_ptr != (void*)1) {
@@ -379,7 +414,11 @@ void aster_join_unwinding_spawned(void* coro_ptr) {
         if (!exists) {
             break;
         }
-        os_sleep_ms(1);
+        /* Spec S17.9: block by spinning with yield backoff until the
+         * executor confirms the target state machine is fully unwound
+         * and destroyed. A timed sleep only throttles the check; the
+         * mandated backoff is a cooperative yield. */
+        os_yield();
     }
 }
 
@@ -403,7 +442,7 @@ static void ws_deque_init(ws_deque_t* q, size_t capacity) {
     atomic_init(&q->top, 0);
     atomic_init(&q->bottom, 0);
     q->mask = capacity - 1;
-    q->buffer = (aster_task_t*)calloc(capacity, sizeof(aster_task_t));
+    q->buffer = (aster_task_t*)aster_xcalloc(capacity, sizeof(aster_task_t));
 }
 
 static bool ws_deque_push(ws_deque_t* q, aster_task_t task) {
@@ -491,7 +530,7 @@ static void global_queue_init(size_t capacity) {
     os_mutex_init(&g_queue.lock);
     os_cond_init(&g_queue_not_full_cond);
     g_queue.capacity = capacity;
-    g_queue.buffer = (aster_task_t*)calloc(capacity, sizeof(aster_task_t));
+    g_queue.buffer = (aster_task_t*)aster_xcalloc(capacity, sizeof(aster_task_t));
     g_queue.head = 0;
     g_queue.tail = 0;
     g_queue.count = 0;
@@ -586,6 +625,77 @@ static void aster_handle_completed_task(aster_task_t* task) {
     }
 }
 
+static void dummy_wake_fn(aster_waker_t waker) {
+    (void)waker;
+}
+
+/*
+ * Revalidate a task freshly popped from any queue before its state machine
+ * is driven.
+ *
+ * Wakers validate liveness at wake time, but validation and queue insertion
+ * are not atomic with task completion: a spawned task's registry entry
+ * survives completion (with `is_done` set) until the owning parent polls the
+ * join handle, and the parent destroys the coroutine afterwards. A waker
+ * firing inside that window enqueues an already-completed task, so a queue
+ * copy can be popped after its owner destroyed it. Every pop site therefore
+ * revalidates (coro_ptr, generation) under the registry lock and accepts
+ * only entries that are present and not yet done. Dropping a stale copy is
+ * ownership-safe: destruction belongs to the completer or parent that
+ * tombstoned the entry, never to the stale popper, and the fire-once waker
+ * discipline (a stored waker is consumed when fired) keeps at most one live
+ * queue copy per task generation.
+ *
+ * @returns true iff the caller may drive the popped coroutine.
+ */
+static bool aster_revalidate_popped_task(const aster_task_t* task) {
+    bool live = false;
+    os_mutex_lock(&g_join_reg.lock);
+    size_t h = join_reg_hash(task->coro_ptr, g_join_reg.capacity);
+    while (g_join_reg.entries[h].coro_ptr != NULL) {
+        if (g_join_reg.entries[h].coro_ptr == task->coro_ptr &&
+            g_join_reg.entries[h].generation == task->generation) {
+            live = !g_join_reg.entries[h].is_done;
+            break;
+        }
+        h = (h + 1) & (g_join_reg.capacity - 1);
+    }
+    os_mutex_unlock(&g_join_reg.lock);
+    return live;
+}
+
+/*
+ * Tear down a popped task whose cancellation was recorded in the registry.
+ *
+ * `cancel` starts the unwinding state machine but must never be followed
+ * directly by task completion handling: the coroutine is only handed to
+ * `aster_handle_completed_task` after its poll has been driven to completion
+ * (result tag 0), exactly as on the normal completion path. Both cancellation
+ * sites (the worker pop path and the post-park pop path) route through this
+ * single helper so their teardown semantics cannot diverge.
+ *
+ * @param task - The claimed, cancelled task to unwind and complete.
+ */
+static void aster_run_cancelled_task(aster_task_t* task) {
+    task->vtable->cancel(task->coro_ptr);
+
+    // Explicitly initialize waker with struct designated names
+    aster_waker_t dummy_waker = {
+        .task_ptr = NULL,
+        .vtable_ptr = NULL,
+        .is_detached = false,
+        .generation = 0,
+        .wake_fn = dummy_wake_fn
+    };
+
+    // Synchronously spin the unwinding state machine to completion
+    while (task->vtable->poll(task->coro_ptr, dummy_waker) != 0) {
+        os_yield();
+    }
+
+    aster_handle_completed_task(task);
+}
+
 static void aster_enqueue_task_internal(aster_task_t task) {
     // Fail immediately if enqueuing after/during shutdown to prevent memory corruption
     if (atomic_load_explicit(&g_shutdown, memory_order_acquire)) {
@@ -617,10 +727,22 @@ static void aster_enqueue_task_internal(aster_task_t task) {
         if (t_worker_id >= 0) {
             aster_task_t local_task;
             if (ws_deque_take(&g_worker_deques[t_worker_id], &local_task)) {
-                aster_waker_t waker = { local_task.coro_ptr, (void*)local_task.vtable, local_task.is_detached, local_task.generation, aster_wake_task };
-                int32_t result_tag = local_task.vtable->poll(local_task.coro_ptr, waker);
-                if (result_tag == 0) {
-                    aster_handle_completed_task(&local_task);
+                // Popping for inline execution is a pop site: the same
+                // revalidation contract applies before driving the state
+                // machine. A stale copy is dropped; its owner destroys it.
+                if (aster_revalidate_popped_task(&local_task)) {
+                    // The same cancellation contract applies: a task whose
+                    // cancellation was recorded must be unwound through the
+                    // cancel path, never driven as a live poll here.
+                    if (aster_registry_check_cancelled(local_task.coro_ptr, local_task.generation)) {
+                        aster_run_cancelled_task(&local_task);
+                    } else {
+                        aster_waker_t waker = { local_task.coro_ptr, (void*)local_task.vtable, local_task.is_detached, local_task.generation, aster_wake_task };
+                        int32_t result_tag = local_task.vtable->poll(local_task.coro_ptr, waker);
+                        if (result_tag == 0) {
+                            aster_handle_completed_task(&local_task);
+                        }
+                    }
                 }
             } else {
                 os_yield();
@@ -654,7 +776,11 @@ static void aster_wake_task(aster_waker_t waker) {
     while (g_join_reg.entries[h].coro_ptr != NULL) {
         if (g_join_reg.entries[h].coro_ptr == waker.task_ptr &&
             g_join_reg.entries[h].generation == waker.generation) {
-            valid = true;
+            // A completed entry (done, awaiting its parent's join poll) no
+            // longer accepts wakeups: the coroutine finished and its owner
+            // will destroy it, so a wake here would only produce a stale
+            // queue copy for the pop sites to drop.
+            valid = !g_join_reg.entries[h].is_done;
             break;
         }
         h = (h + 1) & (g_join_reg.capacity - 1);
@@ -670,10 +796,6 @@ static void aster_wake_task(aster_waker_t waker) {
         };
         aster_enqueue_task_internal(task);
     }
-}
-
-static void dummy_wake_fn(aster_waker_t waker) {
-    (void)waker;
 }
 
 static void drain_tasks_round_robin(aster_task_t* tasks, size_t count) {
@@ -744,7 +866,27 @@ static void* worker_main(void* arg) {
         }
 
         if (!got_task) {
-            got_task = ws_deque_take(my_deque, &task);
+            /*
+             * Fairness (aging) guard: ws_deque_take pops the YOUNGEST
+             * task (LIFO bottom), so a self-perpetuating chain of
+             * short tasks (a spin-wait loop that keeps spawning and
+             * waking helper tasks) can starve older tasks queued in
+             * the same deque forever - the deque never drains far
+             * enough to expose them. Every other tick, when the deque
+             * holds more than a couple of tasks, take from the FIFO
+             * (oldest) end instead via a self-steal, which is exactly
+             * ws_deque_steal against our own deque. This bounds the
+             * queuing delay of every spawned task while preserving
+             * LIFO locality for the common shallow-deque case.
+             */
+            size_t d_bottom = atomic_load_explicit(&my_deque->bottom, memory_order_relaxed);
+            size_t d_top = atomic_load_explicit(&my_deque->top, memory_order_relaxed);
+            if ((d_bottom - d_top) > 2 && (tick % 2) == 0) {
+                got_task = ws_deque_steal(my_deque, &task);
+            }
+            if (!got_task) {
+                got_task = ws_deque_take(my_deque, &task);
+            }
         }
 
         if (!got_task) {
@@ -762,25 +904,16 @@ static void* worker_main(void* arg) {
         }
 
         if (got_task) {
+            // Revalidate the popped copy before driving it (see the helper's
+            // contract); stale copies are dropped without touching the
+            // coroutine, whose destruction belongs to its owner.
+            if (!aster_revalidate_popped_task(&task)) {
+                continue;
+            }
+
             // Check cancellation via thread-safe hash lookup inside the worker thread
             if (aster_registry_check_cancelled(task.coro_ptr, task.generation)) {
-                task.vtable->cancel(task.coro_ptr);
-                
-                // Explicitly initialize waker with struct designated names
-                aster_waker_t dummy_waker = {
-                    .task_ptr = NULL,
-                    .vtable_ptr = NULL,
-                    .is_detached = false,
-                    .generation = 0,
-                    .wake_fn = dummy_wake_fn
-                };
-                
-                // Synchronously spin the unwinding state machine to completion
-                while (task.vtable->poll(task.coro_ptr, dummy_waker) != 0) {
-                    os_yield();
-                }
-                
-                aster_handle_completed_task(&task);
+                aster_run_cancelled_task(&task);
                 continue;
             }
 
@@ -812,9 +945,13 @@ static void* worker_main(void* arg) {
             os_mutex_unlock(&g_park_mutex);
             
             if (got_task) {
+                // Same revalidation contract as the main pop path above.
+                if (!aster_revalidate_popped_task(&task)) {
+                    continue;
+                }
+
                 if (aster_registry_check_cancelled(task.coro_ptr, task.generation)) {
-                    task.vtable->cancel(task.coro_ptr);
-                    aster_handle_completed_task(&task);
+                    aster_run_cancelled_task(&task);
                     continue;
                 }
 
@@ -842,8 +979,8 @@ static void do_executor_init(uint32_t thread_count) {
     }
     
     g_num_workers = thread_count;
-    g_worker_deques = (ws_deque_t*)malloc(sizeof(ws_deque_t) * g_num_workers);
-    g_worker_threads = (os_thread_t*)malloc(sizeof(os_thread_t) * g_num_workers);
+    g_worker_deques = (ws_deque_t*)aster_xmalloc(sizeof(ws_deque_t) * g_num_workers);
+    g_worker_threads = (os_thread_t*)aster_xmalloc(sizeof(os_thread_t) * g_num_workers);
     
     join_registry_init();
     global_queue_init(GLOBAL_QUEUE_CAPACITY);
@@ -940,24 +1077,110 @@ void aster_executor_shutdown(void) {
         #else
             pthread_join(g_worker_threads[i], NULL);
         #endif
+    }
+
+    /*
+     * Drain ownership note: the residual drain runs on the joining thread
+     * by design. Workers exit as soon as they observe the shutdown flag,
+     * wakes are suppressed once the flag is set (aster_wake_task), and
+     * aster_poll_spawned re-checks the registry at every poll, so the
+     * single-threaded bounded round-robin below is the only site that can
+     * drive the unwinding state machines to completion without racing the
+     * suppressed wake machinery.
+     */
+    aster_task_t drain_task;
+    size_t temp_cap = GLOBAL_QUEUE_CAPACITY + (size_t)g_num_workers * WS_DEQUE_CAPACITY;
+    aster_task_t* temp_tasks = (aster_task_t*)aster_xmalloc(sizeof(aster_task_t) * temp_cap);
+    size_t count = 0;
+
+    // Harvest tasks left in worker-local deques. Workers exit on the flag
+    // without emptying their deques, and destroying the deque buffer
+    // without harvesting leaked every remaining coroutine (and its join
+    // registry entry). Each harvested copy takes the pop-site contracts:
+    // stale copies are dropped, live ones are cancelled into the drain
+    // batch exactly like global-queue tasks below.
+    for (uint32_t i = 0; i < g_num_workers; i++) {
+        while (ws_deque_take(&g_worker_deques[i], &drain_task)) {
+            if (!aster_revalidate_popped_task(&drain_task)) {
+                continue;
+            }
+            if (drain_task.is_detached) {
+                drain_task.vtable->cancel(drain_task.coro_ptr);
+            } else {
+                aster_cancel_spawned(drain_task.coro_ptr);
+                drain_task.vtable->cancel(drain_task.coro_ptr);
+            }
+            temp_tasks[count++] = drain_task;
+        }
         ws_deque_destroy(&g_worker_deques[i]);
     }
 
     // Drain and destroy any remaining tasks in the global queue
-    aster_task_t drain_task;
-    size_t temp_cap = GLOBAL_QUEUE_CAPACITY;
-    aster_task_t* temp_tasks = (aster_task_t*)malloc(sizeof(aster_task_t) * temp_cap);
-    size_t count = 0;
     while (global_queue_pop(&drain_task)) {
+        // Shutdown draining is single-threaded, but the pop-site revalidation
+        // contract still applies: a stale copy of an already-completed task
+        // must be dropped instead of driven or double-destroyed.
+        if (!aster_revalidate_popped_task(&drain_task)) {
+            continue;
+        }
         if (drain_task.is_detached) {
             drain_task.vtable->cancel(drain_task.coro_ptr);
         } else {
             aster_cancel_spawned(drain_task.coro_ptr);
+            drain_task.vtable->cancel(drain_task.coro_ptr);
         }
         temp_tasks[count++] = drain_task;
     }
     drain_tasks_round_robin(temp_tasks, count);
     free(temp_tasks);
+
+    /*
+     * Residual sweep: a task parked at an await point when shutdown was
+     * signalled is reachable from no queue. Its completion wake is
+     * suppressed once the flag is set (aster_wake_task), so the re-entry
+     * path it was waiting for can never fire and its frame would leak
+     * with its registry entry still open. Cancel and unwind each such
+     * task here -- the same teardown the pop sites and the drain batch
+     * use -- so its defers run, its frame is freed, and the entry is
+     * closed. Entries are tombstoned up front: a late-firing waker must
+     * never observe a swept (already-destroyed) coroutine as valid. The
+     * batch above is fully done or tombstoned by the time the sweep
+     * runs, so it only ever collects genuinely parked tasks.
+     */
+    os_mutex_lock(&g_join_reg.lock);
+    size_t sweep_cap = g_join_reg.count > 0 ? g_join_reg.count : 1;
+    aster_task_t* sweep_tasks = (aster_task_t*)aster_xmalloc(sizeof(aster_task_t) * sweep_cap);
+    size_t sweep_count = 0;
+    for (size_t i = 0; i < g_join_reg.capacity; i++) {
+        if (g_join_reg.entries[i].coro_ptr != NULL && g_join_reg.entries[i].coro_ptr != (void*)1 &&
+            !g_join_reg.entries[i].is_done) {
+            sweep_tasks[sweep_count].coro_ptr = g_join_reg.entries[i].coro_ptr;
+            sweep_tasks[sweep_count].vtable = (aster_task_vtable_t*)g_join_reg.entries[i].vtable_ptr;
+            sweep_tasks[sweep_count].is_detached = g_join_reg.entries[i].is_detached_now;
+            sweep_tasks[sweep_count].generation = g_join_reg.entries[i].generation;
+            sweep_count++;
+            g_join_reg.entries[i].coro_ptr = NULL;
+            g_join_reg.count--;
+        }
+    }
+    os_mutex_unlock(&g_join_reg.lock);
+
+    for (size_t i = 0; i < sweep_count; i++) {
+        sweep_tasks[i].vtable->cancel(sweep_tasks[i].coro_ptr);
+
+        aster_waker_t sweep_waker = {
+            .task_ptr = NULL,
+            .vtable_ptr = NULL,
+            .is_detached = false,
+            .generation = 0,
+            .wake_fn = dummy_wake_fn
+        };
+        while (sweep_tasks[i].vtable->poll(sweep_tasks[i].coro_ptr, sweep_waker) != 0) {
+            os_yield();
+        }
+        sweep_tasks[i].vtable->destroy(sweep_tasks[i].coro_ptr);
+    }
+    free(sweep_tasks);
 
     // Completely destroy completed spawned tasks never polled/destroyed by blocked parents
     os_mutex_lock(&g_join_reg.lock);

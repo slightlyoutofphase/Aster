@@ -9,7 +9,7 @@
 module test.comprehensive_good_code_part_two
 
 use core.{Text, Bytes, Span, Bool, Char, Maybe, Task, Finalizer}
-use core.meta.ast.{TypeNode}
+use core.meta_ast.{TypeNode}
 use std.IOError
 
 // Mock async shield capability
@@ -153,12 +153,12 @@ end
 
 // Non-copy type representing a linear handle
 pub struct NonCopyResource do
-    pub handle: Usize
+    pub handle_id: Usize
 end
 
 conform NonCopyResource to Finalizer do
     fun finalize(self: mut Self) do
-        self.handle = 0
+        self.handle_id = 0
     end
 end
 

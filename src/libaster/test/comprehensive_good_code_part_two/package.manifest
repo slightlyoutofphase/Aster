@@ -1,16 +1,16 @@
 {
     name: "test_comprehensive_two",
-    hash: "0x82f0e0c6190b66078e0d36541ee38620f22307d491324859033bc5965a3966d0",
+    hash: "0x3b634979cbf20998d8bbeed65b3c03175a90e68bf1f516e9f9ab2374dca45a5b",
     version: "1.0.0",
     target: "executable",
     modules: [
         "test.comprehensive_good_code_part_two"
     ],
     dependencies: {
-        "core": { version: "^1.0.0", hash: "0xfcd8db8fbd4b02ce858c17c699e4727bb8bf983750a18de5bd786fc75e5477cf" },
-        "external_a": { version: "^1.0.0", hash: "0xdf3b7b171f985f468eb0565c7d198246b8bc224f5cc9939f73b0551307d91138" },
-        "external_b": { version: "^1.0.0", hash: "0x38b688978eca75cc65828c90397a26f0a90849089a2030339d7e4eedd7fc0cc5" },
-        "std": { version: "^1.0.0", hash: "0xcf41f58e3ce64b052e163790fadaab406701b0ff1ae0cc53b50ebeb5ff474727" }
+        "core": { version: "^1.0.0", hash: "0x5a1f92a4f883e4261ed319e40c03e4e483133540929ed9d899fb7999226a16f4" },
+        "external_a": { version: "^1.0.0", hash: "0x2b88a4ba2e976ba91a5637c818e5acfb33294d942b8ab75d9b83ab21e3a8d663" },
+        "external_b": { version: "^1.0.0", hash: "0x09d5930185c2baffe45ec8f6d5b08447ea893ef11d17ffecaa332eff01bcff19" },
+        "std": { version: "^1.0.0", hash: "0x5fe2f71245c40a8f7108fb380369736bac90df9a6a123ac3d52d6b8f4377fd3d" }
     },
     meta_capabilities: {
         read_env: false,

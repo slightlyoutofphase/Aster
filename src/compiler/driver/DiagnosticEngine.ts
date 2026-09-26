@@ -227,7 +227,7 @@ export class TaintRegistry {
    * Called by {@link DiagnosticEngine.emit} for every non-deduplicated
    * error diagnostic. The AMU writer consults {@link isFileDirty} /
    * {@link anyFileDirty} to scope the Taint Barrier to the package being
-   * written (Master Plan §14.10 Issue 2).
+   * written (Master Plan §14.10).
    *
    * @param fileId - The {@link FileId} of the offending source file.
    */
@@ -251,8 +251,8 @@ export class TaintRegistry {
    *
    * Used by the AMU writer to decide whether a package's own source is clean
    * (no errors) and therefore safe to serialize to `.amu` even when other
-   * packages in the workspace are tainted (Master Plan §14.10
-   * Issue 2). An empty file list is treated as clean.
+   * packages in the workspace are tainted (Master Plan §14.10).
+   * An empty file list is treated as clean.
    *
    * @param fileIds - The {@link FileId}s of a package's modules' source files.
    * @returns `true` iff none of the files produced an error diagnostic.
@@ -276,6 +276,19 @@ export class TaintRegistry {
 }
 
 /**
+ * Normalize a warning code (or a `-Wno-` flag argument) to its
+ * case-insensitive comparison key: a leading `W` is stripped and the
+ * remainder lowercased, so `W0039`, `w0039`, and `0039` all normalize
+ * to `"0039"` and `-Wno-0039` suppresses `W0039` diagnostics.
+ *
+ * @param code - A diagnostic code (`"W0039"`, `"E1001"`) or flag value.
+ * @returns The normalized comparison key.
+ */
+function normalizeWarningCode(code: string): string {
+  return code.replace(/^W/i, "").toLowerCase();
+}
+
+/**
  * The central diagnostic collection and formatting engine.
  *
  * A single instance is constructed per compilation and shared across all query
@@ -291,6 +304,18 @@ export class DiagnosticEngine {
   private fatalEmitted: boolean = false;
   /** The maximum number of error-level diagnostics before a forced halt. */
   private readonly maxErrors: number;
+  /**
+   * Whether `-Werror` was given: every `warning`-severity diagnostic is
+   * escalated to `error` at emission (recorded, counted, tainted, and
+   * exit-code-relevant exactly like a native error).
+   */
+  private readonly werror: boolean;
+  /**
+   * Normalized `-Wno-<warning-code>` suppressions: warning diagnostics
+   * whose code matches one of these are dropped entirely (not recorded,
+   * not printed, not escalated).
+   */
+  private readonly suppressedWarningCodes: ReadonlySet<string>;
   /** The Taint Registry. */
   private readonly taint: TaintRegistry;
   /** A resolver from {@link FileId} to a display path, for formatting. */
@@ -311,13 +336,23 @@ export class DiagnosticEngine {
    * @param maxErrors    - The `--max-errors` cap (default 50).
    * @param fileResolver - A function mapping a {@link FileId} index to its
    *                       display path, used when formatting diagnostics.
+   * @param werror       - The `-Werror` flag: escalate every `warning`
+   *                       to `error` at emission (§6.2).
+   * @param wno          - The `-Wno-<warning-code>` suppressions (§6.2):
+   *                       warnings with a matching code are dropped. Both
+   *                       the spelled code (`W0039`) and the bare digits
+   *                       (`0039`) are accepted and match case-insensitively.
    */
   public constructor(
     maxErrors: number = 50,
     fileResolver: (fileId: number) => string = () => "<unknown>",
+    werror: boolean = false,
+    wno: readonly string[] = [],
   ) {
     this.maxErrors = maxErrors;
     this.fileResolver = fileResolver;
+    this.werror = werror;
+    this.suppressedWarningCodes = new Set(wno.map(normalizeWarningCode));
     this.taint = new TaintRegistry();
   }
 
@@ -368,6 +403,23 @@ export class DiagnosticEngine {
    *          abort.
    */
   public emit(d: Diagnostic, dependentModuleIds?: readonly ModuleId[]): EmitResult {
+    // §6.2 `-Wno-<warning-code>` / `-Werror`: warning-severity diagnostics
+    // are filtered and escalated HERE, at the single emission choke point,
+    // so every producer (binding W-codes, codegen advisories, …) is
+    // covered and the exit code accounts for escalations uniformly.
+    if (d.severity === "warning") {
+      if (this.suppressedWarningCodes.has(normalizeWarningCode(d.code))) {
+        // Suppressed: not recorded, not printed, not escalated.
+        return CONTINUE_RESULT;
+      }
+      if (this.werror) {
+        // Escalate BEFORE any accounting so the diagnostic is recorded,
+        // capped, tainted, and exit-code-relevant exactly like a native
+        // error. The original code (W####) is preserved so the output
+        // still identifies which warning fired.
+        d = { ...d, severity: "error" };
+      }
+    }
     // Fatal diagnostics are never deduped — they must abort immediately.
     if (d.severity === "fatal") {
       this.diagnostics.push(d);
@@ -407,7 +459,7 @@ export class DiagnosticEngine {
       }
     }
     if (d.severity === "error") {
-      // Master Plan §14.10 Issue 2: record the offending source
+      // Master Plan §14.10: record the offending source
       // file so the AMU writer can scope the Taint Barrier to the package
       // being written (file-anchored, robust to cross-module attribution
       // drift in the `Diagnostic.module` field).

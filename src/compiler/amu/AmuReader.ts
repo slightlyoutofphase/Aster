@@ -39,6 +39,7 @@ import {
   type AmuDependencyEntry,
   type AmuExportEntry,
   type AmuForeignSymbolEntry,
+  type AmuFnGenericParamEntry,
   type AmuFunKind,
   type AmuHeader,
   type AmuItemKind,
@@ -52,6 +53,7 @@ import {
   type AmuTypeNode,
   type AmuVisibility,
   type AmuWhereClause,
+  decodeAmuVisibilityByte,
 } from "./AmuFormat";
 import {
   type BasicBlock,
@@ -113,6 +115,9 @@ const BINARY_OP_FROM_BYTE: ReadonlyMap<number, BinaryOp> = new Map([
   [0x13, "Ge"],
   [0x14, "And"],
   [0x15, "Or"],
+  [0x16, "WrapAdd"],
+  [0x17, "WrapSub"],
+  [0x18, "WrapMul"],
 ]);
 
 /** UnaryOp opcode lookup (mirror of AmuWriter). */
@@ -844,7 +849,18 @@ function decodeInstrFromNodes(cur: MirNodeCursor): LookupResult<MirInstr> {
       if (!placeRes.ok) {
         return notFound<MirInstr>();
       }
-      return ok<MirInstr, NotFound>({ kind: "Drop", place: placeRes.value });
+      // Slots `a` / `b` restore the drop-elaboration guards written by
+      // AmuWriter's Drop encoder (raw id + 1; 0 = absent) — see the
+      // mirror comment there.
+      const movedGuardRaw: number = head.a >>> 0;
+      const initGuardRaw: number = head.b >>> 0;
+      const instrRes: MirInstr = {
+        kind: "Drop",
+        place: placeRes.value,
+        ...(movedGuardRaw > 0 ? { guard: makeLocalId(movedGuardRaw - 1) } : {}),
+        ...(initGuardRaw > 0 ? { guardInitialized: makeLocalId(initGuardRaw - 1) } : {}),
+      };
+      return ok<MirInstr, NotFound>(instrRes);
     }
     case "Suspend":
       // Slot `b` restores the cancellation-shielding flag (Spec §12.3)
@@ -901,7 +917,7 @@ function decodeBody(src: ByteSource): LookupResult<MirBody> {
   const argCount: number = src.readU32();
   const blockCount: number = src.readU32();
   const blocks: BasicBlock[] = [];
-  const deferSiteIds: number[] = [];
+  const deferSiteRecords: DeferSite[] = [];
   for (let bi: number = 0; bi < blockCount; bi++) {
     if (src.remaining < 4) {
       return notFound<MirBody>();
@@ -935,21 +951,29 @@ function decodeBody(src: ByteSource): LookupResult<MirBody> {
       }
       instructions.push(instr.value);
     }
-    // Reconstruct the async `defer`-site registry from the BLOCK_HDR
-    // flag (Spec §7.4 / Master Plan §17.14). Without it, CStmtLowering
-    // would treat the deferred side block as an ordinary unreachable
-    // block and the deferred cleanup would never execute.
+    // Reconstruct the `defer`-site registry from the BLOCK_HDR flag
+    // (Spec §7.4 / Master Plan §17.9 + §17.14). Bit 0 = async site
+    // (§17.14 poll-path defers); bit 1 = sync site whose cleanup
+    // execution is guarded by the completion-flag local carried in the
+    // slot's high 16 bits. Without it, CStmtLowering would treat the
+    // deferred side block as an ordinary unreachable block and the
+    // deferred cleanup would never execute on the panic-unwind path.
     if ((hdr.c & 0x1) !== 0) {
-      deferSiteIds.push(hdr.a);
+      deferSiteRecords.push({ blockId: makeBlockId(hdr.a) });
+    } else if ((hdr.c & 0x2) !== 0) {
+      deferSiteRecords.push({
+        blockId: makeBlockId(hdr.a),
+        flagLocal: makeLocalId(hdr.c >>> 16),
+      });
     }
     blocks.push({ id: makeBlockId(hdr.a), instructions });
   }
-  if (deferSiteIds.length > 0) {
+  if (deferSiteRecords.length > 0) {
     return ok<MirBody, NotFound>({
       locals,
       argCount,
       blocks,
-      deferSites: deferSiteIds.map((id: number): DeferSite => ({ blockId: makeBlockId(id) })),
+      deferSites: deferSiteRecords,
     });
   }
   return ok<MirBody, NotFound>({ locals, argCount, blocks });
@@ -1021,7 +1045,7 @@ export class AmuReader {
   private cachedModule: MirModule | null;
   /**
    * Process-global counter of bulk-materializer invocations
-   * (Master Plan §18.4 Issue 1).
+   * (Master Plan §18.4).
    *
    * Every call to {@link readStringPool} / {@link readDependencies} /
    * {@link readForeignSymbols} / {@link readExports} / {@link readConformances}
@@ -1067,7 +1091,7 @@ export class AmuReader {
 
   /**
    * Reset the process-global bulk-materializer call counter
-   * (Master Plan §18.4 Issue 1).
+   * (Master Plan §18.4).
    *
    * Test harnesses call this before exercising a production code path
    * (cold-boot dependency load via `--deny-dependency-source`) and then
@@ -1080,8 +1104,8 @@ export class AmuReader {
 
   /**
    * The number of bulk-materializer calls recorded since the last
-   * {@link resetBulkMaterializerCallCount} (Master Plan §18.4
-   * Issue 1). Production paths must keep this at zero.
+   * {@link resetBulkMaterializerCallCount} (Master Plan §18.4).
+   * Production paths must keep this at zero.
    */
   public static get bulkMaterializerCalls(): number {
     return AmuReader.bulkMaterializerCallCount;
@@ -1097,8 +1121,8 @@ export class AmuReader {
     AmuReader.bulkMaterializerCallCount += 1;
   }
 
-  // ── Zero-allocation production accessors (Master Plan §18.4
-  //    Issue 1). These count / cursor APIs walk each section directly via
+  // ── Zero-allocation production accessors (Master Plan §18.4).
+  //    These count / cursor APIs walk each section directly via
   //    the underlying DataView and never construct an intermediate JS array
   //    or object graph for an entire section. Production callers
   //    (`CacheManager` / `QueryOrchestrator`) must use these instead of the
@@ -1238,7 +1262,7 @@ export class AmuReader {
   /**
    * Iterate every Section 3 (Export) entry via DataView byte math, invoking
    * `cb` for each entry without materializing an intermediate array
-   * (Master Plan §18.4 Issue 1).
+   * (Master Plan §18.4).
    *
    * The callback receives the zero-based index and the decoded entry. The
    * entry object is freshly allocated per call (single entry, not a section
@@ -1359,9 +1383,13 @@ export class AmuReader {
       canonicalId,
       itemKind: itemKind === undefined ? "function" : itemKind,
       nameStringIndex: this.view.getUint32(offset + 5, true),
-      signatureHash: this.view.getBigUint64(offset + 9, true),
-      signatureOffset: this.view.getUint32(offset + 17, true),
-      irBlockOffset: this.view.getUint32(offset + 21, true),
+      // v7: declaring module's namespace StringIndex. Version
+      // gating rejects pre-v7 files before any row is decoded, so the
+      // v7 stride (29 bytes) is always in effect here.
+      moduleNamespaceStringIndex: this.view.getUint32(offset + 9, true),
+      signatureHash: this.view.getBigUint64(offset + 13, true),
+      signatureOffset: this.view.getUint32(offset + 21, true),
+      irBlockOffset: this.view.getUint32(offset + 25, true),
     };
   }
 
@@ -1433,7 +1461,7 @@ export class AmuReader {
   /**
    * Read the Nth null-terminated UTF-8 string from Section 1 by sorted-pool
    * index, without materializing the entire string pool
-   * (Master Plan §18.4 Issue 1).
+   * (Master Plan §18.4).
    *
    * The Section 1 string pool is a concatenation of null-terminated UTF-8
    * strings in canonical (alphabetical) sort order. Str MIR operands encode
@@ -1522,21 +1550,7 @@ export class AmuReader {
     const entries: AmuExportEntry[] = [];
     for (let i: number = 0; i < count; i++) {
       const offset: number = start + i * AMU_EXPORT_ENTRY_SIZE;
-      const canonicalId: number = this.view.getUint32(offset, true);
-      const itemKindByte: number = this.view.getUint8(offset + 4);
-      const itemKind: AmuItemKind | undefined = AMU_ITEM_KIND_FROM_BYTE.get(itemKindByte);
-      const nameStringIndex: number = this.view.getUint32(offset + 5, true);
-      const signatureHash: bigint = this.view.getBigUint64(offset + 9, true);
-      const signatureOffset: number = this.view.getUint32(offset + 17, true);
-      const irBlockOffset: number = this.view.getUint32(offset + 21, true);
-      entries.push({
-        canonicalId,
-        itemKind: itemKind === undefined ? "function" : itemKind,
-        nameStringIndex,
-        signatureHash,
-        signatureOffset,
-        irBlockOffset,
-      });
+      entries.push(this.decodeExportAt(offset));
     }
     return entries;
   }
@@ -1617,16 +1631,7 @@ export class AmuReader {
       const offset: number = start + mid * AMU_EXPORT_ENTRY_SIZE;
       const entryCanonicalId: number = this.view.getUint32(offset, true);
       if (entryCanonicalId === canonicalId) {
-        const itemKindByte: number = this.view.getUint8(offset + 4);
-        const itemKind: AmuItemKind | undefined = AMU_ITEM_KIND_FROM_BYTE.get(itemKindByte);
-        return ok<AmuExportEntry, NotFound>({
-          canonicalId: entryCanonicalId,
-          itemKind: itemKind === undefined ? "function" : itemKind,
-          nameStringIndex: this.view.getUint32(offset + 5, true),
-          signatureHash: this.view.getBigUint64(offset + 9, true),
-          signatureOffset: this.view.getUint32(offset + 17, true),
-          irBlockOffset: this.view.getUint32(offset + 21, true),
-        });
+        return ok<AmuExportEntry, NotFound>(this.decodeExportAt(offset));
       }
       if (entryCanonicalId < canonicalId) {
         lo = mid + 1;
@@ -2003,7 +2008,15 @@ function decodeAmuTypeNode(src: ByteSource): AmuTypeNode {
       for (let i: number = 0; i < rn; i++) {
         raises.push(decodeAmuTypeNode(src));
       }
-      return { kind: "Fn", params, ret, raises };
+      // Method-level generic parameters (AMU format v3).
+      const gn: number = src.readU32();
+      const genericParams: AmuFnGenericParamEntry[] = [];
+      for (let i: number = 0; i < gn; i++) {
+        const gpId: number = src.readU32();
+        const gpName: string = src.readCString();
+        genericParams.push({ id: gpId, name: gpName });
+      }
+      return { kind: "Fn", params, ret, raises, genericParams };
     }
     case 0x0c: {
       const n: number = src.readU32();
@@ -2133,7 +2146,8 @@ function decodeAmuSignatureContract(src: ByteSource): AmuSignatureContract {
     const ty: AmuTypeNode = decodeAmuTypeNode(src);
     const offset: number = src.readU32();
     const hasDefault: boolean = src.readU8() !== 0;
-    fields.push({ name: fname, ty, offset, hasDefault });
+    const isPublic: boolean = src.readU8() !== 0;
+    fields.push({ name: fname, ty, offset, hasDefault, isPublic });
   }
   const paramCount: number = src.readU32();
   const params: AmuSigParam[] = [];
@@ -2181,7 +2195,7 @@ function decodeAmuSignatureContract(src: ByteSource): AmuSignatureContract {
   // Phase 8 item 3: execution metadata (defaults for truncated payloads).
   const funKind: AmuFunKind = src.remaining > 0 ? decodeFunKindByte(src.readU8()) : "ordinary";
   const visibility: AmuVisibility =
-    src.remaining > 0 && src.readU8() === 0x00 ? "non_importable" : "public";
+    src.remaining > 0 ? decodeAmuVisibilityByte(src.readU8()) : "non_importable";
   let intrinsicName: string | null = null;
   if (src.remaining > 0) {
     const hasIntrinsic: number = src.readU8();
@@ -2246,6 +2260,27 @@ function decodeFunKindByte(b: number): AmuFunKind {
  * @returns The parsed header.
  */
 function readHeaderFromView(view: DataView): AmuHeader {
+  // A truncated or corrupt file must not throw out of the
+  // constructor (`RangeError` from a short DataView read) — the cache
+  // path's contract is a CLEAN MISS so the file is rebuilt, not a
+  // compiler crash. A buffer shorter than the fixed 44-byte header is
+  // structurally invalid: return the same zeroed-header shape the
+  // magic-mismatch path uses, which `CacheManager.validateHeader`
+  // (and every other caller) already classifies as invalid.
+  if (view.byteLength < AMU_HEADER_SIZE) {
+    return {
+      magic: [],
+      version: 0,
+      moduleHash: 0n,
+      sec1Offset: 0,
+      sec2Offset: 0,
+      sec2bOffset: 0,
+      sec3Offset: 0,
+      sec4Offset: 0,
+      sec5Offset: 0,
+      sec6Offset: 0,
+    };
+  }
   const magic: number[] = [view.getUint8(0), view.getUint8(1), view.getUint8(2), view.getUint8(3)];
   for (let i: number = 0; i < AMU_MAGIC.length; i++) {
     if (magic[i] !== (AMU_MAGIC[i] as number)) {

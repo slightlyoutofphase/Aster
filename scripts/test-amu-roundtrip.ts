@@ -24,6 +24,7 @@ import { tmpdir } from "node:os";
 import { runAmuSelfTest } from "../src/compiler/driver/AmuSelfTest";
 import { AmuReader } from "../src/compiler/amu/AmuReader";
 import { writeAmu } from "../src/compiler/amu/AmuWriter";
+import { AMU_CURRENT_VERSION } from "../src/compiler/amu/AmuFormat";
 
 async function main(): Promise<void> {
   // Phase 1: in-process synthetic round-trip (Milestone 0 gate).
@@ -44,7 +45,10 @@ async function main(): Promise<void> {
     const outPath: string = join(outDir, "module.amu");
     const minimalAmuBytes: Uint8Array = writeAmu({
       moduleHash: 0x0123_4567_89ab_cdefn,
-      version: 2,
+      // The writer stamps AMU_CURRENT_VERSION regardless of this input
+      // field; assert against the same constant so the round-trip checks
+      // header PRESERVATION, not a stale pinned numeral.
+      version: AMU_CURRENT_VERSION,
       strings: ["core", "fn#0"],
       dependencies: [],
       foreignSymbols: [],
@@ -68,7 +72,7 @@ async function main(): Promise<void> {
       process.exitCode = 1;
       return;
     }
-    if (header.version !== 2) {
+    if (header.version !== AMU_CURRENT_VERSION) {
       process.stderr.write(
         `FAIL amu-roundtrip: version ${String(header.version)} on disk read-back\n`,
       );

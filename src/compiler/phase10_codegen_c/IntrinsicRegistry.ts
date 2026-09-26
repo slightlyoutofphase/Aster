@@ -425,8 +425,14 @@ export class IntrinsicRegistry {
    *
    * - mut_bypass_new: lowers to a direct struct initialization
    *   (aster_MutBypass_T_t){ ._inner = value }.
-   * - aster_await_cancellation: lowers to a state-machine yield
-   *   (return 1; PENDING).
+   * - aster_await_cancellation: NOT lowerable here — the §17.20 #4
+   *   mandate is a state-machine YIELD (`return 1;` PENDING), a
+   *   statement form an expression callback cannot represent. The real
+   *   implementation is CStmtLowering's tryLowerAsyncCallOrAwait
+   *   interception (and the poll-state-machine await rewrite); reaching
+   *   this registry entry means a cancellation await escaped those
+   *   paths into expression position, where the blocking join fallback
+   *   deadlocks — fail closed (F0903).
    * - aster_cancel_shield: zero-cost sentinel; shielding semantics are
    *   applied during async state-machine generation.
    * - aster_is_unwinding: calls the prelude helper of the same name.
@@ -438,10 +444,24 @@ export class IntrinsicRegistry {
       }
       return `{ ${args[0]} }`;
     });
-    this.register("aster_await_cancellation", (args: readonly string[]): string => {
-      const coro: string = args.length > 0 ? args[0]! : "NULL";
-      return `aster_join_unwinding_spawned((void*)${coro})`;
-    });
+    this.register(
+      "aster_await_cancellation",
+      (args: readonly string[], ice?: CodegenIceReporter): string => {
+        void args;
+        // Master Plan §17.20 #4: the mandated lowering is a
+        // state-machine yield — a STATEMENT, unrepresentable as this
+        // registry's expression callback. The real implementation lives
+        // in CStmtLowering.tryLowerAsyncCallOrAwait (and the poll-body
+        // await rewrite). The previous expression fallback emitted a
+        // blocking `aster_join_unwinding_spawned(...)` — a deadlock-class
+        // silent mislowering — so reaching here now fails closed.
+        ice?.(
+          "F0903",
+          `@intrinsic("aster_await_cancellation") reached expression-position lowering; the §17.20 state-machine yield is only representable on the statement path`,
+        );
+        return "";
+      },
+    );
     this.register("aster_cancel_shield", (_args: readonly string[]) => {
       void _args;
       return `{ 0 }`;
@@ -533,7 +553,7 @@ export class IntrinsicRegistry {
         return iceArity(ice, "addr", args.length);
       }
       const arg: string = args[0]!;
-      // Issue 13: When the argument is not an lvalue (e.g. `NULL`, `0`,
+      // When the argument is not an lvalue (e.g. `NULL`, `0`,
       // or a numeric literal), `&(arg)` is invalid C (GCC rejects it as
       // `lvalue required as unary '&' operand`). Emit `NULL` instead —
       // the runtime loses the address, but the C compiles.
@@ -557,29 +577,35 @@ export class IntrinsicRegistry {
       return `offsetof(${args[0]}, ${args[1]})`;
     });
     // `volatile_read(ptr)` — Spec §16.3.1: reads the value at `ptr`
-    // through a volatile load. The argument is a pointer expression;
-    // the result is the pointed-to value. Lowers to a
-    // `*((volatile typeof(...)*)ptr)` expression. Because the C codegen
-    // does not track the pointed-to type at the intrinsic callback
-    // level, we cast through `void*` and read a `volatile uintptr_t`
-    // — callers that need a different sized read should cast the
-    // pointer before calling `volatile_read`.
+    // through a volatile load. The width-correct lowering lives
+    // in CExprLowering's dispatchIntrinsicCall (the pointee C type comes
+    // from the pointer operand's TypeId). This registry entry is the
+    // UNTYPED route — a silent uint8_t read here would truncate every
+    // wider access, so it fails closed (§17.20 no fallback).
     this.register("volatile_read", (args: readonly string[], ice?: CodegenIceReporter): string => {
       if (args.length !== 1) {
         return iceArity(ice, "volatile_read", args.length);
       }
-      return `(*((volatile uint8_t*)${args[0]}))`;
+      ice?.(
+        "F0904",
+        `@intrinsic("volatile_read") reached the width-unaware registry route — pointee type unavailable (§17.20 no fallback)`,
+      );
+      return "";
     });
     // `volatile_write(ptr, value)` — Spec §16.3.1: writes `value` to
-    // the location at `ptr` through a volatile store. Lowers to a
-    // volatile store statement. The value is truncated to `uint8_t`
-    // for the same reason as `volatile_read`; callers needing wider
-    // stores should cast the pointer first.
+    // the location at `ptr` through a volatile store. The
+    // width-correct lowering lives in CExprLowering's
+    // dispatchIntrinsicCall; this untyped route fails closed rather
+    // than silently truncating the value to `uint8_t` (§17.20).
     this.register("volatile_write", (args: readonly string[], ice?: CodegenIceReporter): string => {
       if (args.length !== 2) {
         return iceArity(ice, "volatile_write", args.length);
       }
-      return `(*((volatile uint8_t*)${args[0]}) = (uint8_t)(${args[1]}))`;
+      ice?.(
+        "F0904",
+        `@intrinsic("volatile_write") reached the width-unaware registry route — pointee type unavailable (§17.20 no fallback)`,
+      );
+      return "";
     });
   }
 }
