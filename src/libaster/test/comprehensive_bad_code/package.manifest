@@ -1,6 +1,6 @@
 {
     name: "test_comprehensive_bad",
-    hash: "0x7aaa33622d66f78fe0b64d9c96cb7085f7121b63d03424535ed329d33f2de8eb",
+    hash: "0x71a28f3bce1f5480d35534a04c833e1fa583004a85e2026aad60a42f8b862d1c",
     version: "1.0.0",
     target: "executable",
     modules: [

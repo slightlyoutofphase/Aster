@@ -1,6 +1,6 @@
 {
     name: "test_task_smoke",
-    hash: "0x4f465d3c8d24e4df0610c6001729424a23057a2ced4fca58a087cff1ee023f47",
+    hash: "0xc96e85e969ea050831245e5a2294a7120e81df31929ac748a6bc45c92269db77",
     version: "1.0.0",
     target: "executable",
     modules: [

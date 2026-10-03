@@ -50,6 +50,7 @@ import {
   mangleOpaqueTypeName,
   mangleVtableTypeName,
   mangleExistentialTypeName,
+  sanitizeSegment,
 } from "./CMangler";
 
 /**
@@ -513,6 +514,32 @@ export class CTypeLayout {
     const subst: Map<number, TypeId> = this.buildGenericSubst(sig, structRepr.args);
     const fieldTy: TypeRepr = this.substituteTypeVars(field.ty, subst);
     return fieldTy.kind === "Fn";
+  }
+
+  /**
+   * Complete typedef shell text for a user `opaque type` used BY VALUE
+   * (Spec §17.25 / Master Plan §17.25). The shared workspace header only
+   * carries the incomplete forward declaration for an `opaque type`, and
+   * the complete shell is emitted solely into the defining module's
+   * translation unit; any OTHER translation unit that must lay the
+   * opaque out by value (a coroutine frame field, a local held across a
+   * `Suspend`) needs the shell emitted into its own TU first.
+   *
+   * @param typeId - Candidate type.
+   * @returns The shell's C type name and text lines, or `notFound` when
+   *          the type is not a shell-bearing opaque.
+   */
+  public opaqueShellTypedefFor(
+    typeId: TypeId,
+  ): LookupResult<{ readonly cTypeName: string; readonly lines: readonly string[] }> {
+    const record: CTypeRecord = this.layoutOf(typeId);
+    if (record.repr.kind !== "Opaque" || !record.requiresTypedef || record.typedefText === null) {
+      return notFound<{ cTypeName: string; lines: readonly string[] }>();
+    }
+    return ok<{ cTypeName: string; lines: readonly string[] }>({
+      cTypeName: record.cTypeName,
+      lines: record.typedefText.split("\n"),
+    });
   }
 
   /**
@@ -2386,7 +2413,17 @@ export class CTypeLayout {
     const fingerprint: string = fieldNames
       .map((n: string) => `${n}_${this.layoutOf(fields.get(n)!).cTypeName}`)
       .join("_");
-    const cTypeName: string = `_record_${sanitizeCIdent(fingerprint)}_t`;
+    // Every field type's cTypeName ends in `_t` by the universal typedef
+    // convention, so a non-empty fingerprint already ends in `_t`; append
+    // the record suffix only when it is not already present. This keeps
+    // the name injective (distinct fingerprints map to distinct names:
+    // both-suffixed, both-unsuffixed, or differing tails) and avoids the
+    // `_t_t` double-suffix artifact. The empty fingerprint (zero-field
+    // record) still receives the suffix.
+    const sanitizedFingerprint: string = sanitizeCIdent(fingerprint);
+    const cTypeName: string = sanitizedFingerprint.endsWith("_t")
+      ? `_record_${sanitizedFingerprint}`
+      : `_record_${sanitizedFingerprint}_t`;
     const typedefText: string = `typedef struct ${cTypeName}_s {\n${body}\n} ${cTypeName};`;
     const repr: TypeRepr = { kind: "StructRecord", fields, open };
     // The emitted struct is padded by the C compiler — the
@@ -2406,6 +2443,37 @@ export class CTypeLayout {
   }
 
   /**
+   * The §19 type-argument fingerprints for a generic interface
+   * instance's concrete arguments: one sanitized C type name per
+   * argument (the same encoding the struct mangler uses for generic
+   * instantiations). Fails when any argument is an unsubstituted hole —
+   * a template existential (`any I[T]` inside a generic body
+   * pre-monomorphization, or a degraded checker state) has no
+   * per-instance C identity and must fall back to the unparameterized
+   * template names (which the vtable pipeline only completes for
+   * template-representable interfaces — fail-closed elsewhere).
+   *
+   * @param args - The interface instance's concrete type arguments.
+   * @returns One C-type-name fingerprint per argument, or `NotFound`.
+   */
+  public interfaceInstanceArgFingerprints(
+    args: readonly TypeId[],
+  ): LookupResult<readonly string[]> {
+    if (args.length === 0) {
+      return notFound<readonly string[]>();
+    }
+    const fingerprints: string[] = [];
+    for (const arg of args) {
+      if (this.isUnsubstitutedHole(arg)) {
+        return notFound<readonly string[]>();
+      }
+      const record: CTypeRecord = this.layoutOf(arg);
+      fingerprints.push(sanitizeSegment(record.cTypeName));
+    }
+    return ok<readonly string[], NotFound>(fingerprints);
+  }
+
+  /**
    * Compute the layout for an existential `any Interface` type (Master Plan §17.8).
    *
    * The vtable typedef name and the existential typedef name MUST match
@@ -2416,6 +2484,13 @@ export class CTypeLayout {
    * `_aster_<module>__any_<Interface>_t` respectively. The vtable typedef
    * is emitted once per interface declaration into the shared workspace
    * header; this layout references it by name.
+   *
+   * A GENERIC interface instance (`any Source[U32]`) whose arguments are
+   * fully concrete is its own C type: the per-instance mangled names
+   * carry the arguments' C type names, and the referenced vtable typedef
+   * is the per-instance one emitted alongside the existential by the
+   * dependent-typedef walk. Template references (`args` empty or
+   * unsubstituted) keep the unparameterized names.
    *
    * @param typeId     - The existential's TypeId.
    * @param interfaces - The interface set carried by the existential.
@@ -2443,8 +2518,17 @@ export class CTypeLayout {
       const entry: SymbolEntry | undefined = this.defTable.lookup(iface.defId);
       const ifaceName: string = entry !== undefined ? entry.name : `anon_${iface.defId}`;
       const modulePath: string = this.modulePathOf(iface.defId);
-      const vtableCName: string = mangleVtableTypeName(modulePath, ifaceName);
-      const existentialCName: string = mangleExistentialTypeName(modulePath, ifaceName);
+      const argFingerprintsRes: LookupResult<readonly string[]> =
+        this.interfaceInstanceArgFingerprints(iface.args);
+      const argFingerprints: readonly string[] = argFingerprintsRes.ok
+        ? argFingerprintsRes.value
+        : [];
+      const vtableCName: string = mangleVtableTypeName(modulePath, ifaceName, argFingerprints);
+      const existentialCName: string = mangleExistentialTypeName(
+        modulePath,
+        ifaceName,
+        argFingerprints,
+      );
       const typedefText: string = `typedef struct ${existentialCName}_s {\n    void* _data;\n    const ${vtableCName}* _vtable;\n} ${existentialCName};`;
       const repr: TypeRepr = { kind: "Any", interfaces, assocBounds };
       return {
@@ -2467,7 +2551,13 @@ export class CTypeLayout {
       const entry: SymbolEntry | undefined = this.defTable.lookup(i.defId);
       const name: string = entry !== undefined ? entry.name : `anon_${i.defId}`;
       const modulePath: string = this.modulePathOf(i.defId);
-      return mangleVtableTypeName(modulePath, name);
+      const argFingerprintsRes: LookupResult<readonly string[]> =
+        this.interfaceInstanceArgFingerprints(i.args);
+      return mangleVtableTypeName(
+        modulePath,
+        name,
+        argFingerprintsRes.ok ? argFingerprintsRes.value : [],
+      );
     });
     const cTypeName: string = `aster_any_${vtableCNames.map(sanitizeCIdent).join("_and_")}_t`;
     const vtFields: string = vtableCNames

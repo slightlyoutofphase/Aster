@@ -1,7 +1,14 @@
 module test_smoke_test
 
 use std.{println}
-use core.{Add, Duplicate, Finalizer}
+use core.{
+    Add,
+    Duplicate,
+    Finalizer,
+    MemoryOrder,
+    aster_atomic_load_usize,
+    aster_atomic_fetch_add_usize
+}
 
 // ============================================================================
 // Task Smoke Test — comprehensive exercise of the Aster Task system with
@@ -189,7 +196,74 @@ async fun orchestrate() -> U64 do
 end
 
 // ----------------------------------------------------------------------------
-// 8. Main: synchronous entry point. All values computed through the
+// 8. Observable Finalizer + Duplicate pair: FinCounter implements both
+//    conformances, and its Finalizer increments a module-static atomic
+//    counter so the finalizer invocations are externally observable —
+//    duplicating one FinCounter and letting both copies go out of scope
+//    inside an async function must produce exactly two finalize calls.
+// ----------------------------------------------------------------------------
+
+var static FIN_COUNT: Usize = 0_usize
+
+fun fin_count_addr() -> ptr Usize do
+    unsafe do
+        addr(FIN_COUNT) as ptr Usize
+    end
+end
+
+fun fin_count_load() -> Usize do
+    unsafe do
+        aster_atomic_load_usize(fin_count_addr(), MemoryOrder.seq_cst.to_i32())
+    end
+end
+
+pub struct FinCounter do
+    value: U64
+end
+
+conform FinCounter to Duplicate do
+    fun duplicate(self: ref FinCounter) -> FinCounter do
+        FinCounter { value: self.value }
+    end
+end
+
+conform FinCounter to Finalizer do
+    fun finalize(self: mut Self) do
+        unsafe do
+            let _old: Usize = aster_atomic_fetch_add_usize(
+                fin_count_addr(),
+                1_usize,
+                MemoryOrder.seq_cst.to_i32()
+            )
+        end
+    end
+end
+
+// A trivial await point so the Duplication worker is a real machine
+// with a suspension boundary.
+async fun zero() -> U32 do
+    0_u32
+end
+
+async fun tick() -> U32 do
+    let t = spawn zero()
+    let v: U32 = await t
+    v
+end
+
+// Constructs the original and a Duplicate, keeps both live across an
+// await, then returns their combined value. Both Finalizers run when
+// the function's locals go out of scope.
+async fun duplicate_and_finalize() -> U64 do
+    var orig = FinCounter { value: 3_u64 }
+    let copy = orig.duplicate()
+    let sum: U64 = orig.value + copy.value
+    await tick()
+    sum
+end
+
+// ----------------------------------------------------------------------------
+// 9. Main: synchronous entry point. All values computed through the
 //    Task system using async fun, spawn, and await. The bespoke Counter
 //    and LabeledCounter types exercise Duplicate and Finalizer
 //    conformances inside the async pipeline.
@@ -205,5 +279,14 @@ end
 pub fun main() -> I32 do
     let total: U64 = await orchestrate()
     println("{}", total)
+
+    // Observable Finalizer + Duplicate verification: the duplicated
+    // pair sums to 6 and exactly two Finalizers must have run by the
+    // time duplicate_and_finalize's locals are dropped. Any other
+    // combination prints 0.
+    let dup_total: U64 = await duplicate_and_finalize()
+    let fin_seen: Usize = fin_count_load()
+    let dup_report: U64 = if dup_total == 6_u64 and fin_seen == 2_usize then dup_total else 0_u64 end
+    println("{}", dup_report)
     0
 end

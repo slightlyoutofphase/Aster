@@ -262,28 +262,12 @@ fun test_closures() do
     mut_inc()
 end
 
-// 10. STRUCTURED CONCURRENCY & ASYNC BOUNDARIES
-// ----------------------------------------------------------------------------
-// Validates Section 12.
-
-async fun process_data(data: mut Span[U8]) do
-    data[0] = 255
-end
-
-async fun test_async() do
-    var buffer: [U8; 10] = [0 for move _ in 0..10]
-    
-    // Torture Test: Async Borrow Proofs (Section 12.2 / 12.6).
-    // `process_data` takes a `mut` borrow. `spawn` eagerly executes it.
-    // The compiler mathematically attaches `depends(buffer)` to `task`.
-    let task = spawn process_data(mut buffer[0..5])
-    
-    // The CFG absolutely forbids dropping or moving `buffer` or implicitly
-    // dropping `task` without `await`ing or `cancel`ing it.
-    await task
-    
-    // Buffer is now safely accessible again.
-end
+// 10. REMOVED ASYNC DEMOS
+// (The early revisions of this suite carried async demo sections whose
+// bodies were unreachable: `main` returned without spawning any task, so
+// every shape below compiled but never executed. The async system is now
+// covered by the executed, stdout-pinned `task_smoke_test` and
+// `codegen_semantics_smoke` packages.)
 
 // 11. METAPROGRAMMING & CONST EVALUATION
 // ----------------------------------------------------------------------------
@@ -831,34 +815,12 @@ end
 // Evaluated strictly at compile time.
 pub const PrimeCountTo100: Usize = compute_primes(100)
 
-// 32. ASYNC ACTORS AND EXCLUSIVE STATE ISOLATION
-// ----------------------------------------------------------------------------
-// Validates Section 12.4. Aster naturally models Actors using `spawn move async` 
-// to permanently capture state into a detached, isolated state machine loop.
-
-pub struct CounterState do
-    pub count: U64
-end
-
-interface ChannelReceiver[T] do
-    fun recv(self: mut Self) -> Task[Maybe[T]]
-end
-
-async fun run_actor(rx: mut any ChannelReceiver[U64]) do
-    // The `move async` block explicitly captures `rx` and `state` exclusively.
-    // The compiler statically verifies that absolutely no parallel access 
-    // to `state` can occur because the state machine uniquely owns it.
-    let loop_task = spawn move async do
-        var state = CounterState { count: 0 }
-        
-        while let some(msg) = await rx.recv() do
-            state.count += msg
-        end
-    end
-    
-    // We await the actor loop. If the channel is closed, it completes safely.
-    await loop_task
-end
+// 32. REMOVED ASYNC DEMOS
+// (The early revisions of this suite carried async demo sections whose
+// bodies were unreachable: `main` returned without spawning any task, so
+// every shape below compiled but never executed. The async system is now
+// covered by the executed, stdout-pinned `task_smoke_test` and
+// `codegen_semantics_smoke` packages.)
 
 // 33. ERROR EFFECT UNIFICATION AND DEFER UNWINDING
 // ----------------------------------------------------------------------------
@@ -1084,19 +1046,12 @@ fun adjust_log_level(level: ref LogLevel.error) -> LogLevel do
     LogLevel.error(code: inner_code + 100)
 end
 
-// 44. LINEAR TASK LIFESPAN AND SUSPENSION COORDINATION
-// ----------------------------------------------------------------------------
-// Validates linear task creation with explicit await points and defer execution,
-// confirming that spawning an asynchronous task meets active region requirements.
-async fun perform_async_computation(input: U32) -> U32 do
-    input * 2
-end
-
-async fun test_task_lifespan_coordination() -> U32 do
-    let t = spawn perform_async_computation(21)
-    let res = await t
-    res
-end
+// 44. REMOVED ASYNC DEMOS
+// (The early revisions of this suite carried async demo sections whose
+// bodies were unreachable: `main` returned without spawning any task, so
+// every shape below compiled but never executed. The async system is now
+// covered by the executed, stdout-pinned `task_smoke_test` and
+// `codegen_semantics_smoke` packages.)
 
 // 45. CONCURRENT PROTOCOL BRIDGE THROUGH INTERSECTIONS
 // ----------------------------------------------------------------------------

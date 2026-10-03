@@ -1,6 +1,6 @@
 {
     name: "test_comprehensive_two",
-    hash: "0x3b634979cbf20998d8bbeed65b3c03175a90e68bf1f516e9f9ab2374dca45a5b",
+    hash: "0x2b66c6916ed8ee3f743b60e523bbe68889c9758bb06295b6261516b9f2b6ea91",
     version: "1.0.0",
     target: "executable",
     modules: [

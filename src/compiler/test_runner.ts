@@ -2181,8 +2181,8 @@ function runLinkTests(): TestResult[] {
         // to the exact expected stdout string.
         const runGates: ReadonlyMap<string, string> = new Map([
           ["const_fun_quick_test", "42\n42\n24\n24\n4\n1\n2\n3\n4\n5\n"],
-          ["task_smoke_test", "105\n"],
-          ["codegen_semantics_smoke", "10331142550104\n"],
+          ["task_smoke_test", "105\n6\n"],
+          ["codegen_semantics_smoke", "10331142550104\n1010101010101\n"],
           // Codegen-optimization semantics gate (CTFE folding, bounds-check
           // elision, condition inlining, temp sinking, tag dispatch,
           // @inline expansion): the printed values are fixed by Aster
@@ -5372,6 +5372,111 @@ function runSizeOfIntrinsicTest(): TestResult[] {
 }
 
 /**
+ * Codegen quality regression gates (FIX-81..FIX-84 contracts).
+ *
+ * Builds `const_fun_quick_test` with `--emit c` and asserts the ABSENCE
+ * of the specific redundant C shapes each optimization pass eliminated,
+ * plus the PRESENCE of the symbols that must survive. These encode the
+ * codegen-quality review findings as permanent suite contracts so a
+ * future pass-ordering change cannot silently reintroduce them:
+ *
+ * 1. No emitted definition of a fully-CTFE-folded `const fun`
+ *    (fold-aware runtime-reachability closure, FIX-84).
+ * 2. No checked-arithmetic helper call over two compile-time constants
+ *    (MirConstFold BinOp folding, FIX-83).
+ * 3. No compile-time subslice length rendered as a runtime subtraction
+ *    (foldedSubsliceLen, FIX-83).
+ * 4. No widening-then-narrowing literal cast chain (MirConstFold Cast
+ *    folding, FIX-83).
+ * 5. No `_t_t` double-suffix artifact in anonymous record type names
+ *    (FIX-81); `Maybe[size_t]`-style legitimate `_t_t` tails are
+ *    matched only against `_record_`-prefixed names.
+ * 6. No const-item materialization copy of `T` (MIR-level borrow
+ *    retargeting, FIX-82): the dead store `_lNN = ..._T;` must not
+ *    return.
+ *
+ * @returns The test results.
+ */
+function runCodegenQualityRegressionTest(): TestResult[] {
+  const results: TestResult[] = [];
+  const { cFiles, tmpDir, ok: buildOk, errorCount } = buildGoodPackageEmitC("const_fun_quick_test");
+  try {
+    if (!buildOk) {
+      results.push({
+        name: "codegen_quality:build",
+        passed: false,
+        detail: `build had ${errorCount} error(s)`,
+      });
+      return results;
+    }
+    let cText: string = "";
+    for (const cf of cFiles) {
+      cText += readFileSync(cf, "utf8");
+    }
+    const absenceChecks: readonly { name: string; pattern: RegExp; why: string }[] = [
+      {
+        name: "codegen_quality:no_dead_folded_const_fun",
+        pattern: /_aster_const_fun_quick_test__demo_introspection/,
+        why: "a const fun whose every runtime caller is CTFE-folded must not be emitted (fold-aware reachability)",
+      },
+      {
+        name: "codegen_quality:no_const_checked_arith",
+        pattern: /_aster_add_usize\(16U, 8U\)/,
+        why: "checked arithmetic over two in-range compile-time constants must fold (MirConstFold)",
+      },
+      {
+        name: "codegen_quality:no_runtime_span_len",
+        pattern: /\(1U - 0U\)/,
+        why: "compile-time subslice lengths must not render as runtime subtractions (foldedSubsliceLen)",
+      },
+      {
+        name: "codegen_quality:no_cast_chain",
+        pattern: /\(int64_t\)10LL\)/,
+        why: "an exactly-fitting literal cast chain must fold to the target-typed constant (MirConstFold Cast)",
+      },
+      {
+        name: "codegen_quality:no_record_t_t_mangle",
+        pattern: /_record_[A-Za-z0-9_]*_t_t/,
+        why: "anonymous record type names must not carry the _t_t double suffix (CTypeLayout mangler)",
+      },
+      {
+        name: "codegen_quality:no_materialization_dead_store",
+        pattern: /_l\d+ = _aster_const_fun_quick_test__T;/,
+        why: "const-item materialization copies must be retargeted at the MIR level, not emitted then orphaned (MirCleanup)",
+      },
+    ];
+    for (const check of absenceChecks) {
+      const hits: number = (cText.match(check.pattern) ?? []).length;
+      const pass: boolean = hits === 0;
+      results.push({
+        name: check.name,
+        passed: pass,
+        detail: pass ? "absent as required" : `${hits} occurrence(s) — ${check.why}`,
+      });
+    }
+    // The symbols that must survive every optimization: the entry point
+    // and the folded structural-record const.
+    const hasMain: boolean = cText.includes("_aster_const_fun_quick_test__main");
+    const hasLoopy: boolean = cText.includes("_aster_const_fun_quick_test__loopy");
+    const passPresence: boolean = hasMain && hasLoopy;
+    results.push({
+      name: "codegen_quality:survivors_present",
+      passed: passPresence,
+      detail: passPresence
+        ? "main and loopy definitions present"
+        : `main=${String(hasMain)} loopy=${String(hasLoopy)} — required symbols missing from emitted C`,
+    });
+  } finally {
+    try {
+      rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+    } catch (cleanupErr: unknown) {
+      void cleanupErr;
+    }
+  }
+  return results;
+}
+
+/**
  * Run all Master Plan acceptance-criteria tests.
  *
  * @returns The combined test results.
@@ -5390,6 +5495,7 @@ async function runTranspilerRemediationTests(): Promise<TestResult[]> {
   results.push(...(await runTaintBarrierCohesionTest()));
   results.push(...(await runWitnessUuidDerivationTest()));
   results.push(...runSizeOfIntrinsicTest());
+  results.push(...runCodegenQualityRegressionTest());
   return results;
 }
 

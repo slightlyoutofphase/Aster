@@ -892,3 +892,82 @@ end
 pub struct NotCAbi do
     pub v: U32
 end
+
+// 97. TASK LEAKED ACROSS LOOP BACK-EDGE (E0610)
+// ----------------------------------------------------------------------------
+// Spec §12.1: every Task produced inside a loop body must be consumed
+// before the body's back-edge, otherwise one machine leaks per
+// iteration. `t` reaches the back-edge unconsumed.
+async fun fail_loop_task_leak(n: U32) do
+    var i: U32 = 0_u32
+    while i < n do
+        let t = spawn process()
+        i += 1
+    end
+end
+
+// 98. TASK LEAKED IN MATCH ARM (E0610)
+// ----------------------------------------------------------------------------
+// Spec §12.1: a Task bound inside a match arm must be consumed within
+// that arm. The `true` arm binds `t` and never awaits, cancels, or
+// detaches it; the `false` arm consumes `u` correctly.
+async fun fail_match_arm_task_leak(flag: Bool) do
+    match flag do
+        case true =>
+            let t = spawn process()
+        case false =>
+            let u = spawn process()
+            let _v = await u
+    end
+end
+
+// 99. AWAIT OF NON-TASK OPERAND (E0619)
+// ----------------------------------------------------------------------------
+// Spec §12.1: `await` consumes a `Task[T]`. Awaiting a plain value is
+// a type error regardless of the enclosing context.
+async fun fail_await_non_task(x: U32) do
+    let v = await x
+end
+
+// 100. TASK CONSUMED TWICE (E0610)
+// ----------------------------------------------------------------------------
+// Spec §12.1: a linear Task must be consumed exactly once. The second
+// `await task` re-consumes an already-consumed binding.
+async fun fail_task_double_consume() do
+    let task = spawn process()
+    let a = await task
+    let b = await task
+end
+
+// 101. TASK-TYPED STATEMENT DISCARDED (E0610)
+// ----------------------------------------------------------------------------
+// Spec §12.1: a non-tail statement whose value is a Task discards an
+// unawaited machine — the dormant state machine is produced and
+// dropped without ever running its body. A bare async call in
+// statement position is the canonical shape.
+async fun fail_statement_task_discard() do
+    process()
+    let _x = 1
+end
+
+// 102. SPAWN CAPTURES AN ALREADY-INVALIDATED LOAN (E0701; E0704; E0711)
+// ----------------------------------------------------------------------------
+// Spec §12.6: a spawned task must not capture a borrow region that has
+// already been invalidated. `reference` holds a shared loan over `r`
+// whose last use follows the move, so the loan is live when `r` is
+// moved out — the move conflicts (E0701) and invalidates the loan
+// (§9.7.2 #3). The `spawn` operand then captures `r.data`, borrowing
+// that invalidated region (E0711), and reading a moved-out place is
+// itself a hard error (E0704). The three diagnostics are inseparable:
+// invalidation implies the move, and capturing the moved place is a
+// use of it.
+fun fail_spawn_invalidated_capture() do
+    let r = Resource { data: 100 }
+    let reference = ref r
+    let move stolen = r
+    let t = spawn async do
+        let _d = r.data
+    end
+    unsafe_detach(t)
+    let _keep: ref Resource = reference
+end

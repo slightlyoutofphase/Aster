@@ -75,6 +75,7 @@ import {
   collectAsyncSuspendStates,
   type CAsyncLowering,
   type AsyncFrameField,
+  type AsyncPreFrameTypedef,
   type AsyncSite,
 } from "./CAsyncLowering";
 
@@ -2090,6 +2091,44 @@ export class CStmtLowering {
         continue;
       }
       result.set(localId, state);
+    }
+    // Register synthesized global-alias locals whose aliased def is a
+    // top-level `const` item. MirCleanup's const-item materialization
+    // retargeting pass introduces these (a `LocalDecl.globalDefId` that
+    // names a `constant` entry): they have no writer instruction, so
+    // the writer scan above cannot see them, yet their borrows must
+    // lower through the same elision path (tryEmitConstItemAddress) as
+    // the materialized copies they replaced — identical C emission,
+    // minus the dead copy. `static` aliases (the §17.18 assignment
+    // targets) are NOT registered: a shared borrow of a mutable global
+    // keeps its normal address-of lowering.
+    for (const local of body.locals) {
+      if (local.globalDefId === undefined || result.has(local.id)) {
+        continue;
+      }
+      const aliasEntry: SymbolEntry | undefined = this.defTable.lookup(local.globalDefId);
+      if (aliasEntry === undefined || aliasEntry.kind !== "constant") {
+        continue;
+      }
+      // Guard 2: aliases are never parameters; kept for symmetry with
+      // the writer-scan registration above. Env-mapped locals have no
+      // global storage of their own.
+      if (local.id <= body.argCount) {
+        continue;
+      }
+      if (local.envMapping !== undefined) {
+        continue;
+      }
+      // Guard 3: scalar value type only.
+      const aliasRepr: TypeRepr = this.interner.resolve(local.type);
+      if (aliasRepr.kind === "Void" || this.expr.isCompositeType(local.type)) {
+        continue;
+      }
+      const aliasLayout = this.layout.layoutOf(local.type);
+      if (aliasLayout.isZst) {
+        continue;
+      }
+      result.set(local.id, local.globalDefId);
     }
     this.constItemMaterials = result;
   }
@@ -4315,6 +4354,417 @@ export class CStmtLowering {
   }
 
   /**
+   * Compute the per-suspend-point CANCEL-path finalizer lines for an
+   * async poll body (Spec §12.3; core `Task.cancel` contract:
+   * cancellation "executes all internal `defer` and `finalize` blocks
+   * safely").
+   *
+   * The shared `_cancel_N` tail built by `CAsyncLowering.emitSite` runs
+   * only the user `defer` lines (`CPanicUnwind.getDeferredStatements`);
+   * frame locals whose types conform to `Finalizer` live in the frame
+   * across the cancellation point and never reach their normal-path
+   * MIR `Drop` sites, so their finalizers never ran. This method closes
+   * that gap with a conservative definitely-live dataflow over the
+   * async MIR:
+   *
+   * - A direct-local `Assign`/`Move`/`Call`-dest/`Borrow`-dest marks the
+   *   local constructed; a `Move` source, a `Use`/`Call`-arg/callee-side
+   *   direct-local operand, or a direct-local `Drop` site marks it done
+   *   (the drop site executing means the storage is finished on that
+   *   path — finalized, moved-from, or never constructed; the
+   *   instruction's own runtime guards decide which).
+   * - Block joins meet with AND: a local is eligible at a cancellation
+   *   point only when it is constructed-and-not-finished on EVERY path
+   *   reaching that point. Over-approximating moves for Copy types and
+   *   the AND meet can only SKIP a cancel-path finalize (the status-quo
+   *   leak), never double-finalize.
+   * - Constructor-copied parameters are live from machine birth (the
+   *   INIT check point, state value 0).
+   *
+   * Task-typed locals are EXCLUDED at emission: an unconsumed Task
+   * finalized outside panic unwinding hits core `Task.finalize`'s
+   * linear-backstop panic ("Linearity Violation"), and the abandoned
+   * mid-`await` subtask handle is exactly such an unconsumed handle —
+   * the cancellation cascade is its own separate feature. Enum / union
+   * payloads are likewise skipped (dynamic-tag / manual-responsibility
+   * semantics, Spec §5.5 / §6.7): a wrong finalize is worse than the
+   * status-quo leak.
+   *
+   * @param body - The async fun / `async do` MIR body.
+   * @returns Map from state numeric value to ordered finalize call
+   *          lines (`0` = the INIT entry check, `1..n` = AWAITn in MIR
+   *          `Suspend` order, matching `collectAsyncSuspendStates`).
+   *          States without an entry keep the direct shared-tail goto.
+   */
+  public computeAsyncCancelFinalizerLines(body: MirBody): ReadonlyMap<number, readonly string[]> {
+    const result: Map<number, readonly string[]> = new Map();
+    // Mirror collectAsyncSuspendStates: AWAITn state values are 1-based
+    // positions of `Suspend` instructions in block/instruction order.
+    let suspendCount: number = 0;
+    for (const block of body.blocks) {
+      for (const instr of block.instructions) {
+        if (instr.kind === "Suspend") {
+          suspendCount += 1;
+        }
+      }
+    }
+    if (suspendCount === 0) {
+      // No suspension points → no cancellation checks → no cleanup
+      // points (the machine cannot observe cancellation).
+      return result;
+    }
+    for (const local of body.locals) {
+      if (!this.localTypes.has(local.id)) {
+        this.localTypes.set(local.id, local.type);
+      }
+    }
+    const slotOf: Map<number, number> = new Map();
+    for (let i: number = 0; i < body.locals.length; i += 1) {
+      slotOf.set(body.locals[i]!.id, i);
+    }
+    const isDirectLocal = (p: Place): boolean => p.projections.length === 0 && slotOf.has(p.local);
+    const markFinished = (state: boolean[], p: Place): void => {
+      if (isDirectLocal(p)) {
+        state[slotOf.get(p.local)!] = false;
+      }
+    };
+    const markConstructed = (state: boolean[], p: Place): void => {
+      if (isDirectLocal(p)) {
+        state[slotOf.get(p.local)!] = true;
+      }
+    };
+    const transferInstr = (state: boolean[], instr: MirInstr): void => {
+      switch (instr.kind) {
+        case "Assign": {
+          // A `Use` of a direct local transfers ownership for
+          // finalizer-bearing (non-Copy) types; over-approximating the
+          // move for Copy types only ever skips a cancel-path finalize
+          // (the safe direction — never a double-finalize).
+          if (instr.rvalue.kind === "Use" && instr.rvalue.operand.kind === "Use") {
+            markFinished(state, instr.rvalue.operand.place);
+          }
+          if (instr.rvalue.kind === "Aggregate") {
+            for (const fieldOperand of instr.rvalue.fields) {
+              if (fieldOperand.kind === "Use") {
+                markFinished(state, fieldOperand.place);
+              }
+            }
+          }
+          markConstructed(state, instr.place);
+          break;
+        }
+        case "Move": {
+          markFinished(state, instr.src);
+          markConstructed(state, instr.dest);
+          break;
+        }
+        case "Copy":
+        case "Borrow": {
+          markConstructed(state, instr.dest);
+          break;
+        }
+        case "Call": {
+          for (const arg of instr.args) {
+            if (arg.kind === "Use") {
+              markFinished(state, arg.place);
+            }
+          }
+          markConstructed(state, instr.dest);
+          break;
+        }
+        case "Drop": {
+          markFinished(state, instr.place);
+          break;
+        }
+        case "Goto":
+        case "Branch":
+        case "Return":
+        case "Suspend": {
+          // Non-dataflow instructions: state flows through unchanged
+          // (the Suspend snapshot is taken from the block's OUT state).
+          break;
+        }
+        default:
+          break;
+      }
+    };
+    const successorsOf = (block: BasicBlock): number[] => {
+      const last: MirInstr | undefined = block.instructions[block.instructions.length - 1];
+      if (last === undefined) {
+        return [];
+      }
+      switch (last.kind) {
+        case "Goto":
+          return [last.target];
+        case "Branch":
+          return [last.then, last.else];
+        case "Suspend":
+          return [last.resumeBlock];
+        case "Call":
+          return last.unwind !== null ? [last.next, last.unwind] : [last.next];
+        case "Assign":
+        case "Borrow":
+        case "Move":
+        case "Copy":
+        case "Drop":
+        case "Return":
+        default:
+          // Not a terminator (or no successors): an empty successor set.
+          return [];
+      }
+    };
+    const blockById: Map<number, BasicBlock> = new Map();
+    for (const block of body.blocks) {
+      blockById.set(block.id, block);
+    }
+    const predsOf: Map<number, number[]> = new Map();
+    for (const block of body.blocks) {
+      for (const succ of successorsOf(block)) {
+        const list: number[] | undefined = predsOf.get(succ);
+        if (list === undefined) {
+          predsOf.set(succ, [block.id]);
+        } else {
+          list.push(block.id);
+        }
+      }
+    }
+    const entryId: number = body.blocks.length > 0 ? body.blocks[0]!.id : 0;
+    // Constructor-copied parameters are live from machine birth.
+    const entryIn: boolean[] = new Array<boolean>(body.locals.length).fill(false);
+    for (let i: number = 0; i < body.argCount; i += 1) {
+      const argLocal = body.locals[i + 1];
+      if (argLocal !== undefined) {
+        const slot: number | undefined = slotOf.get(argLocal.id);
+        if (slot !== undefined) {
+          entryIn[slot] = true;
+        }
+      }
+    }
+    const outStates: Map<number, boolean[]> = new Map();
+    const statesEqual = (a: boolean[] | undefined, b: readonly boolean[]): boolean => {
+      if (a === undefined) {
+        return false;
+      }
+      for (let i: number = 0; i < b.length; i += 1) {
+        if (a[i] !== b[i]) {
+          return false;
+        }
+      }
+      return true;
+    };
+    const computeIn = (blockId: number): boolean[] => {
+      if (blockId === entryId) {
+        return entryIn;
+      }
+      const preds: readonly number[] = predsOf.get(blockId) ?? [];
+      if (preds.length === 0) {
+        // A non-entry block with no predecessors is unreachable; treat
+        // it as constructing nothing (all-false), so it can never seed
+        // a cancel-path finalize for storage no real path built.
+        return new Array<boolean>(body.locals.length).fill(false);
+      }
+      // AND-meet over predecessors: start from the all-true identity —
+      // a local is definitely-live at block entry only when it is live
+      // on EVERY predecessor path. Unprocessed predecessors are skipped
+      // optimistically; the worklist re-tightens the meet (states only
+      // shrink once all preds are known), so the iteration converges.
+      const state: boolean[] = new Array<boolean>(body.locals.length).fill(true);
+      for (const predId of preds) {
+        const out: boolean[] | undefined = outStates.get(predId);
+        if (out === undefined) {
+          continue;
+        }
+        for (let i: number = 0; i < state.length; i += 1) {
+          state[i] = state[i] === true && out[i] === true;
+        }
+      }
+      return state;
+    };
+    // Round-robin worklist to fixpoint. States only shrink once every
+    // predecessor is known, so the iteration is monotone and termi-
+    // nates; the round cap guards pathological shapes (on cap: bail to
+    // the status-quo empty map — skipping a cancel finalize is always
+    // the safe direction).
+    const queue: number[] = body.blocks.map((b: BasicBlock): number => b.id);
+    const maxRounds: number = body.blocks.length * 8 + 64;
+    let rounds: number = 0;
+    while (queue.length > 0) {
+      rounds += 1;
+      if (rounds > maxRounds) {
+        return result;
+      }
+      const blockId: number = queue.shift()!;
+      const block: BasicBlock | undefined = blockById.get(blockId);
+      if (block === undefined) {
+        continue;
+      }
+      const state: boolean[] = computeIn(blockId);
+      for (const instr of block.instructions) {
+        transferInstr(state, instr);
+      }
+      if (!statesEqual(outStates.get(blockId), state)) {
+        outStates.set(blockId, [...state]);
+        for (const succ of successorsOf(block)) {
+          queue.push(succ);
+        }
+      }
+    }
+    // Suspend snapshots: `Suspend` is a block terminator, so the state
+    // at the suspension point is exactly the block's OUT state.
+    let awaitIndex: number = 0;
+    for (const block of body.blocks) {
+      let blockHasSuspend: boolean = false;
+      for (const instr of block.instructions) {
+        if (instr.kind === "Suspend") {
+          blockHasSuspend = true;
+        }
+      }
+      if (!blockHasSuspend) {
+        continue;
+      }
+      awaitIndex += 1;
+      const liveAt: boolean[] | undefined = outStates.get(block.id);
+      if (liveAt === undefined) {
+        continue;
+      }
+      const lines: string[] = [];
+      // Reverse declaration order mirrors scope-end drop order.
+      for (let i: number = body.locals.length - 1; i >= 0; i -= 1) {
+        if (!liveAt[i]) {
+          continue;
+        }
+        const local = body.locals[i]!;
+        if (local.id === 0 || local.envMapping !== undefined || local.globalDefId !== undefined) {
+          continue;
+        }
+        const localLines: readonly string[] = this.emitCancelFinalizerLinesForLocal(local.id);
+        for (const localLine of localLines) {
+          lines.push(localLine);
+        }
+      }
+      if (lines.length > 0) {
+        result.set(awaitIndex, lines);
+      }
+    }
+    // INIT entry point (state value 0): the constructor-copied
+    // parameters are the only definitely-constructed frame fields at
+    // the first poll's cancellation check.
+    const initLines: string[] = [];
+    for (let i: number = body.locals.length - 1; i >= 0; i -= 1) {
+      const local = body.locals[i]!;
+      if (local.id === 0 || local.id > body.argCount) {
+        continue;
+      }
+      if (local.envMapping !== undefined || local.globalDefId !== undefined) {
+        continue;
+      }
+      const localLines: readonly string[] = this.emitCancelFinalizerLinesForLocal(local.id);
+      for (const localLine of localLines) {
+        initLines.push(localLine);
+      }
+    }
+    if (initLines.length > 0) {
+      result.set(0, initLines);
+    }
+    return result;
+  }
+
+  /**
+   * Emit the CANCEL-path finalizer lines for one frame local into a
+   * scratch emitter. Mirrors {@link emitDropForType} for the shapes
+   * that are safe at a cancellation point: direct `Finalizer::finalize`
+   * calls and recursion through plain struct fields. Task-typed locals
+   * (an unconsumed abandoned handle would panic in core
+   * `Task.finalize`'s linear backstop), enum payloads (dynamic-tag
+   * drop), and unions (manual responsibility, Spec §6.7) emit nothing.
+   *
+   * @param localId - The frame local's id.
+   * @returns The emitted C lines (empty when nothing is safe to run).
+   */
+  private emitCancelFinalizerLinesForLocal(localId: LocalId): readonly string[] {
+    const typeId: TypeId | undefined = this.localTypes.get(localId);
+    if (typeId === undefined) {
+      return [];
+    }
+    if (this.expr.isTaskTypeId(typeId)) {
+      return [];
+    }
+    const emitter: CEmitter = new CEmitter();
+    const emitted: boolean = this.emitCancelDropForType(
+      emitter,
+      { local: localId, projections: [] },
+      typeId,
+      0,
+    );
+    if (!emitted) {
+      return [];
+    }
+    return emitter
+      .serialize()
+      .split("\n")
+      .filter((line: string): boolean => line.length > 0);
+  }
+
+  /**
+   * CANCEL-path counterpart of {@link emitDropForType}: direct
+   * finalizer calls plus struct-field recursion, skipping Task-typed
+   * subtrees, enums, and unions (see
+   * {@link computeAsyncCancelFinalizerLines} for the rationale).
+   *
+   * @returns `true` iff at least one finalize call was written.
+   */
+  private emitCancelDropForType(
+    emitter: CEmitter,
+    place: Place,
+    typeId: TypeId,
+    depth: number,
+  ): boolean {
+    if (depth > 64) {
+      return false;
+    }
+    const repr: TypeRepr = this.interner.resolve(typeId);
+    if (repr.kind === "Error" || repr.kind === "Never" || repr.kind === "Void") {
+      return false;
+    }
+    if (repr.kind === "Task" || this.expr.isTaskTypeId(typeId)) {
+      return false;
+    }
+    const nominalDefIdRes: LookupResult<DefId> = this.nominalDefIdOf(repr);
+    if (nominalDefIdRes.ok) {
+      const entry = this.finalizerMethods.get(nominalDefIdRes.value);
+      if (entry !== undefined) {
+        let mangled: LookupResult<string> =
+          entry.mangled !== null ? ok<string, NotFound>(entry.mangled) : notFound<string>();
+        if (!mangled.ok && this.finalizerNameResolver !== null) {
+          mangled = this.finalizerNameResolver(entry.methodDefId, typeId);
+        }
+        if (mangled.ok) {
+          emitter.appendLine(`${mangled.value}(&(${this.expr.lowerPlace(place)}));`);
+          return true;
+        }
+        return false;
+      }
+    }
+    if (repr.kind === "Struct") {
+      const sig: Signature = this.checker.signatureOf(repr.defId);
+      let any: boolean = false;
+      for (let i: number = sig.fields.length - 1; i >= 0; i -= 1) {
+        const field = sig.fields[i]!;
+        const fieldTypeId: TypeId = this.substituteFieldType(field.ty, repr.defId, repr.args, i);
+        const fieldPlace: Place = {
+          local: place.local,
+          projections: [...place.projections, { kind: "Field", index: i }],
+        };
+        if (this.emitCancelDropForType(emitter, fieldPlace, fieldTypeId, depth + 1)) {
+          any = true;
+        }
+      }
+      return any;
+    }
+    return false;
+  }
+
+  /**
    * Lower a MIR body as an async poll function (Master Plan §17.13).
    *
    * Locals live on the frame pointer `_f`. Env-mapped captures already
@@ -4426,6 +4876,11 @@ export class CStmtLowering {
       asyncIndex,
     );
     bodyStmt.lowerBody(bodyEmitter, site.bodyMir);
+    // Per-suspend-point CANCEL-path finalizer lines (Spec §12.3): must
+    // be computed while `bodyStmt`'s shared expr is still in async-poll
+    // mode so place lowering addresses frame fields (`_f->_lN`).
+    const cancelFinalizerLines: ReadonlyMap<number, readonly string[]> =
+      bodyStmt.computeAsyncCancelFinalizerLines(site.bodyMir);
     this.expr.restoreExprState(savedExprState);
     this.expr.setAsyncPollMode(this.asyncPollMode);
     const pollBodyLines: string[] = bodyEmitter
@@ -4464,6 +4919,26 @@ export class CStmtLowering {
     const constructName: string = `${mangleAsyncFrameName(asyncIndex)}_construct`;
     if (this.asyncLowering !== null) {
       const vtablePtrRes = this.layout.namedFieldCTypeName(site.taskTypeId, "vtable");
+      // §17.25 opaque shells: a capture or local held by value across a
+      // `Suspend` may be a user `opaque type` whose complete shell is
+      // only emitted into its defining module's TU; this frame needs it
+      // in its own TU ahead of the frame struct.
+      const preFrameTypedefs: AsyncPreFrameTypedef[] = [];
+      const shellSeen: Set<string> = new Set();
+      const collectShell = (tid: TypeId): void => {
+        const shellRes = this.layout.opaqueShellTypedefFor(tid);
+        if (shellRes.ok && !shellSeen.has(shellRes.value.cTypeName)) {
+          shellSeen.add(shellRes.value.cTypeName);
+          preFrameTypedefs.push(shellRes.value);
+        }
+      };
+      for (const cap of site.captures) {
+        collectShell(cap.typeId);
+      }
+      for (const local of site.bodyMir.locals) {
+        collectShell(local.type);
+      }
+      collectShell(site.resultTypeId);
       const asyncSite: AsyncSite = {
         asyncIndex,
         resultTypeName: frameResultTypeName,
@@ -4473,6 +4948,8 @@ export class CStmtLowering {
         states: collected.states,
         pollBodyLines,
         deferLines: this.panic.getDeferredStatements(),
+        cancelFinalizerLines,
+        preFrameTypedefs,
         constructorCName: constructName,
         taskCTypeName: taskLayout.cTypeName,
         vtablePtrCTypeName: vtablePtrRes.ok ? vtablePtrRes.value : "const aster_task_vtable_t*",
@@ -4961,9 +5438,14 @@ export class CStmtLowering {
    * (`_aster_pkg__T` is `static const`) — the same idiom the string
    * literal span lowering uses. Reads through the pointer observe the
    * identical value; writes through it are unrepresentable (the borrow
-   * checker rejects mutable borrows of `const` items). The materialized
-   * local keeps its Assign; when the rewrite leaves it unread the
-   * cleanup's dead-local elimination removes it.
+   * checker rejects mutable borrows of `const` items). Since FIX-82,
+   * MirCleanup's const-item materialization retargeting pass rewrites
+   * qualifying borrows to synthesized global-alias locals *before*
+   * cleanup's dead-local elimination, so the materialized copy is
+   * typically already gone by the time lowering runs; this path
+   * remains as the lowering mechanism for those aliases (and as a
+   * fallback for any candidate pattern the MIR pass conservatively
+   * skips).
    *
    * @param emitter  - The C emitter to write to.
    * @param dest     - The borrow/Ref destination place.
@@ -5660,7 +6142,15 @@ export class CStmtLowering {
         const unwindKey = `${this.defId}::${unwind}`;
         const errLocalId = this.checker.unwindScrutinees.get(unwindKey);
         if (errLocalId !== undefined) {
-          const errLocalName = mangleLocalName(errLocalId, this.localNames.get(errLocalId) ?? null);
+          // Address the error local through `lowerPlace` so the
+          // enclosing lowering mode picks the correct storage form:
+          // `_f->_lN` frame access inside an async poll body (a bare
+          // `_lN` names no storage there — the local is a frame field
+          // and the poll body may resume in a different stack
+          // context), plain `_lN` stack local in a synchronous
+          // function.
+          const errLocalPlace: import("../mir/MirNodes").Place = mirPlace(errLocalId as LocalId);
+          const errLocalName: string = this.expr.lowerPlace(errLocalPlace);
           emitter.appendLine(
             `memcpy(&${errLocalName}, &${resTemp}._err, sizeof(${resTemp}._err));`,
           );
@@ -6254,9 +6744,14 @@ export class CStmtLowering {
     const vtInits: string[] = [];
     for (let i: number = 0; i < anyRepr.interfaces.length; i++) {
       const ifaceDefId: DefId = anyRepr.interfaces[i]!.defId;
+      // Pass the existential's concrete interface instance arguments so
+      // a GENERIC interface registers/demands its per-instance vtable
+      // (§17.8 / §19 argument-fingerprinted names); non-generic
+      // interfaces carry no arguments and resolve exactly as before.
       const vtableNameRes: LookupResult<string> = this.vtableBuilder.vtableInstanceName(
         concreteDefId,
         ifaceDefId,
+        anyRepr.interfaces[i]!.args,
       );
       if (!vtableNameRes.ok) {
         return notFound<string>();
@@ -6266,7 +6761,7 @@ export class CStmtLowering {
       vtInits.push(`.${fieldName} = &${vtableName}`);
     }
     const existLayout = this.layout.layoutOf(this.interner.intern(anyRepr));
-    // Materialize a stack temporary for the fat pointer. When the
+    // Materialize a temporary for the fat pointer. When the
     // argument is already a pointer, use it as `_data`; otherwise
     // take its address (the concrete value must be an lvalue — call
     // results are already stored in MIR locals before being passed).
@@ -6275,6 +6770,26 @@ export class CStmtLowering {
     }
     const tempName: string = `_exist_${this.existentialTempCounter}`;
     this.existentialTempCounter += 1;
+    if (this.asyncPollMode) {
+      // In a poll body the fat pointer must be a COROUTINE-FRAME field:
+      // `ref`/`mut any` parameters receive `&temp`, and a spawned
+      // machine (or any other value held across a `Suspend`) can keep
+      // that pointer past the current poll slice — a poll-function
+      // stack local would dangle at the first `return
+      // ASTER_POLL_PENDING` and hand the child machine a dead stack
+      // slot (same rationale as the closure env's frame allocation,
+      // §17.7). The field is appended to `extraAsyncFrameFields` and
+      // merged into the site's `frameFields` by the async-site
+      // registration.
+      this.extraAsyncFrameFields.push({ cTypeName: existLayout.cTypeName, fieldName: tempName });
+      emitter.appendLine(
+        `_f->${tempName} = (${existLayout.cTypeName}){ ._data = (void*)(${dataExpr}), ${vtInits.join(", ")} };`,
+      );
+      if (wantsPointer) {
+        return ok<string, NotFound>(`&(_f->${tempName})`);
+      }
+      return ok<string, NotFound>(`_f->${tempName}`);
+    }
     emitter.appendLine(
       `${existLayout.cTypeName} ${tempName} = { ._data = (void*)(${dataExpr}), ${vtInits.join(", ")} };`,
     );
@@ -6391,6 +6906,19 @@ export class CStmtLowering {
     // copies it without a cast; the vtable fields have identical
     // pointee types on both sides (same interface DefId → same
     // vtable typedef), so no casts there either.
+    if (this.asyncPollMode) {
+      // Frame storage in poll bodies — a sliced fat pointer handed to
+      // a `ref`/`mut any` parameter can be captured across a `Suspend`
+      // by the callee machine; see the concrete-coercion comment above.
+      this.extraAsyncFrameFields.push({ cTypeName: existLayout.cTypeName, fieldName: tempName });
+      emitter.appendLine(
+        `_f->${tempName} = (${existLayout.cTypeName}){ ._data = ${srcPrefix}_data, ${vtInits.join(", ")} };`,
+      );
+      if (wantsPointer) {
+        return ok<string, NotFound>(`&(_f->${tempName})`);
+      }
+      return ok<string, NotFound>(`_f->${tempName}`);
+    }
     emitter.appendLine(
       `${existLayout.cTypeName} ${tempName} = { ._data = ${srcPrefix}_data, ${vtInits.join(", ")} };`,
     );
@@ -6550,9 +7078,13 @@ export class CStmtLowering {
     const vtInits: string[] = [];
     for (let i: number = 0; i < destRepr.interfaces.length; i++) {
       const ifaceDefId: DefId = destRepr.interfaces[i]!.defId;
+      // Concrete instance arguments demand the per-instance vtable for
+      // generic interfaces (see coerceToExistential's parallel note);
+      // non-generic interfaces resolve exactly as before.
       const vtableNameRes: LookupResult<string> = this.vtableBuilder.vtableInstanceName(
         concreteDefIdRes.value,
         ifaceDefId,
+        destRepr.interfaces[i]!.args,
       );
       if (!vtableNameRes.ok) {
         return notFound<boolean>();

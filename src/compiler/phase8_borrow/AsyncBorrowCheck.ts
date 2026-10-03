@@ -435,6 +435,18 @@ export class AsyncBorrowCheck {
    * to a Call whose callee resolves to the `spawn` intrinsic; the
    * spawned task's argument (if a `Use` place) is the captured value
    * whose liveness region must not already be invalidated.
+   *
+   * The authoritative capture surface is the lowering's
+   * {@link spawnCaptureSites} metadata (Spec §12.2): each site's
+   * `captures` records the PARENT places the spawn's borrow emissions
+   * captured. The scan must match invalidated loans against those
+   * parent places — the Call's machine-temp operand local never carries
+   * loans, so an operand-only scan is unreachable from real source (a
+   * move-under-loan fires E0701 first and the loan's place is the
+   * captured parent local, not the fresh task temp). Sites recorded
+   * without a linked Call instruction (defensive) are still scanned:
+   * the invalidation fact is about the captured region, not the call
+   * shape.
    */
   private scanSpawnCaptures(): void {
     for (const block of this.body.blocks) {
@@ -450,6 +462,16 @@ export class AsyncBorrowCheck {
           continue;
         }
         this.recordSpawnCapture(arg0.place, instr.span ?? this.asyncContext.span);
+      }
+    }
+    // §12.2 authority: the lowering's capture records. Every capture
+    // place of every spawn site is checked against the loan tracker's
+    // FULL loan list (invalidated loans are removed from the live set,
+    // so liveness queries cannot observe them — recordSpawnCapture
+    // scans allLoans instead).
+    for (const site of this.spawnCaptureSites) {
+      for (const cap of site.captures) {
+        this.recordSpawnCapture(cap.place, site.span);
       }
     }
   }

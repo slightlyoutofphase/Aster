@@ -8,13 +8,8 @@
 
 module test.comprehensive_good_code_part_two
 
-use core.{Text, Bytes, Span, Bool, Char, Maybe, Task, Finalizer}
+use core.{Text, Bytes, Span, Bool, Char, Finalizer}
 use core.meta_ast.{TypeNode}
-use std.IOError
-
-// Mock async shield capability
-pub struct AsyncShield do end
-pub fun async_shield() -> AsyncShield = AsyncShield {}
 
 // ============================================================================
 // 1. LEXICAL AND LITERAL FEATURES
@@ -186,44 +181,14 @@ pub fun demo_memory_layouts(u: mut ResourceUnion) do
 end
 
 // ============================================================================
-// 7. STRUCTURED CONCURRENCY AND ASYNC SYSTEMS
+// 7. REMOVED ASYNC DEMOS
+// (The early revisions of this suite carried async demo sections whose
+// bodies were unreachable: `main` returned without spawning any task, so
+// every shape below compiled but never executed. The async system is now
+// covered by the executed, stdout-pinned `task_smoke_test` and
+// `codegen_semantics_smoke` packages.)
+
 // ============================================================================
-
-async fun do_background_work() -> U32 do
-    42_u32
-end
-
-async fun demo_async_features() raises IOError do
-    // Localized non-moving async block:
-    // Captures 'local_val' from the parent stack frame by shared reference,
-    // which remains sound because local_task's liveness is bound to this frame.
-    let local_var = 100_u32
-    let local_task = spawn async do
-        let temp = local_var + 1_u32
-    end
-
-    // Explicit asynchronous cancellation
-    let task = spawn do_background_work()
-    
-    if true then
-        // Initiates a cooperative async unwind
-        await task.cancel()
-    else
-        let val = await task
-    end
-
-    // Async Shielding Block:
-    // Guarantees that execution inside the block cannot be interrupted
-    // by parent task cancellation signals.
-    let shield_cap = async_shield()
-    with shield_cap do
-        let vital_task = spawn do_background_work()
-        let res = await vital_task
-    end
-
-    await local_task
-end
-
 // ============================================================================
 // 8. COMPILE-TIME METAPROGRAMMING INTROSPECTION (size_of & align_of)
 // ============================================================================

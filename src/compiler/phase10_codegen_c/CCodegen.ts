@@ -118,6 +118,7 @@ import {
   collectAsyncSuspendStates,
   mirBodyHasSuspend,
   type AsyncFrameField,
+  type AsyncPreFrameTypedef,
   type AsyncSite,
 } from "./CAsyncLowering";
 import { getSharedIntrinsicRegistry } from "./IntrinsicRegistry";
@@ -1938,6 +1939,17 @@ export class CCodegen {
    * unreferenced `extern` declaration costs nothing and keeps the
    * header stable).
    *
+   * The walk is fold-aware: the driver completes the CTFE fold
+   * fixpoint (collect → `ctfe_eval` → install) BEFORE `run()`, so a
+   * `const fun` call site whose fold key is present in the final
+   * results is known to be rewritten into a constant before emission
+   * and contributes no call edge. Without this, a `const fun` whose
+   * every runtime caller was folded would still appear reachable via
+   * its pre-fold call sites and its dead C body would be emitted.
+   * The per-block constant environment mirrors
+   * {@link collectConstFunFoldCandidates} so chained folds decide
+   * identically in both walks.
+   *
    * @returns The reachable function DefIds (as raw numbers).
    */
   private computeRuntimeReachableFunctions(): Set<number> {
@@ -1949,17 +1961,65 @@ export class CCodegen {
         queue.push(id);
       }
     };
+    const isFoldableGRef = (defId: DefId): boolean => {
+      const entry: SymbolEntry | undefined = this.defTable.lookup(defId);
+      if (entry === undefined) {
+        return false;
+      }
+      return isFoldableGlobalRefConst(defId, entry.kind);
+    };
+    const globalRefEdge: (op: Operand) => void = (op: Operand): void => {
+      if (op.kind === "Const" && op.value.kind === "GlobalRef") {
+        const calleeEntry: SymbolEntry | undefined = this.defTable.lookup(op.value.defId);
+        if (calleeEntry !== undefined && calleeEntry.kind === "function") {
+          pushFn(op.value.defId);
+        }
+      }
+    };
     const walkBody: (body: MirBody) => void = (body: MirBody): void => {
-      for (const block of body.blocks) {
-        for (const instr of block.instructions) {
-          this.walkInstrForGlobalRef(instr, (op: Operand): void => {
-            if (op.kind === "Const" && op.value.kind === "GlobalRef") {
-              const calleeEntry: SymbolEntry | undefined = this.defTable.lookup(op.value.defId);
-              if (calleeEntry !== undefined && calleeEntry.kind === "function") {
-                pushFn(op.value.defId);
-              }
-            }
-          });
+      // Fold-aware call edges: a `const fun` call whose fold key is
+      // present in the final fold results is rewritten to a constant
+      // before any body is emitted (applyConstFunFolds), so it
+      // contributes no runtime call edge. The per-block constant
+      // environment mirrors collectConstFunFoldCandidates exactly, so
+      // chained folds (`var a = g(1); var b = f(a);`) decide the same
+      // way here as they do at emission. With no folds installed the
+      // environment is skipped entirely and every GlobalRef stays an
+      // edge (the pre-fold-machinery behavior).
+      const inEnvs: Map<number, BlockConstEnv> | undefined =
+        this.constFunFoldResults.size > 0
+          ? computeBlockInEnvs(
+              body,
+              (defId: DefId): boolean => this.isFoldableConstFunCallee(defId),
+              isFoldableGRef,
+              this.constFunFoldConstants,
+            )
+          : undefined;
+      for (let bi: number = 0; bi < body.blocks.length; bi += 1) {
+        const env: BlockConstEnv | undefined =
+          inEnvs !== undefined ? (inEnvs.get(bi) ?? new BlockConstEnv()).copy() : undefined;
+        for (const instr of body.blocks[bi]!.instructions) {
+          let callFoldedAway: boolean = false;
+          if (instr.kind === "Call" && env !== undefined) {
+            const keyRes: Result<string, string> = constFunCallFoldKey(
+              instr,
+              env,
+              (defId: DefId): boolean => this.isFoldableConstFunCallee(defId),
+              isFoldableGRef,
+            );
+            callFoldedAway = keyRes.ok && this.constFunFoldResults.has(keyRes.value);
+          }
+          if (!callFoldedAway) {
+            this.walkInstrForGlobalRef(instr, globalRefEdge);
+          }
+          if (env !== undefined) {
+            env.observe(
+              instr,
+              (defId: DefId): boolean => this.isFoldableConstFunCallee(defId),
+              isFoldableGRef,
+              this.constFunFoldConstants,
+            );
+          }
         }
       }
     };
@@ -3488,7 +3548,19 @@ export class CCodegen {
             }
             break;
           case "Any":
-            // Existential types don't have inner typedefs to emit.
+            // Existential types have one inner typedef dependency: a
+            // GENERIC interface instance (`any Source[U32]`) references
+            // its per-instance vtable typedef (§19 argument-fingerprinted
+            // name), so that typedef must exist before the existential
+            // struct is read. Emitted here (and deduplicated through the
+            // layout's emitted set) so every walk that reaches the
+            // existential — workspace-header signature walks and
+            // per-TU local walks alike — carries the definition.
+            for (const iface of repr.interfaces) {
+              if (iface.args.length > 0) {
+                this.vtableBuilder.emitInstanceVtableTypedef(emitter, iface.defId, iface.args);
+              }
+            }
             break;
           case "Primitive":
           case "Never":
@@ -3882,6 +3954,22 @@ export class CCodegen {
       }
     }
     return false;
+  }
+
+  /**
+   * Whether `defId` denotes a top-level `constant` (immutable const item)
+   * DefTable entry. Used as the safety predicate for the MirCleanup
+   * const-item materialization retargeting pass: `Constant(GlobalRef)`
+   * MIR operands also encode statically resolved direct callees (Phase 7
+   * item 1), so only `constant` entries may be treated as item
+   * references.
+   *
+   * @param defId - The DefId to classify.
+   * @returns `true` when the entry exists and is a `constant`.
+   */
+  private isConstItemDefId(defId: DefId): boolean {
+    const entry: SymbolEntry | undefined = this.defTable.lookup(defId);
+    return entry !== undefined && entry.kind === "constant";
   }
 
   /**
@@ -4674,6 +4762,8 @@ export class CCodegen {
         this.interner,
         this.layout,
         this.checker,
+        undefined,
+        (id: DefId) => this.isConstItemDefId(id),
       );
       const cleanedFunc: MirFunction = { ...mirFunc, body: cleanedBody };
       // Dry-run: no E0901 reporter. Demand mono so nested generic calls
@@ -4788,6 +4878,8 @@ export class CCodegen {
           this.interner,
           this.layout,
           this.checker,
+          undefined,
+          (id: DefId) => this.isConstItemDefId(id),
         );
         const cleanedFunc: MirFunction = { ...mono.mir, body: cleanedBody };
         const expr: CExprLowering = new CExprLowering(
@@ -5601,6 +5693,7 @@ export class CCodegen {
       this.layout,
       this.checker,
       captureIds,
+      (id: DefId) => this.isConstItemDefId(id),
     );
     if (this.checker.isAsyncFunction(defId) || mirBodyHasSuspend(cleanedBody)) {
       if (!this.checker.isAsyncFunction(defId)) {
@@ -5856,6 +5949,7 @@ export class CCodegen {
       this.layout,
       this.checker,
       this.mergeCaptureLocalIds(mono.closureSites, mono.asyncBlockSites),
+      (id: DefId) => this.isConstItemDefId(id),
     );
     if (this.checker.isAsyncFunction(mono.sourceDefId) || mirBodyHasSuspend(cleanedBodyEarly)) {
       if (!this.checker.isAsyncFunction(mono.sourceDefId)) {
@@ -6018,6 +6112,7 @@ export class CCodegen {
       this.layout,
       this.checker,
       this.mergeCaptureLocalIds(mono.closureSites, mono.asyncBlockSites),
+      (id: DefId) => this.isConstItemDefId(id),
     );
     emitter.appendBlank();
     emitter.appendComment(
@@ -6977,6 +7072,15 @@ export class CCodegen {
     );
     const bodyEmitter: CEmitter = new CEmitter();
     stmt.lowerBody(bodyEmitter, body);
+    // Per-suspend-point CANCEL-path finalizer lines (Spec §12.3): the
+    // shared `_cancel_N` tail only runs user defers, so frame locals
+    // with Finalizer conformances live at a cancellation point never
+    // reach their normal-path MIR Drop sites. Computed here — the only
+    // place with finalizer-method/layout knowledge — while `stmt`'s
+    // expr is still in async-poll mode (place lowering must address
+    // frame fields `_f->_lN`).
+    const cancelFinalizerLines: ReadonlyMap<number, readonly string[]> =
+      stmt.computeAsyncCancelFinalizerLines(body);
     // Closure env structs created inside this poll body were allocated
     // on the FRAME (they must survive suspends — a poll-function stack
     // local would dangle at the first `return ASTER_POLL_PENDING`);
@@ -7002,11 +7106,46 @@ export class CCodegen {
       states: collected.states,
       pollBodyLines,
       deferLines: panic.getDeferredStatements(),
+      cancelFinalizerLines,
+      preFrameTypedefs: this.asyncPreFrameTypedefs(body, payloadTid),
       constructorCName,
       taskCTypeName,
       vtablePtrCTypeName,
     };
     this.asyncLowering.registerAsync(site);
+  }
+
+  /**
+   * Complete §17.25 opaque shells for every frame field (and the
+   * `_result` payload) of one async site, for by-value `opaque type`
+   * members. The shared workspace header carries only the incomplete
+   * forward declaration of an `opaque type`; the complete shell lives in
+   * the defining module's TU, so a frame embedding the opaque by value
+   * needs the shell emitted into its own TU ahead of the frame struct
+   * (see `CAsyncLowering.emitSite`).
+   *
+   * @param body       - The async MIR body (parameters plus locals).
+   * @param payloadTid - The machine's `_result` payload TypeId.
+   * @returns Deduplicated shell entries in first-use order.
+   */
+  private asyncPreFrameTypedefs(
+    body: MirBody,
+    payloadTid: TypeId,
+  ): readonly AsyncPreFrameTypedef[] {
+    const out: AsyncPreFrameTypedef[] = [];
+    const seen: Set<string> = new Set();
+    const collect = (tid: TypeId): void => {
+      const shellRes = this.layout.opaqueShellTypedefFor(tid);
+      if (shellRes.ok && !seen.has(shellRes.value.cTypeName)) {
+        seen.add(shellRes.value.cTypeName);
+        out.push(shellRes.value);
+      }
+    };
+    for (const local of body.locals) {
+      collect(local.type);
+    }
+    collect(payloadTid);
+    return out;
   }
 
   /**

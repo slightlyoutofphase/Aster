@@ -482,6 +482,28 @@ export class CExprLowering {
   }
 
   /**
+   * Whether `typeId` is the `@repr(C)` `core::Waker` struct whose layout
+   * Spec §13.2 / Master Plan §17.13 mandate to be identical to the
+   * executor's `aster_waker_t` (aster_executor.h). Only this pair — and
+   * no other struct type — may cross an `extern "C"` boundary through the
+   * common-initial-sequence reinterpretation emitted by the extern-call
+   * lowering.
+   *
+   * @param typeId - Candidate type.
+   * @returns `true` iff the type is the executor-mirrored Waker struct.
+   */
+  private isCoreWakerTypeId(typeId: TypeId): boolean {
+    const repr: TypeRepr = this.interner.resolve(typeId);
+    if (repr.kind !== "Struct" && repr.kind !== "Opaque") {
+      return false;
+    }
+    const entry: SymbolEntry | undefined = this.defTable.lookup(repr.defId);
+    return (
+      entry !== undefined && entry.name === "Waker" && this.modulePathOf(repr.defId) === "core"
+    );
+  }
+
+  /**
    * Report a fatal Phase 10 ICE. Statement lowering uses this so a
    * dropped value or type-mismatch hole cannot continue as `{0}`/`NULL`.
    *
@@ -1197,6 +1219,44 @@ export class CExprLowering {
   }
 
   /**
+   * Fold a subslice span length to a compile-time literal.
+   *
+   * When both range endpoints are `Const` `Int` operands with
+   * `0 <= from <= to < bound` (the same admissibility region the
+   * bounds checks fold under), the runtime `(to - from)` length
+   * subtraction is a compile-time constant and is rendered as a
+   * plain unsigned literal (e.g. `1U`), matching the bound-literal
+   * style of the folded index. Returns `undefined` when any endpoint
+   * is non-constant, out of the admissible region, or in the
+   * wrapping `from > to` case whose unsigned-difference behavior the
+   * runtime subtraction must preserve.
+   *
+   * @param from  - The range's lower endpoint operand.
+   * @param to    - The range's upper endpoint operand (exclusive).
+   * @param bound - The exclusive upper bound the endpoints are
+   *                validated against (`arrayLen + 1`).
+   * @returns `ok` with the folded length literal, or `NotFound` when
+   *          any endpoint is non-constant, out of the admissible
+   *          region, or in the wrapping `from > to` case whose
+   *          unsigned-difference behavior the runtime subtraction
+   *          must preserve.
+   */
+  private foldedSubsliceLen(from: Operand, to: Operand, bound: bigint): LookupResult<string> {
+    if (from.kind !== "Const" || from.value.kind !== "Int") {
+      return notFound<string>();
+    }
+    if (to.kind !== "Const" || to.value.kind !== "Int") {
+      return notFound<string>();
+    }
+    const fromValue: bigint = from.value.value;
+    const toValue: bigint = to.value.value;
+    if (fromValue < 0n || fromValue > toValue || toValue >= bound) {
+      return notFound<string>();
+    }
+    return ok<string, NotFound>(`${toValue - fromValue}U`);
+  }
+
+  /**
    * Apply a single projection to a C expression, tracking the
    * projected type through the projection chain.
    *
@@ -1560,8 +1620,23 @@ export class CExprLowering {
               `${arrayLen} + 1`,
               subsliceBound,
             );
+            // When both range bounds are compile-time integers inside
+            // `[0, N]` with `from <= to`, the span length is
+            // compile-time too: emit the folded literal instead of the
+            // runtime `(to - from)` subtraction. `from > to` keeps the
+            // runtime subtraction (the bounds check admits both
+            // endpoints in `[0, N]`, and the wrapping behavior of the
+            // unsigned difference is then observable).
+            const foldedLenRes: LookupResult<string> = this.foldedSubsliceLen(
+              proj.from,
+              proj.to,
+              subsliceBound,
+            );
+            const lenPart: string = foldedLenRes.ok
+              ? foldedLenRes.value
+              : `(${checkedTo} - ${checkedFrom})`;
             return {
-              expr: `((${spanType}){ .data_ptr = &${dataAccess}[${checkedFrom}], .len = (${checkedTo} - ${checkedFrom}) })`,
+              expr: `((${spanType}){ .data_ptr = &${dataAccess}[${checkedFrom}], .len = ${lenPart} })`,
               projectedType: this.interner.intern({ kind: "Span", elem: innerRepr.elem }),
             };
           }
@@ -4269,7 +4344,29 @@ export class CExprLowering {
       if (this.checker.isExternFunction(calleeDefId)) {
         const externEntry: SymbolEntry | undefined = this.defTable.lookup(calleeDefId);
         const externName: string = externEntry !== undefined ? externEntry.name : "extern_unknown";
-        return `${externName}(${args.join(", ")})`;
+        // Spec §13.2 / Master Plan §17.13 ABI-mirror conversion: the
+        // executor's C prototypes (aster_executor.h) take `aster_waker_t`
+        // by value, while the Aster-side declaration names the `@repr(C)`
+        // `core::Waker` struct. The two layouts are spec-mandated to be
+        // identical (same field sequence; `wake_fn`'s parameter tag is the
+        // only nominal difference), so the argument crosses the boundary
+        // through a common-initial-sequence reinterpretation of a
+        // by-value temporary. Without this, gcc rejects the direct call
+        // ("incompatible type for argument") because the visible C
+        // prototype's parameter type differs nominally from the emitted
+        // argument type.
+        const mirroredArgs: string[] = args.map((arg: string, i: number): string => {
+          const argTid: TypeId | undefined = argTypeIds !== undefined ? argTypeIds[i] : undefined;
+          if (argTid === undefined) {
+            return arg;
+          }
+          if (!this.isCoreWakerTypeId(argTid)) {
+            return arg;
+          }
+          const wakerCType: string = this.layout.layoutOf(argTid).cTypeName;
+          return `({ ${wakerCType} _aw = (${arg}); (*(aster_waker_t*)(void*)&_aw); })`;
+        });
+        return `${externName}(${mirroredArgs.join(", ")})`;
       }
       const entry: SymbolEntry | undefined = this.defTable.lookup(calleeDefId);
       if (entry !== undefined) {

@@ -3,12 +3,19 @@ module codegen_semantics_smoke
 use std.{println}
 
 use core.{
+    Task,
+    Maybe,
+    Waker,
+    PollResult,
+    Finalizer,
     MutBypass,
     MemoryOrder,
+    cancel_shield,
     unsafe_detach,
     aster_atomic_load_bool,
     aster_atomic_store_bool,
     aster_atomic_load_usize,
+    aster_atomic_store_usize,
     aster_atomic_fetch_add_usize,
     aster_thread_yield
 }
@@ -16,8 +23,9 @@ use core.{
 // Expected stdout:
 //
 //   10331142550104
+//   1010101010101
 //
-// Checksum components, base 100:
+// First-line checksum components, base 100 (original semantics test):
 //
 //   t_one       = 10
 //   t_gate      = 33
@@ -26,8 +34,29 @@ use core.{
 //   err_bad     = 55
 //   t_detach    = 1
 //   branch_val  = 4
+//
+// Second-line checksum components, base 100 (async-coverage extension,
+// in fold order):
+//
+//   t_shield     = 1  (cancellation shield scopes unwinds to unshielded awaits)
+//   t_fin_cancel = 1  (Finalizer-conforming local finalizes on the cancel path)
+//   t_anon       = 1  (anonymous spawn block captures parent frame by reference)
+//   t_actor      = 1  (actor: existential receiver + move-async machine + while-let await)
+//   t_span       = 1  (mut Span captured across spawn; write observed after join)
+//   t_poll       = 1  (manual Task.poll/Waker driving: pending then ready)
+//   t_gen        = 1  (generic-interface existentials: two instantiations each of
+//                     a Task[Maybe[T]]-returning and a value-returning interface)
 
 var static DETACHED_DONE: Usize = 0_usize
+
+// Async-coverage extension statics. The mailbox protocol uses three
+// hand-off slots (message-present, closed, payload) plus the actor's
+// published total; the cancellation-finalizer probe uses one counter.
+var static FIN_CANCEL_COUNT: Usize = 0_usize
+var static MB_HAS: Usize = 0_usize
+var static MB_CLOSED: Usize = 0_usize
+var static MB_PAYLOAD: Usize = 0_usize
+var static ACTOR_TOTAL: Usize = 0_usize
 
 // ============================================================================
 // Minimal atomic wrappers
@@ -312,8 +341,551 @@ async fun branch_loop(a: I32) -> I32 do
 end
 
 // ============================================================================
-// Orchestration
+// Async-coverage extension: static accessors (single unsafe boundary each)
 // ============================================================================
+
+fun ext_load(target: ptr Usize) -> Usize do
+    unsafe do
+        aster_atomic_load_usize(target, MemoryOrder.seq_cst.to_i32())
+    end
+end
+
+fun ext_store(target: ptr Usize, v: Usize) do
+    unsafe do
+        aster_atomic_store_usize(target, v, MemoryOrder.seq_cst.to_i32())
+    end
+end
+
+fun fin_cancel_addr() -> ptr Usize do
+    unsafe do
+        addr(FIN_CANCEL_COUNT) as ptr Usize
+    end
+end
+
+fun mb_has_addr() -> ptr Usize do
+    unsafe do
+        addr(MB_HAS) as ptr Usize
+    end
+end
+
+fun mb_closed_addr() -> ptr Usize do
+    unsafe do
+        addr(MB_CLOSED) as ptr Usize
+    end
+end
+
+fun mb_payload_addr() -> ptr Usize do
+    unsafe do
+        addr(MB_PAYLOAD) as ptr Usize
+    end
+end
+
+fun actor_total_addr() -> ptr Usize do
+    unsafe do
+        addr(ACTOR_TOTAL) as ptr Usize
+    end
+end
+
+// ============================================================================
+// Async-coverage extension 1: cancellation shield scoping (Spec §12.3)
+// ============================================================================
+//
+// The worker spends its whole life inside a `with cancel_shield()` block
+// after signaling `started`. The parent observes `started`, then cancels:
+// the cancel flag is therefore armed while the machine is provably inside
+// its 50-tick shielded loop. Shielding suppresses the cancellation checks
+// at those await points (and the executor routes every pickup through the
+// machine's own checks), so the shielded machine must run to NORMAL
+// completion: all 50 ticks land, `finished` is stored, and the defer must
+// observe the finished flag and leave `unwound` clear. Without the shield
+// the cancel unwinds the machine mid-loop (work stalls, unwound is set).
+
+fun shield_mark_unwound(finished: ref AtomicFlag, unwound: ref AtomicFlag) do
+    if finished.load() == false then
+        unwound.store(true)
+    end
+end
+
+async fun shield_worker(
+    started: ref AtomicFlag,
+    work: ref AtomicCounter,
+    finished: ref AtomicFlag,
+    unwound: ref AtomicFlag
+) -> U32 do
+    defer shield_mark_unwound(finished, unwound)
+
+    started.store(true)
+
+    var i: Usize = 0_usize
+
+    with cancel_shield() do
+        while i < 50_usize do
+            await yield_tick()
+            work.inc_discard()
+            i += 1
+        end
+    end
+
+    finished.store(true)
+    7_u32
+end
+
+// ============================================================================
+// Async-coverage extension 2: Finalizer on the cancellation path (§12.3)
+// ============================================================================
+//
+// `FinProbeCancel` is constructed before the first await and stays live
+// across every suspension. Cancelling the task unwinds at an await, and
+// the cancel path must run the frame local's finalize exactly once —
+// observed externally through the atomic counter.
+
+pub struct FinProbeCancel do
+    payload: U64
+end
+
+conform FinProbeCancel to Finalizer do
+    fun finalize(self: mut Self) do
+        unsafe do
+            let _old: Usize = aster_atomic_fetch_add_usize(
+                fin_cancel_addr(),
+                1_usize,
+                MemoryOrder.seq_cst.to_i32()
+            )
+        end
+    end
+end
+
+async fun cancel_finalizer_worker(
+    started: ref AtomicFlag,
+    ticks: ref AtomicCounter
+) -> U32 do
+    let probe = FinProbeCancel { payload: 5_u64 }
+
+    started.store(true)
+
+    var i: Usize = 0_usize
+    while i < 100000_usize do
+        await yield_tick()
+        ticks.inc_discard()
+        i += 1
+    end
+
+    9_u32
+end
+
+// ============================================================================
+// Async-coverage extension 3: anonymous non-moving spawn block (§12.2)
+// ============================================================================
+//
+// The spawned block captures `flag` (a reference into the caller's frame)
+// and `local_val` without moving either; the task's liveness is bounded by
+// this frame because the block is awaited before return. The store into
+// the caller-owned flag makes the capture observable.
+
+async fun anon_block_worker(flag: ref AtomicFlag) -> U32 do
+    let local_val = 100_u32
+
+    let lt = spawn async do
+        if local_val == 100_u32 then
+            flag.store(true)
+        end
+    end
+
+    await lt
+    1_u32
+end
+
+// ============================================================================
+// Async-coverage extension 4: actor over an existential receiver (§12.4)
+// ============================================================================
+//
+// The actor loop is a `move async` state machine that exclusively owns
+// its accumulated state, receives through an `any MailboxReceiver`
+// existential (dynamic dispatch to the conforming implementation, which
+// itself returns a dormant `Task[Maybe[Usize]]` machine), and consumes
+// messages with `while let some(msg) = await rx.recv()`. Closing the
+// mailbox yields `none`, the loop ends, and the state is published
+// through the atomic slot. The parent feeds three messages (waiting for
+// each to be consumed before sending the next) and then closes.
+
+interface MailboxReceiver do
+    fun recv(self: mut Self) -> Task[Maybe[Usize]]
+end
+
+pub struct StaticMailbox do
+    pub marker: U8
+end
+
+pub struct ActorState do
+    pub count: Usize
+end
+
+async fun mailbox_recv_once() -> Maybe[Usize] do
+    var spins: Usize = 0_usize
+
+    while ext_load(mb_has_addr()) == 0_usize and ext_load(mb_closed_addr()) == 0_usize and spins < 1000000_usize do
+        await yield_tick()
+        spins += 1
+    end
+
+    if ext_load(mb_has_addr()) == 1_usize then
+        let v: Usize = ext_load(mb_payload_addr())
+        ext_store(mb_has_addr(), 0_usize)
+        Maybe[Usize].some(v)
+    else
+        Maybe[Usize].none
+    end
+end
+
+conform StaticMailbox to MailboxReceiver do
+    fun recv(self: mut StaticMailbox) -> Task[Maybe[Usize]] do
+        let _m = self.marker
+        mailbox_recv_once()
+    end
+end
+
+async fun actor_loop(rx: mut any MailboxReceiver) -> Void do
+    let loop_task = spawn move async do
+        var state = ActorState { count: 0_usize }
+
+        while let some(msg) = await rx.recv() do
+            state.count += msg
+        end
+
+        ext_store(actor_total_addr(), state.count)
+    end
+
+    await loop_task
+end
+
+async fun wait_mb_consumed(max_spins: Usize) -> Bool do
+    var spins: Usize = 0_usize
+
+    while ext_load(mb_has_addr()) == 1_usize and spins < max_spins do
+        await yield_tick()
+        spins += 1
+    end
+
+    ext_load(mb_has_addr()) == 0_usize
+end
+
+async fun wait_actor_total(max_spins: Usize) -> Bool do
+    var spins: Usize = 0_usize
+
+    while ext_load(actor_total_addr()) == 0_usize and spins < max_spins do
+        await yield_tick()
+        spins += 1
+    end
+
+    ext_load(actor_total_addr()) == 60_usize
+end
+
+// ============================================================================
+// Async-coverage extension 5: mut Span captured across spawn (§12.6)
+// ============================================================================
+//
+// `span_write` takes an exclusive `mut Span[U8]` borrow of the caller's
+// buffer; the spawned task runs eagerly on the executor while the parent
+// is parked at the join. After the join, the parent observes the write.
+
+async fun span_write(data: mut Span[U8]) do
+    data[0] = 255
+end
+
+async fun span_parent() -> U64 do
+    var buffer: [U8; 10] = [0 for move _ in 0..10]
+
+    let task = spawn span_write(mut buffer[0..5])
+
+    await task
+    buffer[0] as U64
+end
+
+// ============================================================================
+// Async-coverage extension 6: manual poll/Waker driving (§12.7)
+// ============================================================================
+//
+// `poll_answer` produces a dormant, unspawned machine: `poll` with a
+// caller-constructed Waker drives it to `ready` in one step (41).
+// `poll_awaiter` spawns a child and awaits it, so the first manual poll
+// observes `pending` (the child has not finished) and repeated polls with
+// cooperative yields drive it to `ready` (42). After a ready poll the
+// machine frame is destroyed by the poll itself; the consuming no-op
+// `cancel` then satisfies the task's linearity without touching storage.
+
+fun nop_wake(w: Waker) do
+    let _w = w
+end
+
+async fun poll_answer() -> U32 do
+    41_u32
+end
+
+async fun poll_awaiter(x: U32) -> U32 do
+    let t = spawn poll_answer()
+    let v: U32 = await t
+    v + x
+end
+
+// ============================================================================
+// Async-coverage extension 7: generic-interface existentials (§6.9.1/§17.8)
+// ============================================================================
+//
+// A GENERIC interface's existential dispatch. `ValueSource[T]`'s `take`
+// returns a dormant `Task[Maybe[T]]` machine (the actor receiver's
+// shape, now parameterized), and `Weight[T]`'s `weight` returns `T` by
+// value. Two instantiations of each interface coexist: `any
+// ValueSource[U32]` and `any ValueSource[U64]` carry per-instance
+// vtables whose `take` slots are the payload-typed task structs
+// (`Task[Maybe[U32]]` vs `Task[Maybe[U64]]` — different C types, so the
+// template vtable cannot serve both), while the `Weight` value slots
+// erase to `void*` and the trampolines union-box the concrete return.
+// The consumers await the dispatched machine / read the dispatched
+// value and the parent verifies both payloads.
+
+interface ValueSource[T] do
+    fun take(self: mut Self) -> Task[Maybe[T]]
+end
+
+interface Weight[T] do
+    fun weight(self: ref Self) -> T
+end
+
+pub struct GenU32Source do
+    pub v: U32
+end
+
+pub struct GenU64Source do
+    pub v: U64
+end
+
+pub struct GenW32 do
+    pub w: U32
+end
+
+pub struct GenW64 do
+    pub w: U64
+end
+
+async fun gen_echo_u32(v: U32) -> Maybe[U32] do
+    Maybe[U32].some(v)
+end
+
+async fun gen_echo_u64(v: U64) -> Maybe[U64] do
+    Maybe[U64].some(v)
+end
+
+conform GenU32Source to ValueSource[U32] do
+    fun take(self: mut GenU32Source) -> Task[Maybe[U32]] do
+        let x = self.v
+        gen_echo_u32(x)
+    end
+end
+
+conform GenU64Source to ValueSource[U64] do
+    fun take(self: mut GenU64Source) -> Task[Maybe[U64]] do
+        let x = self.v
+        gen_echo_u64(x)
+    end
+end
+
+conform GenW32 to Weight[U32] do
+    fun weight(self: ref GenW32) -> U32 do
+        self.w
+    end
+end
+
+conform GenW64 to Weight[U64] do
+    fun weight(self: ref GenW64) -> U64 do
+        self.w
+    end
+end
+
+async fun gen_consume_u32(src: mut any ValueSource[U32]) -> U32 do
+    let task = src.take()
+    let m = await task
+    match m do
+        case some(v) => v
+        case none => 0_u32
+    end
+end
+
+async fun gen_consume_u64(src: mut any ValueSource[U64]) -> U64 do
+    let task = src.take()
+    let m = await task
+    match m do
+        case some(v) => v
+        case none => 0_u64
+    end
+end
+
+fun gen_weight_u32(w: any Weight[U32]) -> U32 do
+    w.weight()
+end
+
+fun gen_weight_u64(w: any Weight[U64]) -> U64 do
+    w.weight()
+end
+
+// ============================================================================
+// Async-coverage extension orchestration
+// ============================================================================
+
+async fun orchestrate_extensions() -> U64 do
+    // ------------------------------------------------------------------
+    // 1. Cancellation shield scoping.
+    // ------------------------------------------------------------------
+    let s_started = AtomicFlag.new(false)
+    let s_finished = AtomicFlag.new(false)
+    let s_unwound = AtomicFlag.new(false)
+    let s_work = AtomicCounter.new(0_usize)
+
+    var s_task = spawn shield_worker(
+        ref s_started,
+        ref s_work,
+        ref s_finished,
+        ref s_unwound
+    )
+
+    let s_started_ok = await wait_flag(ref s_started, 1000000_usize)
+    await s_task.cancel()
+
+    let t_shield: U64 = if s_started_ok and s_work.load() == 50_usize and s_finished.load() == true and s_unwound.load() == false then (1 as U64) else (2 as U64) end
+
+    // ------------------------------------------------------------------
+    // 2. Finalizer on the cancel path.
+    // ------------------------------------------------------------------
+    let f_started = AtomicFlag.new(false)
+    let f_ticks = AtomicCounter.new(0_usize)
+
+    var f_task = spawn cancel_finalizer_worker(ref f_started, ref f_ticks)
+
+    let f_started_ok = await wait_flag(ref f_started, 1000000_usize)
+    await f_task.cancel()
+
+    let fin_total: Usize = ext_load(fin_cancel_addr())
+
+    let t_fin_cancel: U64 = if f_started_ok and fin_total == 1_usize then (1 as U64) else (2 as U64) end
+
+    // ------------------------------------------------------------------
+    // 3. Anonymous non-moving spawn block.
+    // ------------------------------------------------------------------
+    let a_flag = AtomicFlag.new(false)
+
+    let a_res: U32 = await anon_block_worker(ref a_flag)
+
+    let t_anon: U64 = if a_res == (1 as U32) and a_flag.load() then (1 as U64) else (2 as U64) end
+
+    // ------------------------------------------------------------------
+    // 4. Actor: three messages, then close.
+    // ------------------------------------------------------------------
+    let mbx = StaticMailbox { marker: 0_u8 }
+    var m_task = spawn actor_loop(mut mbx)
+
+    ext_store(mb_payload_addr(), 10_usize)
+    ext_store(mb_has_addr(), 1_usize)
+    let c1: Bool = await wait_mb_consumed(1000000_usize)
+
+    ext_store(mb_payload_addr(), 20_usize)
+    ext_store(mb_has_addr(), 1_usize)
+    let c2: Bool = await wait_mb_consumed(1000000_usize)
+
+    ext_store(mb_payload_addr(), 30_usize)
+    ext_store(mb_has_addr(), 1_usize)
+    let c3: Bool = await wait_mb_consumed(1000000_usize)
+
+    ext_store(mb_closed_addr(), 1_usize)
+    let c4: Bool = await wait_actor_total(1000000_usize)
+    let _m_res = await m_task
+
+    let t_actor: U64 = if c1 and c2 and c3 and c4 then (1 as U64) else (2 as U64) end
+
+    // ------------------------------------------------------------------
+    // 5. mut Span across spawn.
+    // ------------------------------------------------------------------
+    let span_val: U64 = await span_parent()
+
+    let t_span: U64 = if span_val == 255_u64 then (1 as U64) else (2 as U64) end
+
+    // ------------------------------------------------------------------
+    // 6. Manual poll/Waker driving.
+    // ------------------------------------------------------------------
+    var pm = poll_awaiter(1_u32)
+    var pwaker = unsafe do
+        Waker {
+            task_ptr: 0 as ptr Void,
+            vtable_ptr: 0 as ptr Void,
+            is_detached: false,
+            generation: 0,
+            wake_fn: nop_wake
+        }
+    end
+
+    var poll_val: U32 = 0_u32
+    var poll_spins: Usize = 0_usize
+
+    while poll_val == 0_u32 and poll_spins < 1000000_usize do
+        match pm.poll(pwaker) do
+            case ready(v) => poll_val = v
+            case pending =>
+                unsafe do
+                    aster_thread_yield()
+                end
+        end
+        poll_spins += 1
+    end
+
+    await pm.cancel()
+
+    var pm2 = poll_answer()
+    var poll_val2: U32 = 0_u32
+
+    match pm2.poll(pwaker) do
+        case ready(v2) => poll_val2 = v2
+        case pending => poll_val2 = 0_u32
+    end
+
+    await pm2.cancel()
+
+    let t_poll: U64 = if poll_val == 42_u32 and poll_val2 == 41_u32 then (1 as U64) else (2 as U64) end
+
+    // ------------------------------------------------------------------
+    // 7. Generic-interface existential dispatch (two instantiations
+    //    each of a task-returning and a value-returning interface).
+    // ------------------------------------------------------------------
+    let g_s32 = GenU32Source { v: 41_u32 }
+    let g_a32: any ValueSource[U32] = g_s32
+    let g_v32: U32 = await gen_consume_u32(mut g_a32)
+
+    let g_s64 = GenU64Source { v: 4400000000_u64 }
+    let g_a64: any ValueSource[U64] = g_s64
+    let g_v64: U64 = await gen_consume_u64(mut g_a64)
+
+    let g_wv32 = GenW32 { w: 7_u32 }
+    let g_ww32: any Weight[U32] = g_wv32
+    let g_g32: U32 = gen_weight_u32(g_ww32)
+
+    let g_wv64 = GenW64 { w: 7700000000_u64 }
+    let g_ww64: any Weight[U64] = g_wv64
+    let g_g64: U64 = gen_weight_u64(g_ww64)
+
+    let t_gen: U64 = if g_v32 == 41_u32 and g_v64 == 4400000000_u64 and g_g32 == 7_u32 and g_g64 == 7700000000_u64 then (1 as U64) else (2 as U64) end
+
+    // ------------------------------------------------------------------
+    // Final extension checksum (base 100).
+    // ------------------------------------------------------------------
+    var acc: U64 = t_shield
+    acc = acc * (100 as U64) + t_fin_cancel
+    acc = acc * (100 as U64) + t_anon
+    acc = acc * (100 as U64) + t_actor
+    acc = acc * (100 as U64) + t_span
+    acc = acc * (100 as U64) + t_poll
+    acc = acc * (100 as U64) + t_gen
+
+    acc
+end
+
+
 
 async fun orchestrate() -> U64 do
     // ------------------------------------------------------------------
@@ -418,5 +990,9 @@ pub fun main() -> I32 do
     let task = spawn orchestrate()
     let total: U64 = await task
     println("{}", total)
+
+    let ext_task = spawn orchestrate_extensions()
+    let ext_total: U64 = await ext_task
+    println("{}", ext_total)
     0_i32
 end

@@ -638,27 +638,52 @@ export function mangleEnumTagName(
  * Mangle an interface's vtable typedef name.
  *
  * Per §17.8, each interface declaration compiles to a static C vtable
- * struct typedef.
+ * struct typedef. A GENERIC interface's per-instance vtable (the
+ * interface's generic parameters substituted with the existential's
+ * concrete type arguments) passes the argument C type names as
+ * `typeArgFingerprints`, producing a distinct typedef per instantiation
+ * (`any Source[U32]` and `any Source[U64]` carry differently-typed
+ * slots — e.g. `Task[Maybe[U32]]` vs `Task[Maybe[U64]]` returns — and
+ * must never share a C struct). Non-generic interfaces (and template
+ * references) keep the unparameterized form.
  *
  * @param modulePath    - The interface's defining module path.
  * @param interfaceName - The interface's source name.
+ * @param typeArgFingerprints - Per-instance argument C type names
+ *        (already-mangled, per §19's raw-fingerprint convention). Empty
+ *        for the unparameterized template form.
  * @returns The mangled vtable typedef name.
  */
-export function mangleVtableTypeName(modulePath: string, interfaceName: string): string {
-  return `${mangleName({ modulePath, itemName: interfaceName, typeArgFingerprints: [], witnessShort: null })}_vtable_t`;
+export function mangleVtableTypeName(
+  modulePath: string,
+  interfaceName: string,
+  typeArgFingerprints: readonly string[] = [],
+): string {
+  return `${mangleName({ modulePath, itemName: interfaceName, typeArgFingerprints, witnessShort: null })}_vtable_t`;
 }
 
 /**
  * Mangle an existential `any Interface` typedef name.
  *
  * Per §17.8, existentials compile to 2-word fat pointers (data + vtable).
+ * A generic interface's per-instance existential passes the argument C
+ * type names as `typeArgFingerprints` — each instantiation of
+ * `any I[T]` is its own C type whose `_vtable` member points at that
+ * instantiation's vtable. Non-generic existentials keep the
+ * unparameterized form.
  *
  * @param modulePath    - The interface's defining module path.
  * @param interfaceName - The interface's source name.
+ * @param typeArgFingerprints - Per-instance argument C type names (empty
+ *        for the unparameterized form).
  * @returns The mangled existential typedef name.
  */
-export function mangleExistentialTypeName(modulePath: string, interfaceName: string): string {
-  return `${mangleName({ modulePath, itemName: `any_${interfaceName}`, typeArgFingerprints: [], witnessShort: null })}_t`;
+export function mangleExistentialTypeName(
+  modulePath: string,
+  interfaceName: string,
+  typeArgFingerprints: readonly string[] = [],
+): string {
+  return `${mangleName({ modulePath, itemName: `any_${interfaceName}`, typeArgFingerprints, witnessShort: null })}_t`;
 }
 
 /**

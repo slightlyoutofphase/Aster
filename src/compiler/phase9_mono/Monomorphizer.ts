@@ -2325,6 +2325,21 @@ export class Monomorphizer {
         if (calleeSig.genericParams.length === 0) {
           continue;
         }
+        // Spec §6.9.1 / Master Plan §17.8: an interface-method call whose
+        // receiver is an EXISTENTIAL (`any I`) dispatches dynamically
+        // through the conformance vtable. The callee is the interface
+        // method's stub DefId, whose signature carries the interface's
+        // generic params — so a generic-interface method's stub
+        // (`Producer[T]::produce`) looks exactly like a generic callee
+        // here. Recording the site demands `monomorphize(stub, …)` →
+        // `mir_of(stub)` → E0001 "no FunDecl registered": the stub has
+        // no body, and no static specialization of it exists (the
+        // receiver's concrete type is erased). Existential dispatch
+        // lowers at C codegen (`lowerCall`'s vtable route with
+        // type-erased `void*` slots), so the site must not be recorded.
+        if (this.isExistentialDispatchSite(calleeDefId, instr, body)) {
+          continue;
+        }
         count += 1;
         this.callSites.push({
           callerDefId,
@@ -2337,6 +2352,43 @@ export class Monomorphizer {
       }
     }
     return count;
+  }
+
+  /**
+   * Whether a `Call` is an existential (Spec §6.9.1) vtable dispatch.
+   *
+   * The call is an existential dispatch iff the callee is an interface
+   * method (its `SymbolEntry.parentModule` resolves to an interface —
+   * the same parent-link contract C codegen's `lowerCall` uses to
+   * select the vtable route) AND the receiver operand's type strips
+   * (Ref / Ptr / MutBypass) to an `Any` existential.
+   *
+   * @param calleeDefId - The Call's resolved callee DefId.
+   * @param instr       - The Call instruction.
+   * @param body        - The enclosing MIR body (receiver type lookup).
+   * @returns `true` when the call dispatches dynamically.
+   */
+  private isExistentialDispatchSite(
+    calleeDefId: DefId,
+    instr: Extract<MirInstr, { kind: "Call" }>,
+    body: MirBody,
+  ): boolean {
+    const entry: SymbolEntry | undefined = this.signatureChecker.defTableRef.lookup(calleeDefId);
+    if (entry === undefined || entry.parentModule === null) {
+      return false;
+    }
+    const parent: SymbolEntry | undefined = this.signatureChecker.defTableRef.lookup(
+      entry.parentModule,
+    );
+    if (parent === undefined || parent.kind !== "interface") {
+      return false;
+    }
+    if (instr.args.length === 0) {
+      return false;
+    }
+    const recvTypeId: TypeId = this.operandTypeId(instr.args[0]!, body);
+    const stripped: TypeId = this.stripWrappers(recvTypeId);
+    return this.interner.resolve(stripped).kind === "Any";
   }
 
   /**

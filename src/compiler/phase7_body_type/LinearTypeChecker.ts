@@ -199,6 +199,15 @@ export class LinearTypeChecker {
   private readonly resolveValuePathDefId: (path: Path) => DefId | null;
   /** The typechecked type of an expression (null when untyped). */
   private readonly typeOfExpr: (expr: Expr) => TypeId | null;
+  /**
+   * The function body's trailing statement (null when the body is an
+   * expression or has no statements). A trailing Task-typed expression
+   * statement is the function's implicit return value, so the
+   * statement-level leak check (E0610 for discarded Task temporaries)
+   * exempts it — mirroring the tail-Path consumption exemption in
+   * {@link checkFunction}.
+   */
+  private tailStmt: Stmt | null = null;
   /** Host-provided Task-wrapper type test. */
   private readonly isTaskTypeIdHost: (typeId: TypeId) => boolean;
   /** Host-provided rich borrow-capture scan (Spec §12.2.1). */
@@ -256,6 +265,8 @@ export class LinearTypeChecker {
     this.nextBindingId = 0;
     this.mutLocalNames.clear();
     const body: FunBody = decl.body as FunBody;
+    this.tailStmt =
+      body.kind === "Block" && body.stmts.length > 0 ? body.stmts[body.stmts.length - 1]! : null;
     if (body.kind === "Expr") {
       this.walkExpr(body.expr);
     } else {
@@ -331,6 +342,22 @@ export class LinearTypeChecker {
       }
       case "Expr": {
         this.walkExpr(stmt.expr);
+        // Spec §12.1: a Task[T] produced in statement position and then
+        // discarded is a linear leak even though no binding tracks it —
+        // the canonical shape is a bare `async fun` call statement,
+        // which yields an unawaited machine that never runs its body
+        // (a bare `t.cancel();` on a bound task is Void-typed and does
+        // NOT hit this check). The function body's trailing statement is
+        // exempt: a trailing Task expression is the implicit return
+        // value (mirrors the tail-Path exemption in checkFunction).
+        if (stmt !== this.tailStmt && this.exprProducesTask(stmt.expr)) {
+          this.diagnostics.push({
+            code: E0610_TASK_NOT_CONSUMED,
+            message:
+              "Task value produced by this statement is discarded without being awaited, cancelled, or detached (bind it to a variable, await it, or pass it to unsafe_detach)",
+            span: stmt.span,
+          });
+        }
         break;
       }
       case "Defer": {

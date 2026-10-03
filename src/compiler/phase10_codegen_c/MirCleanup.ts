@@ -29,9 +29,11 @@ import type {
 } from "../mir/MirNodes";
 import { makeLocalId } from "../mir/MirNodes";
 import type { TypeId, TypeInterner, TypeRepr } from "../common/Types";
+import type { DefId } from "../common/Symbol";
 import type { SignatureChecker } from "../phase5_signature_type/SignatureCheck";
 import type { CTypeLayout } from "./CTypeLayout";
 import { ok, err, type Result } from "../common/Result";
+import { constFoldRvalues } from "./MirConstFold";
 
 /**
  * A program point identifying one instruction inside a {@link MirBody}.
@@ -61,6 +63,16 @@ interface InstrLoc {
  *                                    (and their Borrow sources) or the
  *                                    closure literal will reference
  *                                    undeclared variables.
+ * @param isConstItemDef           - Predicate reporting whether a DefId
+ *                                    denotes a top-level `constant`
+ *                                    entry. Gates the const-item
+ *                                    materialization retargeting pass;
+ *                                    the pass runs only when this
+ *                                    predicate is supplied.
+ *                                    `Constant(GlobalRef)` operands also
+ *                                    encode statically resolved direct
+ *                                    callees (Phase 7 item 1), so the
+ *                                    DefTable check cannot be skipped.
  * @returns A cleaned clone of `body`.
  */
 export function cleanupMirBody(
@@ -69,13 +81,281 @@ export function cleanupMirBody(
   layout: CTypeLayout,
   checker: SignatureChecker,
   closureCaptureLocalIds: ReadonlySet<number> = new Set<number>(),
+  isConstItemDef?: (defId: DefId) => boolean,
 ): MirBody {
   let cleaned: MirBody = cloneMirBody(body);
   cleaned = dedupeConsecutiveDrops(cleaned);
   cleaned = propagateCopies(cleaned, interner, layout, checker, closureCaptureLocalIds);
   cleaned = sinkSingleUseRvalues(cleaned, interner, layout, checker, closureCaptureLocalIds);
+  if (isConstItemDef !== undefined) {
+    retargetConstItemMaterializations(
+      cleaned,
+      interner,
+      layout,
+      isConstItemDef,
+      closureCaptureLocalIds,
+    );
+  }
+  constFoldRvalues(cleaned, interner);
   cleaned = eliminateDeadAndZstLocals(cleaned, interner, layout, checker, closureCaptureLocalIds);
   return cleaned;
+}
+
+/**
+ * Pass 3.5 — Const-item materialization borrow retargeting.
+ *
+ * A primitive-typed local whose single write is `L = Const(GlobalRef D)`
+ * (with `D` a top-level `const` item) and whose only other MIR
+ * appearances are bare `Shared` borrows (plus trivial bare drops) is a
+ * *const item materialization*. The C statement lowering emits that
+ * copy and then redirects every shared borrow of `L` to the const
+ * item's file-scope C definition ({@link tryEmitConstItemAddress} via
+ * the statement lowering's `constItemMaterials` analysis), which leaves
+ * the copy dead in the emitted C — but only after cleanup has run, so
+ * the dead-local pass never observed the post-rewrite state.
+ *
+ * This pass performs the retarget at the MIR level instead: every
+ * qualifying bare Shared borrow is rewritten to borrow a freshly
+ * synthesized global-alias local (`LocalDecl.globalDefId = D`, reusing
+ * the Spec §17.18 machinery). The materialization copy becomes
+ * genuinely dead in MIR, and the subsequent dead-writer / dead-local
+ * passes delete it (and its drop comments) before C lowering. The
+ * statement lowering's `constItemMaterials` analysis registers
+ * global-alias locals of `constant` entries, so the retargeted borrows
+ * lower to the identical `dest = ((T*)(void*)&(symbol));` emission —
+ * the C output is byte-identical minus the deleted dead copy.
+ *
+ * Soundness:
+ * - Only bare Shared borrows are retargeted. Unique borrows, projected
+ *   places, operand reads, call arguments, branch/return operands, and
+ *   non-bare drops all disqualify the local (the copy is then a real
+ *   value transfer with observable semantics).
+ * - Only `constant` entries qualify via the caller-supplied predicate:
+ *   `Constant(GlobalRef)` also encodes statically resolved direct
+ *   callees, which must never be treated as item references.
+ * - Candidacy is restricted to `Primitive` reprs — a strict subset of
+ *   the statement lowering's candidate set — so the retarget can only
+ *   remove a dead copy, never change the shape of surviving C.
+ * - The const item's C definition is still emitted: non-pub consts are
+ *   materialized when referenced by a MIR `GlobalRef` operand, and that
+ *   reference scan runs over the ORIGINAL (pre-cleanup) bodies via
+ *   `collectEmittedConstStaticDefIds`, which the deleted operand cannot
+ *   affect.
+ * - Candidates in `closureCaptureLocalIds` are skipped: their borrows
+ *   feed the closure env population rather than MIR reads (§17.7).
+ * - Operates on the caller's clone only — `mir_of` / AMU Section 5 /
+ *   MetaVM bodies are never mutated (pass contract).
+ *
+ * @param body                    - Cloned body (mutated in place).
+ * @param interner                - Type interner for local type queries.
+ * @param layout                  - C layout computer (ZST queries).
+ * @param isConstItemDef          - `constant`-entry predicate.
+ * @param closureCaptureLocalIds  - Closure capture temps to preserve.
+ */
+function retargetConstItemMaterializations(
+  body: MirBody,
+  interner: TypeInterner,
+  layout: CTypeLayout,
+  isConstItemDef: (defId: DefId) => boolean,
+  closureCaptureLocalIds: ReadonlySet<number>,
+): void {
+  // Single-writer const-item materialization candidates.
+  const writer: Map<number, DefId> = new Map();
+  // Locals with any disqualifying appearance (second writer, operand
+  // read, Unique/projected borrow source, Move/Copy source, projected
+  // drop, write-through base, Call dest/func/arg, Branch/Return operand).
+  const disqualified: Set<number> = new Set();
+  // Bare Shared-borrow source appearances per local.
+  const sharedBorrowUses: Map<number, { bi: number; ii: number }[]> = new Map();
+
+  const disqualify: (id: number) => void = (id: number): void => {
+    disqualified.add(id);
+  };
+  const disqualifyPlace: (p: Place) => void = (p: Place): void => {
+    disqualify(p.local);
+    for (const proj of p.projections) {
+      walkProjectionOperands(proj, (op: Operand) => walkOperandLocals(op, disqualify));
+    }
+  };
+  const disqualifyOperand: (op: Operand) => void = (op: Operand): void => {
+    walkOperandLocals(op, disqualify);
+  };
+  const addBorrowUse: (id: number, bi: number, ii: number) => void = (
+    id: number,
+    bi: number,
+    ii: number,
+  ): void => {
+    const list: { bi: number; ii: number }[] | undefined = sharedBorrowUses.get(id);
+    if (list === undefined) {
+      sharedBorrowUses.set(id, [{ bi, ii }]);
+    } else {
+      list.push({ bi, ii });
+    }
+  };
+
+  for (let bi: number = 0; bi < body.blocks.length; bi += 1) {
+    const block: BasicBlock = body.blocks[bi]!;
+    for (let ii: number = 0; ii < block.instructions.length; ii += 1) {
+      const instr: MirInstr = block.instructions[ii]!;
+      switch (instr.kind) {
+        case "Assign": {
+          if (instr.place.projections.length === 0) {
+            const rv: Rvalue = instr.rvalue;
+            if (
+              rv.kind === "Use" &&
+              rv.operand.kind === "Const" &&
+              rv.operand.value.kind === "GlobalRef"
+            ) {
+              const dest: number = instr.place.local;
+              if (writer.has(dest) || disqualified.has(dest)) {
+                // Two writers (even two const materializations) or a
+                // prior or subsequent non-writer appearance disqualify.
+                disqualified.add(dest);
+              } else {
+                writer.set(dest, rv.operand.value.defId);
+              }
+            } else {
+              disqualified.add(instr.place.local);
+              walkRvalueLocals(rv, disqualify);
+            }
+          } else {
+            // A projected store writes THROUGH the base local.
+            disqualifyPlace(instr.place);
+            walkRvalueLocals(instr.rvalue, disqualify);
+          }
+          break;
+        }
+        case "Borrow": {
+          // The borrow destination (the pointer local) is written.
+          disqualifyPlace(instr.dest);
+          if (instr.mode === "Shared" && isBareLocal(instr.place)) {
+            addBorrowUse(instr.place.local, bi, ii);
+          } else {
+            disqualifyPlace(instr.place);
+          }
+          break;
+        }
+        case "Move":
+        case "Copy": {
+          disqualifyPlace(instr.dest);
+          disqualifyPlace(instr.src);
+          break;
+        }
+        case "Call": {
+          disqualifyPlace(instr.dest);
+          disqualifyOperand(instr.func);
+          for (const a of instr.args) {
+            disqualifyOperand(a);
+          }
+          break;
+        }
+        case "Branch": {
+          disqualifyOperand(instr.cond);
+          break;
+        }
+        case "Return": {
+          disqualifyOperand(instr.value);
+          break;
+        }
+        case "Drop": {
+          // A bare drop of a candidate is trivial (candidates are
+          // Primitive, hence Copy-safe) and does not disqualify; a
+          // projected drop writes through its base.
+          if (!isBareLocal(instr.place)) {
+            disqualifyPlace(instr.place);
+          }
+          break;
+        }
+        case "Goto":
+        case "Suspend":
+          break;
+        default: {
+          const _exhaustive: never = instr;
+          void _exhaustive;
+          break;
+        }
+      }
+    }
+  }
+
+  const maxLocalId: number = body.locals.reduce(
+    (acc: number, l: LocalDecl) => Math.max(acc, l.id as number),
+    0,
+  );
+  let nextAliasId: number = maxLocalId + 1;
+
+  for (const [candidate, defId] of writer) {
+    if (disqualified.has(candidate)) {
+      continue;
+    }
+    const uses: { bi: number; ii: number }[] | undefined = sharedBorrowUses.get(candidate);
+    if (uses === undefined || uses.length === 0) {
+      // Write-only (or drop-only) local — the dead-writer pass already
+      // removes it; no borrow to retarget.
+      continue;
+    }
+    if (closureCaptureLocalIds.has(candidate)) {
+      continue;
+    }
+    if (candidate <= body.argCount) {
+      continue;
+    }
+    const decl: LocalDecl | undefined = body.locals.find(
+      (l: LocalDecl) => (l.id as number) === candidate,
+    );
+    if (decl === undefined || decl.globalDefId !== undefined || decl.envMapping !== undefined) {
+      continue;
+    }
+    const repr: TypeRepr = interner.resolve(decl.type);
+    if (repr.kind !== "Primitive") {
+      continue;
+    }
+    try {
+      if (layout.layoutOf(decl.type).isZst) {
+        continue;
+      }
+    } catch {
+      continue;
+    }
+    if (!isConstItemDef(defId)) {
+      continue;
+    }
+
+    // Synthesize the global-alias local and retarget every qualifying
+    // bare Shared borrow to it.
+    const aliasId: LocalId = makeLocalId(nextAliasId);
+    nextAliasId += 1;
+    const alias: LocalDecl = {
+      id: aliasId,
+      type: decl.type,
+      mutable: false,
+      globalDefId: defId,
+    };
+    (body.locals as LocalDecl[]).push(alias);
+    for (const use of uses) {
+      const targetBlock: BasicBlock | undefined = body.blocks[use.bi];
+      const targetInstr: MirInstr | undefined = targetBlock?.instructions[use.ii];
+      if (targetBlock === undefined || targetInstr === undefined || targetInstr.kind !== "Borrow") {
+        continue;
+      }
+      // MirInstr fields are readonly — rebuild the instruction (and its
+      // block) with the retargeted borrow source, mirroring the
+      // remapLocalInBody rebuild pattern.
+      const retargeted: MirInstr = {
+        kind: "Borrow",
+        dest: targetInstr.dest,
+        place: { local: aliasId, projections: [] },
+        mode: targetInstr.mode,
+        ...(targetInstr.span !== undefined ? { span: targetInstr.span } : {}),
+      };
+      const nextInstrs: MirInstr[] = targetBlock.instructions.slice();
+      nextInstrs[use.ii] = retargeted;
+      (body.blocks as BasicBlock[])[use.bi] = {
+        id: targetBlock.id,
+        instructions: nextInstrs,
+      };
+    }
+  }
 }
 
 /**
