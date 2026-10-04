@@ -2912,12 +2912,11 @@ export class CStmtLowering {
    */
   private lowerDrop(emitter: CEmitter, instr: Extract<MirInstr, { readonly kind: "Drop" }>): void {
     const place: Place = instr.place;
-    // Drop-elaboration guards: a moved-from guard skips the
-    // finalizer when the place was moved out on the executing path; a
-    // sticky initialized guard skips first-assignment paths for the
-    // drop-of-old-value at reassignment coordinates. Both flags are
-    // plain Bool locals maintained by the drop elaborator's inserted
-    // assignments.
+    // `guardInitialized` is the drop-of-old bookkeeping flag: it
+    // records whether the destination already held a value being
+    // replaced. Spec §5.2 does not allow a second flag that chooses
+    // whether a moved binding is finalized — that fact is static, and
+    // an asymmetric move is E0704 before code generation.
     const conditions: string[] = [];
     if (instr.guardInitialized !== undefined) {
       const initExpr: string = this.expr.lowerPlace({
@@ -2925,13 +2924,6 @@ export class CStmtLowering {
         projections: [],
       });
       conditions.push(initExpr);
-    }
-    if (instr.guard !== undefined) {
-      const movedExpr: string = this.expr.lowerPlace({
-        local: instr.guard,
-        projections: [],
-      });
-      conditions.push(`!${movedExpr}`);
     }
     const typeIdRes: LookupResult<TypeId> = this.placeTypeId(place);
     if (!typeIdRes.ok) {

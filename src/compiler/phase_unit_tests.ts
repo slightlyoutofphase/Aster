@@ -28,10 +28,12 @@
 import { spawnSync } from "node:child_process";
 import {
   mkdtempSync,
+  mkdirSync,
   rmSync,
   writeFileSync,
   readdirSync,
   readFileSync,
+  statSync,
   type Dirent,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -46,19 +48,26 @@ import {
 import { makeFileId, SYNTHETIC_SPAN, type SourceSpan } from "./common/Span";
 import type { Token, TokenKind } from "./phase2_lexer/Token";
 import { isKeywordKind, isLiteralKind } from "./phase2_lexer/Token";
-import type { Result } from "./common/Result";
-import { ok, err } from "./common/Result";
+import type { NotFound, Result } from "./common/Result";
+import { ok, err, notFound } from "./common/Result";
 import type { FunDecl, Path, RawModule, Expr, Decl } from "./phase3_parser/AstNodes";
-import { type TypeId, TypeInterner } from "./common/Types";
-import { makeModuleId, type DefId } from "./common/Symbol";
+import { makeTypeId, type TypeId, TypeInterner } from "./common/Types";
+import { makeDefId, makeModuleId, type DefId } from "./common/Symbol";
 import { ConformanceEnv, type WitnessId } from "./phase4_resolve/ConformanceEnv";
 import { collectExpandableUnquotesInFunBody } from "./phase4_resolve/NameBinder";
 import { DefTable } from "./phase4_resolve/DefTable";
-import type { SignatureChecker } from "./phase5_signature_type/SignatureCheck";
+import { SignatureChecker } from "./phase5_signature_type/SignatureCheck";
+import { generatePreludeHeader, generateRuntimeC } from "./phase10_codegen_c/RuntimeHeaders";
+import { MetaVm } from "./phase6_meta_ctfe/MetaVm";
+import { makeBlockId, makeLocalId, type MirBody, type MirFunction } from "./mir/MirNodes";
+import { DENIED_META_CAPABILITIES, Workspace } from "./driver/Workspace";
+import { DiagnosticEngine } from "./driver/DiagnosticEngine";
+import { PackageLoader } from "./phase1_workspace/PackageLoader";
+import { SriValidator } from "./phase1_workspace/SriValidator";
+import { isExternallyDeclaredName } from "./phase10_codegen_c/CStdlibNames";
 import { LinearTypeChecker, E0610_TASK_NOT_CONSUMED } from "./phase7_body_type/LinearTypeChecker";
 import { E0710_ASYNC_YIELD_UNIQUE_LOAN } from "./phase8_borrow/AsyncBorrowCheck";
 import { LoanTracker, E0701_BORROW_CONFLICT } from "./phase8_borrow/LoanTracker";
-import { makeLocalId } from "./mir/MirNodes";
 import { LswrResolver } from "./phase9_mono/LswrResolver";
 import { CTypeLayout } from "./phase10_codegen_c/CTypeLayout";
 
@@ -194,6 +203,8 @@ function funDeclName(decl: Decl): Result<string, string> {
 interface EphemeralCompileResult {
   /** Diagnostic codes collected from JSON CLI output. */
   readonly codes: readonly string[];
+  /** Severity of each entry in {@link codes}, in the same order. */
+  readonly severities: readonly string[];
   /** Related-location messages attached to those diagnostics. */
   readonly relatedMessages: readonly string[];
   /** Concatenated generated `.c` text (empty when emission was skipped). */
@@ -210,20 +221,28 @@ interface EphemeralCompileResult {
  * The source lives only in a temp directory (not under `src/libaster`).
  * Matches the existing CLI invocation used by the integration harness.
  *
- * @param source - Complete Aster translation unit.
+ * @param source     - Complete Aster translation unit.
+ * @param extraFlags - Additional `asterc build` flags.
+ * @param env        - Extra environment variables (`ASTER_PATH` for a
+ *                     sibling package). `null` inherits the process environment.
  * @returns Codes, generated C, and exit status.
  */
-function compileEphemeralSnippet(source: string): EphemeralCompileResult {
+function compileEphemeralSnippet(
+  source: string,
+  extraFlags: string = "",
+  env: NodeJS.ProcessEnv | null = null,
+): EphemeralCompileResult {
   const cliPath: string = join(process.cwd(), "src", "compiler", "main.ts");
   const tmpDir: string = mkdtempSync(join(tmpdir(), "aster-unit-"));
   const srcPath: string = join(tmpDir, "unit_snippet.aster");
   const outDir: string = join(tmpDir, "out");
   writeFileSync(srcPath, source, { encoding: "utf8" });
-  const cmd: string = `npx tsx ${cliPath} build ${srcPath} --output ${outDir} --emit c --format json --max-errors 50`;
+  const cmd: string = `npx tsx ${cliPath} build ${srcPath} --output ${outDir} --emit c --format json --max-errors 50 ${extraFlags}`;
   const proc = spawnSync(cmd, {
     encoding: "utf8",
     cwd: process.cwd(),
     shell: true,
+    env: env === null ? process.env : { ...process.env, ...env },
     maxBuffer: 64 * 1024 * 1024,
     timeout: 180_000,
   });
@@ -231,6 +250,7 @@ function compileEphemeralSnippet(source: string): EphemeralCompileResult {
   const stderr: string = String(proc.stderr ?? "");
   const exitOk: boolean = proc.status === 0;
   const codes: string[] = [];
+  const severities: string[] = [];
   const relatedMessages: string[] = [];
   for (const text of [stderr, stdout]) {
     const start: number = text.indexOf("[");
@@ -246,6 +266,7 @@ function compileEphemeralSnippet(source: string): EphemeralCompileResult {
             const rec: Record<string, unknown> = entry as Record<string, unknown>;
             if (typeof rec["code"] === "string") {
               codes.push(rec["code"]);
+              severities.push(typeof rec["severity"] === "string" ? rec["severity"] : "");
             }
             const relatedRaw: unknown = rec["related"];
             if (Array.isArray(relatedRaw)) {
@@ -277,11 +298,15 @@ function compileEphemeralSnippet(source: string): EphemeralCompileResult {
   }
   const combined: string = `${stdout}\n${stderr}`.trim().replace(/\s+/g, " ");
   const detail: string = combined.length > 240 ? `${combined.slice(0, 240)}…` : combined;
-  return { codes, relatedMessages, cText, exitOk, detail };
+  return { codes, severities, relatedMessages, cText, exitOk, detail };
 }
 
 /**
- * Recursively concatenate every `.c` file under `dir`.
+ * Recursively concatenate every `.c` and `.h` file under `dir`.
+ *
+ * Headers carry the panic prelude and the struct typedefs (Spec §7.6.1,
+ * Master Plan §17.4), so layout and panic gates read them with the
+ * translation units.
  *
  * @param dir - Codegen output directory.
  * @returns Concatenated C source, or `""` if `dir` is missing.
@@ -300,7 +325,7 @@ function collectGeneratedC(dir: string): string {
       const fp: string = join(p, e.name);
       if (e.isDirectory()) {
         walk(fp);
-      } else if (e.name.endsWith(".c")) {
+      } else if (e.name.endsWith(".c") || e.name.endsWith(".h")) {
         chunks.push(readFileSync(fp, { encoding: "utf8" }));
       }
     }
@@ -1630,4 +1655,674 @@ end
   }
 
   return results;
+}
+
+/** Placeholder self-hash rewritten by {@link stampPackageHash}. */
+const HARNESS_HASH_PLACEHOLDER: string = `0x${"0".repeat(64)}`;
+
+/**
+ * Build a package manifest body with a placeholder self-hash.
+ *
+ * @param name         - Package name.
+ * @param target       - `library` or `executable`.
+ * @param modules      - Namespace Firewall module list.
+ * @param dependencies - Dependency entries already carrying their identity hashes.
+ * @returns Manifest text.
+ */
+function harnessManifest(
+  name: string,
+  target: "library" | "executable",
+  modules: readonly string[],
+  dependencies: readonly { readonly name: string; readonly hash: string }[],
+): string {
+  const deps: string =
+    dependencies.length === 0
+      ? ""
+      : dependencies
+          .map(
+            (dep: { readonly name: string; readonly hash: string }): string =>
+              `        "${dep.name}": { version: "^1.0.0", hash: "${dep.hash}" }`,
+          )
+          .join(",\n");
+  const moduleLines: string = modules.map((mod: string): string => `        "${mod}"`).join(",\n");
+  return `{
+    name: "${name}",
+    hash: "${HARNESS_HASH_PLACEHOLDER}",
+    version: "1.0.0",
+    target: "${target}",
+    modules: [
+${moduleLines}
+    ],
+    dependencies: {
+${deps}
+    },
+    meta_capabilities: {
+        read_env: false,
+        filesystem: false,
+        network: false
+    }
+}
+`;
+}
+
+/**
+ * Collect `.aster` bytes for a Package Identity Hash (Spec §14.6.5).
+ *
+ * @param pkgDir - Package root.
+ * @returns Relative POSIX paths to file bytes.
+ */
+function collectPackageAster(pkgDir: string): Map<string, Uint8Array> {
+  const out: Map<string, Uint8Array> = new Map();
+  const walk = (dir: string): void => {
+    for (const entry of readdirSync(dir)) {
+      const full: string = join(dir, entry);
+      if (statSync(full).isDirectory()) {
+        walk(full);
+        continue;
+      }
+      if (entry.endsWith(".aster")) {
+        const rel: string = full.slice(pkgDir.length + 1).split("\\").join("/");
+        out.set(rel, new Uint8Array(readFileSync(full)));
+      }
+    }
+  };
+  walk(pkgDir);
+  return out;
+}
+
+/**
+ * Rewrite a package's top-level `hash` to its computed identity.
+ *
+ * @param pkgDir - Package root containing `package.manifest`.
+ * @returns The stamped hash.
+ */
+function stampPackageHash(pkgDir: string): string {
+  const manifestPath: string = join(pkgDir, "package.manifest");
+  const sri: SriValidator = new SriValidator();
+  const hash: string = sri.computeIdentityHash(
+    new Uint8Array(readFileSync(manifestPath)),
+    collectPackageAster(pkgDir),
+  );
+  const text: string = readFileSync(manifestPath, "utf8");
+  writeFileSync(manifestPath, text.replace(/(^\s*hash:\s*)"[^"]*"/m, `$1"${hash}"`));
+  return hash;
+}
+
+/**
+ * Compile an on-disk package directory.
+ *
+ * @param pkgDir     - Directory that contains `package.manifest`.
+ * @param extraFlags - Additional `asterc build` flags.
+ * @param env        - Extra environment variables, or `null`.
+ * @returns Codes, severities, and exit status. Generated C is not collected.
+ */
+function compilePackageDir(
+  pkgDir: string,
+  extraFlags: string,
+  env: NodeJS.ProcessEnv | null,
+): EphemeralCompileResult {
+  const cliPath: string = join(process.cwd(), "src", "compiler", "main.ts");
+  const outDir: string = join(pkgDir, "out");
+  const cmd: string = `npx tsx ${cliPath} build ${pkgDir} --output ${outDir} --emit c --format json --max-errors 50 ${extraFlags}`;
+  const proc = spawnSync(cmd, {
+    encoding: "utf8",
+    cwd: process.cwd(),
+    shell: true,
+    env: env === null ? process.env : { ...process.env, ...env },
+    maxBuffer: 64 * 1024 * 1024,
+    timeout: 180_000,
+  });
+  const stdout: string = String(proc.stdout ?? "");
+  const stderr: string = String(proc.stderr ?? "");
+  const codes: string[] = [];
+  const severities: string[] = [];
+  for (const text of [stderr, stdout]) {
+    const start: number = text.indexOf("[");
+    const end: number = text.lastIndexOf("]");
+    if (start < 0 || end <= start) {
+      continue;
+    }
+    try {
+      const parsed: unknown = JSON.parse(text.slice(start, end + 1));
+      if (Array.isArray(parsed)) {
+        for (const entry of parsed) {
+          if (typeof entry === "object" && entry !== null) {
+            const rec: Record<string, unknown> = entry as Record<string, unknown>;
+            if (typeof rec["code"] === "string") {
+              codes.push(rec["code"]);
+              severities.push(typeof rec["severity"] === "string" ? rec["severity"] : "");
+            }
+          }
+        }
+        break;
+      }
+    } catch (parseErr: unknown) {
+      void parseErr;
+    }
+  }
+  const combined: string = `${stdout}\n${stderr}`.trim().replace(/\s+/g, " ");
+  const detail: string = combined.length > 240 ? `${combined.slice(0, 240)}…` : combined;
+  return {
+    codes,
+    severities,
+    relatedMessages: [],
+    cText: "",
+    exitOk: proc.status === 0,
+    detail,
+  };
+}
+
+/**
+ * Whether `result` contains `code` at `severity`.
+ *
+ * @param result   - A CLI compile.
+ * @param code     - Diagnostic code.
+ * @param severity - `warning` or `fatal`.
+ * @returns `true` when both match one entry.
+ */
+function hasDiagnostic(
+  result: EphemeralCompileResult,
+  code: string,
+  severity: string,
+): boolean {
+  for (let i: number = 0; i < result.codes.length; i += 1) {
+    if (result.codes[i] === code && result.severities[i] === severity) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Select the CTFE diagnostic codes from a MIR interpreter (Spec §7.7).
+ *
+ * `E0403` is a meta/const call whose callee is an ordinary runtime function.
+ * `E0503` covers division by zero, remainder by zero, and overflow.
+ * `E0504` is `len` of a non-aggregate. `E0505` is a block with no terminator.
+ *
+ * @returns The codes the interpreter recorded.
+ */
+async function ctfeHarnessCodes(): Promise<readonly string[]> {
+  const typeId: TypeId = makeTypeId(1);
+  const intConst = (value: bigint): { kind: "Const"; value: { kind: "Int"; value: bigint; type: TypeId } } => ({
+    kind: "Const",
+    value: { kind: "Int", value, type: typeId },
+  });
+  const binBody = (op: "Div" | "Rem" | "Add", rhs: bigint): MirBody => ({
+    locals: [
+      { id: makeLocalId(0), type: typeId, mutable: false },
+      { id: makeLocalId(1), type: typeId, mutable: true },
+    ],
+    argCount: 0,
+    blocks: [
+      {
+        id: makeBlockId(0),
+        instructions: [
+          {
+            kind: "Assign",
+            place: { local: makeLocalId(1), projections: [] },
+            rvalue: {
+              kind: "BinOp",
+              op,
+              lhs: intConst(op === "Add" ? 255n : 1n),
+              rhs: intConst(rhs),
+              type: typeId,
+            },
+          },
+          {
+            kind: "Return",
+            value: { kind: "Use", place: { local: makeLocalId(1), projections: [] } },
+          },
+        ],
+      },
+    ],
+  });
+  const lenBody: MirBody = {
+    locals: [
+      { id: makeLocalId(0), type: typeId, mutable: false },
+      { id: makeLocalId(1), type: typeId, mutable: true },
+    ],
+    argCount: 0,
+    blocks: [
+      {
+        id: makeBlockId(0),
+        instructions: [
+          {
+            kind: "Assign",
+            place: { local: makeLocalId(1), projections: [] },
+            rvalue: { kind: "Len", operand: intConst(1n) },
+          },
+          {
+            kind: "Return",
+            value: { kind: "Use", place: { local: makeLocalId(1), projections: [] } },
+          },
+        ],
+      },
+    ],
+  };
+  const bareBody: MirBody = {
+    locals: [{ id: makeLocalId(0), type: typeId, mutable: false }],
+    argCount: 0,
+    blocks: [{ id: makeBlockId(0), instructions: [] }],
+  };
+  const codes: string[] = [];
+  const run = async (
+    kind: "meta" | "const" | "runtime" | "extern",
+    body: MirBody | null,
+  ): Promise<void> => {
+    const mir: MirFunction | null =
+      body === null ? null : { defId: makeDefId(1), signatureType: typeId, body };
+    const vm: MetaVm = new MetaVm(
+      DENIED_META_CAPABILITIES,
+      (id: DefId) => {
+        void id;
+        if (mir === null) {
+          return Promise.resolve(notFound<MirFunction>());
+        }
+        return Promise.resolve(ok<MirFunction, NotFound>(mir));
+      },
+      (id: DefId): "meta" | "const" | "runtime" | "extern" => {
+        void id;
+        return kind;
+      },
+    );
+    vm.setTypeReprResolver((id: TypeId) => {
+      void id;
+      return { kind: "Primitive", prim: "U8" };
+    });
+    const result = await vm.evalCall(makeDefId(1), []);
+    if (!result.ok) {
+      for (const entry of result.error) {
+        codes.push(entry.code);
+      }
+    }
+  };
+  await run("runtime", null);
+  await run("const", binBody("Div", 0n));
+  await run("const", binBody("Rem", 0n));
+  await run("const", binBody("Add", 1n));
+  await run("const", lenBody);
+  await run("const", bareBody);
+  return codes;
+}
+
+/**
+ * Load a package whose `package.manifest` path is a directory.
+ *
+ * Reading that path fails with an I/O error, which is `E0309`
+ * (Spec §14.6).
+ *
+ * @returns Whether the loader emitted `E0309`.
+ */
+function packageLoadEmitsIoFailure(): { readonly ok: boolean; readonly detail: string } {
+  const root: string = mkdtempSync(join(tmpdir(), "aster-e0309-"));
+  try {
+    mkdirSync(join(root, "package.manifest"));
+    const engine: DiagnosticEngine = new DiagnosticEngine();
+    const loader: PackageLoader = new PackageLoader(new Workspace(), engine);
+    loader.load(root);
+    const codes: string[] = engine.all.map((d) => d.code);
+    return {
+      ok: codes.includes("E0309"),
+      detail: codes.includes("E0309") ? "E0309" : `missing E0309 from [${codes.join(",")}]`,
+    };
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+/**
+ * Gates for diagnostics and backends that the integration corpus does
+ * not select (Spec §7.6.1, §7.7, §13.2).
+ *
+ * Snippets live only in a temp directory. Layout numbers come from
+ * {@link CTypeLayout.padCompositeSize}. The MSVC atomics gate compiles
+ * `scripts/check_msvc_atomics_shim.c` against `scripts/msvc_stub`
+ * with the host C compiler; a full MSVC install is not required.
+ *
+ * @returns One result per gate.
+ */
+export async function runReviewHarnessTests(): Promise<TestResult[]> {
+  const results: TestResult[] = [];
+  const diag: EphemeralCompileResult = compileEphemeralSnippet(`
+struct Host do
+    value: I32
+end
+
+struct NotIface do
+    value: I32
+end
+
+conform Host to NotIface do
+end
+
+fun duplicated[T, T]() -> I32 do
+    return 1
+end
+
+enum Hole[T, U] do
+    only(T)
+end
+
+fun miss() -> I32 do
+    let _v = Hole.only(1)
+    return 1
+end
+
+fun bad_cast() -> I32 do
+    let _x = 1 as Text
+    return 1
+end
+
+fun huge(xs: [U8; 9007199254740993]) -> I32 do
+    return 1
+end
+
+#{1}
+
+using conform from 1
+`);
+  const bodies: EphemeralCompileResult = compileEphemeralSnippet(`
+struct Host do
+    value: I32
+end
+
+fun bad_cast() -> I32 do
+    let _x = 1 as Host
+    return 1
+end
+
+enum Hole[T, U] do
+    only(T)
+end
+
+fun miss() -> I32 do
+    let _v = Hole.only(1)
+    return 1
+end
+`);
+  const unquotes: EphemeralCompileResult = compileEphemeralSnippet(`
+meta fun blows() -> I32 do
+    return 1 / 0
+end
+
+fun null_unquote() -> I32 do
+    let _y = #{blows()}
+    return 1
+end
+
+fun non_expr() -> I32 do
+    let _x = #{1}
+    return 1
+end
+`);
+  const diagCodes: readonly string[] = [...diag.codes, ...bodies.codes, ...unquotes.codes];
+  const required: readonly string[] = [
+    "E0427",
+    "E0428",
+    "E0429",
+    "E0430",
+    "E0432",
+    "E0433",
+    "E0640",
+    "E0644",
+    "E0803",
+  ];
+  const missing: string[] = required.filter((code: string): boolean => !diagCodes.includes(code));
+  results.push({
+    name: "harness:diagnostic_codes",
+    passed: missing.length === 0,
+    detail:
+      missing.length === 0
+        ? `emitted ${required.join(",")}`
+        : `missing ${missing.join(",")} from [${diagCodes.join(",")}] bodies [${bodies.codes.join(",")}] unquotes [${unquotes.codes.join(",")}] ${bodies.detail} ${unquotes.detail}`,
+  });
+
+  const ctfeCodes: readonly string[] = await ctfeHarnessCodes();
+  const ctfeRequired: readonly string[] = ["E0403", "E0503", "E0504", "E0505"];
+  const ctfeMissing: string[] = ctfeRequired.filter(
+    (code: string): boolean => !ctfeCodes.includes(code),
+  );
+  results.push({
+    name: "harness:ctfe_codes",
+    passed: ctfeMissing.length === 0,
+    detail:
+      ctfeMissing.length === 0
+        ? `emitted ${ctfeRequired.join(",")}`
+        : `missing ${ctfeMissing.join(",")} from [${ctfeCodes.join(",")}]`,
+  });
+
+  const ioFailure: { readonly ok: boolean; readonly detail: string } = packageLoadEmitsIoFailure();
+  results.push({
+    name: "harness:e0309",
+    passed: ioFailure.ok,
+    detail: ioFailure.detail,
+  });
+
+  const gateRoot: string = join(process.cwd(), ".harness-review");
+  rmSync(gateRoot, { recursive: true, force: true });
+  try {
+    const hiddenDir: string = join(gateRoot, "libhidden");
+    mkdirSync(hiddenDir, { recursive: true });
+    writeFileSync(
+      join(hiddenDir, "libhidden.aster"),
+      "module libhidden\n\nfun secret() -> I32 do\n    return 1\nend\n",
+    );
+    writeFileSync(
+      join(hiddenDir, "package.manifest"),
+      harnessManifest("libhidden", "library", ["libhidden"], []),
+    );
+    const hiddenHash: string = stampPackageHash(hiddenDir);
+    const consumerDir: string = join(gateRoot, "consumer");
+    mkdirSync(consumerDir);
+    writeFileSync(
+      join(consumerDir, "consumer.aster"),
+      "module consumer\n\nuse libhidden.{secret}\n\nfun main() -> I32 do\n    return secret()\nend\n",
+    );
+    writeFileSync(
+      join(consumerDir, "package.manifest"),
+      harnessManifest("consumer", "executable", ["consumer"], [
+        { name: "libhidden", hash: hiddenHash },
+      ]),
+    );
+    stampPackageHash(consumerDir);
+    const privacy: EphemeralCompileResult = compilePackageDir(consumerDir, "", {
+      ASTER_PATH: ".harness-review",
+    });
+    results.push({
+      name: "harness:e0313",
+      passed: privacy.codes.includes("E0313"),
+      detail: privacy.codes.includes("E0313")
+        ? "E0313"
+        : `missing E0313 from [${privacy.codes.join(",")}] ${privacy.detail}`,
+    });
+
+    const nomainDir: string = join(gateRoot, "nomain");
+    mkdirSync(nomainDir);
+    writeFileSync(
+      join(nomainDir, "nomain.aster"),
+      "module nomain\n\nfun helper() -> I32 do\n    return 1\nend\n",
+    );
+    writeFileSync(
+      join(nomainDir, "package.manifest"),
+      harnessManifest("nomain", "executable", ["nomain"], []),
+    );
+    stampPackageHash(nomainDir);
+    const noMainBuild: EphemeralCompileResult = compilePackageDir(nomainDir, "", null);
+    const badMainDir: string = join(gateRoot, "badmain");
+    mkdirSync(badMainDir);
+    writeFileSync(
+      join(badMainDir, "badmain.aster"),
+      "module badmain\n\nfun main(x: I32) -> I32 do\n    return x\nend\n",
+    );
+    writeFileSync(
+      join(badMainDir, "package.manifest"),
+      harnessManifest("badmain", "executable", ["badmain"], []),
+    );
+    stampPackageHash(badMainDir);
+    const badMainBuild: EphemeralCompileResult = compilePackageDir(badMainDir, "", null);
+    const e1001Ok: boolean =
+      hasDiagnostic(noMainBuild, "E1001", "warning") &&
+      hasDiagnostic(badMainBuild, "E1001", "fatal");
+    results.push({
+      name: "harness:e1001",
+      passed: e1001Ok,
+      detail: e1001Ok
+        ? "E1001 warning without main, fatal for an illegal main"
+        : `nomain [${noMainBuild.codes.join(",")}/${noMainBuild.severities.join(",")}] badmain [${badMainBuild.codes.join(",")}/${badMainBuild.severities.join(",")}] ${noMainBuild.detail}`,
+    });
+  } finally {
+    rmSync(gateRoot, { recursive: true, force: true });
+  }
+
+  const abortBuild: EphemeralCompileResult = compileEphemeralSnippet(
+    "fun main() -> I32 do\n    panic \"stop\"\n    return 1\nend\n",
+    "--panic abort --cc msvc",
+  );
+  const abortPrelude: string = generatePreludeHeader("abort");
+  const abortRuntime: string = generateRuntimeC("abort");
+  const abortChecks: readonly { readonly name: string; readonly ok: boolean }[] = [
+    {
+      name: "unwinding disabled",
+      ok: abortPrelude.includes("Unwinding is COMPLETELY DISABLED"),
+    },
+    { name: "abort()", ok: abortPrelude.includes("abort()") },
+    { name: "destructors bypassed", ok: abortPrelude.includes("bypassed") },
+    { name: "no setjmp header", ok: !abortPrelude.includes("#include <setjmp.h>") },
+    { name: "runtime has no setjmp header", ok: !abortRuntime.includes("#include <setjmp.h>") },
+    { name: "runtime names abort", ok: abortRuntime.includes("--panic abort") },
+    { name: "build exited 0", ok: abortBuild.exitOk },
+    { name: "emitted prelude calls abort", ok: abortBuild.cText.includes("abort()") },
+  ];
+  const abortFailed: string[] = abortChecks
+    .filter((check) => !check.ok)
+    .map((check) => check.name);
+  const abortOk: boolean = abortFailed.length === 0;
+  results.push({
+    name: "harness:panic_abort",
+    passed: abortOk,
+    detail: abortOk
+      ? "abort runtime disables unwinding and halts"
+      : `panic abort failed: ${abortFailed.join(", ")} (${abortBuild.detail})`,
+  });
+
+  const interner: TypeInterner = new TypeInterner();
+  const defTable: DefTable = new DefTable();
+  const layout: CTypeLayout = new CTypeLayout(
+    interner,
+    new SignatureChecker(defTable, interner, () => {
+      const missing: null = null;
+      return missing;
+    }),
+    defTable,
+  );
+  const packed: { readonly size: number; readonly align: number } = layout.padCompositeSize(
+    [
+      { sizeOf: 1, alignOf: 1 },
+      { sizeOf: 4, alignOf: 4 },
+    ],
+    true,
+    null,
+  );
+  const aligned: { readonly size: number; readonly align: number } = layout.padCompositeSize(
+    [{ sizeOf: 1, alignOf: 1 }],
+    false,
+    16,
+  );
+  const natural: { readonly size: number; readonly align: number } = layout.padCompositeSize(
+    [
+      { sizeOf: 1, alignOf: 1 },
+      { sizeOf: 4, alignOf: 4 },
+    ],
+    false,
+    null,
+  );
+  const layoutSnippet: EphemeralCompileResult = compileEphemeralSnippet(`
+@align(16)
+struct AlignedByte do
+    value: U8
+end
+
+@packed
+struct PackedPair do
+    a: U8
+    b: U32
+end
+
+@repr(transparent)
+struct WrapU32 do
+    value: U32
+end
+
+fun main() -> I32 do
+    return 0
+end
+`);
+  const layoutOk: boolean =
+    packed.size === 5 &&
+    packed.align === 1 &&
+    aligned.size === 16 &&
+    aligned.align === 16 &&
+    natural.size === 8 &&
+    natural.align === 4 &&
+    layoutSnippet.cText.includes("ASTER_ALIGNED_STRUCT(16)") &&
+    layoutSnippet.cText.includes("PackedPair") &&
+    /typedef uint32_t \S*WrapU32/.test(layoutSnippet.cText);
+  results.push({
+    name: "harness:layout_attributes",
+    passed: layoutOk,
+    detail: layoutOk
+      ? `packed ${packed.size}/${packed.align}, align ${aligned.size}/${aligned.align}, natural ${natural.size}/${natural.align}`
+      : `layout mismatch packed=${packed.size}/${packed.align} align=${aligned.size}/${aligned.align} natural=${natural.size}/${natural.align} ${layoutSnippet.detail}`,
+  });
+
+  const stdlibOk: boolean =
+    isExternallyDeclaredName("malloc") && !isExternallyDeclaredName("not_a_stdlib_symbol");
+  const shim: EphemeralCompileResult = compileMsvcAtomicsShim();
+  results.push({
+    name: "harness:msvc_stub",
+    passed: stdlibOk && shim.exitOk,
+    detail: stdlibOk && shim.exitOk ? "MSVC atomics stub passed" : shim.detail,
+  });
+  return results;
+}
+
+/**
+ * Compile and run the MSVC atomics shim against the stub windows.h.
+ *
+ * @returns Exit status of the shim.
+ */
+function compileMsvcAtomicsShim(): EphemeralCompileResult {
+  const cc: string = process.platform === "win32" ? "gcc" : "cc";
+  const tmpDir: string = mkdtempSync(join(tmpdir(), "aster-msvc-"));
+  const bin: string = join(tmpDir, process.platform === "win32" ? "shim.exe" : "shim");
+  const source: string = join(process.cwd(), "scripts", "check_msvc_atomics_shim.c");
+  const includeStub: string = join(process.cwd(), "scripts", "msvc_stub");
+  const includeRuntime: string = join(process.cwd(), "src", "libaster", "c_runtime");
+  const compile = spawnSync(cc, ["-I", includeStub, "-I", includeRuntime, source, "-o", bin], {
+    encoding: "utf8",
+    cwd: process.cwd(),
+  });
+  if (compile.status !== 0) {
+    const reason: string =
+      compile.stderr || compile.stdout || compile.error?.message || "no compiler";
+    return {
+      codes: [],
+      severities: [],
+      relatedMessages: [],
+      cText: "",
+      exitOk: false,
+      detail: `shim compile failed: ${reason}`,
+    };
+  }
+  const run = spawnSync(bin, [], { encoding: "utf8", cwd: tmpDir });
+  const text: string = `${run.stdout ?? ""}${run.stderr ?? ""}`;
+  return {
+    codes: [],
+    severities: [],
+    relatedMessages: [],
+    cText: text,
+    exitOk: run.status === 0 && text.includes("ALL SHIM BEHAVIOR CHECKS PASSED"),
+    detail: text.trim() || "shim produced no output",
+  };
 }

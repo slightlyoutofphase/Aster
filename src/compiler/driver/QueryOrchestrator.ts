@@ -111,6 +111,8 @@ import { ok, err, type Result, notFound, type NotFound, type LookupResult } from
 import {
   PackageLoader,
   E0301_NAMESPACE_FIREWALL,
+  E0308_DEP_NOT_FOUND,
+  E0309_IO_FAILURE,
   type WorkspaceDag,
   type WorkspaceDagPackage,
 } from "../phase1_workspace/PackageLoader";
@@ -251,7 +253,7 @@ import {
   collectTypePositionUnquotesFromUnion,
 } from "./TypePositionUnquotes";
 import type { AmuReader } from "../amu/AmuReader";
-import { CacheManager, type AmuReaderLookupError } from "./CacheManager";
+import { CacheManager, type AmuReaderLookupError, type AmuWriteOutcome } from "./CacheManager";
 import type {
   FunDecl,
   ConstDecl,
@@ -923,7 +925,7 @@ export class QueryOrchestrator {
         this.engine.emit(
           makeDiagnostic(
             "error",
-            "E0306",
+            E0309_IO_FAILURE,
             `failed to read source file ${filePath}: ${msg}`,
             SYNTHETIC_SPAN,
             makeModuleId(moduleId),
@@ -1133,6 +1135,9 @@ export class QueryOrchestrator {
     }
     const surface: ResolvedModule = surfaceBind.value;
     for (const be of surface.bindingErrors) {
+      if (!this.retainUnusedWarning(be.code, be.span)) {
+        continue;
+      }
       this.engine.emit(
         makeDiagnostic(
           severityForCode(be.code),
@@ -1799,6 +1804,9 @@ export class QueryOrchestrator {
     }
     const resolved: ResolvedModule = bindResult.value;
     for (const be of resolved.bindingErrors) {
+      if (!this.retainUnusedWarning(be.code, be.span)) {
+        continue;
+      }
       this.engine.emit(
         makeDiagnostic(
           severityForCode(be.code),
@@ -5405,7 +5413,9 @@ export class QueryOrchestrator {
       checker.clearE0402Deferrals();
     }
     for (const se of checker.errorsRef) {
-      this.engine.emit(makeDiagnostic("error", se.code, se.message, se.span, makeModuleId(0)));
+      this.engine.emit(
+        makeDiagnostic(severityForCode(se.code), se.code, se.message, se.span, makeModuleId(0)),
+      );
       if (se.code === "E0418") {
         this.unquoteDeferralCount += 1;
       }
@@ -5892,14 +5902,65 @@ export class QueryOrchestrator {
    *
    * Emit body-typecheck diagnostics as warnings.
    */
+  /**
+   * Keep a Spec §14.5.2 W0015 unused-name warning only when its span
+   * lies in the package under compilation.
+   *
+   * Dependency sources are typechecked with the root, but their unused
+   * imports and bindings are that package's own facts. Re-reporting them
+   * would make every dependent build fail a clean diagnostic list.
+   * Compiling the dependency as the root still reports them.
+   *
+   * @param code - Diagnostic code.
+   * @param span - Diagnostic span.
+   * @returns `false` when this warning must be dropped.
+   */
+  private retainUnusedWarning(code: string, span: SourceSpan): boolean {
+    if (code !== "W0015") {
+      return true;
+    }
+    return this.spanBelongsToRootPackage(span);
+  }
+
+  /**
+   * Whether a source span belongs to the workspace root package.
+   *
+   * A missing workspace (direct in-process checks with no package dag)
+   * keeps the warning. Paths are compared with forward slashes so a
+   * Windows root directory still matches the span's file.
+   *
+   * @param span - Diagnostic span.
+   * @returns `true` when the span's file is inside the root package directory.
+   */
+  private spanBelongsToRootPackage(span: SourceSpan): boolean {
+    const dag = this.workspaceDag;
+    if (dag === null) {
+      return true;
+    }
+    const root = dag.packages.find((p) => p.name === dag.rootPackage);
+    if (root === undefined) {
+      return true;
+    }
+    const resolved: string = this.workspace.resolveFilePath(span.file);
+    if (resolved === "<unknown>") {
+      return true;
+    }
+    const file: string = resolved.replace(/\\/g, "/");
+    const rootDir: string = root.rootDir.replace(/\\/g, "/").replace(/\/$/, "");
+    return file === rootDir || file.startsWith(`${rootDir}/`);
+  }
+
   private emitBodyDiagnostics(): void {
     if (this.bodyChecker === null) {
       return;
     }
     for (const be of this.bodyChecker.diagnosticsRef) {
+      if (!this.retainUnusedWarning(be.code, be.span)) {
+        continue;
+      }
       this.engine.emit(
         makeDiagnostic(
-          "error",
+          severityForCode(be.code),
           be.code,
           be.message,
           be.span,
@@ -6589,12 +6650,23 @@ export class QueryOrchestrator {
     // (§14.2 / §14.10). This replaces the former dual-system approach
     // (verifiedClean bypass + module-level isTainted check) with a
     // unified gate inside CacheManager.writeAmu itself.
-    const written: boolean = cache.writeAmu(
+    const outcome: AmuWriteOutcome = cache.writeAmu(
       moduleIdForCache,
       module,
       packageHash,
       packageSourceFileIds,
     );
+    // A failed rename leaves no new artifact. Do not run the
+    // signature-diff path, which would treat the previous file as the
+    // result of this compile.
+    const written: boolean = outcome.status === "written";
+    if (outcome.status === "failed" || outcome.status === "blocked") {
+      return {
+        written: false,
+        exportCount: module.exports.length,
+        irBlockCount: module.irBlocks.length,
+      };
+    }
     if (written) {
       this.writtenAmuPaths.push(cache.amuPathFor(packageHash));
       const nextReaderResult: Result<AmuReader, AmuReaderLookupError> =
@@ -8706,7 +8778,7 @@ export class QueryOrchestrator {
       this.engine.emit(
         makeDiagnostic(
           "fatal",
-          "E0304",
+          E0308_DEP_NOT_FOUND,
           `source-free prime of package "${pkg.name}" failed: no validated AMU for identity ${pkg.identityHash}`,
           SYNTHETIC_SPAN,
           makeModuleId(0),
@@ -9652,14 +9724,21 @@ export class QueryOrchestrator {
       return false;
     }
     const pkg: WorkspaceDagPackage = pkgRes.value;
-    // Scope note: the root package is never intercepted from AMU.
-    if (pkg.name === dag.rootPackage) {
-      return false;
-    }
     // Source-denied packages are already handled by primeAmuOnlyPackages.
     // Only intercept dependencies that have source available, so the
     // AMU-backed surface never hides a missing or unloadable source tree.
     if (pkg.sourceAvailable !== true) {
+      return false;
+    }
+    // AST and IR dumps describe the package under compilation. A
+    // validated root AMU has no source AST and no scope-resolved
+    // `where` clauses, so those emit modes keep the root on the
+    // source path. C-emitting modes still consume a validated root
+    // AMU when its recorded artifacts match.
+    if (
+      pkg.name === dag.rootPackage &&
+      (this.config.emit === "ast-json" || this.config.emit === "ir-json")
+    ) {
       return false;
     }
     // §18.5 item 5 (artifact-reuse layer): for the three C-emitting
@@ -10092,7 +10171,7 @@ export class QueryOrchestrator {
     if (resolved === undefined) {
       const diag: Diagnostic = makeDiagnostic(
         "fatal",
-        "E0304",
+        E0308_DEP_NOT_FOUND,
         `AMU dependency prime for package "${pkg.name}" did not populate module ${moduleId}`,
         SYNTHETIC_SPAN,
         makeModuleId(moduleId),

@@ -59,6 +59,29 @@ import type { BodyContext } from "./BodyChecker";
  * ExprChecker (for expression typechecking) and the BodyContext (for
  * scope and effect management).
  */
+/**
+ * Whether a `defer` operand does nothing (Spec §14.5.2).
+ *
+ * A literal, an empty block, or a bare path has no side effect. A call
+ * is not a no-op.
+ *
+ * @param expr - The deferred expression.
+ * @returns `true` when the defer cannot run meaningful work.
+ */
+function deferBodyIsNoOp(expr: import("../phase3_parser/AstNodes").Expr): boolean {
+  if (
+    expr.kind === "IntLit" ||
+    expr.kind === "FloatLit" ||
+    expr.kind === "BoolLit" ||
+    expr.kind === "StringLit" ||
+    expr.kind === "CharLit" ||
+    expr.kind === "Path"
+  ) {
+    return true;
+  }
+  return expr.kind === "Block" && expr.stmts.length === 0;
+}
+
 export class StmtChecker {
   /** The effect checker. */
   private readonly effectChecker: EffectChecker;
@@ -220,6 +243,11 @@ export class StmtChecker {
       if (this.exprChecker.consumeLastClosureCapturedBorrow()) {
         this.bodyContext.markBorrowCapturingClosureLocal(pattern.name);
       }
+      const namedCaps: readonly TypeId[] | null =
+        this.exprChecker.consumeLastClosureCaptureTypes();
+      if (namedCaps !== null) {
+        this.exprChecker.noteClosureCaptureTypes(pattern.name, namedCaps);
+      }
       void bindType;
       return this.exprChecker.voidType;
     }
@@ -291,6 +319,21 @@ export class StmtChecker {
     } else {
       void this.exprChecker.consumeLastClosureCapturedBorrow();
     }
+    const captureTypes: readonly TypeId[] | null =
+      this.exprChecker.consumeLastClosureCaptureTypes();
+    if (init.kind === "Closure" && pattern.kind === "Ident" && captureTypes !== null) {
+      this.exprChecker.noteClosureCaptureTypes(pattern.name, captureTypes);
+    } else if (
+      pattern.kind === "Ident" &&
+      init.kind === "Path" &&
+      init.path.segments.length === 1
+    ) {
+      const aliased: readonly TypeId[] | null =
+        this.exprChecker.closureCaptureTypesOf(init.path.segments[0]!.name);
+      if (aliased !== null) {
+        this.exprChecker.noteClosureCaptureTypes(pattern.name, aliased);
+      }
+    }
     return this.exprChecker.voidType;
   }
 
@@ -303,6 +346,9 @@ export class StmtChecker {
    * typechecks it in a child effect context with `inDefer === true`.
    */
   private checkDefer(stmt: Extract<Stmt, { kind: "Defer" }>): TypeId {
+    if (deferBodyIsNoOp(stmt.expr)) {
+      this.exprChecker.reportWarning("W0041", "defer body is a no-op", stmt.span);
+    }
     this.bodyContext.pushDefer(stmt.expr);
     this.effectChecker.pushContext(this.bodyContext.enterDefer(this.effectChecker.current));
     void this.exprChecker.checkExpr(stmt.expr, null);

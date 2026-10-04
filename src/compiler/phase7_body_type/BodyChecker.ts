@@ -1410,6 +1410,13 @@ export class BodyChecker {
     if (bodyListEnd !== null) {
       exprChecker.popStmtListEnd();
     }
+    const unusedParams: { name: string; span: SourceSpan }[] = [];
+    for (const p of decl.params.params) {
+      if (p.kind === "Regular" && p.name.kind === "Name") {
+        unusedParams.push({ name: p.name.name, span: p.name.span });
+      }
+    }
+    exprChecker.warnUnusedBindings(unusedParams, body);
     // Pop the body scope. Module-level and body-level `using conform`
     // masks die with the body (their lexical scope never escapes the
     // enclosing function).

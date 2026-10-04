@@ -524,7 +524,7 @@ export class AsyncBorrowCheck {
         if (pointee === null) {
           continue;
         }
-        if (!this.typeIsShare(pointee, new Set<DefId>())) {
+        if (!this.typeIsShare(pointee, new Set<string>())) {
           const pointeeRepr: TypeRepr = this.interner.resolve(pointee);
           const trace: string = [
             `  spawn thread-safety trace (Share ruleset, Master Plan §14.8 item 4):`,
@@ -545,7 +545,7 @@ export class AsyncBorrowCheck {
       // Gate 2 — Send ruleset for values transferred across the boundary:
       // owned (by-value) captures of move-spawned async blocks/closures.
       for (const movedTy of site.transferredOwnedTypeIds) {
-        if (!this.typeIsSend(movedTy, new Set<DefId>())) {
+        if (!this.typeIsSend(movedTy, new Set<string>())) {
           const phase7Key: string = `${E0616_SPAWN_CAPTURE_NOT_SEND}:${site.span.file}:${site.span.line}:${site.span.column}:${site.span.length}:${movedTy}`;
           if (this.phase7SpawnViolationKeys.has(phase7Key)) {
             continue;
@@ -596,7 +596,7 @@ export class AsyncBorrowCheck {
    * @param visiting - Nominal DefIds under inspection (cycle guard).
    * @returns True when Share-safe.
    */
-  private typeIsShare(tid: TypeId, visiting: Set<DefId>): boolean {
+  private typeIsShare(tid: TypeId, visiting: Set<string>): boolean {
     return !this.containsExposedMutBypass(tid, visiting);
   }
 
@@ -610,9 +610,16 @@ export class AsyncBorrowCheck {
    * @param visiting - Nominal DefIds under inspection (cycle guard).
    * @returns True when Send-safe.
    */
-  private typeIsSend(tid: TypeId, visiting: Set<DefId>): boolean {
+  private typeIsSend(tid: TypeId, visiting: Set<string>): boolean {
     const repr: TypeRepr = this.interner.resolve(tid);
     if (repr.kind === "Ref" || repr.kind === "Ptr") {
+      const inner: TypeRepr = this.interner.resolve(repr.inner);
+      // A unique borrow or raw pointer does not move the erased
+      // witness. An immutable `ref any Interface` is still shared
+      // access to that witness and stays on the Share path.
+      if (inner.kind === "Any" && (repr.kind === "Ptr" || repr.mutable)) {
+        return true;
+      }
       return this.typeIsShare(repr.inner, visiting);
     }
     return !this.containsExposedMutBypass(tid, visiting);
@@ -636,26 +643,41 @@ export class AsyncBorrowCheck {
    *   interior mutability through the type's safe surface: the walk
    *   continues through public fields and matchable payloads.
    *
+   * A closure's `Fn` shell does not carry its captures; the spawn
+   * site expands those captures before this walk (Master Plan
+   * §13.5.1.1). An `Any` existential whose witness was erased is not
+   * Send. The cycle guard is the definition plus substituted
+   * arguments, so a second instantiation is a new node.
+   *
    * @param tid      - Type under inspection.
-   * @param visiting - Nominal DefIds under inspection (cycle guard).
+   * @param visiting - Instantiation keys already under inspection.
    * @returns True when exposed MutBypass is reachable.
    */
-  private containsExposedMutBypass(tid: TypeId, visiting: Set<DefId>): boolean {
+  private containsExposedMutBypass(tid: TypeId, visiting: Set<string>): boolean {
     const repr: TypeRepr = this.interner.resolve(tid);
     switch (repr.kind) {
       case "MutBypass":
         return true;
       case "Ref":
-      case "Ptr":
+      case "Ptr": {
+        // An owned `any Interface` is not Send: the erased witness may
+        // hold MutBypass. A reference or raw pointer does not move that
+        // witness, so the borrow itself is not an exposed MutBypass.
+        const pointee: TypeRepr = this.interner.resolve(repr.inner);
+        if (pointee.kind === "Any") {
+          return false;
+        }
         return this.containsExposedMutBypass(repr.inner, visiting);
+      }
       case "Struct":
       case "Enum":
       case "Union":
       case "Opaque": {
-        if (visiting.has(repr.defId)) {
+        const key: string = this.sendInstantiationKey(repr.defId, repr.args);
+        if (visiting.has(key)) {
           return false;
         }
-        visiting.add(repr.defId);
+        visiting.add(key);
         return this.nominalFieldsContainExposedMutBypass(repr.defId, repr.args, visiting);
       }
       case "Tuple":
@@ -687,21 +709,40 @@ export class AsyncBorrowCheck {
         }
         return false;
       case "EnumVariant": {
-        if (visiting.has(repr.enumDefId)) {
+        const key: string = this.sendInstantiationKey(repr.enumDefId, repr.args);
+        if (visiting.has(key)) {
           return false;
         }
-        visiting.add(repr.enumDefId);
+        visiting.add(key);
         return this.nominalFieldsContainExposedMutBypass(repr.enumDefId, repr.args, visiting);
       }
+      case "Any":
+        // Erased existential: the witness cannot be recovered, so the
+        // value is not Send (Master Plan §13.5.1.1).
+        return true;
       case "Primitive":
       case "Fn":
-      case "Any":
       case "Never":
       case "Void":
       case "TypeVar":
       case "Error":
         return false;
     }
+  }
+
+  /**
+   * Cycle-guard key for one nominal instantiation.
+   *
+   * @param defId - Nominal definition.
+   * @param args  - Instantiation arguments.
+   * @returns A key unique to that instantiation.
+   */
+  private sendInstantiationKey(defId: DefId, args: readonly TypeId[]): string {
+    let key: string = String(defId);
+    for (const arg of args) {
+      key += `,${String(arg)}`;
+    }
+    return key;
   }
 
   /**
@@ -719,7 +760,7 @@ export class AsyncBorrowCheck {
   private nominalFieldsContainExposedMutBypass(
     defId: DefId,
     args: readonly TypeId[],
-    visiting: Set<DefId>,
+    visiting: Set<string>,
   ): boolean {
     const fields: readonly NominalFieldInfo[] = this.resolveNominalFields(defId, args);
     for (const field of fields) {

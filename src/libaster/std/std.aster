@@ -249,6 +249,153 @@ conform MutexGuard to Finalizer do
     end
 end
 
+// Message channel (Spec §12.4). `Sender` and `Receiver` share one queue.
+// `send` transmits a value, so the compiler applies the Send ruleset to
+// the payload at that call (Master Plan §13.5.1.1). There is no library
+// `Send` interface.
+struct ChannelNode[T] do
+    value: T
+    next: ptr ChannelNode[T]
+end
+
+struct ChannelQueue[T] do
+    head: ptr ChannelNode[T]
+    tail: ptr ChannelNode[T]
+    lock: Bool
+    closed: Bool
+    refcount: Usize
+end
+
+pub struct Sender[T] do
+    queue: ptr ChannelQueue[T]
+end
+
+pub struct Receiver[T] do
+    queue: ptr ChannelQueue[T]
+end
+
+pub struct Channel do
+    _namespace: U8
+end
+
+fun channel_lock[T](queue: ptr ChannelQueue[T]) do
+    unsafe do
+        let lock_ptr = addr((*queue).lock) as ptr Bool
+        while core.aster_atomic_exchange_bool(lock_ptr, true, MemoryOrder.acquire.to_i32()) do
+            core.aster_thread_yield()
+        end
+    end
+end
+
+fun channel_unlock[T](queue: ptr ChannelQueue[T]) do
+    unsafe do
+        let lock_ptr = addr((*queue).lock) as ptr Bool
+        core.aster_atomic_store_bool(lock_ptr, false, MemoryOrder.release.to_i32())
+    end
+end
+
+extend Channel do
+    pub fun new[T]() -> (Sender[T], Receiver[T]) do
+        unsafe do
+            let queue = malloc(size_of(ChannelQueue[T])) as ptr ChannelQueue[T]
+            if queue as Usize == 0 then
+                panic "Channel allocation failed: Out of memory"
+            end
+            (*queue).head = 0 as ptr ChannelNode[T]
+            (*queue).tail = 0 as ptr ChannelNode[T]
+            (*queue).lock = false
+            (*queue).closed = false
+            (*queue).refcount = 2
+            (Sender[T] { queue: queue }, Receiver[T] { queue: queue })
+        end
+    end
+end
+
+extend Sender do
+    pub async fun send(self: ref Sender[T], value: T) -> Void do
+        unsafe do
+            let node = malloc(size_of(ChannelNode[T])) as ptr ChannelNode[T]
+            if node as Usize == 0 then
+                panic "Channel send allocation failed: Out of memory"
+            end
+            (*node).value = move value
+            (*node).next = 0 as ptr ChannelNode[T]
+            let queue = self.queue
+            channel_lock(queue)
+            if (*queue).tail as Usize == 0 then
+                (*queue).head = node
+                (*queue).tail = node
+            else
+                (*(*queue).tail).next = node
+                (*queue).tail = node
+            end
+            channel_unlock(queue)
+        end
+    end
+end
+
+extend Receiver do
+    pub async fun recv(self: ref Receiver[T]) -> Maybe[T] do
+        unsafe do
+            let queue = self.queue
+            channel_lock(queue)
+            let head = (*queue).head
+            if head as Usize == 0 then
+                channel_unlock(queue)
+                return Maybe[T].none
+            end
+            let next = (*head).next
+            (*queue).head = next
+            if next as Usize == 0 then
+                (*queue).tail = 0 as ptr ChannelNode[T]
+            end
+            let value = move (*head).value
+            free(head as ptr Void)
+            channel_unlock(queue)
+            Maybe[T].some(move value)
+        end
+    end
+end
+
+conform Sender to Finalizer do
+    fun finalize(self: mut Self) do
+        unsafe do
+            if self.queue as Usize != 0 then
+                channel_release(self.queue)
+                self.queue = 0 as ptr ChannelQueue[T]
+            end
+        end
+    end
+end
+
+conform Receiver to Finalizer do
+    fun finalize(self: mut Self) do
+        unsafe do
+            if self.queue as Usize != 0 then
+                channel_release(self.queue)
+                self.queue = 0 as ptr ChannelQueue[T]
+            end
+        end
+    end
+end
+
+fun channel_release[T](queue: ptr ChannelQueue[T]) do
+    unsafe do
+        let count_ptr = addr((*queue).refcount) as ptr Usize
+        let previous = core.aster_atomic_fetch_sub_usize(count_ptr, 1, MemoryOrder.release.to_i32())
+        if previous == 1 then
+            var node = (*queue).head
+            while node as Usize != 0 do
+                let next = (*node).next
+                let _dropped = move (*node).value
+                free(node as ptr Void)
+                node = next
+            end
+            free(queue as ptr Void)
+        end
+    end
+end
+
 // Lazy Evaluation Wrapper
 pub struct Lazy[T] do
     initialized: core.MutBypass[Bool]

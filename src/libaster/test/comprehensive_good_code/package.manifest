@@ -1,6 +1,6 @@
 {
     name: "test_comprehensive_one",
-    hash: "0x539aa76f6eb56d15cb1426039040a65640a3912a0be19ca2225daa748a9a7a3f",
+    hash: "0x0e538fb9aae8adc7f55bde3199596d8ce3c28eb6e2bc1c126943fd33a56b833a",
     version: "1.0.0",
     target: "executable",
     modules: [
@@ -8,7 +8,7 @@
     ],
     dependencies: {
         "core": { version: "^1.0.0", hash: "0x5a1f92a4f883e4261ed319e40c03e4e483133540929ed9d899fb7999226a16f4" },
-        "std": { version: "^1.0.0", hash: "0x5fe2f71245c40a8f7108fb380369736bac90df9a6a123ac3d52d6b8f4377fd3d" }
+        "std": { version: "^1.0.0", hash: "0xd59e112fba065be81c1d96c289ee243ebdf9faf0e63bcf29f83ebb7f03b6f44b" }
     },
     meta_capabilities: {
         read_env: false,

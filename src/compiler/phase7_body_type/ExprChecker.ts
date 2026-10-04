@@ -424,6 +424,56 @@ type Tier3SkipReason =
  * inference with an optional expected type) or {@link inferExpr}
  * (pure pull-mode inference).
  */
+/**
+ * Count identifier occurrences of `name` in an AST fragment.
+ *
+ * @param root - Nodes to walk.
+ * @param name - Identifier text.
+ * @returns The number of `name` fields equal to `name`.
+ */
+function isSourceSpan(value: unknown): value is SourceSpan {
+  if (value === null || typeof value !== "object") {
+    return false;
+  }
+  const rec: Record<string, unknown> = value as Record<string, unknown>;
+  return (
+    typeof rec["file"] === "number" &&
+    typeof rec["line"] === "number" &&
+    typeof rec["column"] === "number" &&
+    typeof rec["length"] === "number"
+  );
+}
+
+function countIdent(root: unknown, name: string): number {
+  let count: number = 0;
+  const visit = (value: unknown): void => {
+    if (value === null || value === undefined) {
+      return;
+    }
+    if (Array.isArray(value)) {
+      for (const item of value) {
+        visit(item);
+      }
+      return;
+    }
+    if (typeof value !== "object") {
+      return;
+    }
+    const rec: Record<string, unknown> = value as Record<string, unknown>;
+    if (rec["name"] === name) {
+      count += 1;
+    }
+    for (const key of Object.keys(rec)) {
+      if (key === "name") {
+        continue;
+      }
+      visit(rec[key]);
+    }
+  };
+  visit(root);
+  return count;
+}
+
 export class ExprChecker {
   /** The type interner (canonicalizes TypeReprs into TypeIds). */
   private readonly interner: TypeInterner;
@@ -475,6 +525,23 @@ export class ExprChecker {
    * by {@link StmtChecker} when binding the closure to a local.
    */
   private lastClosureRequiresUnique: boolean = false;
+  /**
+   * Owned and shared capture types of the most recently checked
+   * closure. Empty until a closure is checked. The `Fn` shell does
+   * not carry these (Master Plan §13.5.1.1); the binding site records
+   * them so a `spawn move` of the closure walks the captures.
+   */
+  private lastClosureCaptureTypeIds: readonly TypeId[] | null = null;
+  /**
+   * Capture types of closure values bound by name in this body.
+   * Keyed by the local's source name.
+   */
+  private readonly closureCaptureTypesByName: Map<string, readonly TypeId[]> = new Map();
+  /**
+   * `where` clauses whose bound was demanded by the body
+   * (Spec §14.5.2). Keyed by source position.
+   */
+  private readonly demandedWhereKeys: Set<string> = new Set();
   /**
    * Locals bound to `Task[T]` values that captured a local `ref`/`mut`
    * region (Spec §12.2.1 Linear Anti-Leak). Used when `MutBypass.new`
@@ -717,6 +784,18 @@ export class ExprChecker {
    * @param expr  - The call / method-call expression.
    * @param defId - The resolved callee DefId.
    */
+  /**
+   * Record a Spec §14.5.2 warning. The code's `W` prefix is what the
+   * driver maps to warning severity (`-Werror` / `-Wno-<code>`).
+   *
+   * @param code    - Warning code (`W0015`, `W0040`, …).
+   * @param message - Human-readable message.
+   * @param span    - Source location.
+   */
+  public reportWarning(code: string, message: string, span: SourceSpan): void {
+    this.diagnostics.push({ code, message, span });
+  }
+
   public noteResolvedCallee(expr: Expr, defId: DefId): void {
     const existing = this.exprTyping.get(expr);
     if (existing !== undefined) {
@@ -2998,6 +3077,9 @@ export class ExprChecker {
       this.isConstantLeafChain(expr.lhs);
     const expectedForOperands: TypeId | null = propagateExpected ? expected : null;
     const lhsType: TypeId = this.checkExpr(expr.lhs, expectedForOperands);
+    if (this.interner.resolve(this.stripRefMutBypassTypeId(lhsType)).kind === "TypeVar") {
+      this.noteDemandedWhereClauses();
+    }
     // Auto-deref `Ref`/`MutBypass` wrappers before operator semantics
     // apply. Per Spec §6.6, method resolution and operator semantics
     // auto-dereference through references — a place expression like
@@ -3093,7 +3175,12 @@ export class ExprChecker {
     // desugars to an interface method, record that method DefId so
     // CfgBuilder emits a MIR `Call` rather than a primitive `BinOp`.
     const lhsRepr: TypeRepr = this.interner.resolve(lhsDeref);
-    if (lhsRepr.kind !== "Primitive" && lhsRepr.kind !== "Error") {
+    const rhsReprForCallee: TypeRepr = this.interner.resolve(rhsDeref);
+    const structuralSpanEq: boolean =
+      (expr.op === "==" || expr.op === "!=") &&
+      lhsRepr.kind === "Span" &&
+      rhsReprForCallee.kind === "Span";
+    if (!structuralSpanEq && lhsRepr.kind !== "Primitive" && lhsRepr.kind !== "Error") {
       const methodRes: LookupResult<DefId> = this.resolveOverloadedOperatorMethod(
         expr.op,
         lhsDeref,
@@ -3118,6 +3205,28 @@ export class ExprChecker {
    * @returns `LookupResult<DefId>` — the method DefId when an overload
    *          applies, or `NotFound`.
    */
+  /**
+   * Whether an element of a slice can be compared by Spec §7.9
+   * structural equality: a primitive, a pointer, a nested slice, or a
+   * type that already has an `eq` method.
+   *
+   * @param elem - The slice element type.
+   * @returns `true` when element equality is defined.
+   */
+  private structuralSpanElemComparable(elem: TypeId): boolean {
+    let repr: TypeRepr = this.interner.resolve(elem);
+    while (repr.kind === "Ref" || repr.kind === "MutBypass") {
+      repr = this.interner.resolve(repr.inner);
+    }
+    if (repr.kind === "Primitive" || repr.kind === "Ptr") {
+      return true;
+    }
+    if (repr.kind === "Span") {
+      return this.structuralSpanElemComparable(repr.elem);
+    }
+    return this.resolveOverloadedOperatorMethod("==", elem).ok;
+  }
+
   private resolveOverloadedOperatorMethod(op: BinOp, lhsType: TypeId): LookupResult<DefId> {
     const methodNameRes: LookupResult<string> = binOpMethodName(op);
     if (!methodNameRes.ok) {
@@ -3315,11 +3424,12 @@ export class ExprChecker {
           }
         }
         return false;
+      case "Task":
+        return this.typeContainsTypeVar(this.interner.resolve(repr.result), visiting);
       case "Primitive":
       case "Any":
       case "Never":
       case "Void":
-      case "Task":
       case "Error":
         return false;
     }
@@ -3455,6 +3565,22 @@ export class ExprChecker {
       if (bothPtr && equality) {
         // Spec §7.9: "Pointers and references compare strictly via
         // address equality."
+        return makePrimTypeId(this.interner, "Bool");
+      }
+      // Spec §7.9: slices (`ref Span[T]` / `mut Span[T]`), `Text`, and
+      // `Bytes` compare by structural value equality. `Text` and
+      // `Bytes` are `Span[U8]` in the type repr (Spec §4.1). This is
+      // not an `Equatable` conformance, and a user `@intrinsic("==")`
+      // must not replace it (Master Plan §17.24).
+      if (equality && lhsRepr.kind === "Span" && rhsRepr.kind === "Span") {
+        if (lhsRepr.elem !== rhsRepr.elem || !this.structuralSpanElemComparable(lhsRepr.elem)) {
+          this.diagnostics.push({
+            code: E0642_OPERATOR_NOT_DEFINED_FOR_TYPE,
+            message: `operator "${op}" is not defined for ${this.formatType(lhsRepr)} (Spec §7.9 structural slice equality requires matching elements that themselves support equality)`,
+            span,
+          });
+          return this.errorTypeId;
+        }
         return makePrimTypeId(this.interner, "Bool");
       }
       const ifaceNameRes: LookupResult<string> = binOpInterfaceName(op);
@@ -6737,14 +6863,15 @@ export class ExprChecker {
       }
     }
     const argLimit: number = Math.min(expr.args.length, instantiatedParams.length);
+    const checkedArgTypes: TypeId[] = [];
     for (let i: number = 0; i < expr.args.length; i += 1) {
       const arg: Arg = expr.args[i]!;
       if (i >= argLimit) {
-        void this.checkExpr(arg.expr, null);
+        checkedArgTypes.push(this.checkExpr(arg.expr, null));
         continue;
       }
       if (params[i]!.isTypeParam) {
-        void this.checkExpr(arg.expr, null);
+        checkedArgTypes.push(this.checkExpr(arg.expr, null));
         continue;
       }
       const paramType: TypeId = instantiatedParams[i]!;
@@ -6753,6 +6880,7 @@ export class ExprChecker {
         i === 0 && precheckedFirstArg !== null
           ? precheckedFirstArg
           : this.checkExpr(arg.expr, paramType);
+      checkedArgTypes.push(argType);
       // §13.2 rule 2: argument position — borrow adaptation applies.
       if (this.argumentTypesCompatible(argType, paramType, arg.expr)) {
         continue;
@@ -6770,6 +6898,7 @@ export class ExprChecker {
     } else {
       this.validateCalleeWhereClauses(calleeSig, null, expr.span);
     }
+    this.checkForeignSchedulerSend(defId, calleeSig, checkedArgTypes, expr.span);
     this.effectChecker.propagateCallRaises(
       calleeSig.raises.map((r): TypeId => this.interner.intern(r)),
       expr.span,
@@ -7242,6 +7371,21 @@ export class ExprChecker {
               const paramType: TypeId = this.interner.intern(callParams[i]!.ty);
               const argType: TypeId = this.checkExpr(arg.expr, paramType);
               void this.coerceOrCheck(argType, paramType, arg.expr.span);
+              // Master Plan §13.5.1.1: `Sender.send` transmits a value.
+              // The payload must satisfy the Send ruleset. There is no
+              // library Send interface.
+              if (methodName === "send" && this.reprNominalName(targetType) === "Sender") {
+                if (
+                  !this.typeIsSend(argType, new Set()) ||
+                  this.typeContainsTypeVar(this.interner.resolve(argType), new Set<number>())
+                ) {
+                  this.diagnostics.push({
+                    code: E0616_SPAWN_CAPTURE_NOT_SEND,
+                    message: `type ${this.formatType(this.interner.resolve(argType))} sent on a channel violates Send thread safety ruleset`,
+                    span: arg.expr.span,
+                  });
+                }
+              }
             }
           }
           // Substitute generic args from the receiver's instantiated
@@ -7632,6 +7776,7 @@ export class ExprChecker {
           methodName,
         );
         if (methodLookup.ok) {
+          this.noteDemandedWhereClauses();
           // Apply the resolved method signature. The receiver-form
           // passes `self` implicitly, so we use `includeSelf: true`.
           // Resolve the bound interface's generic args (e.g. `T` for
@@ -8207,6 +8352,7 @@ export class ExprChecker {
     if (calleeSig.whereClauses.length === 0) {
       return;
     }
+    this.noteDemandedWhereClauses();
     const substs: Map<DefId, TypeId> = new Map();
     for (let i: number = 0; i < calleeSig.genericParams.length; i++) {
       const gp: DefId = calleeSig.genericParams[i]!;
@@ -9601,7 +9747,15 @@ export class ExprChecker {
     }
     let resultType: TypeId = this.voidTypeId;
     let firstArm: boolean = true;
+    let coveredAll = false;
     for (const c of expr.cases) {
+      if (coveredAll) {
+        this.diagnostics.push({
+          code: "W0040",
+          message: "unreachable match arm",
+          span: c.span,
+        });
+      }
       this.bodyContext.pushScope();
       this.checkPatternAgainstType(c.pattern, scrutineeType);
       if (c.guard !== null) {
@@ -9614,6 +9768,12 @@ export class ExprChecker {
         firstArm = false;
       } else {
         resultType = this.unifyBranchTypes(resultType, armType, expected, c.span);
+      }
+      if (
+        c.guard === null &&
+        (c.pattern.kind === "Wildcard" || c.pattern.kind === "Ident")
+      ) {
+        coveredAll = true;
       }
     }
     if (expr.elseBody !== null) {
@@ -10572,6 +10732,25 @@ export class ExprChecker {
       uniqueCaptures,
     );
     this.lastClosureCapturedBorrow = capturedBorrow;
+    const sharedCaptures: ReadonlySet<string> = this.collectSharedFreeCaptures(
+      expr.body,
+      paramNames,
+      uniqueCaptures,
+    );
+    const captureTypes: TypeId[] = [];
+    for (const captureName of uniqueCaptures) {
+      const looked = this.typeIdOfFreeCaptureName(captureName);
+      if (looked.ok) {
+        captureTypes.push(looked.value);
+      }
+    }
+    for (const captureName of sharedCaptures) {
+      const looked = this.typeIdOfFreeCaptureName(captureName);
+      if (looked.ok) {
+        captureTypes.push(looked.value);
+      }
+    }
+    this.lastClosureCaptureTypeIds = captureTypes;
     if (capturedBorrow) {
       this.borrowCapturingClosures.add(expr);
     }
@@ -11019,7 +11198,223 @@ export class ExprChecker {
    */
   private checkMove(expr: Extract<Expr, { kind: "Move" }>): TypeId {
     this.checkFinalizerPartialMove(expr.expr, expr.span);
-    return this.checkExpr(expr.expr, null);
+    const movedType: TypeId = this.checkExpr(expr.expr, null);
+    if (this.isInherentlyCopyableRecord(movedType)) {
+      this.diagnostics.push({
+        code: "W0042",
+        message: "useless `move` of an inherently copyable structural record",
+        span: expr.span,
+      });
+    }
+    return movedType;
+  }
+
+  /**
+   * Whether `typeId` is a structural record whose fields are all
+   * inherently copyable (Spec §14.5.2).
+   *
+   * @param typeId - The moved value's type.
+   * @returns `true` when `move` cannot change ownership.
+   */
+  private isInherentlyCopyableRecord(typeId: TypeId): boolean {
+    const repr: TypeRepr = this.interner.resolve(typeId);
+    return repr.kind === "StructRecord" && this.isInherentlyCopyable(typeId, new Set());
+  }
+
+  /**
+   * Structural copyability used by the useless-`move` warning.
+   *
+   * @param typeId - Field type.
+   * @param seen   - Type ids already walked.
+   * @returns `true` when the type is bit-copyable.
+   */
+  private isInherentlyCopyable(typeId: TypeId, seen: Set<number>): boolean {
+    const key: number = typeId;
+    if (seen.has(key)) {
+      return true;
+    }
+    seen.add(key);
+    const repr: TypeRepr = this.interner.resolve(typeId);
+    switch (repr.kind) {
+      case "Primitive":
+      case "Ref":
+      case "Ptr":
+      case "Void":
+      case "Never":
+      case "Span":
+        return true;
+      case "Tuple":
+        return repr.elems.every((elem: TypeId): boolean => this.isInherentlyCopyable(elem, seen));
+      case "Array":
+        return this.isInherentlyCopyable(repr.elem, seen);
+      case "Maybe":
+        return this.isInherentlyCopyable(repr.inner, seen);
+      case "StructRecord": {
+        for (const fieldType of repr.fields.values()) {
+          if (!this.isInherentlyCopyable(fieldType, seen)) {
+            return false;
+          }
+        }
+        return true;
+      }
+      case "Struct":
+      case "Enum":
+      case "Union":
+      case "Opaque":
+      case "Fn":
+      case "Sum":
+      case "TypeVar":
+      case "Task":
+      case "MutBypass":
+      case "EnumVariant":
+      case "Error":
+      case "Any":
+        return false;
+    }
+  }
+
+  /**
+   * Warn when an expression statement drops the result of a `view`
+   * function (Spec §14.5.2).
+   *
+   * @param expr - The expression statement's expression.
+   */
+  private warnIfDroppedView(expr: Expr): void {
+    if (expr.kind !== "Call" && expr.kind !== "MethodCall") {
+      return;
+    }
+    const typing = this.exprTyping.get(expr);
+    const callee: DefId | null = typing !== undefined ? typing.resolvedCalleeDefId : null;
+    if (callee === null) {
+      return;
+    }
+    if (!this.signatureChecker.isViewFunction(callee)) {
+      return;
+    }
+    this.diagnostics.push({
+      code: "W0043",
+      message: "view adaptation is immediately dropped",
+      span: expr.span,
+    });
+  }
+
+  /**
+   * Record that the enclosing function's `where` clauses were demanded
+   * by a call or a method lookup (Spec §14.5.2).
+   */
+  private noteDemandedWhereClauses(): void {
+    for (const clause of this.bodyContext.whereClauses) {
+      this.demandedWhereKeys.add(this.whereClauseKey(clause.span));
+    }
+  }
+
+  /**
+   * Position key for a `where` clause.
+   *
+   * @param span - The clause span.
+   * @returns A stable key.
+   */
+  private whereClauseKey(span: SourceSpan): string {
+    return `${span.file}:${span.line}:${span.column}:${span.length}`;
+  }
+
+  /**
+   * Warn on `let`/`var` bindings and `where` bounds the body never
+   * demands (Spec §14.5.2). Names beginning with `_` are deliberate
+   * discards.
+   *
+   * @param params - The function's value parameters.
+   * @param stmts  - The function body.
+   */
+  public warnUnusedBindings(
+    params: readonly { readonly name: string; readonly span: SourceSpan }[],
+    body: unknown,
+  ): void {
+    for (const param of params) {
+      if (param.name === "self" || param.name.startsWith("_")) {
+        continue;
+      }
+      if (countIdent(body, param.name) === 0) {
+        this.diagnostics.push({
+          code: "W0015",
+          message: `unused variable "${param.name}"`,
+          span: param.span,
+        });
+      }
+    }
+    this.warnUnusedLets(body);
+    for (const clause of this.bodyContext.whereClauses) {
+      if (clause.kind !== "Bound" || clause.lhs.kind !== "Path") {
+        continue;
+      }
+      if (clause.lhs.path.segments.length !== 1) {
+        continue;
+      }
+      if (this.demandedWhereKeys.has(this.whereClauseKey(clause.span))) {
+        continue;
+      }
+      const lhsName: string = clause.lhs.path.segments[0]!.name;
+      // Open-record parameters are rewritten to a synthetic bound
+      // (`__Row_N`) whose name exists only in the signature.
+      if (lhsName.startsWith("__Row_")) {
+        continue;
+      }
+      if (countIdent(body, lhsName) > 0) {
+        continue;
+      }
+      this.diagnostics.push({
+        code: "W0015",
+        message: "unused generic bound",
+        span: clause.span,
+      });
+    }
+  }
+
+  /**
+   * Warn on `let`/`var` names that never appear again in `body`.
+   *
+   * @param body - The function body (bindings and uses).
+   */
+  private warnUnusedLets(body: unknown): void {
+    const visit = (value: unknown): void => {
+      if (value === null || value === undefined) {
+        return;
+      }
+      if (Array.isArray(value)) {
+        for (const item of value) {
+          visit(item);
+        }
+        return;
+      }
+      if (typeof value !== "object") {
+        return;
+      }
+      const rec: Record<string, unknown> = value as Record<string, unknown>;
+      const patternValue: unknown = rec["pattern"];
+      if (
+        (rec["kind"] === "Let" || rec["kind"] === "Var") &&
+        typeof patternValue === "object" &&
+        patternValue !== null
+      ) {
+        const pattern: Record<string, unknown> = patternValue as Record<string, unknown>;
+        if (pattern["kind"] === "Ident" && typeof pattern["name"] === "string") {
+          const name: string = pattern["name"];
+          const spanValue: unknown = rec["span"];
+          const span: SourceSpan | null = isSourceSpan(spanValue) ? spanValue : null;
+          if (!name.startsWith("_") && span !== null && countIdent(body, name) <= 1) {
+            this.diagnostics.push({
+              code: "W0015",
+              message: `unused variable "${name}"`,
+              span,
+            });
+          }
+        }
+      }
+      for (const key of Object.keys(rec)) {
+        visit(rec[key]);
+      }
+    };
+    visit(body);
   }
 
   /**
@@ -11133,6 +11528,40 @@ export class ExprChecker {
     const captured: boolean = this.lastClosureCapturedBorrow;
     this.lastClosureCapturedBorrow = false;
     return captured;
+  }
+
+  /**
+   * Capture types of the most recently typechecked closure.
+   * Clears the record after reading.
+   *
+   * @returns The capture types, or `null` when the last expression
+   *          was not a closure.
+   */
+  public consumeLastClosureCaptureTypes(): readonly TypeId[] | null {
+    const types: readonly TypeId[] | null = this.lastClosureCaptureTypeIds;
+    this.lastClosureCaptureTypeIds = null;
+    return types;
+  }
+
+  /**
+   * Remember the capture types of a closure value bound to `name`.
+   *
+   * @param name  - Binding name.
+   * @param types - Types stored in the closure environment.
+   */
+  public noteClosureCaptureTypes(name: string, types: readonly TypeId[]): void {
+    this.closureCaptureTypesByName.set(name, types);
+  }
+
+  /**
+   * Capture types recorded for a closure value bound to `name`.
+   *
+   * @param name - Binding name.
+   * @returns The capture types, or `null` when `name` is not a recorded closure.
+   */
+  public closureCaptureTypesOf(name: string): readonly TypeId[] | null {
+    const types: readonly TypeId[] | undefined = this.closureCaptureTypesByName.get(name);
+    return types !== undefined ? types : null;
   }
 
   /**
@@ -11945,7 +12374,9 @@ export class ExprChecker {
     // Expr case here directly and defer the rest to a callback
     // installed by BodyChecker.
     if (s.kind === "Expr") {
-      return this.checkExpr(s.expr, expected);
+      const exprType: TypeId = this.checkExpr(s.expr, expected);
+      this.warnIfDroppedView(s.expr);
+      return exprType;
     }
     if (s.kind === "ErrorStmt") {
       return this.errorTypeId;
@@ -14007,6 +14438,29 @@ export class ExprChecker {
           continue;
         }
         const tid: TypeId = tidResult.value;
+        const closureCaps: readonly TypeId[] | null = this.closureCaptureTypesByName.get(name) ?? null;
+        if (closureCaps !== null) {
+          let captureUnsafe = false;
+          for (const capType of closureCaps) {
+            if (!this.typeIsSend(capType, new Set())) {
+              captureUnsafe = true;
+              break;
+            }
+          }
+          if (captureUnsafe) {
+            const key: string = reportKey(E0616_SPAWN_CAPTURE_NOT_SEND, name);
+            if (!this.threadTransferReportedKeys.has(key)) {
+              this.threadTransferReportedKeys.add(key);
+              this.spawnViolationKeys.add(typeKey(E0616_SPAWN_CAPTURE_NOT_SEND, tid));
+              this.diagnostics.push({
+                code: E0616_SPAWN_CAPTURE_NOT_SEND,
+                message: `Captured type ${this.formatType(this.interner.resolve(tid))} inside spawn block violates Send thread safety ruleset`,
+                span,
+              });
+            }
+          }
+          continue;
+        }
         if (!this.typeIsSend(tid, new Set())) {
           const key: string = reportKey(E0616_SPAWN_CAPTURE_NOT_SEND, name);
           if (this.threadTransferReportedKeys.has(key)) {
@@ -14078,7 +14532,7 @@ export class ExprChecker {
    * @param visiting - Nominal DefIds under inspection (cycle guard).
    * @returns True when Share-safe.
    */
-  private typeIsShare(tid: TypeId, visiting: Set<DefId>): boolean {
+  private typeIsShare(tid: TypeId, visiting: Set<string>): boolean {
     const core: TypeId = this.unwrapRefPtrType(tid);
     return !this.containsExposedMutBypass(core, visiting);
   }
@@ -14092,9 +14546,16 @@ export class ExprChecker {
    * @param visiting - Nominal DefIds under inspection (cycle guard).
    * @returns True when Send-safe.
    */
-  private typeIsSend(tid: TypeId, visiting: Set<DefId>): boolean {
+  private typeIsSend(tid: TypeId, visiting: Set<string>): boolean {
     const repr: TypeRepr = this.interner.resolve(tid);
     if (repr.kind === "Ref" || repr.kind === "Ptr") {
+      const inner: TypeRepr = this.interner.resolve(repr.inner);
+      // A unique borrow or raw pointer does not move the erased
+      // witness. An immutable `ref any Interface` is still shared
+      // access to that witness and stays on the Share path.
+      if (inner.kind === "Any" && (repr.kind === "Ptr" || repr.mutable)) {
+        return true;
+      }
       return this.typeIsShare(tid, visiting);
     }
     return !this.containsExposedMutBypass(tid, visiting);
@@ -14125,26 +14586,46 @@ export class ExprChecker {
    *   (enum variants, union members, tuple-struct elements, structural
    *   records, containers, references).
    *
+   * A closure's `Fn` shell does not carry its captures. Callers that
+   * move a closure value expand those captures before this walk
+   * (Master Plan §13.5.1.1). An `Any` existential whose concrete
+   * witness was erased cannot be recovered, so it is not Send.
+   *
+   * The cycle guard is the nominal definition plus its substituted
+   * arguments. A back-edge to the same instantiation adds no new
+   * exposure. A different instantiation is a different node: a public
+   * field of `MutBypass` on one instantiation is not sealed by having
+   * already visited another instantiation of the same nominal.
+   *
    * @param tid      - Type under inspection.
-   * @param visiting - Nominal DefIds under inspection (cycle guard).
+   * @param visiting - Instantiation keys already under inspection.
    * @returns True when exposed MutBypass is reachable.
    */
-  private containsExposedMutBypass(tid: TypeId, visiting: Set<DefId>): boolean {
+  private containsExposedMutBypass(tid: TypeId, visiting: Set<string>): boolean {
     const repr: TypeRepr = this.interner.resolve(tid);
     switch (repr.kind) {
       case "MutBypass":
         return true;
       case "Ref":
-      case "Ptr":
+      case "Ptr": {
+        // An owned `any Interface` is not Send: the erased witness may
+        // hold MutBypass. A reference or raw pointer does not move that
+        // witness, so the borrow itself is not an exposed MutBypass.
+        const pointee: TypeRepr = this.interner.resolve(repr.inner);
+        if (pointee.kind === "Any") {
+          return false;
+        }
         return this.containsExposedMutBypass(repr.inner, visiting);
+      }
       case "Struct":
       case "Enum":
       case "Union":
       case "Opaque": {
-        if (visiting.has(repr.defId)) {
+        const key: string = this.sendInstantiationKey(repr.defId, repr.args);
+        if (visiting.has(key)) {
           return false;
         }
-        visiting.add(repr.defId);
+        visiting.add(key);
         return this.nominalFieldsContainExposedMutBypass(repr.defId, repr.args, visiting);
       }
       case "Tuple":
@@ -14176,19 +14657,175 @@ export class ExprChecker {
         }
         return false;
       case "EnumVariant": {
-        if (visiting.has(repr.enumDefId)) {
+        const key: string = this.sendInstantiationKey(repr.enumDefId, repr.args);
+        if (visiting.has(key)) {
           return false;
         }
-        visiting.add(repr.enumDefId);
+        visiting.add(key);
         return this.nominalFieldsContainExposedMutBypass(repr.enumDefId, repr.args, visiting);
       }
+      case "Any":
+        // The concrete witness is not on the type. An erased existential
+        // is not Send (Master Plan §13.5.1.1).
+        return true;
       case "Primitive":
       case "Fn":
-      case "Any":
       case "Never":
       case "Void":
       case "TypeVar":
       case "Error":
+        return false;
+    }
+  }
+
+  /**
+   * Cycle-guard key for one nominal instantiation (definition plus
+   * substituted arguments).
+   *
+   * @param defId - Nominal definition.
+   * @param args  - Instantiation arguments.
+   * @returns A key unique to that instantiation.
+   */
+  private sendInstantiationKey(defId: DefId, args: readonly TypeId[]): string {
+    let key: string = String(defId);
+    for (const arg of args) {
+      key += `,${String(arg)}`;
+    }
+    return key;
+  }
+
+  /**
+   * Runtime hooks the host executor uses to schedule a task off the
+   * calling thread (Spec §12.7).
+   */
+  private static readonly FOREIGN_SCHEDULER_HOOKS: ReadonlySet<string> = new Set([
+    "aster_register_detached_task",
+    "aster_spawn_task",
+    "aster_poll_spawned",
+    "aster_detach_spawned",
+    "aster_cancel_spawned",
+    "aster_join_unwinding_spawned",
+  ]);
+
+  /**
+   * Reject a generic parameter that is not Send when it is passed to a
+   * foreign scheduler (Master Plan §13.5.1.2). The plan assigns no
+   * second code; the diagnostic is {@link E0616_SPAWN_CAPTURE_NOT_SEND}.
+   *
+   * A scheduler is an `extern` function that is one of the Spec §12.7
+   * runtime hooks, or any `extern` function whose parameters include a
+   * `Task` or a function pointer the runtime will invoke off-thread.
+   * A type variable has no concrete structure, so it is not Send here.
+   *
+   * @param defId    - Callee.
+   * @param sig      - Callee signature.
+   * @param argTypes - Typechecked argument types.
+   * @param span     - Call span.
+   */
+  private checkForeignSchedulerSend(
+    defId: DefId,
+    sig: Signature,
+    argTypes: readonly TypeId[],
+    span: SourceSpan,
+  ): void {
+    if (!this.isForeignScheduler(defId, sig)) {
+      return;
+    }
+    for (const argType of argTypes) {
+      if (
+        this.typeIsSend(argType, new Set()) &&
+        !this.typeContainsTypeVar(this.interner.resolve(argType), new Set<number>())
+      ) {
+        continue;
+      }
+      const repr: TypeRepr = this.interner.resolve(argType);
+      this.diagnostics.push({
+        code: E0616_SPAWN_CAPTURE_NOT_SEND,
+        message: `type ${this.formatType(repr)} passed to foreign scheduler violates Send thread safety ruleset`,
+        span,
+      });
+    }
+  }
+
+  /**
+   * Whether `defId` is an `extern` scheduler the runtime may invoke
+   * off-thread.
+   *
+   * @param defId - Callee.
+   * @param sig   - Callee signature.
+   * @returns `true` when the Send gate applies to the call.
+   */
+  private isForeignScheduler(defId: DefId, sig: Signature): boolean {
+    if (!this.signatureChecker.isExternFunction(defId)) {
+      return false;
+    }
+    const name: string = this.signatureChecker.defTableRef.lookup(defId)?.name ?? "";
+    if (ExprChecker.FOREIGN_SCHEDULER_HOOKS.has(name)) {
+      return true;
+    }
+    for (const param of sig.params) {
+      if (this.reprSchedulesOffThread(param.ty)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Source name of a nominal type, or `null` for a structural type.
+   *
+   * @param repr - Type representation.
+   * @returns The nominal's name, or `null`.
+   */
+  private reprNominalName(repr: TypeRepr): string | null {
+    if (
+      repr.kind === "Struct" ||
+      repr.kind === "Enum" ||
+      repr.kind === "Union" ||
+      repr.kind === "Opaque" ||
+      repr.kind === "EnumVariant"
+    ) {
+      const defId: DefId = repr.kind === "EnumVariant" ? repr.enumDefId : repr.defId;
+      return this.signatureChecker.defTableRef.lookup(defId)?.name ?? "";
+    }
+    return "";
+  }
+
+  /**
+   * Whether a parameter type is a `Task` or a function pointer.
+   *
+   * @param repr - Parameter type representation.
+   * @returns `true` when the runtime may invoke the value off-thread.
+   */
+  private reprSchedulesOffThread(repr: TypeRepr): boolean {
+    switch (repr.kind) {
+      case "Fn":
+      case "Task":
+        return true;
+      case "Ref":
+      case "Ptr":
+      case "MutBypass":
+      case "Maybe":
+        return this.reprSchedulesOffThread(this.interner.resolve(repr.inner));
+      case "Struct":
+      case "Opaque":
+      case "Enum":
+      case "Union": {
+        const name: string | undefined = this.signatureChecker.defTableRef.lookup(repr.defId)?.name;
+        return name === "Task";
+      }
+      case "Primitive":
+      case "Tuple":
+      case "Array":
+      case "Span":
+      case "Sum":
+      case "Never":
+      case "Void":
+      case "TypeVar":
+      case "EnumVariant":
+      case "Error":
+      case "Any":
+      case "StructRecord":
         return false;
     }
   }
@@ -14207,7 +14844,7 @@ export class ExprChecker {
   private nominalFieldsContainExposedMutBypass(
     defId: DefId,
     args: readonly TypeId[],
-    visiting: Set<DefId>,
+    visiting: Set<string>,
   ): boolean {
     const sig: Signature = this.signatureChecker.signatureOf(defId);
     for (const field of sig.fields) {

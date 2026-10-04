@@ -17,48 +17,32 @@
  *
  * The elaborator runs after a function body is fully lowered and refines
  * the drop placement with the SAME §5.2 move-state facts the borrow check
- * uses (via RegionGraph): every existing `Drop` whose place is
- * (coarsely, prefix-overlap) possibly-moved-from on some path gains a
- * **moved guard** — a Bool flag local that is set at every covering
- * `Move` and reset at every re-initialization of the place. The C
- * lowering skips the finalizer when the flag holds, so a moved-from
- * binding is never finalized. Unconditional drops (the common shape —
- * the place is never moved in the body) are untouched: zero churn.
+ * uses (via RegionGraph). Spec §5.2: whether a binding needs finalizing
+ * at scope exit is a static fact. There is no hidden stack drop flag.
  *
- * Guards ride the MIR `Drop` instruction (`guard`, round-tripped through
- * AMU Section 5 slot `a`) so the C lowering — not the MIR shape — owns
- * the conditional; the borrow check and every downstream consumer see
- * plain instructions.
- *
- * Drop-of-old completion (this file + CfgBuilder): the instruction
- * at reassignment coordinates is emitted by the CfgBuilder
- * (`emitDropOfOldAtReassignment`, span-less) and guarded here with the
- * destination's own moved-flag — a path that arrived at the write after
- * moving OUT of the destination skips the old-value finalizer (the flag
- * is raised), every initialized path runs it. The flag lifecycle is
- * closed: raised at every covering `Move`, reset at every
- * re-initialization write (`Move`/`Assign`/`Copy`/`Call` destination
- * covering the flag's place) — including loop-carried re-declarations,
- * whose re-executed declaring init is a plain MIR write.
+ * - Never moved: the lexical `Drop` stays, and the finalizer runs
+ *   unconditionally.
+ * - Moved on every path (a symmetric move): the `Drop` is deleted. The
+ *   value's new owner finalizes it; this scope must not.
+ * - Moved on only some paths (an asymmetric move): the `Drop` stays so
+ *   the borrow check can reject it with E0704 at the move. The program
+ *   is ill-formed; no runtime flag chooses the finalizer.
  *
  * Spec §9.7.5 partial-drop hard error: a `Drop` whose place has a
  * STRICT-DESCENDANT moved fact (a field/sub-place moved, the whole
  * still nominally initialized) and whose type owns drop glue is a hard
  * E0704 at the dropped local's declaration span — destructors take
- * `mut Self` and require fully initialized memory. The previous coarse
- * guard silently skipped the whole drop and leaked the unmoved
- * siblings. Glue-free partial drops finalize nothing and stay legal
- * (§5.2), as do drops under a WHOLE-place moved fact (guarded skip).
+ * `mut Self` and require fully initialized memory. Glue-free partial
+ * drops finalize nothing and stay legal (§5.2).
  *
- * Guards attach ONLY to drops of glue-owning types (`hasDropGlue`): a
- * trivial drop emits no C, so guarding it would only mint dead flag
- * declarations.
+ * `guardInitialized` on a drop-of-old at reassignment is unchanged. It
+ * records whether the destination already held a value being replaced,
+ * which is outside the asymmetric-move rule.
  */
 
 import { type TypeId } from "../common/Types";
 import { type LookupResult, ok, notFound, type NotFound } from "../common/Result";
 import {
-  type LocalId,
   type MirBody,
   type MirInstr,
   type Operand,
@@ -99,13 +83,6 @@ export interface DropElaboratorProviders {
    * @param moved   - The moved sub-place fact covering it.
    */
   readonly reportDropOfPartial: (dropped: Place, moved: Place) => void;
-  /** The interned `Bool` type (flag constants and flag declarations). */
-  readonly boolTypeId: TypeId;
-  /**
-   * Allocate a fresh synthetic Bool flag local (appended to the body's
-   * locals; NOT enrolled in any lexical scope's drop list).
-   */
-  readonly allocateFlagLocal: () => LocalId;
 }
 
 /**
@@ -117,8 +94,12 @@ export class DropElaborator {
   private readonly body: MirBody;
   private readonly providers: DropElaboratorProviders;
   private readonly graph: RegionGraph;
-  /** Moved-from guard flag per place key. */
-  private readonly movedFlags: Map<string, LocalId> = new Map();
+  /**
+   * Drops of a place that is moved on every path, keyed by
+   * `blockId:instrIndex`. Those drops are deleted: the binding does
+   * not need a finalizer (Spec §5.2).
+   */
+  private readonly dropsToDelete: Set<string> = new Set();
 
   private constructor(body: MirBody, providers: DropElaboratorProviders) {
     this.body = body;
@@ -145,7 +126,7 @@ export class DropElaborator {
    *          instruction index to its NEW index in the rebuilt array).
    *          The owner MUST remap every recorded instruction index
    *          (borrow sites, spawn-capture call sites) through this map —
-   *          inserted flag instructions shift positions.
+   *          deleted scope-exit drops shift positions.
    */
   public static run(
     body: MirBody,
@@ -163,20 +144,20 @@ export class DropElaborator {
     this.graph.analyze();
     this.graph.walkMoveState();
 
-    // ---- Phase B: decision walk — which drops need guards. The walk
-    // starts each block from the solved in-facts and advances with the
-    // SAME instruction transform the fixpoint used, so guard decisions
-    // and the borrow check share one move-state model. ----
-    const guardedDrops: Map<string, Place> = new Map();
+    // Decision walk: which whole-place drops are definitely moved
+    // (delete them) and which are partial moves of a glue-owning
+    // place (E0704). Asymmetric whole-place drops are left in place
+    // for the borrow check's E0704. The walk starts each block from
+    // the solved in-facts and advances with the same instruction
+    // transform the fixpoint used.
     for (const block of this.body.blocks) {
       const state: Map<string, Place> = new Map(this.graph.movedInOf(block.id));
-      for (const instr of block.instructions) {
-        this.decide(instr, state, guardedDrops);
+      const mustState: Map<string, Place> = new Map(this.graph.mustMovedInOf(block.id));
+      for (let i: number = 0; i < block.instructions.length; i++) {
+        this.decide(block.instructions[i]!, state, mustState, `${block.id as number}:${i}`);
       }
     }
-    if (guardedDrops.size === 0) {
-      // Nothing to elaborate — the common shape, zero churn. Identity
-      // maps so the owner's site-index remap is a no-op.
+    if (this.dropsToDelete.size === 0) {
       for (const block of this.body.blocks) {
         indexMaps.set(
           block.id,
@@ -186,28 +167,15 @@ export class DropElaborator {
       return indexMaps;
     }
 
-    // ---- Phase C: flag allocation. ----
-    for (const [key] of guardedDrops) {
-      this.movedFlags.set(key, this.providers.allocateFlagLocal());
-    }
-
-    // ---- Phase D: transform — rebuild each block's instruction array. ----
     for (const block of this.body.blocks) {
-      const state: Map<string, Place> = new Map(this.graph.movedInOf(block.id));
       const rebuilt: MirInstr[] = [];
       const indexMap: number[] = [];
-      if ((block.id as number) === 0) {
-        // Entry block: initialize every moved flag to false. The
-        // per-iteration reset for loop-scoped bindings happens at every
-        // re-initialization of the guarded place — the flag raises only
-        // where a `Move` actually executed on the path.
-        for (const [, flag] of this.movedFlags) {
-          rebuilt.push(this.flagAssign(flag, false));
-        }
-      }
       for (let i: number = 0; i < block.instructions.length; i++) {
         indexMap.push(rebuilt.length);
-        this.transformInstr(block.instructions[i]!, state, rebuilt);
+        const key: string = `${block.id as number}:${i}`;
+        if (!this.dropsToDelete.has(key)) {
+          rebuilt.push(block.instructions[i]!);
+        }
       }
       indexMaps.set(block.id, indexMap);
       (block as unknown as { instructions: MirInstr[] }).instructions = rebuilt;
@@ -216,179 +184,47 @@ export class DropElaborator {
   }
 
   /**
-   * Phase-B decision for one instruction: record guarded drops and
-   * Move-site keys; advance the state.
+   * Decide whether one drop is a definitely-moved whole-place drop
+   * (delete it) or a partial move of a glue-owning place (E0704).
    *
-   * @param instr        - The instruction.
-   * @param state        - The running moved-fact map (mutated).
-   * @param guardedDrops - Drop places needing guards (keyed by place key).
+   * @param instr     - The instruction.
+   * @param state     - Maybe-moved facts (mutated by the advance below).
+   * @param mustState - Definitely-moved facts (mutated in lockstep).
+   * @param dropKey   - `blockId:instrIndex` identity of this instruction.
    */
   private decide(
     instr: MirInstr,
     state: Map<string, Place>,
-    guardedDrops: Map<string, Place>,
+    mustState: Map<string, Place>,
+    dropKey: string,
   ): void {
-    switch (instr.kind) {
-      case "Drop": {
-        // An existing scope-exit / cleanup / drop-of-old drop of a
-        // possibly-moved-from place needs a moved guard. Raw-pointer-
-        // rooted places are unmanaged (no finalizer semantics —
-        // RegionGraph's Move case documents that model), and glue-free
-        // drops emit no C (guarding them only mints dead flags).
-        if (!this.providers.placeIsUnmanaged(instr.place)) {
-          const typeId: TypeId | undefined = this.providers.typeOfPlace(instr.place);
-          if (typeId !== undefined && this.providers.hasDropGlue(typeId)) {
-            const moved: LookupResult<Place> = this.findMovedCovering(state, instr.place);
-            if (moved.ok) {
-              const dropKey: string = placeKey(instr.place);
-              const movedKey: string = placeKey(moved.value);
-              if (movedKey === dropKey || dropKey.startsWith(`${movedKey}/`)) {
-                // The whole place (or its ancestor storage) was moved
-                // out: guard the drop — the flag skips the finalizer on
-                // the moved path.
-                guardedDrops.set(dropKey, instr.place);
-              } else {
-                // A STRICT DESCENDANT of the dropped place was moved
-                // (`x.f` moved, dropping `x`): per Spec §9.7.5 the
-                // finalizer requires fully initialized memory — a hard
-                // error at the drop, not a silent skip-and-leak. Only
-                // for glue-owning types (already established above).
-                this.providers.reportDropOfPartial(instr.place, moved.value);
-              }
+    if (instr.kind === "Drop" && !this.providers.placeIsUnmanaged(instr.place)) {
+      const typeId: TypeId | undefined = this.providers.typeOfPlace(instr.place);
+      if (typeId !== undefined && this.providers.hasDropGlue(typeId)) {
+        const moved: LookupResult<Place> = this.findMovedCovering(state, instr.place);
+        if (moved.ok) {
+          const placeKeyText: string = placeKey(instr.place);
+          const movedKey: string = placeKey(moved.value);
+          if (movedKey === placeKeyText || placeKeyText.startsWith(`${movedKey}/`)) {
+            const mustMoved: LookupResult<Place> = this.findMovedCovering(mustState, instr.place);
+            const mustWhole: boolean =
+              mustMoved.ok &&
+              (placeKey(mustMoved.value) === placeKeyText ||
+                placeKeyText.startsWith(`${placeKey(mustMoved.value)}/`));
+            if (mustWhole) {
+              // Moved on every path: the scope does not finalize.
+              this.dropsToDelete.add(dropKey);
             }
+          } else {
+            // A STRICT DESCENDANT of the dropped place was moved
+            // (`x.f` moved, dropping `x`): Spec §9.7.5.
+            this.providers.reportDropOfPartial(instr.place, moved.value);
           }
         }
-        break;
-      }
-      case "Move":
-      case "Assign":
-      case "Copy":
-      case "Call":
-      case "Borrow":
-      case "Goto":
-      case "Branch":
-      case "Return":
-      case "Suspend":
-        // No Drop decision here: moves/initializations advance the
-        // move-state below (the phase walk consumes the SAME facts the
-        // fixpoint used), control flow carries it.
-        break;
-      default: {
-        const _exhaustive: never = instr;
-        void _exhaustive;
-        break;
       }
     }
     this.graph.advanceMoveState(instr, state);
-  }
-
-  /**
-   * Phase-D transform for one instruction: push the (possibly guarded)
-   * instruction and its flag updates onto `out`, advancing the state.
-   *
-   * @param instr - The original instruction.
-   * @param state - The running moved-fact map (mutated).
-   * @param out   - The rebuilt instruction array.
-   */
-  private transformInstr(instr: MirInstr, state: Map<string, Place>, out: MirInstr[]): void {
-    switch (instr.kind) {
-      case "Move": {
-        out.push(instr);
-        // Raise every overlapping moved-flag: the source place (or any
-        // place it covers) is now moved-from.
-        const srcKey: string = placeKey(instr.src);
-        for (const [flagKey, flag] of this.movedFlags) {
-          if (placeKeysOverlap(flagKey, srcKey)) {
-            out.push(this.flagAssign(flag, true));
-          }
-        }
-        // The destination is re-initialized: reset every flag whose
-        // place the destination COVERS (the write revives the whole
-        // subtree). A partial write (`x.f = …`) must NOT reset the
-        // whole-object flag `x` — the unmoved siblings stay moved — so
-        // the predicate is directional, not the symmetric overlap.
-        this.resetFlagsCoveredBy(placeKey(instr.dest), out);
-        break;
-      }
-      case "Drop": {
-        const key: string = placeKey(instr.place);
-        const flag: LocalId | undefined = this.movedFlags.get(key);
-        if (flag !== undefined && !this.providers.placeIsUnmanaged(instr.place)) {
-          out.push({ ...instr, guard: flag });
-        } else {
-          out.push(instr);
-        }
-        break;
-      }
-      case "Assign": {
-        out.push(instr);
-        this.resetFlagsCoveredBy(placeKey(instr.place), out);
-        break;
-      }
-      case "Copy": {
-        out.push(instr);
-        this.resetFlagsCoveredBy(placeKey(instr.dest), out);
-        break;
-      }
-      case "Call": {
-        out.push(instr);
-        this.resetFlagsCoveredBy(placeKey(instr.dest), out);
-        break;
-      }
-      case "Borrow":
-      case "Goto":
-      case "Branch":
-      case "Return":
-      case "Suspend":
-        out.push(instr);
-        break;
-      default: {
-        const _exhaustive: never = instr;
-        void _exhaustive;
-        break;
-      }
-    }
-    this.graph.advanceMoveState(instr, state);
-  }
-
-  /**
-   * Reset (store `false` to) every moved-flag whose place the just-
-   * written destination covers: `dest === flag` or `dest` is a strict
-   * ancestor of the flag's place. Directional on purpose — a write to
-   * `x` revives every sub-place of `x`, but a write to `x.f` revives
-   * only `x.f` (and its own sub-places), never the whole-object flag
-   * whose unmoved siblings must stay skipped at the scope-exit drop.
-   *
-   * @param destKey - The place key of the write's destination.
-   * @param out     - The rebuilt instruction array (flag stores appended).
-   */
-  private resetFlagsCoveredBy(destKey: string, out: MirInstr[]): void {
-    for (const [flagKey, flag] of this.movedFlags) {
-      if (flagKey === destKey || flagKey.startsWith(`${destKey}/`)) {
-        out.push(this.flagAssign(flag, false));
-      }
-    }
-  }
-
-  /**
-   * A Bool flag assignment instruction (synthetic — no span).
-   *
-   * @param flag  - The flag local.
-   * @param value - The value to store.
-   * @returns The `Assign` instruction.
-   */
-  private flagAssign(flag: LocalId, value: boolean): MirInstr {
-    return {
-      kind: "Assign",
-      place: { local: flag, projections: [] },
-      rvalue: {
-        kind: "Use",
-        operand: {
-          kind: "Const",
-          value: { kind: "Bool", value },
-        },
-      },
-    };
+    this.graph.advanceMoveState(instr, mustState);
   }
 
   /**

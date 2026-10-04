@@ -1,6 +1,6 @@
 {
     name: "std",
-    hash: "0x5fe2f71245c40a8f7108fb380369736bac90df9a6a123ac3d52d6b8f4377fd3d",
+    hash: "0xd59e112fba065be81c1d96c289ee243ebdf9faf0e63bcf29f83ebb7f03b6f44b",
     version: "1.0.0",
     target: "library",
     modules: [

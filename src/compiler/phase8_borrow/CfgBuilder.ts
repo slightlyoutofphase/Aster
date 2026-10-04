@@ -1747,45 +1747,6 @@ export class CfgBuilder {
    *
    * @returns The new flag `LocalId`.
    */
-  /**
-   * Allocate a drop-elaboration guard flag local: a
-   * mutable Bool local backing the `guard` / `guardInitialized` fields
-   * of the refined `Drop` instructions. Same discipline as the defer
-   * flag: registered in the body's local table (so the C emitter
-   * declares it) but deliberately NOT in any scope's `declaredLocals`
-   * — compiler bookkeeping, never user state, never scope-dropped.
-   *
-   * @returns The new flag `LocalId`.
-   */
-  private allocDropFlagLocal(): LocalId {
-    const id: LocalId = makeLocalId(this.nextLocalId);
-    this.nextLocalId += 1;
-    this.locals.push({
-      id,
-      type: this.interner.intern({ kind: "Primitive", prim: "Bool" }),
-      mutable: true,
-    });
-    return id;
-  }
-
-  /**
-   * Allocate the completion-flag local for a synchronous `defer`
-   * (Master Plan §17.9): a mutable Bool local that arbitrates between
-   * the inline normal-path executions and the §17.9 cleanup-block
-   * execution of the deferred statements.
-   *
-   * The local is registered in the body's local table (so the C
-   * emitter declares it) but deliberately NOT in any scope's
-   * `declaredLocals`: it is compiler bookkeeping, not user state, and
-   * must not take part in the scope-exit `Drop` chains.
-   *
-   * The C emitter zero-initializes the declaration (`= {0}`), which is
-   * the not-yet-active base state: a panic before the `defer` statement
-   * executes leaves the flag false and the cleanup block correctly
-   * skips the defer.
-   *
-   * @returns The new flag `LocalId`.
-   */
   private allocDeferFlagLocal(): LocalId {
     const id: LocalId = makeLocalId(this.nextLocalId);
     this.nextLocalId += 1;
@@ -1886,10 +1847,9 @@ export class CfgBuilder {
     this.finalizedBlocks = blocks;
     // Refine the lexical drop placement with the
     // §5.2 move-state facts before anything downstream (borrow check,
-    // AMU write, C codegen) consumes the body — guarded drops of
-    // moved-from bindings and drop-of-old-value at reassignment
-    // coordinates. Runs on the assembled body; the flag locals it
-    // allocates land in `this.locals` (returned below by reference).
+    // AMU write, C codegen) consumes the body. Drops of places moved
+    // on every path are deleted; asymmetric moves stay for E0704.
+    // Runs on the assembled body.
     const dropIndexMaps: Map<number, readonly number[]> = DropElaborator.run(
       { locals: this.locals, argCount: this.argCount, blocks },
       {
@@ -1903,8 +1863,6 @@ export class CfgBuilder {
         hasDropGlue: (typeId: TypeId): boolean => this.typeHasDropGlue(typeId, 0),
         reportDropOfPartial: (dropped: Place, moved: Place): void =>
           this.reportDropOfPartial(dropped, moved),
-        boolTypeId: this.interner.intern({ kind: "Primitive", prim: "Bool" }),
-        allocateFlagLocal: (): LocalId => this.allocDropFlagLocal(),
       },
     );
     // The elaboration inserted flag instructions, shifting instruction
@@ -4943,6 +4901,310 @@ export class CfgBuilder {
   }
 
   /**
+   * The element type of a `Span` after stripping `Ref` / `MutBypass`,
+   * or `null` when `typeId` is not a slice.
+   *
+   * `Text` and `Bytes` are `Span[U8]` (Spec §4.1).
+   *
+   * @param typeId - Operand type.
+   * @returns The element type, or `null`.
+   */
+  private structuralSpanElem(typeId: TypeId): TypeId | null {
+    let repr: TypeRepr = this.interner.resolve(typeId);
+    while (repr.kind === "Ref" || repr.kind === "MutBypass") {
+      repr = this.interner.resolve(repr.inner);
+    }
+    if (repr.kind !== "Span") {
+      const missing: TypeId | null = null;
+      return missing;
+    }
+    return repr.elem;
+  }
+
+  /**
+   * Lower `==` / `!=` of two slices to a length gate plus an element
+   * loop (Spec §7.9, Master Plan §17.24). `Span[U8]` (and therefore
+   * `Text` and `Bytes`) compares bytes. Any other element uses that
+   * element's own equality.
+   *
+   * @param expr   - The source comparison.
+   * @param negate - `true` for `!=`.
+   * @returns The Bool result operand.
+   */
+  private lowerStructuralSpanEq(
+    expr: {
+      readonly lhs: Expr;
+      readonly rhs: Expr;
+      readonly span: SourceSpan;
+    },
+    negate: boolean,
+  ): Operand {
+    const lhsOp: Operand = this.lowerExpr(expr.lhs);
+    const rhsOp: Operand = this.lowerExpr(expr.rhs);
+    const elem: TypeId | null = this.structuralSpanElem(this.typeOfOperand(lhsOp));
+    return this.lowerStructuralSpanEqFromOperands(
+      lhsOp,
+      rhsOp,
+      elem ?? this.interner.intern(primType("U8")),
+      negate,
+      expr.span,
+    );
+  }
+
+  /**
+   * Structural slice compare of two already-lowered operands.
+   *
+   * @param lhsOp  - Left slice.
+   * @param rhsOp  - Right slice.
+   * @param elem   - Element type.
+   * @param negate - `true` for `!=`.
+   * @param span   - Source span.
+   * @returns The Bool result operand.
+   */
+  private lowerStructuralSpanEqFromOperands(
+    lhsOp: Operand,
+    rhsOp: Operand,
+    elem: TypeId,
+    negate: boolean,
+    span: SourceSpan,
+  ): Operand {
+    const boolType: TypeId = this.interner.intern(primType("Bool"));
+    const usizeType: TypeId = this.interner.intern(primType("Usize"));
+    const lhsPlace: Place = this.materializePatternBase(lhsOp, this.typeOfOperand(lhsOp), span);
+    const rhsPlace: Place = this.materializePatternBase(rhsOp, this.typeOfOperand(rhsOp), span);
+    const result: LocalId = this.allocLocal(boolType, span);
+    const index: LocalId = this.allocLocal(usizeType, span);
+    this.emitAssign(place(index), {
+      kind: "Use",
+      operand: this.makeConstOperand({ kind: "Int", value: 0n, type: usizeType }),
+    });
+    const lhsLen: LocalId = this.allocLocal(usizeType, span);
+    const rhsLen: LocalId = this.allocLocal(usizeType, span);
+    this.emitAssign(place(lhsLen), {
+      kind: "Use",
+      operand: {
+        kind: "Use",
+        place: {
+          local: lhsPlace.local,
+          projections: [...lhsPlace.projections, { kind: "Field", index: 1 }],
+        },
+      },
+    });
+    this.emitAssign(place(rhsLen), {
+      kind: "Use",
+      operand: {
+        kind: "Use",
+        place: {
+          local: rhsPlace.local,
+          projections: [...rhsPlace.projections, { kind: "Field", index: 1 }],
+        },
+      },
+    });
+    const lenEq: LocalId = this.emitBoolBinOp(
+      "Eq",
+      { kind: "Use", place: place(lhsLen) },
+      { kind: "Use", place: place(rhsLen) },
+      span,
+    );
+    const loopHead: number = this.allocBlockId();
+    const setFalse: number = this.allocBlockId();
+    this.branchCount += 1;
+    this.pushInstr({
+      kind: "Branch",
+      cond: { kind: "Use", place: place(lenEq) },
+      then: makeBlockId(loopHead),
+      else: makeBlockId(setFalse),
+      span,
+    });
+    this.finishBlock();
+
+    this.currentBlockId = loopHead;
+    this.currentInstrs = [];
+    const atEnd: LocalId = this.emitBoolBinOp(
+      "Eq",
+      { kind: "Use", place: place(index) },
+      { kind: "Use", place: place(lhsLen) },
+      span,
+    );
+    const setTrue: number = this.allocBlockId();
+    const body: number = this.allocBlockId();
+    this.branchCount += 1;
+    this.pushInstr({
+      kind: "Branch",
+      cond: { kind: "Use", place: place(atEnd) },
+      then: makeBlockId(setTrue),
+      else: makeBlockId(body),
+      span,
+    });
+    this.finishBlock();
+
+    this.currentBlockId = body;
+    this.currentInstrs = [];
+    const lhsElem: Operand = this.readSpanElement(lhsPlace, index, elem, span);
+    const rhsElem: Operand = this.readSpanElement(rhsPlace, index, elem, span);
+    const elemEq: LocalId = this.emitElementEquality(lhsElem, rhsElem, elem, span);
+    const step: number = this.allocBlockId();
+    this.branchCount += 1;
+    this.pushInstr({
+      kind: "Branch",
+      cond: { kind: "Use", place: place(elemEq) },
+      then: makeBlockId(step),
+      else: makeBlockId(setFalse),
+      span,
+    });
+    this.finishBlock();
+
+    this.currentBlockId = step;
+    this.currentInstrs = [];
+    const next: LocalId = this.allocLocal(usizeType, span);
+    this.emitAssign(place(next), {
+      kind: "BinOp",
+      op: "Add",
+      lhs: { kind: "Use", place: place(index) },
+      rhs: this.makeConstOperand({ kind: "Int", value: 1n, type: usizeType }),
+      type: usizeType,
+    });
+    this.emitAssign(place(index), { kind: "Use", operand: { kind: "Use", place: place(next) } });
+    this.emitGoto(makeBlockId(loopHead));
+    this.finishBlock();
+
+    const join: number = this.allocBlockId();
+    this.currentBlockId = setTrue;
+    this.currentInstrs = [];
+    this.emitAssign(place(result), {
+      kind: "Use",
+      operand: this.makeConstOperand({ kind: "Bool", value: !negate }),
+    });
+    this.emitGoto(makeBlockId(join));
+    this.finishBlock();
+
+    this.currentBlockId = setFalse;
+    this.currentInstrs = [];
+    this.emitAssign(place(result), {
+      kind: "Use",
+      operand: this.makeConstOperand({ kind: "Bool", value: negate }),
+    });
+    this.emitGoto(makeBlockId(join));
+    this.finishBlock();
+
+    this.currentBlockId = join;
+    this.currentInstrs = [];
+    return { kind: "Use", place: place(result) };
+  }
+
+  /**
+   * Read `base.data_ptr[index]` into a fresh local of `elem`.
+   *
+   * @param base  - The slice place (`data_ptr` is field 0).
+   * @param index - The `Usize` index local.
+   * @param elem  - Element type.
+   * @param span  - Source span.
+   * @returns The element operand.
+   */
+  private readSpanElement(base: Place, index: LocalId, elem: TypeId, span: SourceSpan): Operand {
+    const elemPlace: Place = {
+      local: base.local,
+      projections: [
+        ...base.projections,
+        { kind: "Field", index: 0 },
+        { kind: "Index", offset: { kind: "Use", place: place(index) } },
+      ],
+    };
+    const local: LocalId = this.allocLocal(elem, span);
+    this.emitAssign(place(local), { kind: "Use", operand: { kind: "Use", place: elemPlace } });
+    return { kind: "Use", place: place(local) };
+  }
+
+  /**
+   * Equality of one slice element: primitive and pointer `==`, nested
+   * slice structural equality, or an `eq` method (Spec §7.9).
+   *
+   * @param lhs  - Left element.
+   * @param rhs  - Right element.
+   * @param elem - Element type.
+   * @param span - Source span.
+   * @returns The Bool local.
+   */
+  private emitElementEquality(lhs: Operand, rhs: Operand, elem: TypeId, span: SourceSpan): LocalId {
+    let repr: TypeRepr = this.interner.resolve(elem);
+    while (repr.kind === "Ref" || repr.kind === "MutBypass") {
+      repr = this.interner.resolve(repr.inner);
+    }
+    if (repr.kind === "Primitive" || repr.kind === "Ptr") {
+      return this.emitBoolBinOp("Eq", lhs, rhs, span);
+    }
+    if (repr.kind === "Span") {
+      const nested: Operand = this.lowerStructuralSpanEqFromOperands(lhs, rhs, repr.elem, false, span);
+      if (nested.kind === "Use") {
+        return nested.place.local;
+      }
+    }
+    const method = this.resolveInherentInstanceMethodByType(elem, "eq");
+    if (method.ok) {
+      return this.emitEqMethodCall(method.value, lhs, rhs, elem, span);
+    }
+    this.diagnostics.push({
+      code: "E0642",
+      message: `operator "==" is not defined for span element (Spec §7.9)`,
+      span,
+      trace: "Structural slice equality requires element equality",
+    });
+    const boolType: TypeId = this.interner.intern(primType("Bool"));
+    const local: LocalId = this.allocLocal(boolType, span);
+    this.emitAssign(place(local), {
+      kind: "Use",
+      operand: this.makeConstOperand({ kind: "Bool", value: false }),
+    });
+    return local;
+  }
+
+  /**
+   * Call `eq(self: ref T, other: ref T)` on two element operands.
+   *
+   * @param callee - The `eq` DefId.
+   * @param lhs    - Left element.
+   * @param rhs    - Right element.
+   * @param elem   - Element type.
+   * @param span   - Source span.
+   * @returns The Bool local holding the call result.
+   */
+  private emitEqMethodCall(
+    callee: DefId,
+    lhs: Operand,
+    rhs: Operand,
+    elem: TypeId,
+    span: SourceSpan,
+  ): LocalId {
+    const lhsPlace: Place = this.materializePatternBase(lhs, elem, span);
+    const rhsPlace: Place = this.materializePatternBase(rhs, elem, span);
+    const refType: TypeId = this.interner.intern({ kind: "Ref", inner: elem, mutable: false });
+    const lhsRef: LocalId = this.allocLocal(refType, span);
+    const rhsRef: LocalId = this.allocLocal(refType, span);
+    this.emitBorrow(place(lhsRef), lhsPlace, "Shared", span);
+    this.emitBorrow(place(rhsRef), rhsPlace, "Shared", span);
+    const boolType: TypeId = this.interner.intern(primType("Bool"));
+    const dest: LocalId = this.allocLocal(boolType, span);
+    const nextBlock: number = this.allocBlockId();
+    this.callCount += 1;
+    this.pushInstr({
+      kind: "Call",
+      dest: place(dest),
+      func: this.makeGlobalRefOperand(callee, this.interner.intern(voidType())),
+      args: [
+        { kind: "Use", place: place(lhsRef) },
+        { kind: "Use", place: place(rhsRef) },
+      ],
+      next: makeBlockId(nextBlock),
+      unwind: this.currentUnwindBlockId !== null ? makeBlockId(this.currentUnwindBlockId) : null,
+      span,
+    });
+    this.finishBlock();
+    this.currentBlockId = nextBlock;
+    this.currentInstrs = [];
+    return dest;
+  }
+
+  /**
    * Lower a `BinOp` expression.
    *
    * @param expr - The expression.
@@ -4966,6 +5228,19 @@ export class CfgBuilder {
       mirOp === "Gt" ||
       mirOp === "Ge";
     const isLogical: boolean = mirOp === "And" || mirOp === "Or";
+
+    // Spec §7.9 / Master Plan §17.24: `Text`, `Bytes`, and `Span[T]`
+    // (including `ref`/`mut` slices, which auto-deref to `Span`) compare
+    // by length and then by element. This runs before any
+    // `@intrinsic("==")` callee so a user conformance cannot become a
+    // C struct compare of the fat pointer.
+    if (mirOp === "Eq" || mirOp === "Ne") {
+      const lhsElem: TypeId | null = this.structuralSpanElem(this.inferExprType(expr.lhs));
+      const rhsElem: TypeId | null = this.structuralSpanElem(this.inferExprType(expr.rhs));
+      if (lhsElem !== null && rhsElem !== null && lhsElem === rhsElem) {
+        return this.lowerStructuralSpanEq(expr, mirOp === "Ne");
+      }
+    }
 
     // Master Plan §13.3 / Spec §7.7: if Phase 7 accepted this operator
     // as an interface method, MIR is a `Call` to that DefId. Never fall
@@ -8161,12 +8436,13 @@ export class CfgBuilder {
    * Emit the drop-of-old-value instruction at a reassignment coordinate
    * (Plan line 2081): `x = v` with a non-Copy old value
    * must finalize the old value BEFORE the overwrite. The instruction
-   * is span-less compiler bookkeeping — the §5.2 move-state walk exempts
-   * span-less drops, and the loan walk's overwrite-lookahead routes any
-   * §9.7.5 conflict to the following write's own check (the assignment's
-   * user-visible span). The drop elaborator guards it with the
-   * destination's moved-flag so a path that arrived here after moving
-   * OUT of `dest` does not re-finalize transferred storage.
+   * is span-less compiler bookkeeping. Spec §5.2 still rejects it when
+   * `dest` was moved on only some paths to the write (an asymmetric
+   * move). When `dest` was moved on every path, elaboration deletes
+   * the drop. `guardInitialized`, when present, records whether the
+   * destination already held the value being replaced — that flag is
+   * outside the asymmetric-move rule. The loan walk's overwrite-lookahead
+   * routes any §9.7.5 conflict to the following write's own check.
    *
    * Declaring initializations (`let`/`var` — including loop-carried
    * re-declarations) do NOT route through here: their storage is fresh
@@ -13065,19 +13341,63 @@ export class CfgBuilder {
     const operandLocal: LocalId = innerOperand.place.local;
     for (const site of this.asyncBlockSites) {
       if (site.taskLocalId === operandLocal) {
-        return site.captures
-          .filter((cap: ClosureCaptureMetadata): boolean => !cap.byReference)
-          .map((cap: ClosureCaptureMetadata): TypeId => cap.typeId);
+        return this.expandOwnedCaptureTypes(site.captures, new Set<LocalId>());
       }
     }
     for (const site of this.closureSites) {
       if (site.closureLocalId === operandLocal) {
-        return site.captures
-          .filter((cap: ClosureCaptureMetadata): boolean => !cap.byReference)
-          .map((cap: ClosureCaptureMetadata): TypeId => cap.typeId);
+        return this.expandOwnedCaptureTypes(site.captures, new Set<LocalId>());
       }
     }
     return [];
+  }
+
+  /**
+   * Owned types that actually cross a spawn boundary.
+   *
+   * A closure value's type is `Fn`, which does not carry the captures
+   * (Master Plan §13.5.1.1). When a by-value capture is itself a
+   * closure local recorded in {@link closureSites}, the types that
+   * cross are that closure's own by-value captures.
+   *
+   * @param captures - Capture records of the spawned closure or async block.
+   * @param seen     - Closure locals already expanded (cycle guard).
+   * @returns The type ids the Send walk must inspect.
+   */
+  private expandOwnedCaptureTypes(
+    captures: readonly ClosureCaptureMetadata[],
+    seen: Set<LocalId>,
+  ): TypeId[] {
+    const out: TypeId[] = [];
+    for (const cap of captures) {
+      if (cap.byReference) {
+        continue;
+      }
+      out.push(...this.expandOwnedLocal(cap.captureLocalId, cap.typeId, seen));
+    }
+    return out;
+  }
+
+  /**
+   * Replace a closure local with the types stored in its environment.
+   *
+   * @param local  - Local that may be a closure value.
+   * @param typeId - The local's type when it is not a recorded closure.
+   * @param seen   - Closure locals already expanded.
+   * @returns One or more type ids for the Send walk.
+   */
+  private expandOwnedLocal(local: LocalId, typeId: TypeId, seen: Set<LocalId>): TypeId[] {
+    if (seen.has(local)) {
+      return [];
+    }
+    for (const site of this.closureSites) {
+      if (site.closureLocalId !== local) {
+        continue;
+      }
+      seen.add(local);
+      return this.expandOwnedCaptureTypes(site.captures, seen);
+    }
+    return [typeId];
   }
 
   /**

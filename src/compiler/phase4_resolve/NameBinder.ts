@@ -408,6 +408,12 @@ export const E0313_NON_PUB_IMPORT: string = "E0313";
 export const W0039_CONFUSABLE_IDENTIFIER: string = "W0039";
 
 /**
+ * Definitively unused import (Spec §14.5.2). The same code covers
+ * unused variables and unused generic bounds.
+ */
+export const W0015_UNUSED: string = "W0015";
+
+/**
  * The synthetic generic parameter name prefix used when desugaring open
  * structural records (Spec §4.5).
  */
@@ -564,6 +570,47 @@ function declIdentName(ident: DeclIdent): string | null {
 function absentName(): string | null {
   const value: string | null = null;
   return value;
+}
+
+/**
+ * Count source-name occurrences of `name` in an AST fragment.
+ *
+ * Every identifier-shaped `name` field counts, including the import
+ * that introduced it. A name that occurs only inside import
+ * declarations is unused (Spec §14.5.2).
+ *
+ * @param root - AST nodes to walk.
+ * @param name - The identifier text.
+ * @returns The number of occurrences.
+ */
+function countNameOccurrences(root: unknown, name: string): number {
+  let count: number = 0;
+  const visit = (value: unknown): void => {
+    if (value === null || value === undefined) {
+      return;
+    }
+    if (Array.isArray(value)) {
+      for (const item of value) {
+        visit(item);
+      }
+      return;
+    }
+    if (typeof value !== "object") {
+      return;
+    }
+    const rec: Record<string, unknown> = value as Record<string, unknown>;
+    if (rec["name"] === name) {
+      count += 1;
+    }
+    for (const key of Object.keys(rec)) {
+      if (key === "name") {
+        continue;
+      }
+      visit(rec[key]);
+    }
+  };
+  visit(root);
+  return count;
 }
 
 /**
@@ -810,6 +857,15 @@ export class NameBinder {
   private readonly conformanceEnv: ConformanceEnv;
   /** Accumulator for binding errors. */
   private readonly bindingErrors: BindingError[] = [];
+  /**
+   * Imports recorded for the Spec §14.5.2 unused-import warning.
+   * Prelude re-imports and `pub use` re-exports are not tracked.
+   */
+  private readonly trackedImports: {
+    readonly name: string;
+    readonly span: SourceSpan;
+    readonly fileId: number;
+  }[] = [];
   /**
    * Every module-level `using conform T to I` directive seen by the
    * declaration pass, in source order (Master Plan §15.1 #4 / Spec
@@ -3392,6 +3448,14 @@ export class NameBinder {
       } else {
         targetScope.overwrite(ns, binding.localName, defId, binding.span);
       }
+      const preludeReimport: boolean = firstSeg.name === "core" && isBuiltinDefId(defId);
+      if (!binding.isPub && !preludeReimport) {
+        this.trackedImports.push({
+          name: binding.localName,
+          span: binding.span,
+          fileId: binding.span.file,
+        });
+      }
     };
     /** Gate + bind a resolved cross-module result into `targetScope`. */
     const gateAndBind = (res: CrossModuleResolution, ns: Namespace, allowInsert: boolean): void => {
@@ -3624,6 +3688,7 @@ export class NameBinder {
       }));
       this.mergedModules = stripped;
       this.resolveUsingConformDirectiveWitnesses();
+      this.warnUnusedImports(stripped);
       return ok(this.makeResolvedModule(stripped, this.surfaceTopLevelIds, importResult));
     }
     // Immutable merge: never mutate the cached parse/surface AST arrays.
@@ -3729,7 +3794,43 @@ export class NameBinder {
     }
     this.resolveUsingConformDirectiveWitnesses();
     this.surfaceTopLevelIds = topLevelIds;
+    this.warnUnusedImports(mergedModules);
     return ok(this.makeResolvedModule(mergedModules, topLevelIds, importResult));
+  }
+
+  /**
+   * Warn on a `use` binding whose local name never appears outside
+   * import declarations (Spec §14.5.2).
+   *
+   * @param modules - The finalized module files.
+   */
+  private warnUnusedImports(modules: readonly RawModule[]): void {
+    const seen: Set<string> = new Set();
+    for (const tracked of this.trackedImports) {
+      const key: string = `${tracked.fileId}:${tracked.name}:${tracked.span.line}:${tracked.span.column}`;
+      if (seen.has(key)) {
+        continue;
+      }
+      seen.add(key);
+      const file: RawModule | undefined = modules.find(
+        (mod: RawModule): boolean => mod.fileId === tracked.fileId,
+      );
+      if (file === undefined) {
+        continue;
+      }
+      const inFile: number = countNameOccurrences(file.decls, tracked.name);
+      const inImports: number = countNameOccurrences(
+        file.decls.filter((d: Decl): boolean => d.kind === "Import"),
+        tracked.name,
+      );
+      if (inFile === inImports) {
+        this.bindingErrors.push({
+          code: W0015_UNUSED,
+          message: `unused import "${tracked.name}"`,
+          span: tracked.span,
+        });
+      }
+    }
   }
 
   /**

@@ -51,7 +51,11 @@ import type { BorrowChecker, MirOfResult } from "../phase8_borrow/BorrowChecker"
 import type { ClosureSiteMetadata, AsyncBlockSiteMetadata } from "../phase8_borrow/CfgBuilder";
 import { Monomorphizer, type MonoResult, type Substs } from "../phase9_mono/Monomorphizer";
 import { fingerprintConstant } from "../driver/MonomorphizeKey";
-import type { WorkspaceDag, WorkspaceDagPackage } from "../phase1_workspace/PackageLoader";
+import {
+  E0309_IO_FAILURE,
+  type WorkspaceDag,
+  type WorkspaceDagPackage,
+} from "../phase1_workspace/PackageLoader";
 import type { Workspace, ModuleEntry } from "../driver/Workspace";
 import type { ResolvedModule } from "../phase4_resolve/NameBinder";
 import type {
@@ -2166,8 +2170,12 @@ export class CCodegen {
   }
 
   /**
-   * Emit the fatal E0306 diagnostic for an emission I/O failure and
+   * Emit the fatal `E0309` diagnostic for an emission I/O failure and
    * abort the codegen session.
+   *
+   * `E0309` is the filesystem-I/O code (the same code `PackageLoader`
+   * uses when a read or stat fails). `E0306` stays reserved for a
+   * conflicting delegated method signature (Master Plan §11.4.2).
    *
    * @param filePath  - The path that could not be written.
    * @param osMessage - The OS-level error message.
@@ -2180,7 +2188,7 @@ export class CCodegen {
     this.engine.emit(
       makeDiagnostic(
         "fatal",
-        "E0306",
+        E0309_IO_FAILURE,
         `emission failed for "${filePath}": ${osMessage}`,
         SYNTHETIC_SPAN,
         null,

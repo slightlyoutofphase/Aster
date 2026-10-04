@@ -42,6 +42,11 @@ import { SYNTHETIC_SPAN } from "./common/Span";
 import { makeModuleId } from "./common/Symbol";
 import { SriValidator } from "./phase1_workspace/SriValidator";
 import {
+  E0307_MANIFEST_PARSE,
+  E0308_DEP_NOT_FOUND,
+  E0309_IO_FAILURE,
+} from "./phase1_workspace/PackageLoader";
+import {
   parseManifest,
   findTopLevelHashValueRange,
   type HashValueRange,
@@ -657,16 +662,25 @@ async function runBuild(
   const driver: Driver = new Driver(cache, engine);
   const orchestrator: QueryOrchestrator = new QueryOrchestrator(driver, workspace, engine, config);
   orchestrator.registerProviders();
-  // Unrecoverable I/O failures from
-  // the emission layer (and any other provider-level throw) surface here as
-  // a fatal diagnostic instead of a raw stack trace — the exit code stays
-  // governed by real diagnostics (§6.3).
+  // Provider throws are already fatal `F0002` inside `Driver.demand`.
+  // A throw that still escapes `orchestrator.run()` is the same class of
+  // internal fault (Master Plan §6.3): report it as `F0002`, not as a
+  // semantic code. Filesystem failures use `E0309` at the site that
+  // caught them.
   let result: BuildResult;
   try {
     result = await orchestrator.run();
   } catch (e: unknown) {
     const msg: string = e instanceof Error ? e.message : String(e);
-    engine.emit(makeDiagnostic("fatal", "E0306", `build failed: ${msg}`, SYNTHETIC_SPAN, null));
+    engine.emit(
+      makeDiagnostic(
+        "fatal",
+        "F0002",
+        `build failed unexpectedly: ${msg}`,
+        SYNTHETIC_SPAN,
+        null,
+      ),
+    );
     flushDiagnostics(config, engine);
     return 1;
   }
@@ -738,7 +752,7 @@ function runPkgLock(
     engine.emit(
       makeDiagnostic(
         "fatal",
-        "E0304",
+        E0308_DEP_NOT_FOUND,
         `pkg lock target does not exist: ${resolved}`,
         SYNTHETIC_SPAN,
         null,
@@ -769,7 +783,7 @@ function runPkgLock(
     engine.emit(
       makeDiagnostic(
         "fatal",
-        "E0303",
+        E0307_MANIFEST_PARSE,
         `no package.manifest found in directory: ${pkgDir}`,
         SYNTHETIC_SPAN,
         null,
@@ -812,7 +826,7 @@ function runPkgLock(
         engine.emit(
           makeDiagnostic(
             "fatal",
-            "E0303",
+            E0307_MANIFEST_PARSE,
             `failed to parse ${mPath}: ${parsed.error.message}`,
             SYNTHETIC_SPAN,
             null,
@@ -862,7 +876,7 @@ function runPkgLock(
           engine.emit(
             makeDiagnostic(
               "fatal",
-              "E0304",
+              E0308_DEP_NOT_FOUND,
               `dependency "${depName}" not found for package "${name}"`,
               SYNTHETIC_SPAN,
               null,
@@ -900,7 +914,7 @@ function runPkgLock(
         engine.emit(
           makeDiagnostic(
             "fatal",
-            "E0306",
+            E0309_IO_FAILURE,
             `failed to walk package directory ${node.pkgDir}: ${msg}`,
             SYNTHETIC_SPAN,
             null,
@@ -940,7 +954,7 @@ function runPkgLock(
       engine.emit(
         makeDiagnostic(
           "fatal",
-          "E0303",
+          E0307_MANIFEST_PARSE,
           `failed to parse ${manifestPath}: ${parsed.error.message} (line ${parsed.error.line}, column ${parsed.error.column})`,
           SYNTHETIC_SPAN,
           null,
@@ -957,7 +971,7 @@ function runPkgLock(
       engine.emit(
         makeDiagnostic(
           "fatal",
-          "E0306",
+          E0309_IO_FAILURE,
           `failed to walk package directory ${pkgDir}: ${msg}`,
           SYNTHETIC_SPAN,
           null,

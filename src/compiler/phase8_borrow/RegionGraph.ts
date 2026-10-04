@@ -230,6 +230,32 @@ export class RegionGraph {
    */
   private readonly movedIn: Map<number, Map<string, Place>> = new Map();
   private readonly movedOut: Map<number, Map<string, Place>> = new Map();
+  /**
+   * Per-block facts for places moved on EVERY path entering the block
+   * (intersection join). Spec §5.2: a binding's scope-exit finalizer is
+   * a static fact. A place that is moved on every incoming path needs
+   * no drop. A place moved on only some paths is an asymmetric move.
+   */
+  private readonly mustMovedIn: Map<number, Map<string, Place>> = new Map();
+  private readonly mustMovedOut: Map<number, Map<string, Place>> = new Map();
+  /**
+   * Source span of the move that established each maybe-moved fact, so
+   * an asymmetric scope-exit drop is reported at the move rather than
+   * at the compiler-generated drop.
+   */
+  private readonly moveSpanIn: Map<number, Map<string, SourceSpan>> = new Map();
+  private readonly moveSpanOut: Map<number, Map<string, SourceSpan>> = new Map();
+  /**
+   * Span map being updated by the current transfer or validation walk.
+   * `null` outside those walks.
+   */
+  private activeMoveSpans: Map<string, SourceSpan> | null = null;
+  /**
+   * Definitely-moved facts being advanced in lockstep with the maybe
+   * facts during the validation walk. `null` during the fixpoint
+   * transfers, which pass the map under analysis as `state` directly.
+   */
+  private validationMustState: Map<string, Place> | null = null;
 
   /**
    * Construct a `RegionGraph` for the given body.
@@ -987,6 +1013,7 @@ export class RegionGraph {
       for (const block of this.body.blocks) {
         // in[B] = union of out[pred] over all predecessors.
         const inFacts: Map<string, Place> = new Map();
+        const spanIn: Map<string, SourceSpan> = new Map();
         const preds: readonly number[] | undefined = this.predecessors.get(block.id);
         if (preds !== undefined) {
           for (const pred of preds) {
@@ -997,12 +1024,22 @@ export class RegionGraph {
             for (const [key, place] of out) {
               inFacts.set(key, place);
             }
+            const predSpans: Map<string, SourceSpan> | undefined = this.moveSpanOut.get(pred);
+            if (predSpans !== undefined) {
+              for (const [key, moveSpan] of predSpans) {
+                const prev: SourceSpan | undefined = spanIn.get(key);
+                if (prev === undefined || isSyntheticSpan(prev)) {
+                  spanIn.set(key, moveSpan);
+                }
+              }
+            }
           }
         }
         const inPrev: Map<string, Place> | undefined = this.movedIn.get(block.id);
         if (inPrev !== undefined && this.movedMapsEqual(inPrev, inFacts)) {
           this.movedIn.set(block.id, inFacts);
-          const outFacts: Map<string, Place> = this.transferBlockMoves(block, inFacts);
+          this.moveSpanIn.set(block.id, spanIn);
+          const outFacts: Map<string, Place> = this.transferBlockMoves(block, inFacts, spanIn);
           const outPrev: Map<string, Place> | undefined = this.movedOut.get(block.id);
           if (outPrev === undefined || !this.movedMapsEqual(outPrev, outFacts)) {
             this.movedOut.set(block.id, outFacts);
@@ -1011,18 +1048,86 @@ export class RegionGraph {
           continue;
         }
         this.movedIn.set(block.id, inFacts);
-        const outFacts: Map<string, Place> = this.transferBlockMoves(block, inFacts);
+        this.moveSpanIn.set(block.id, spanIn);
+        const outFacts: Map<string, Place> = this.transferBlockMoves(block, inFacts, spanIn);
         this.movedOut.set(block.id, outFacts);
         changed = true;
       }
     }
+    this.computeMustMoved();
     // ---- Phase 2: validation walk with the solved in-facts. ----
     for (const block of this.body.blocks) {
       const inFacts: Map<string, Place> | undefined = this.movedIn.get(block.id);
       const state: Map<string, Place> =
         inFacts !== undefined ? new Map(inFacts) : new Map<string, Place>();
+      const mustIn: Map<string, Place> | undefined = this.mustMovedIn.get(block.id);
+      this.validationMustState =
+        mustIn !== undefined ? new Map(mustIn) : new Map<string, Place>();
+      const spanIn: Map<string, SourceSpan> | undefined = this.moveSpanIn.get(block.id);
+      this.activeMoveSpans = spanIn !== undefined ? new Map(spanIn) : new Map();
       for (const instr of block.instructions) {
         this.applyMoveStateInstr(instr, state);
+      }
+      this.validationMustState = null;
+      this.activeMoveSpans = null;
+    }
+  }
+
+  /**
+   * Definitely-moved facts (intersection of predecessors).
+   *
+   * A place is definitely moved at a block entry only when every
+   * predecessor's out-set contains it. The entry block, which has no
+   * predecessors, starts empty. The transfer function is the same
+   * gen/kill as the maybe-moved analysis.
+   */
+  private computeMustMoved(): void {
+    this.mustMovedIn.clear();
+    this.mustMovedOut.clear();
+    this.validationMustState = null;
+    this.activeMoveSpans = null;
+    const computedOut: Set<number> = new Set();
+    let changed: boolean = true;
+    let iterations: number = 0;
+    const maxIterations: number = this.body.blocks.length * 4 + 16;
+    while (changed && iterations < maxIterations) {
+      changed = false;
+      iterations += 1;
+      for (const block of this.body.blocks) {
+        const preds: readonly number[] = this.predecessors.get(block.id) ?? [];
+        const readyPreds: number[] = preds.filter((pred: number): boolean => computedOut.has(pred));
+        if (preds.length > 0 && readyPreds.length === 0) {
+          continue;
+        }
+        let inFacts: Map<string, Place>;
+        if (readyPreds.length === 0) {
+          inFacts = new Map<string, Place>();
+        } else {
+          inFacts = new Map<string, Place>(this.mustMovedOut.get(readyPreds[0]!) ?? new Map<string, Place>());
+          for (let i: number = 1; i < readyPreds.length; i++) {
+            const predOut: Map<string, Place> =
+              this.mustMovedOut.get(readyPreds[i]!) ?? new Map<string, Place>();
+            for (const key of [...inFacts.keys()]) {
+              if (!predOut.has(key)) {
+                inFacts.delete(key);
+              }
+            }
+          }
+        }
+        const inPrev: Map<string, Place> | undefined = this.mustMovedIn.get(block.id);
+        const outFacts: Map<string, Place> = this.transferBlockMoves(block, inFacts, new Map());
+        const outPrev: Map<string, Place> | undefined = this.mustMovedOut.get(block.id);
+        const sameIn: boolean =
+          inPrev !== undefined &&
+          this.movedMapsEqual(inPrev, inFacts) &&
+          readyPreds.length === preds.length;
+        const sameOut: boolean = outPrev !== undefined && this.movedMapsEqual(outPrev, outFacts);
+        this.mustMovedIn.set(block.id, inFacts);
+        this.mustMovedOut.set(block.id, outFacts);
+        computedOut.add(block.id);
+        if (!sameIn || !sameOut || readyPreds.length !== preds.length) {
+          changed = true;
+        }
       }
     }
   }
@@ -1036,11 +1141,23 @@ export class RegionGraph {
    * @param inFacts - The moved facts entering the block.
    * @returns The moved facts leaving the block.
    */
-  private transferBlockMoves(block: BasicBlock, inFacts: Map<string, Place>): Map<string, Place> {
+  private transferBlockMoves(
+    block: BasicBlock,
+    inFacts: Map<string, Place>,
+    spanIn: Map<string, SourceSpan>,
+  ): Map<string, Place> {
     const state: Map<string, Place> = new Map(inFacts);
+    const spans: Map<string, SourceSpan> = new Map(spanIn);
+    const savedSpans: Map<string, SourceSpan> | null = this.activeMoveSpans;
+    const savedMust: Map<string, Place> | null = this.validationMustState;
+    this.activeMoveSpans = spans;
+    this.validationMustState = null;
     for (const instr of block.instructions) {
       this.applyMoveStateInstr(instr, state, false);
     }
+    this.moveSpanOut.set(block.id, spans);
+    this.activeMoveSpans = savedSpans;
+    this.validationMustState = savedMust;
     return state;
   }
 
@@ -1063,6 +1180,19 @@ export class RegionGraph {
    */
   public movedInOf(block: BlockId): Map<string, Place> {
     return this.movedIn.get(block) ?? new Map<string, Place>();
+  }
+
+  /**
+   * Places moved on every path entering `block` (Spec §5.2).
+   *
+   * Empty when {@link walkMoveState} has not run, or when no place is
+   * moved on all incoming paths.
+   *
+   * @param block - The block id.
+   * @returns The definitely-moved fact map.
+   */
+  public mustMovedInOf(block: BlockId): Map<string, Place> {
+    return this.mustMovedIn.get(block) ?? new Map<string, Place>();
   }
 
   /**
@@ -1102,7 +1232,7 @@ export class RegionGraph {
           if (validate && moved !== undefined) {
             this.loanTracker.reportUseOfMovedValue(instr.src, moved, span);
           }
-          state.set(placeKey(instr.src), instr.src);
+          this.noteMoved(state, placeKey(instr.src), instr.src, span);
         }
         // The destination binding is re-initialized by the move.
         this.killMovedOverlapping(state, instr.dest);
@@ -1136,27 +1266,36 @@ export class RegionGraph {
         break;
       }
       case "Drop": {
-        // Dropping a moved-from binding would finalize storage whose
-        // ownership already transferred — the same §5.2 hard error.
-        // Raw-pointer-rooted places are unmanaged (see the Move case).
-        // Compiler-generated cleanup drops (synthetic span — the unwind
-        // / panic paths' lexical drop lists) are exempt: their stale
-        // dropped-after-move bookkeeping is the drop-machinery's
-        // defect class (liveness-derived drop state), not a
-        // user-level access the §5.2 validation targets; flagging them
-        // here would reject every panic-after-move program without
-        // fixing the underlying double-finalize hazard.
-        // An instruction with NO span is compiler-generated bookkeeping
-        // (the drop elaborator's drop-of-old-value inserts)
-        // and is exempt on the same grounds as an explicit synthetic
-        // span.
-        if (
-          !this.placeIsUntracked(instr.place) &&
-          !(instr.span === undefined || isSyntheticSpan(instr.span))
-        ) {
+        // Spec §5.2: a drop of a moved binding is a use of moved
+        // storage. A scope-exit drop is compiler-generated (synthetic
+        // span) but it is still that use when the move was not
+        // symmetric. A place moved on EVERY path needs no finalizer —
+        // the elaborator deletes that drop — and is not reported.
+        // A place moved on only some paths cannot be finalized
+        // statically, so the move is rejected at the move's span.
+        // There is no runtime drop flag.
+        if (!this.placeIsUntracked(instr.place)) {
           const moved: Place | undefined = this.findMovedCovering(state, instr.place);
-          if (validate && moved !== undefined) {
-            this.loanTracker.reportUseOfMovedValue(instr.place, moved, span);
+          if (validate && moved !== undefined && this.dropOwnsGlue(instr.place)) {
+            const dropKey: string = placeKey(instr.place);
+            const movedKey: string = placeKey(moved);
+            const wholeMoved: boolean =
+              movedKey === dropKey || dropKey.startsWith(`${movedKey}/`);
+            const mustMoved: Place | undefined =
+              this.validationMustState !== null
+                ? this.findMovedCovering(this.validationMustState, instr.place)
+                : undefined;
+            const mustWhole: boolean =
+              mustMoved !== undefined &&
+              (placeKey(mustMoved) === dropKey || dropKey.startsWith(`${placeKey(mustMoved)}/`));
+            if (wholeMoved && !mustWhole) {
+              const origin: SourceSpan | undefined = this.activeMoveSpans?.get(movedKey);
+              const reportSpan: SourceSpan =
+                origin !== undefined && !isSyntheticSpan(origin) ? origin : span;
+              this.loanTracker.reportUseOfMovedValue(instr.place, moved, reportSpan);
+            } else if (!wholeMoved && !(instr.span === undefined || isSyntheticSpan(instr.span))) {
+              this.loanTracker.reportUseOfMovedValue(instr.place, moved, span);
+            }
           }
         }
         break;
@@ -1325,7 +1464,28 @@ export class RegionGraph {
     for (const movedKey of [...state.keys()]) {
       if (placeKeysOverlap(key, movedKey)) {
         state.delete(movedKey);
+        this.validationMustState?.delete(movedKey);
+        this.activeMoveSpans?.delete(movedKey);
       }
+    }
+  }
+
+  /**
+   * Record a moved-out fact on the maybe-set and, during the
+   * validation walk, on the definitely-moved set and the move-span map.
+   *
+   * @param state - The maybe-moved map being transferred.
+   * @param key   - Place key of the moved place.
+   * @param place - The moved place.
+   * @param span  - Span of the move instruction.
+   */
+  private noteMoved(state: Map<string, Place>, key: string, place: Place, span: SourceSpan): void {
+    state.set(key, place);
+    if (this.validationMustState !== null) {
+      this.validationMustState.set(key, place);
+    }
+    if (this.activeMoveSpans !== null && !isSyntheticSpan(span)) {
+      this.activeMoveSpans.set(key, span);
     }
   }
 

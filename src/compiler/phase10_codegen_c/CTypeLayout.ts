@@ -1973,7 +1973,7 @@ export class CTypeLayout {
    *                  `declspec(align(N))` — both max(N, natural)).
    * @returns Size/alignment exactly as the C compiler computes them.
    */
-  private padCompositeSize(
+  public padCompositeSize(
     members: ReadonlyArray<{ readonly sizeOf: number; readonly alignOf: number }>,
     packed: boolean = false,
     alignN: number | null = null,

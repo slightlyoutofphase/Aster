@@ -126,6 +126,20 @@ const HASH_LOW64_MASK: bigint = 0xffff_ffff_ffff_ffffn;
  * The cache manager: owns the disk AMU cache, demand-edge recording, reverse
  * DAG reconstruction, and Merkle hash computation.
  */
+/**
+ * Result of writing one package `.amu` (Master Plan §18.5 / §14.10).
+ *
+ * `written` and `unchanged` are successful outcomes. `unchanged` means
+ * the bytes already on disk are the bytes this compile produced.
+ * `blocked` means the taint barrier refused the write. `failed` means
+ * the temp-file rename did not land; that is not a cache hit.
+ */
+export type AmuWriteOutcome =
+  | { readonly status: "written" }
+  | { readonly status: "unchanged" }
+  | { readonly status: "blocked" }
+  | { readonly status: "failed" };
+
 export class CacheManager {
   /** The root directory for the on-disk AMU cache (default `.aster-cache`). */
   private readonly cacheRoot: string;
@@ -347,25 +361,26 @@ export class CacheManager {
    * @param packageHash - The package identity hash (determines the cache path).
    * @param sourceFileIds - The FileIds of the package's modules' source files,
    *                        used for the file-level taint check.
-   * @returns `true` iff the `.amu` was written; `false` if the Taint Barrier
-   *          blocked the write or the content was unchanged.
+   * @returns Which of the four outcomes occurred. `unchanged` is a stable
+   *          cache hit. `failed` is a rename that did not land and is not
+   *          a hit. `blocked` is the taint barrier.
    */
   public writeAmu(
     moduleId: ModuleId,
     module: MirModule,
     packageHash: bigint,
     sourceFileIds: readonly number[] = [],
-  ): boolean {
+  ): AmuWriteOutcome {
     // Single cohesive Taint Barrier (§14.2 / §14.10) — both gates are
     // conjunctive and unconditional:
     // Gate 1: file-level check (robust to attribution drift).
     if (sourceFileIds.length > 0 && this.diagnostics.taintRegistry.anyFileDirty(sourceFileIds)) {
-      return false;
+      return { status: "blocked" };
     }
     // Gate 2: module-level check, including dependency taint propagated
     // by `propagateTaint()` (§14.10 item 3). Never skipped.
     if (this.diagnostics.taintRegistry.isTainted(moduleId)) {
-      return false;
+      return { status: "blocked" };
     }
     const key: string = this.hashKey(packageHash);
     const dir: string = join(this.cacheRoot, key);
@@ -390,7 +405,7 @@ export class CacheManager {
           // were just produced by the running compiler, so the on-disk
           // artifact is current regardless of which generation left it.
           this.writeGenerationStamp(dir);
-          return false;
+          return { status: "unchanged" };
         }
       } catch (readErr: unknown) {
         // Read failed (file may be corrupt or locked) — proceed to write.
@@ -414,17 +429,18 @@ export class CacheManager {
       try {
         renameSync(tmpPath, path);
       } catch (retryErr: unknown) {
-        // The retry is best-effort: a persistent host failure (permissions,
-        // AV lock, full disk) must not escape writeAmu as an exception —
-        // the method reports failure through its boolean contract. Clean
-        // up the temp file and return false.
+        // A persistent host failure must not escape writeAmu as an
+        // exception. A failed rename is not a stable cache hit: drop any
+        // reader that still points at the previous bytes.
         void retryErr;
         try {
           unlinkSync(tmpPath);
         } catch (cleanupErr: unknown) {
           void cleanupErr;
         }
-        return false;
+        this.hotReaders.delete(moduleId);
+        this.hotReadersByHash.delete(key);
+        return { status: "failed" };
       }
     }
     // Mark the directory with the running compiler's generation stamp now
@@ -433,7 +449,7 @@ export class CacheManager {
     const reader: AmuReader = new AmuReader(new Uint8Array(bytes));
     this.hotReaders.set(moduleId, reader);
     this.hotReadersByHash.set(key, reader);
-    return true;
+    return { status: "written" };
   }
 
   /**

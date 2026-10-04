@@ -1291,8 +1291,8 @@ export class Parser {
       this.skipNewlines();
       if (this.peekKind() === ")") {
         this.advance();
-        // `()` — could be a nullary function type `() -> T` or a 0-tuple.
-        // Check for `->` or `raises` to decide.
+        // `()` — a nullary function type when `->` or `raises` follows
+        // (Spec §18 `FnType`). Anything else is not a type.
         if (this.peekKind() === "->") {
           this.advance();
           const ret: TypeNode = this.parseType();
@@ -1313,8 +1313,16 @@ export class Parser {
             span: this.spanFrom(start.span),
           };
         }
-        // 0-tuple (unit type).
-        return { kind: "Tuple", elems: [], span: this.spanFrom(start.span) };
+        // Spec §18: `PrimaryType` allows a grouped `(Type)` or a tuple of
+        // at least one type. Empty `()` is not a type. The no-value type
+        // is `Void`. A nullary function type is legal only when `->` or
+        // `raises` follows, and those forms already returned above.
+        this.recordError(
+          "E0012",
+          "Expected type, got `()` (empty tuple types are not valid; use `Void`)",
+          this.spanFrom(start.span),
+        );
+        return { kind: "ErrorType", span: this.spanFrom(start.span) };
       }
       const first: TypeNode = this.parseType();
       if (this.consume(",")) {
@@ -3215,8 +3223,11 @@ export class Parser {
           generics = this.tryParseGenericArgs();
         }
         // Distinguish method call from field access: a `(` after the field
-        // name indicates a method call.
-        if (this.peekKind() === "(") {
+        // name indicates a method call. A newline between the name and
+        // `(` is a statement boundary (Spec §3): `recv.field` on one
+        // line and `(...)` on the next are not a call. `peekKind`
+        // skips newlines, so the line-boundary check has to come first.
+        if (!this.atLineBoundary() && this.peekKind() === "(") {
           this.advance();
           this.skipNewlines();
           const args: Arg[] = this.parseArgList();
@@ -3547,8 +3558,15 @@ export class Parser {
     this.skipNewlines();
     if (this.peekKind() === ")") {
       this.advance();
-      // `()` — unit literal.
-      return { kind: "Tuple", elems: [], span: this.spanFrom(start.span) };
+      // Spec §18: `TupleExpr ::= "(" Expr "," ExprList? ")"` requires at
+      // least one expression. `()` is not a value. The no-value type is
+      // `Void`.
+      this.recordError(
+        "E0020",
+        "Unexpected token in expression: `()` (a tuple requires at least one expression)",
+        this.spanFrom(start.span),
+      );
+      return { kind: "ErrorExpr", span: this.spanFrom(start.span) };
     }
     const first: Expr = this.parseExpr();
     if (this.consume(",")) {
@@ -4326,6 +4344,13 @@ export class Parser {
     }
     this.skipNewlines();
     this.expect(")", "expected `)` to close tuple pattern");
+    // Spec §18: `PatList` requires at least one pattern, so `()` is not
+    // a tuple pattern.
+    if (elems.length === 0) {
+      const span: SourceSpan = this.spanFrom(start.span);
+      this.recordError("E0022", "Expected pattern, got `()`", span);
+      return { kind: "ErrorPattern", span };
+    }
     return { kind: "Tuple", elems, span: this.spanFrom(start.span) };
   }
 

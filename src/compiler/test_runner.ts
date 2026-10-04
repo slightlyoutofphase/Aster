@@ -125,6 +125,7 @@ import {
   runBorrowCheckerUnitTests,
   runLswrUnitTests,
   runCodegenUnitTests,
+  runReviewHarnessTests,
 } from "./phase_unit_tests";
 import {
   readFileSync,
@@ -304,6 +305,31 @@ function formatUnknownDiag(d: unknown): string {
  * @param limit - Max entries to include inline.
  * @returns Human-readable summary.
  */
+/**
+ * Diagnostics that fail a clean compile of a good package.
+ *
+ * Spec §14.5.2 baseline warnings are reported on the corpus, which
+ * uses unused bindings and no-op `defer`s as feature demonstrations.
+ * Those warnings stay in the compiler output. A good-package gate
+ * fails on error and fatal diagnostics.
+ *
+ * @param diags - Diagnostics from `--format json`.
+ * @returns The diagnostics whose severity is not `warning`.
+ */
+function errorDiagnostics(diags: readonly unknown[]): unknown[] {
+  const blocking: unknown[] = [];
+  for (const d of diags) {
+    if (typeof d === "object" && d !== null) {
+      const rec: Record<string, unknown> = d as Record<string, unknown>;
+      if (rec["severity"] === "warning") {
+        continue;
+      }
+    }
+    blocking.push(d);
+  }
+  return blocking;
+}
+
 function summarizeDiagnostics(diags: readonly unknown[], limit: number = 3): string {
   if (diags.length === 0) {
     return "no JSON diagnostics captured";
@@ -1687,15 +1713,16 @@ function runCtfeEvalTests(): TestResult[] {
         const exprCount: number = parseInt(e9006Match[5] ?? "0", 10);
         const stmtCount: number = parseInt(e9006Match[6] ?? "0", 10);
         if (pkg.expect === "compile") {
+          const blocking: readonly unknown[] = errorDiagnostics(buildRes.diagnostics);
           passed =
             constCount >= 1 &&
             failureCount === 0 &&
             unquoteCount === 0 &&
             bodyCount >= 1 &&
             exprCount >= 1 &&
-            buildRes.diagnostics.length === 0;
-          if (buildRes.diagnostics.length > 0) {
-            detail = `ctfe+body FAILED: ${summarizeDiagnostics(buildRes.diagnostics)}`;
+            blocking.length === 0;
+          if (blocking.length > 0) {
+            detail = `ctfe+body FAILED: ${summarizeDiagnostics(blocking)}`;
           } else if (!passed) {
             detail = `ctfe+body FAILED: counts unmet (consts=${constCount}, CTFE failures=${failureCount}, type-level unquote deferrals=${unquoteCount}, bodies=${bodyCount}, exprs=${exprCount})`;
           } else {
@@ -1748,9 +1775,10 @@ function runBodyCheckTests(): TestResult[] {
         const stmtCount: number = parseInt(e9006Match[3] ?? "0", 10);
         const diagCount: number = parseInt(e9006Match[4] ?? "0", 10);
         if (pkg.expect === "compile") {
-          passed = bodyCount >= 1 && exprCount >= 1 && buildRes.diagnostics.length === 0;
-          if (buildRes.diagnostics.length > 0) {
-            detail = `body-check FAILED: ${summarizeDiagnostics(buildRes.diagnostics)}`;
+          const blocking: readonly unknown[] = errorDiagnostics(buildRes.diagnostics);
+          passed = bodyCount >= 1 && exprCount >= 1 && blocking.length === 0;
+          if (blocking.length > 0) {
+            detail = `body-check FAILED: ${summarizeDiagnostics(blocking)}`;
           } else if (!passed) {
             detail = `body-check FAILED: counts unmet (bodies=${bodyCount}, exprs=${exprCount}, body diags=${diagCount})`;
           } else {
@@ -1809,13 +1837,14 @@ function runBorrowCheckTests(): TestResult[] {
         const branchCount: number = parseInt(e9007Match[9] ?? "0", 10);
         const diagCount: number = parseInt(e9007Match[10] ?? "0", 10);
         if (pkg.expect === "compile") {
+          const blocking: readonly unknown[] = errorDiagnostics(buildRes.diagnostics);
           passed =
             funCount >= 1 &&
             blockCount >= 1 &&
             instrCount >= 1 &&
-            buildRes.diagnostics.length === 0;
-          if (buildRes.diagnostics.length > 0) {
-            detail = `borrow-check FAILED: ${summarizeDiagnostics(buildRes.diagnostics)}`;
+            blocking.length === 0;
+          if (blocking.length > 0) {
+            detail = `borrow-check FAILED: ${summarizeDiagnostics(blocking)}`;
           } else if (!passed) {
             detail = `borrow-check FAILED: counts unmet (funs=${funCount}, blocks=${blockCount}, instrs=${instrCount})`;
           } else {
@@ -1877,10 +1906,10 @@ function runMonomorphTests(): TestResult[] {
         if (pkg.expect === "compile") {
           const genericUnmonomorphized: boolean =
             genericCallSites > 0 && (queryCount < 1 || subBlocks < 1 || subInstrs < 1);
-          passed =
-            lswrAmbiguous === 0 && !genericUnmonomorphized && buildRes.diagnostics.length === 0;
-          if (buildRes.diagnostics.length > 0) {
-            detail = `monomorph FAILED: ${summarizeDiagnostics(buildRes.diagnostics)}`;
+          const blocking: readonly unknown[] = errorDiagnostics(buildRes.diagnostics);
+          passed = lswrAmbiguous === 0 && !genericUnmonomorphized && blocking.length === 0;
+          if (blocking.length > 0) {
+            detail = `monomorph FAILED: ${summarizeDiagnostics(blocking)}`;
           } else if (lswrAmbiguous !== 0) {
             detail = `monomorph FAILED: LSWR ambiguous=${lswrAmbiguous}`;
           } else if (genericUnmonomorphized) {
@@ -1938,13 +1967,10 @@ function runCodegenTests(): TestResult[] {
         const cFileCount: number = parseInt(codegenMatch[6] ?? "0", 10);
         const hFileCount: number = parseInt(codegenMatch[7] ?? "0", 10);
         if (pkg.expect === "compile") {
-          passed =
-            cFunCount >= 1 &&
-            cFileCount >= 1 &&
-            hFileCount >= 1 &&
-            buildRes.diagnostics.length === 0;
-          if (buildRes.diagnostics.length > 0) {
-            detail = `codegen FAILED: ${summarizeDiagnostics(buildRes.diagnostics)}`;
+          const blocking: readonly unknown[] = errorDiagnostics(buildRes.diagnostics);
+          passed = cFunCount >= 1 && cFileCount >= 1 && hFileCount >= 1 && blocking.length === 0;
+          if (blocking.length > 0) {
+            detail = `codegen FAILED: ${summarizeDiagnostics(blocking)}`;
           } else if (!passed) {
             detail = `codegen FAILED: counts unmet (C funs=${cFunCount}, .c=${cFileCount}, .h=${hFileCount})`;
           } else {
@@ -3527,6 +3553,19 @@ function runOneNumberedBadCodeSuite(dir: string, extraFlags: string): TestResult
     for (let i: number = 0; i < badFileWarnings.length; i++) {
       if (!assignedWarningIdx.has(i)) {
         const d = badFileWarnings[i]!;
+        // Spec §14.5.2 baseline warnings are not numbered failure
+        // cases. They stay in the diagnostic list and do not fail
+        // exact case accounting.
+        const code: string = d.code ?? "";
+        if (
+          code === "W0015" ||
+          code === "W0040" ||
+          code === "W0041" ||
+          code === "W0042" ||
+          code === "W0043"
+        ) {
+          continue;
+        }
         unattributed.push(`warning ${d.code}@${d.line}: ${(d.message ?? "").slice(0, 70)}`);
       }
     }
@@ -5636,6 +5675,7 @@ export async function runTests(): Promise<number> {
   results.push(...runLswrUnitTests());
   progress("phase-unit-lswr");
   results.push(...runCodegenUnitTests());
+  results.push(...(await runReviewHarnessTests()));
   progress("phase-unit-codegen");
 
   const passedCount: number = results.filter((r) => r.passed).length;
