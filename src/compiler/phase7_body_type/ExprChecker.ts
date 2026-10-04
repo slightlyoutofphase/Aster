@@ -9769,10 +9769,7 @@ export class ExprChecker {
       } else {
         resultType = this.unifyBranchTypes(resultType, armType, expected, c.span);
       }
-      if (
-        c.guard === null &&
-        (c.pattern.kind === "Wildcard" || c.pattern.kind === "Ident")
-      ) {
+      if (c.guard === null && (c.pattern.kind === "Wildcard" || c.pattern.kind === "Ident")) {
         coveredAll = true;
       }
     }
@@ -14438,7 +14435,8 @@ export class ExprChecker {
           continue;
         }
         const tid: TypeId = tidResult.value;
-        const closureCaps: readonly TypeId[] | null = this.closureCaptureTypesByName.get(name) ?? null;
+        const closureCaps: readonly TypeId[] | null =
+          this.closureCaptureTypesByName.get(name) ?? null;
         if (closureCaps !== null) {
           let captureUnsafe = false;
           for (const capType of closureCaps) {

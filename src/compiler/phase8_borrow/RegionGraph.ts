@@ -1061,8 +1061,7 @@ export class RegionGraph {
       const state: Map<string, Place> =
         inFacts !== undefined ? new Map(inFacts) : new Map<string, Place>();
       const mustIn: Map<string, Place> | undefined = this.mustMovedIn.get(block.id);
-      this.validationMustState =
-        mustIn !== undefined ? new Map(mustIn) : new Map<string, Place>();
+      this.validationMustState = mustIn !== undefined ? new Map(mustIn) : new Map<string, Place>();
       const spanIn: Map<string, SourceSpan> | undefined = this.moveSpanIn.get(block.id);
       this.activeMoveSpans = spanIn !== undefined ? new Map(spanIn) : new Map();
       for (const instr of block.instructions) {
@@ -1103,7 +1102,9 @@ export class RegionGraph {
         if (readyPreds.length === 0) {
           inFacts = new Map<string, Place>();
         } else {
-          inFacts = new Map<string, Place>(this.mustMovedOut.get(readyPreds[0]!) ?? new Map<string, Place>());
+          inFacts = new Map<string, Place>(
+            this.mustMovedOut.get(readyPreds[0]!) ?? new Map<string, Place>(),
+          );
           for (let i: number = 1; i < readyPreds.length; i++) {
             const predOut: Map<string, Place> =
               this.mustMovedOut.get(readyPreds[i]!) ?? new Map<string, Place>();
@@ -1279,8 +1280,7 @@ export class RegionGraph {
           if (validate && moved !== undefined && this.dropOwnsGlue(instr.place)) {
             const dropKey: string = placeKey(instr.place);
             const movedKey: string = placeKey(moved);
-            const wholeMoved: boolean =
-              movedKey === dropKey || dropKey.startsWith(`${movedKey}/`);
+            const wholeMoved: boolean = movedKey === dropKey || dropKey.startsWith(`${movedKey}/`);
             const mustMoved: Place | undefined =
               this.validationMustState !== null
                 ? this.findMovedCovering(this.validationMustState, instr.place)

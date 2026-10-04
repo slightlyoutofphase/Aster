@@ -243,8 +243,7 @@ export class StmtChecker {
       if (this.exprChecker.consumeLastClosureCapturedBorrow()) {
         this.bodyContext.markBorrowCapturingClosureLocal(pattern.name);
       }
-      const namedCaps: readonly TypeId[] | null =
-        this.exprChecker.consumeLastClosureCaptureTypes();
+      const namedCaps: readonly TypeId[] | null = this.exprChecker.consumeLastClosureCaptureTypes();
       if (namedCaps !== null) {
         this.exprChecker.noteClosureCaptureTypes(pattern.name, namedCaps);
       }
@@ -328,8 +327,9 @@ export class StmtChecker {
       init.kind === "Path" &&
       init.path.segments.length === 1
     ) {
-      const aliased: readonly TypeId[] | null =
-        this.exprChecker.closureCaptureTypesOf(init.path.segments[0]!.name);
+      const aliased: readonly TypeId[] | null = this.exprChecker.closureCaptureTypesOf(
+        init.path.segments[0]!.name,
+      );
       if (aliased !== null) {
         this.exprChecker.noteClosureCaptureTypes(pattern.name, aliased);
       }

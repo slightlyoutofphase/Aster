@@ -5134,7 +5134,13 @@ export class CfgBuilder {
       return this.emitBoolBinOp("Eq", lhs, rhs, span);
     }
     if (repr.kind === "Span") {
-      const nested: Operand = this.lowerStructuralSpanEqFromOperands(lhs, rhs, repr.elem, false, span);
+      const nested: Operand = this.lowerStructuralSpanEqFromOperands(
+        lhs,
+        rhs,
+        repr.elem,
+        false,
+        span,
+      );
       if (nested.kind === "Use") {
         return nested.place.local;
       }

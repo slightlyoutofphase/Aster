@@ -1721,7 +1721,10 @@ function collectPackageAster(pkgDir: string): Map<string, Uint8Array> {
         continue;
       }
       if (entry.endsWith(".aster")) {
-        const rel: string = full.slice(pkgDir.length + 1).split("\\").join("/");
+        const rel: string = full
+          .slice(pkgDir.length + 1)
+          .split("\\")
+          .join("/");
         out.set(rel, new Uint8Array(readFileSync(full)));
       }
     }
@@ -1820,11 +1823,7 @@ function compilePackageDir(
  * @param severity - `warning` or `fatal`.
  * @returns `true` when both match one entry.
  */
-function hasDiagnostic(
-  result: EphemeralCompileResult,
-  code: string,
-  severity: string,
-): boolean {
+function hasDiagnostic(result: EphemeralCompileResult, code: string, severity: string): boolean {
   for (let i: number = 0; i < result.codes.length; i += 1) {
     if (result.codes[i] === code && result.severities[i] === severity) {
       return true;
@@ -1844,7 +1843,9 @@ function hasDiagnostic(
  */
 async function ctfeHarnessCodes(): Promise<readonly string[]> {
   const typeId: TypeId = makeTypeId(1);
-  const intConst = (value: bigint): { kind: "Const"; value: { kind: "Int"; value: bigint; type: TypeId } } => ({
+  const intConst = (
+    value: bigint,
+  ): { kind: "Const"; value: { kind: "Int"; value: bigint; type: TypeId } } => ({
     kind: "Const",
     value: { kind: "Int", value, type: typeId },
   });
@@ -2121,9 +2122,12 @@ end
     );
     writeFileSync(
       join(consumerDir, "package.manifest"),
-      harnessManifest("consumer", "executable", ["consumer"], [
-        { name: "libhidden", hash: hiddenHash },
-      ]),
+      harnessManifest(
+        "consumer",
+        "executable",
+        ["consumer"],
+        [{ name: "libhidden", hash: hiddenHash }],
+      ),
     );
     stampPackageHash(consumerDir);
     const privacy: EphemeralCompileResult = compilePackageDir(consumerDir, "", {
@@ -2176,7 +2180,7 @@ end
   }
 
   const abortBuild: EphemeralCompileResult = compileEphemeralSnippet(
-    "fun main() -> I32 do\n    panic \"stop\"\n    return 1\nend\n",
+    'fun main() -> I32 do\n    panic "stop"\n    return 1\nend\n',
     "--panic abort --cc msvc",
   );
   const abortPrelude: string = generatePreludeHeader("abort");
@@ -2194,9 +2198,7 @@ end
     { name: "build exited 0", ok: abortBuild.exitOk },
     { name: "emitted prelude calls abort", ok: abortBuild.cText.includes("abort()") },
   ];
-  const abortFailed: string[] = abortChecks
-    .filter((check) => !check.ok)
-    .map((check) => check.name);
+  const abortFailed: string[] = abortChecks.filter((check) => !check.ok).map((check) => check.name);
   const abortOk: boolean = abortFailed.length === 0;
   results.push({
     name: "harness:panic_abort",

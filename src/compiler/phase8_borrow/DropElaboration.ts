@@ -42,12 +42,7 @@
 
 import { type TypeId } from "../common/Types";
 import { type LookupResult, ok, notFound, type NotFound } from "../common/Result";
-import {
-  type MirBody,
-  type MirInstr,
-  type Operand,
-  type Place,
-} from "../mir/MirNodes";
+import { type MirBody, type MirInstr, type Operand, type Place } from "../mir/MirNodes";
 import { LoanTracker } from "./LoanTracker";
 import { placeKey, placeKeysOverlap, RegionGraph } from "./RegionGraph";
 

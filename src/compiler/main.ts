@@ -673,13 +673,7 @@ async function runBuild(
   } catch (e: unknown) {
     const msg: string = e instanceof Error ? e.message : String(e);
     engine.emit(
-      makeDiagnostic(
-        "fatal",
-        "F0002",
-        `build failed unexpectedly: ${msg}`,
-        SYNTHETIC_SPAN,
-        null,
-      ),
+      makeDiagnostic("fatal", "F0002", `build failed unexpectedly: ${msg}`, SYNTHETIC_SPAN, null),
     );
     flushDiagnostics(config, engine);
     return 1;

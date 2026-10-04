@@ -1838,11 +1838,7 @@ function runBorrowCheckTests(): TestResult[] {
         const diagCount: number = parseInt(e9007Match[10] ?? "0", 10);
         if (pkg.expect === "compile") {
           const blocking: readonly unknown[] = errorDiagnostics(buildRes.diagnostics);
-          passed =
-            funCount >= 1 &&
-            blockCount >= 1 &&
-            instrCount >= 1 &&
-            blocking.length === 0;
+          passed = funCount >= 1 && blockCount >= 1 && instrCount >= 1 && blocking.length === 0;
           if (blocking.length > 0) {
             detail = `borrow-check FAILED: ${summarizeDiagnostics(blocking)}`;
           } else if (!passed) {
