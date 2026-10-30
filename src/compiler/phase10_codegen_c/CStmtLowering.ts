@@ -4250,10 +4250,9 @@ export class CStmtLowering {
       this.finalizerMethods,
       null, // No vtable builder for the closure body.
       this.finalizerNameResolver,
-      // The closure body itself cannot contain nested closures in
-      // the current design (closures are top-level expressions); pass
-      // empty closure-sites to be safe.
-      [],
+      // Nested closures live in this site's own list. Their placeholder
+      // null assignments are inside `site.bodyMir`.
+      site.nestedClosureSites,
       this.closureLowering,
       // Phase 7 closure isolation: the closure body's `Return` must be
       // lowered against the closure's OWN raises list (empty for a
@@ -5702,6 +5701,19 @@ export class CStmtLowering {
         if (copyExistCoerce.ok) {
           return;
         }
+        const srcRecord = this.layout.layoutOf(copySrcTypeRes.value);
+        const destRepr: TypeRepr = this.interner.resolve(destType);
+        if (
+          (destRepr.kind === "Ref" || destRepr.kind === "Ptr") &&
+          srcRecord.requiresTypedef &&
+          !srcRecord.cTypeName.includes("*")
+        ) {
+          // Rebinding a `mut` place (`v = v[lo..hi]`) stores the new
+          // value through the reference. Casting the value to the
+          // pointer type is not C.
+          emitter.appendLine(`*${destExpr} = ${srcExpr}; /* copy through */`);
+          return;
+        }
       }
       const isCopyComposite: boolean =
         destRecord.requiresTypedef ||
@@ -5851,18 +5863,28 @@ export class CStmtLowering {
       // unwrapping the Ref yields `Fn(...)` (kind "Fn"), not TypeVar,
       // so the old innermost-only guard was insufficient. We must
       // recursively check for TypeVars ANYWHERE in the type tree.
-      if (this.typeReprContainsTypeVar(paramRepr)) {
-        // Master Plan §17.7: For `ref Fn(...)` parameters (Ref<Fn>), even
-        // when the inner Fn type contains TypeVars (generic closures),
-        // the argument is a closure struct value and the parameter
-        // expects a pointer to it. Emit `&(arg)` so the call passes the
-        // closure by reference. Without this, the TypeVar early-return
-        // would pass the struct by value, causing a type mismatch.
-        if (paramRepr.kind === "Ref") {
-          const innerRepr: TypeRepr = this.interner.resolve(paramRepr.inner);
-          if (innerRepr.kind === "Fn") {
-            return `&(${argExpr})`;
+      if (
+        this.typeReprContainsTypeVar(paramRepr) ||
+        this.layout.isUnsubstitutedHole(this.interner.intern(paramRepr))
+      ) {
+        // Master Plan §17.7: a generic `ref` / `mut` parameter is a
+        // pointer in the monomorphized callee. A by-value argument is
+        // passed by address; an argument that is already a reference
+        // is passed through.
+        if (paramRepr.kind === "Ref" || paramRepr.kind === "Ptr") {
+          // The generic signature still says `ref`/`mut`, so the
+          // monomorphized callee takes a pointer. A by-value argument
+          // (a closure struct, a subslice temporary) needs `&`. An
+          // argument that is already a reference is passed through;
+          // `&` on it is a double pointer.
+          const argTypeRes: LookupResult<TypeId> = this.expr.operandTypeIdStrict(a);
+          if (argTypeRes.ok) {
+            const argRepr: TypeRepr = this.interner.resolve(argTypeRes.value);
+            if (argRepr.kind === "Ref" || argRepr.kind === "Ptr") {
+              return argExpr;
+            }
           }
+          return `&(${argExpr})`;
         }
         return argExpr;
       }
@@ -6278,6 +6300,7 @@ export class CStmtLowering {
               : `((${destRecord.cTypeName})(${innerExpr}))`;
         }
         emitter.appendLine(`${destExpr} = ${wrapped};`);
+        this.anchorRefTupleStores(emitter, destExpr, destType);
       }
     } else {
       // Fallback when placeTypeId is unavailable: the
@@ -6302,6 +6325,7 @@ export class CStmtLowering {
           );
         } else {
           emitter.appendLine(`${destExpr} = ${valExprToAssign};`);
+          this.anchorRefTupleStores(emitter, destExpr, fallbackType);
         }
       } else {
         emitter.appendLine(`${destExpr} = ${valExprToAssign};`);
@@ -7424,6 +7448,27 @@ export class CStmtLowering {
   }
 
   /**
+   * Point a returned reference tuple at the copies stored inside it.
+   *
+   * The callee fills `_store_i` with the referent. After the tuple is
+   * copied into `destExpr`, `_i` still addresses the callee's frame.
+   * Retarget it at this frame's copy (Master Plan §17.23).
+   *
+   * @param emitter  - The C emitter.
+   * @param destExpr - Lvalue that holds the tuple.
+   * @param typeId   - The tuple's type.
+   */
+  private anchorRefTupleStores(emitter: CEmitter, destExpr: string, typeId: TypeId): void {
+    const stores: readonly CTypeRecord[] | null = this.layout.refTupleStoreLayouts(typeId);
+    if (stores === null) {
+      return;
+    }
+    for (let i: number = 0; i < stores.length; i += 1) {
+      emitter.appendLine(`${destExpr}._${i} = &${destExpr}._store_${i};`);
+    }
+  }
+
+  /**
    * Lower a `Return` instruction.
    *
    * Per §17.9, inner `return expr;` statements are translated through
@@ -8093,7 +8138,9 @@ export class CStmtLowering {
    * only by recursing into `Fn.params[]` / `Fn.ret` do we
    * discover the TypeVar. If any TypeVar is found, the parameter
    * type is from the generic (unmonomorphized) signature and must
-   * not be used for argument coercion.
+   * not be used for argument coercion. Unsubstituted `Self` / `Nat`
+   * opaques are the same kind of hole and are rejected by
+   * {@link CTypeLayout.isUnsubstitutedHole} at the call site.
    *
    * @param repr - The TypeRepr to inspect.
    * @returns `true` if a TypeVar node exists anywhere in the tree.

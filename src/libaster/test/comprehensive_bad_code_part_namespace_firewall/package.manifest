@@ -1,13 +1,13 @@
 {
     name: "test_comprehensive_bad_part_namespace_firewall",
-    hash: "0x4202df878a9cb76cda48d676d4e61ba56caec836068d44caa063d52369595095",
+    hash: "0x2bd857c0fde22f61e16c44d2afbede8580985ed3bf9077b019f1639b12c67064",
     version: "1.0.0",
     target: "executable",
     modules: [
         "authorized_module"
     ],
     dependencies: {
-        "core": { version: "^1.0.0", hash: "0x5a1f92a4f883e4261ed319e40c03e4e483133540929ed9d899fb7999226a16f4" }
+        "core": { version: "^1.0.0", hash: "0x06a50da89a6743402f5bca384c54c4bd1ad22309946a54869d165c47a2ffd2e8" }
     },
     meta_capabilities: {
         read_env: false,

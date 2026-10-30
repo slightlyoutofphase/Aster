@@ -425,11 +425,10 @@ type Tier3SkipReason =
  * (pure pull-mode inference).
  */
 /**
- * Count identifier occurrences of `name` in an AST fragment.
+ * Whether `value` is a {@link SourceSpan}.
  *
- * @param root - Nodes to walk.
- * @param name - Identifier text.
- * @returns The number of `name` fields equal to `name`.
+ * @param value - Candidate value from an untyped AST walk.
+ * @returns `true` when the four span fields are present.
  */
 function isSourceSpan(value: unknown): value is SourceSpan {
   if (value === null || typeof value !== "object") {
@@ -444,6 +443,18 @@ function isSourceSpan(value: unknown): value is SourceSpan {
   );
 }
 
+/**
+ * Count identifier occurrences of `name` in an AST fragment.
+ *
+ * A `name` property is either the identifier string or a nested
+ * declaration name (`fun #{method_name}` stores the use on the
+ * function's `name` field as a `DeclIdent`). Nested nodes are walked.
+ * The string itself is not.
+ *
+ * @param root - Nodes to walk.
+ * @param name - Identifier text.
+ * @returns The number of identifier strings equal to `name`.
+ */
 function countIdent(root: unknown, name: string): number {
   let count: number = 0;
   const visit = (value: unknown): void => {
@@ -464,7 +475,10 @@ function countIdent(root: unknown, name: string): number {
       count += 1;
     }
     for (const key of Object.keys(rec)) {
-      if (key === "name") {
+      // Skip only a string identifier. A nested DeclIdent
+      // (`{ kind: "Unquote", expr: Path("method_name") }`) lives in
+      // this field and is a real use.
+      if (key === "name" && (rec["name"] === null || typeof rec["name"] !== "object")) {
         continue;
       }
       visit(rec[key]);
@@ -7174,16 +7188,21 @@ export class ExprChecker {
     // signature's first parameter is conventionally `self` (the
     // receiver); the call's arguments correspond to params[1..].
     //
-    // We strip `Ref`/`mut` wrappers from the receiver type to access
-    // the underlying aggregate's DefId (Spec §6.6: method resolution
-    // auto-dereferences through references).
+    // Methods declared on a built-in constructor (`extend ptr T`,
+    // `extend ref T`, `extend mut T`, `extend [T; N]`, Spec §4.2 /
+    // §6.10) are keyed by that constructor. Keep the wrapper when such
+    // a method exists. Otherwise peel one `ref`/`mut` or `MutBypass`
+    // so methods on the referent still resolve. Raw `ptr` is not
+    // auto-dereferenced: dereferencing a raw pointer is `unsafe`.
     const methodName: string = this.declIdentName(expr.method);
     let targetType: TypeRepr = recvRepr;
-    if (targetType.kind === "Ref") {
-      targetType = this.interner.resolve(targetType.inner);
-    }
-    if (targetType.kind === "MutBypass") {
-      targetType = this.interner.resolve(targetType.inner);
+    if (!this.reprHasConstructorMethod(recvRepr, methodName)) {
+      if (targetType.kind === "Ref") {
+        targetType = this.interner.resolve(targetType.inner);
+      }
+      if (targetType.kind === "MutBypass") {
+        targetType = this.interner.resolve(targetType.inner);
+      }
     }
     // Spec §6.6: an isolated variant value is losslessly injected into
     // its parent enum at overload resolution, so methods declared on
@@ -15461,7 +15480,52 @@ export class ExprChecker {
       const primDefId: DefId | null = builtinDefIdForPrim(repr.prim);
       return primDefId !== null ? ok<DefId, NotFound>(primDefId) : notFound<DefId>();
     }
+    // Spec §4.2 / §6.10: methods on `ptr T`, `ref T`, `mut T`, and
+    // `[T; N]` are keyed by the constructor builtin, not by `T`.
+    if (repr.kind === "Ptr") {
+      const id: DefId | null = builtinDefIdByName("ptr");
+      return id !== null ? ok<DefId, NotFound>(id) : notFound<DefId>();
+    }
+    if (repr.kind === "Ref") {
+      const id: DefId | null = builtinDefIdByName(repr.mutable ? "mut" : "ref");
+      return id !== null ? ok<DefId, NotFound>(id) : notFound<DefId>();
+    }
+    if (repr.kind === "Array") {
+      const id: DefId | null = builtinDefIdByName("array");
+      return id !== null ? ok<DefId, NotFound>(id) : notFound<DefId>();
+    }
     return notFound<DefId>();
+  }
+
+  /**
+   * Whether `repr` has an inherent method registered on its built-in
+   * constructor (`ptr` / `ref` / `mut` / `array`).
+   *
+   * Used so method resolution tries `extend ptr T` before peeling a
+   * borrow wrapper (Spec §4.2, §6.11).
+   *
+   * @param repr       - The receiver type, before auto-deref.
+   * @param methodName - The method name.
+   * @returns `true` when the constructor's method table has `methodName`.
+   */
+  private reprHasConstructorMethod(repr: TypeRepr, methodName: string): boolean {
+    if (repr.kind !== "Ptr" && repr.kind !== "Ref" && repr.kind !== "Array") {
+      return false;
+    }
+    const idRes: LookupResult<DefId> = this.typeDefIdOfRepr(repr);
+    if (!idRes.ok) {
+      return false;
+    }
+    const key: string = `${idRes.value as number}::${methodName}`;
+    if (
+      this.bodyContext.extendInstanceMethods !== null &&
+      this.bodyContext.extendInstanceMethods.has(key)
+    ) {
+      return true;
+    }
+    return (
+      this.bodyContext.extendStaticMethods !== null && this.bodyContext.extendStaticMethods.has(key)
+    );
   }
 
   /**
@@ -15495,6 +15559,15 @@ export class ExprChecker {
     }
     if (repr.kind === "MutBypass") {
       return [repr.inner];
+    }
+    // Constructor extends (`extend ptr T`, `extend ref T`, `extend mut T`,
+    // `extend [T; N]`) inherit `T` as their first generic parameter.
+    // The receiver's inner/element type is that argument (Spec §6.10).
+    if (repr.kind === "Ptr" || repr.kind === "Ref") {
+      return [repr.inner];
+    }
+    if (repr.kind === "Array") {
+      return [repr.elem];
     }
     return [];
   }

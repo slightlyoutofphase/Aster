@@ -1,6 +1,6 @@
 {
     name: "core",
-    hash: "0x5a1f92a4f883e4261ed319e40c03e4e483133540929ed9d899fb7999226a16f4",
+    hash: "0x06a50da89a6743402f5bca384c54c4bd1ad22309946a54869d165c47a2ffd2e8",
     version: "1.0.0",
     target: "library",
     modules: [

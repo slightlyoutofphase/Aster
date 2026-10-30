@@ -1,0 +1,93 @@
+module std.ipnsort_pivot
+
+use std.mem.{ptr_add, ptr_offset_from_unsigned}
+use std.slice.{as_ptr}
+
+// Recursively select a pseudomedian if above this threshold.
+const PSEUDO_MEDIAN_REC_THRESHOLD: Usize = 64
+
+/// Selects a pivot from `v`. Algorithm taken from glidesort by Orson Peters.
+///
+/// This chooses a pivot by sampling an adaptive amount of points, approximating
+/// the quality of a median of sqrt(n) elements.
+pub fun choose_pivot[T](v: ref Span[T], is_less: mut (ref T, ref T) -> Bool) -> Usize do
+    // We use unsafe code and raw pointers here because we're dealing with
+    // heavy recursion. Passing safe slices around would involve a lot of
+    // branches and function call overhead.
+
+    let len = v.len
+    if len < 8 then
+        panic "choose_pivot requires at least 8 elements"
+    end
+
+    // SAFETY: a, b, c point to initialized regions of len_div_8 elements,
+    // satisfying median3 and median3_rec's preconditions as v_base points
+    // to an initialized region of n = len elements.
+    unsafe do
+        let v_base = as_ptr(v)
+        let len_div_8 = len / 8
+
+        let a = v_base // [0, floor(n/8))
+        let b = ptr_add(v_base, len_div_8 * 4) // [4*floor(n/8), 5*floor(n/8))
+        let c = ptr_add(v_base, len_div_8 * 7) // [7*floor(n/8), 8*floor(n/8))
+
+        if len < PSEUDO_MEDIAN_REC_THRESHOLD then
+            ptr_offset_from_unsigned(median3[T](ref *a, ref *b, ref *c, is_less), v_base)
+        else
+            ptr_offset_from_unsigned(median3_rec[T](a, b, c, len_div_8, is_less), v_base)
+        end
+    end
+end
+
+/// Calculates an approximate median of 3 elements from sections a, b, c, or
+/// recursively from an approximation of each, if they're large enough. By
+/// dividing the size of each section by 8 when recursing we have logarithmic
+/// recursion depth and overall sample from f(n) = 3*f(n/8) -> f(n) =
+/// O(n^(log(3)/log(8))) ~= O(n^0.528) elements.
+///
+/// SAFETY: a, b, c must point to the start of initialized regions of memory of
+/// at least n elements.
+unsafe fun median3_rec[T](a_start: ptr T, b_start: ptr T, c_start: ptr T, n: Usize, is_less: mut (ref T, ref T) -> Bool) -> ptr T do
+    var a: ptr T = a_start
+    var b: ptr T = b_start
+    var c: ptr T = c_start
+
+    // SAFETY: a, b, c still point to initialized regions of n / 8 elements,
+    // by the exact same logic as in choose_pivot.
+    unsafe do
+        if n * 8 >= PSEUDO_MEDIAN_REC_THRESHOLD then
+            let n8 = n / 8
+            a = median3_rec[T](a, ptr_add(a, n8 * 4), ptr_add(a, n8 * 7), n8, is_less)
+            b = median3_rec[T](b, ptr_add(b, n8 * 4), ptr_add(b, n8 * 7), n8, is_less)
+            c = median3_rec[T](c, ptr_add(c, n8 * 4), ptr_add(c, n8 * 7), n8, is_less)
+        end
+        median3[T](ref *a, ref *b, ref *c, is_less)
+    end
+end
+
+/// Calculates the median of 3 elements.
+///
+/// SAFETY: a, b, c must be valid initialized elements.
+@inline
+fun median3[T](a: ref T, b: ref T, c: ref T, is_less: mut (ref T, ref T) -> Bool) -> ptr T do
+    // Compiler tends to make this branchless when sensible, and avoids the
+    // third comparison when not.
+    let x = is_less(a, b)
+    let y = is_less(a, c)
+    unsafe do
+        if x == y then
+            // If x=y=0 then b, c <= a. In this case we want to return max(b, c).
+            // If x=y=1 then a < b, c. In this case we want to return min(b, c).
+            // By toggling the outcome of b < c using XOR x we get this behavior.
+            let z = is_less(b, c)
+            if z != x then
+                addr(*c) as ptr T
+            else
+                addr(*b) as ptr T
+            end
+        else
+            // Either c <= a < b or b <= a < c, thus a is our median.
+            addr(*a) as ptr T
+        end
+    end
+end

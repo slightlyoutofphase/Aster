@@ -2071,6 +2071,58 @@ export class CTypeLayout {
   }
 
   /**
+   * Pointee layouts stored beside a tuple of references.
+   *
+   * Returns `null` unless every element is a non-zero-sized `Ref`.
+   * Raw `Ptr` tuples stay as the callee wrote them: those pointers
+   * address the caller's buffer (`merge_up` returns `ptr T` into the
+   * slice). `Ref` tuples such as `(mut Span[T], mut Span[T])` address
+   * headers the callee built in its own frame. Callers retarget each
+   * `_i` at `_store_i` after the tuple value is copied into the
+   * caller's frame (Master Plan §17.23).
+   *
+   * @param typeId - Tuple type, or any other type.
+   * @returns One pointee layout per element, or `null`.
+   */
+  public refTupleStoreLayouts(typeId: TypeId): readonly CTypeRecord[] | null {
+    const repr: TypeRepr = this.interner.resolve(typeId);
+    if (repr.kind !== "Tuple" || repr.elems.length < 2) {
+      const notRefTuple: readonly CTypeRecord[] | null = null;
+      return notRefTuple;
+    }
+    return this.refTupleStoreLayoutsFromElems(repr.elems);
+  }
+
+  /**
+   * Pointee layouts for a reference tuple's elements.
+   *
+   * @param elems - The tuple element types.
+   * @returns One pointee layout per element, or `null` when any element
+   *   is not a non-zero-sized reference.
+   */
+  private refTupleStoreLayoutsFromElems(elems: readonly TypeId[]): readonly CTypeRecord[] | null {
+    if (elems.length < 2) {
+      const tooSmall: readonly CTypeRecord[] | null = null;
+      return tooSmall;
+    }
+    const stores: CTypeRecord[] = [];
+    for (const elem of elems) {
+      const elemRepr: TypeRepr = this.interner.resolve(elem);
+      if (elemRepr.kind !== "Ref") {
+        const notRef: readonly CTypeRecord[] | null = null;
+        return notRef;
+      }
+      const pointee: CTypeRecord = this.layoutOf(elemRepr.inner);
+      if (pointee.isZst) {
+        const zstPointee: readonly CTypeRecord[] | null = null;
+        return zstPointee;
+      }
+      stores.push(pointee);
+    }
+    return stores;
+  }
+
+  /**
    * Compute the layout for a tuple type (Master Plan §17.23).
    */
   private layoutTuple(typeId: TypeId, elems: readonly TypeId[]): CTypeRecord {
@@ -2083,6 +2135,7 @@ export class CTypeLayout {
     const cTypeName: string = mangleTupleTypeName(elemCNames);
     const fieldDecls: string[] = [];
     let hasNonZstField: boolean = false;
+    const sizeParts: { sizeOf: number; alignOf: number }[] = [];
     for (let i: number = 0; i < elemLayouts.length; i += 1) {
       const l: CTypeRecord = elemLayouts[i]!;
       if (l.isZst) {
@@ -2090,6 +2143,19 @@ export class CTypeLayout {
       }
       hasNonZstField = true;
       fieldDecls.push(`    ${l.cTypeName} _${i};`);
+      sizeParts.push({ sizeOf: l.sizeOf, alignOf: l.alignOf });
+    }
+    // A tuple of references is returned by value. The referents are
+    // often the callee's locals (a `mut Span` header built on that
+    // stack). Copy each pointee into the tuple so the caller can
+    // retarget `_i` at `_store_i` after the value lands in its frame.
+    const stores: readonly CTypeRecord[] | null = this.refTupleStoreLayoutsFromElems(elems);
+    if (stores !== null) {
+      for (let i: number = 0; i < stores.length; i += 1) {
+        const store: CTypeRecord = stores[i]!;
+        fieldDecls.push(`    ${store.cTypeName} _store_${i};`);
+        sizeParts.push({ sizeOf: store.sizeOf, alignOf: store.alignOf });
+      }
     }
     const body: string = fieldDecls.length > 0 ? fieldDecls.join("\n") : "    ASTER_ZST_MEMBER;";
     const typedefText: string = `typedef struct ${cTypeName}_s {\n${body}\n} ${cTypeName};`;
@@ -2098,11 +2164,8 @@ export class CTypeLayout {
     // this structural model is the ONLY size source — it must apply the
     // C padding rules (the emitted `struct { _0; _1; … }` is padded by
     // the C compiler) rather than a raw byte-sum.
-    const padded: { readonly size: number; readonly align: number } = this.padCompositeSize(
-      elemLayouts
-        .filter((l: CTypeRecord) => !l.isZst)
-        .map((l: CTypeRecord) => ({ sizeOf: l.sizeOf, alignOf: l.alignOf })),
-    );
+    const padded: { readonly size: number; readonly align: number } =
+      this.padCompositeSize(sizeParts);
     return {
       typeId,
       repr,

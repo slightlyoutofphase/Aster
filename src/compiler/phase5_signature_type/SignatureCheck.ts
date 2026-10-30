@@ -1901,6 +1901,19 @@ export class SignatureChecker {
     if (name === "MutBypass") {
       return { kind: "MutBypass", inner: placeholder };
     }
+    // Spec §4.2 constructor keys. The placeholder stands in for `T`.
+    if (name === "ptr") {
+      return { kind: "Ptr", inner: placeholder };
+    }
+    if (name === "ref") {
+      return { kind: "Ref", inner: placeholder, mutable: false };
+    }
+    if (name === "mut") {
+      return { kind: "Ref", inner: placeholder, mutable: true };
+    }
+    if (name === "array") {
+      return { kind: "Array", elem: placeholder, length: 0n };
+    }
     // Per Spec §4.1, `Byte` is structurally identical to `U8`. Resolve
     // to the U8 primitive so downstream phases (including C codegen)
     // emit `uint8_t` rather than an opaque typedef. This is critical
@@ -4608,6 +4621,18 @@ export class SignatureChecker {
     if (name === "MutBypass") {
       const inner: TypeId = args[0] ?? this.interner.intern(errorType());
       return { kind: "MutBypass", inner };
+    }
+    if (name === "ptr") {
+      const inner: TypeId = args[0] ?? this.interner.intern(errorType());
+      return { kind: "Ptr", inner };
+    }
+    if (name === "ref" || name === "mut") {
+      const inner: TypeId = args[0] ?? this.interner.intern(errorType());
+      return { kind: "Ref", inner, mutable: name === "mut" };
+    }
+    if (name === "array") {
+      const elem: TypeId = args[0] ?? this.interner.intern(errorType());
+      return { kind: "Array", elem, length: 0n };
     }
     if (name === "Type") {
       // `Type[T]` is the reflective type-handle. Represent as Opaque.

@@ -15,3 +15,17 @@ conform Target to ExtService do
         self.val + 100
     end
 end
+
+/// Public package constant. Downstream source-free compiles read its value
+/// from the AMU initializer IR block (Spec §14.3.1).
+pub const EXT_A_CONST: U32 = 41
+
+/// Private constant derived from `EXT_A_CONST`. Referenced from the inline
+/// function below, so a source-denied consumer still has to evaluate it.
+const EXT_A_DERIVED: U32 = EXT_A_CONST + 1
+
+/// Sum of the public constant and the private derived constant.
+@inline
+pub fun ext_a_const_sum() -> U32 do
+    EXT_A_CONST + EXT_A_DERIVED
+end

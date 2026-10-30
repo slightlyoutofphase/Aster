@@ -204,6 +204,14 @@ export interface BuiltinEntry {
    * Empty for non-generic builtins.
    */
   readonly genericParamNames: readonly string[];
+  /**
+   * When `false`, the entry is only an extend/conform key for a built-in
+   * type constructor (`ptr T`, `ref T`, `mut T`, `[T; N]`, Spec §4.2 /
+   * §6.10). It is registered in the DefTable but not inserted into the
+   * prelude scope, because those spellings are type constructors rather
+   * than nominal type names.
+   */
+  readonly visibleInPrelude: boolean;
 }
 
 /**
@@ -326,6 +334,27 @@ const INTRINSIC_TYPES: readonly (readonly [name: string, genericParamNames: read
   ];
 
 /**
+ * Built-in type constructors that have no nominal declaration.
+ *
+ * Spec §4.2 / §6.10: `extend ptr T`, `extend ref T`, `extend mut T`, and
+ * `extend [T; N]` bind the canonical parameter `T` (and `const N: Nat`
+ * for arrays) on the constructor itself. These entries are appended
+ * after every pre-existing builtin so Intrinsic-Space indices of the
+ * primitives, intrinsic types, and intrinsic functions stay stable.
+ *
+ * They are not prelude names (`visibleInPrelude: false`).
+ */
+const CONSTRUCTOR_TYPES: readonly (readonly [
+  name: string,
+  genericParamNames: readonly string[],
+])[] = [
+  ["ptr", ["T"]],
+  ["ref", ["T"]],
+  ["mut", ["T"]],
+  ["array", ["T", "N"]],
+];
+
+/**
  * The full, ordered table of builtin entries.
  *
  * Primitive types come first, then intrinsic types, then intrinsic functions.
@@ -343,6 +372,7 @@ function buildBuiltinTable(): readonly BuiltinEntry[] {
       name,
       prim,
       genericParamNames: [],
+      visibleInPrelude: true,
     });
     next += 1;
   }
@@ -354,6 +384,7 @@ function buildBuiltinTable(): readonly BuiltinEntry[] {
       name,
       prim: null,
       genericParamNames,
+      visibleInPrelude: true,
     });
     next += 1;
   }
@@ -365,6 +396,19 @@ function buildBuiltinTable(): readonly BuiltinEntry[] {
       name,
       prim: null,
       genericParamNames: [],
+      visibleInPrelude: true,
+    });
+    next += 1;
+  }
+
+  for (const [name, genericParamNames] of CONSTRUCTOR_TYPES) {
+    entries.push({
+      defId: makeDefId(next),
+      kind: "intrinsicType",
+      name,
+      prim: null,
+      genericParamNames,
+      visibleInPrelude: false,
     });
     next += 1;
   }

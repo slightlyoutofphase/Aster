@@ -1,0 +1,75 @@
+module std.ipnsort_heapsort
+
+use std.mem.{ptr_add, swap_nonoverlapping}
+use std.num.{bool_to_usize}
+use std.slice.{as_mut_ptr, swap}
+
+/// Sorts `v` using heapsort, which guarantees *O*(*n* \* log(*n*)) worst-case.
+///
+/// Never inline this, it sits the main hot-loop in `recurse` and is meant as unlikely algorithmic
+/// fallback.
+@noinline
+pub fun heapsort[T](v: mut Span[T], is_less: mut (ref T, ref T) -> Bool) do
+    let len = v.len
+
+    // Walks `i` over `(0..len + len / 2).rev()`.
+    var i: Usize = len + len / 2
+    while i > 0 do
+        i -= 1
+
+        let sift_idx: Usize = if i >= len then
+            i - len
+        else
+            swap(v, 0, i)
+            0
+        end
+
+        let heap_len: Usize = if i < len then i else len end
+
+        // SAFETY: The above calculation ensures that `sift_idx` is either 0 or
+        // `(len..(len + (len / 2))) - len`, which simplifies to `0..(len / 2)`.
+        // This guarantees the required `sift_idx <= len`.
+        unsafe do
+            sift_down[T](v[0..heap_len], sift_idx, is_less)
+        end
+    end
+end
+
+// This binary heap respects the invariant `parent >= child`.
+//
+// SAFETY: The caller has to guarantee that `node <= v.len()`.
+@inline
+unsafe fun sift_down[T](v: mut Span[T], start_node: Usize, is_less: mut (ref T, ref T) -> Bool) do
+    var node: Usize = start_node
+    let len = v.len
+
+    let v_base = as_mut_ptr(v)
+
+    loop do
+        // Children of `node`.
+        var child: Usize = node * 2 + 1
+        if child >= len then
+            break
+        end
+
+        // SAFETY: The invariants and checks guarantee that both node and child are in-bounds.
+        unsafe do
+            // Choose the greater child.
+            if child + 1 < len then
+                // We need a branch to be sure not to out-of-bounds index,
+                // but it's highly predictable.  The comparison, however,
+                // is better done branchless, especially for primitives.
+                child += bool_to_usize(is_less(ref *ptr_add(v_base, child), ref *ptr_add(v_base, child + 1)))
+            end
+
+            // Stop if the invariant holds at `node`.
+            if !is_less(ref *ptr_add(v_base, node), ref *ptr_add(v_base, child)) then
+                break
+            end
+
+            swap_nonoverlapping(ptr_add(v_base, node), ptr_add(v_base, child), 1)
+        end
+
+        node = child
+    end
+end

@@ -1,0 +1,198 @@
+//! Instruction-Parallel-Network Unstable Sort, ipnsort by Lukas Bergdoll
+module std.ipnsort
+
+use core.{I8, I16, I32, I64, I128, Isize, U8, U16, U32, U64, U128, Usize, F32, F64, Bool, Char}
+use core.{Less, Maybe, Ordering}
+use std.ipnsort_quicksort.{quicksort}
+use std.ipnsort_smallsort.{UnstableSmallSort, choose_unstable_small_sort, insertion_sort_shift_left}
+use std.num.{ilog2}
+use std.slice.{get_unchecked, reverse}
+
+// Rust specializes the small-sort on the auto trait `Freeze`, which Aster lacks (Aster has no
+// specialization or auto traits). `Freeze` is an explicit marker instead: `sort` and `sort_by` are
+// sound for every `T`, while `sort_freeze` and `sort_by_freeze` additionally use the faster
+// small-sorts for types that conform to `Freeze`.
+
+/// Marks a type that cannot have interior mutability (it contains no `MutBypass`).
+///
+/// If a type could have interior mutability it may alter itself during comparison in a way that
+/// must be observed after the sort operation concludes. Otherwise a type like
+/// `Mutex[Maybe[Heap[Text]]]` could lead to a double finalize, because the small-sorts evaluate the
+/// comparison on temporary copies of the elements.
+pub interface Freeze do end
+
+conform I8 to Freeze do end
+conform I16 to Freeze do end
+conform I32 to Freeze do end
+conform I64 to Freeze do end
+conform I128 to Freeze do end
+conform Isize to Freeze do end
+conform U8 to Freeze do end
+conform U16 to Freeze do end
+conform U32 to Freeze do end
+conform U64 to Freeze do end
+conform U128 to Freeze do end
+conform Usize to Freeze do end
+conform F32 to Freeze do end
+conform F64 to Freeze do end
+conform Bool to Freeze do end
+conform Char to Freeze do end
+
+/// Sorts the slice, but might not preserve the order of equal elements.
+///
+/// This sort is unstable (i.e., may reorder equal elements), in-place
+/// (i.e., does not allocate), and *O*(*n* \* log(*n*)) worst-case.
+///
+/// # Current implementation
+///
+/// The current algorithm is based on [pattern-defeating quicksort][pdqsort] by Orson Peters,
+/// which combines the fast average case of randomized quicksort with the fast worst case of
+/// heapsort, while achieving linear time on slices with certain patterns. It uses some
+/// randomization to avoid degenerate cases, but with a fixed seed to always provide
+/// deterministic behavior.
+///
+/// It is typically faster than stable sorting, except in a few special cases, e.g., when the
+/// slice consists of several concatenated sorted sequences.
+///
+/// [pdqsort]: https://github.com/orlp/pdqsort
+@inline
+pub fun sort[T](arr: mut Span[T]) where T: Less do
+    var is_less = fun(a: ref T, b: ref T) -> Bool = a.lt(b)
+    unstable_sort[T](arr, mut is_less, UnstableSmallSort.fallback)
+end
+
+/// Like [`sort`], but uses the faster small-sorts that need `T` to be free of interior mutability.
+@inline
+pub fun sort_freeze[T](arr: mut Span[T]) where T: Less, T: Freeze do
+    var is_less = fun(a: ref T, b: ref T) -> Bool = a.lt(b)
+    unstable_sort[T](arr, mut is_less, choose_unstable_small_sort[T]())
+end
+
+/// Sorts the slice with a comparator function, but might not preserve the order of equal
+/// elements.
+///
+/// This sort is unstable (i.e., may reorder equal elements), in-place
+/// (i.e., does not allocate), and *O*(*n* \* log(*n*)) worst-case.
+///
+/// The comparator function must define a total ordering for the elements in the slice. If
+/// the ordering is not total, the order of the elements is unspecified. An order is a
+/// total order if it is (for all `a`, `b` and `c`):
+///
+/// * total and antisymmetric: exactly one of `a < b`, `a == b` or `a > b` is true, and
+/// * transitive, `a < b` and `b < c` implies `a < c`. The same must hold for both `==` and `>`.
+///
+/// For example, while `F64` has no total order because `NaN != NaN`, `compare` can be used
+/// when the slice is known not to contain a `NaN`.
+@inline
+pub fun sort_by[T](arr: mut Span[T], compare: mut (ref T, ref T) -> Ordering) do
+    var is_less = fun(a: ref T, b: ref T) -> Bool do
+        match compare(a, b) do
+            case Ordering.less => true
+            case Ordering.equal => false
+            case Ordering.greater => false
+        end
+    end
+    unstable_sort[T](arr, mut is_less, UnstableSmallSort.fallback)
+end
+
+/// Like [`sort_by`], but uses the faster small-sorts that need `T` to be free of interior
+/// mutability.
+@inline
+pub fun sort_by_freeze[T](arr: mut Span[T], compare: mut (ref T, ref T) -> Ordering) where T: Freeze do
+    var is_less = fun(a: ref T, b: ref T) -> Bool do
+        match compare(a, b) do
+            case Ordering.less => true
+            case Ordering.equal => false
+            case Ordering.greater => false
+        end
+    end
+    unstable_sort[T](arr, mut is_less, choose_unstable_small_sort[T]())
+end
+
+// --- IMPL ---
+
+// More advanced sorting methods than insertion sort are faster if called in
+// a hot loop for small inputs, but for general-purpose code the small
+// binary size of insertion sort is more important. The instruction cache in
+// modern processors is very valuable, and for a single sort call in general
+// purpose code any gains from an advanced method are cancelled by i-cache
+// misses during the sort, and thrashing the i-cache for surrounding code.
+const MAX_LEN_ALWAYS_INSERTION_SORT: Usize = 20
+
+/// Sorts `v` using pattern-defeating quicksort, which is *O*(*n* \* log(*n*)) worst-case.
+@inline
+fun unstable_sort[T](v: mut Span[T], is_less: mut (ref T, ref T) -> Bool, strategy: UnstableSmallSort) do
+    // Arrays of zero-sized types are always all-equal, and thus sorted.
+    if size_of(T) == 0 then
+        return
+    end
+
+    // Instrumenting the standard library showed that 90+% of the calls to sort
+    // by rustc are either of size 0 or 1.
+    let len = v.len
+    if len < 2 then
+        return
+    end
+
+    if len <= MAX_LEN_ALWAYS_INSERTION_SORT then
+        insertion_sort_shift_left[T](v, 1, is_less)
+        return
+    end
+
+    ipnsort[T](v, is_less, strategy)
+end
+
+/// TODO explain and link explanation.
+@noinline
+fun ipnsort[T](v: mut Span[T], is_less: mut (ref T, ref T) -> Bool, strategy: UnstableSmallSort) do
+    let len = v.len
+    let (run_len, was_reversed) = find_existing_run[T](v, is_less)
+
+    if run_len == len then
+        if was_reversed then
+            reverse(v)
+        end
+
+        // It would be possible to a do in-place merging here for a long existing streak. But that
+        // makes the implementation a lot bigger, users can use `slice::sort` for that use-case.
+        return
+    end
+
+    // Limit the number of imbalanced partitions to `2 * floor(log2(len))`.
+    // The binary OR by one is used to eliminate the zero-check in the logarithm.
+    let limit: U32 = ilog2(len | 1) * 2
+
+    // SAFETY: `strategy` is `fallback` unless the entry point proved `T: Freeze`.
+    unsafe do
+        quicksort[T](v, Maybe[ref T].none, limit, is_less, strategy)
+    end
+end
+
+/// Finds a run of sorted elements starting at the beginning of the slice.
+///
+/// Returns the length of the run, and a bool that is false when the run
+/// is ascending, and true if the run strictly descending.
+fun find_existing_run[T](v: ref Span[T], is_less: mut (ref T, ref T) -> Bool) -> (Usize, Bool) do
+    let len = v.len
+    if len < 2 then
+        return (len, false)
+    end
+
+    // SAFETY: We checked that len >= 2, so 0 and 1 are valid indices.
+    // This also means that run_len < len implies run_len and run_len - 1
+    // are valid indices as well.
+    unsafe do
+        var run_len: Usize = 2
+        let strictly_descending = is_less(get_unchecked(v, 1), get_unchecked(v, 0))
+        if strictly_descending then
+            while run_len < len and is_less(get_unchecked(v, run_len), get_unchecked(v, run_len - 1)) do
+                run_len += 1
+            end
+        else
+            while run_len < len and !is_less(get_unchecked(v, run_len), get_unchecked(v, run_len - 1)) do
+                run_len += 1
+            end
+        end
+        (run_len, strictly_descending)
+    end
+end

@@ -91,7 +91,14 @@ import type { SymbolEntry } from "../common/Symbol";
 import { isCanonical } from "../common/Symbol";
 import { builtinDefIdByName } from "../common/Builtins";
 import type { TypeId, TypeRepr, PrimitiveType, InterfaceInstance } from "../common/Types";
-import { TypeInterner, errorType, voidType, neverType, primType } from "../common/Types";
+import {
+  TypeInterner,
+  errorType,
+  voidType,
+  neverType,
+  primType,
+  makeTypeId,
+} from "../common/Types";
 import { ok, err, type Result, type NotFound, type LookupResult, notFound } from "../common/Result";
 import {
   signatureHasDeriveRuntimeInfo,
@@ -114,6 +121,7 @@ import {
   type BuiltinEntry,
 } from "../common/Builtins";
 import type {
+  AmuClosureRecord,
   MirInstr,
   MirBody,
   BasicBlock,
@@ -501,6 +509,83 @@ export interface ClosureSiteMetadata {
   readonly nestedSpawnCaptureSites: readonly SpawnCaptureSiteMetadata[];
   /** Diagnostics the nested CfgBuilder emitted while lowering the body. */
   readonly diagnostics: readonly LoanDiagnostic[];
+}
+
+/**
+ * Analysis callbacks for a closure restored from an AMU.
+ *
+ * Borrow checking already ran when the AMU was written. Codegen does
+ * not call these.
+ */
+const AMU_CLOSURE_ANALYSIS: MoveAnalysisTypeProviders = {
+  typeOfOperand: (): undefined => undefined,
+  isCopyType: (): boolean => false,
+  placeIsUnmanaged: (): boolean => false,
+};
+
+/**
+ * Closure sites in the Section 5 trailer shape.
+ *
+ * TypeIds are still session ids; the AMU writer remaps them into the
+ * function's type table.
+ *
+ * @param sites - Sites recorded by the CfgBuilder.
+ * @returns Records ready to attach to a {@link MirFunction}.
+ */
+export function amuRecordsFromClosureSites(
+  sites: readonly ClosureSiteMetadata[],
+): AmuClosureRecord[] {
+  return sites.map((site: ClosureSiteMetadata): AmuClosureRecord => ({
+    closureIndex: site.closureIndex,
+    closureLocalId: site.closureLocalId,
+    moveCapture: site.moveCapture,
+    paramTypeIds: site.paramTypeIds.map((tid: TypeId): number => tid),
+    returnTypeId: site.returnTypeId,
+    raisesTypeIds: site.raisesTypeIds.map((tid: TypeId): number => tid),
+    captures: site.captures.map((cap: ClosureCaptureMetadata) => ({
+      name: cap.name,
+      captureLocalId: cap.captureLocalId,
+      typeId: cap.typeId,
+      byReference: cap.byReference,
+      mode: cap.mode === "Unique" ? 1 : 0,
+    })),
+    body: site.bodyMir,
+    nested: amuRecordsFromClosureSites(site.nestedClosureSites),
+  }));
+}
+
+/**
+ * Rebuild codegen closure metadata from a Section 5 trailer.
+ *
+ * @param records - Decoded closure records whose TypeIds are session ids.
+ * @returns Sites the C codegen can substitute for placeholder nulls.
+ */
+export function closureSitesFromAmuRecords(
+  records: readonly AmuClosureRecord[],
+): ClosureSiteMetadata[] {
+  return records.map((record: AmuClosureRecord): ClosureSiteMetadata => ({
+    closureIndex: record.closureIndex,
+    closureLocalId: makeLocalId(record.closureLocalId),
+    captures: record.captures.map((cap) => ({
+      name: cap.name,
+      captureLocalId: makeLocalId(cap.captureLocalId),
+      typeId: makeTypeId(cap.typeId),
+      byReference: cap.byReference,
+      mode: cap.mode === 1 ? "Unique" : "Shared",
+    })),
+    paramTypeIds: record.paramTypeIds.map((tid: number): TypeId => makeTypeId(tid)),
+    returnTypeId: makeTypeId(record.returnTypeId),
+    raisesTypeIds: record.raisesTypeIds.map((tid: number): TypeId => makeTypeId(tid)),
+    moveCapture: record.moveCapture,
+    span: SYNTHETIC_SPAN,
+    bodyMir: record.body,
+    analysisProviders: AMU_CLOSURE_ANALYSIS,
+    borrowSites: [],
+    nestedClosureSites: closureSitesFromAmuRecords(record.nested),
+    nestedAsyncBlockSites: [],
+    nestedSpawnCaptureSites: [],
+    diagnostics: [],
+  }));
 }
 
 /**
@@ -1765,10 +1850,11 @@ export class CfgBuilder {
    * synthetic local whose `Place` lowers to `_c->_cap_<fieldName>`
    * rather than a normal `_l{N}` storage location.
    *
-   * The local's type is the captured variable's type (NOT `Ref<T>`).
-   * When `byReference` is `true`, the env field stores a pointer to
-   * the captured value; access paths emit a `Deref` projection so the
-   * C codegen produces `(*_c->_cap_<name>)`.
+   * The local's type is the captured variable's type (NOT an extra
+   * `Ref` wrapped around it). When `byReference` is `true`, the env
+   * field stores a pointer to the captured value and C lowering
+   * emits `(*_c->_cap_<name>)`. The MIR place itself is not given
+   * a `Deref` projection for that pointer.
    *
    * @param typeId     - The captured variable's type.
    * @param envVarName - The env-pointer variable name (e.g. `_c`).
@@ -4872,31 +4958,19 @@ export class CfgBuilder {
   }
 
   /**
-   * Build the {@link Place} for a base local, auto-appending a
-   * `Deref` projection when the local is an env-mapped capture
-   * (Master Plan §17.7).
+   * Build the {@link Place} for a base local.
    *
-   * Env-mapped byReference captures store a pointer to the captured
-   * value in the env struct (`T* _cap_<name>`). The closure body's
-   * AST sees the captured name as type `T`, so every read/write of
-   * the name must auto-dereference the env-field pointer to yield a
-   * `T` lvalue. This helper centralizes that auto-deref so
-   * `lowerPlace` and `lowerPathExpr` produce the correct Place
-   * uniformly.
-   *
-   * Env-mapped byValue captures store the value directly in the env
-   * struct (no pointer), so no Deref projection is added.
+   * By-reference closure captures are not given a `Deref` projection
+   * here. The env field is already a pointer (`T* _cap_<name>`), and
+   * {@link CExprLowering.lowerPlace} emits one dereference when it
+   * rewrites the local to that field. A second `Deref` in the place
+   * would read through a captured `ref T` and pass `T` where the
+   * callee expects `ref T`.
    *
    * @param localId - The base local id.
-   * @returns A `Place` for the local, with a leading `Deref`
-   *          projection if the local is an env-mapped byReference
-   *          capture.
+   * @returns A `Place` for the local.
    */
   private placeOfLocal(localId: LocalId): Place {
-    const decl: LocalDecl | undefined = this.locals[localId];
-    if (decl !== undefined && decl.envMapping !== undefined && decl.envMapping.byReference) {
-      return place(localId, [{ kind: "Deref" }]);
-    }
     return place(localId);
   }
 
@@ -5728,6 +5802,47 @@ export class CfgBuilder {
   }
 
   /**
+   * Type argument of `size_of(T)` / `align_of(T)` when `T` is not a
+   * concrete value (Master Plan §16.3.1).
+   *
+   * Generic parameters resolve to `TypeVar` so monomorphization can
+   * instantiate the Null operand's type. Concrete types are folded by
+   * {@link tryFoldLayoutIntrinsicCall} and return `NotFound` here.
+   *
+   * @param expr - The call expression.
+   * @returns The type to attach to the placeholder argument, or `NotFound`.
+   */
+  private layoutIntrinsicTypeArgument(expr: {
+    readonly callee: Expr;
+    readonly args: readonly Arg[];
+  }): LookupResult<TypeId> {
+    if (expr.args.length !== 1 || expr.callee.kind !== "Path") {
+      return notFound<TypeId>();
+    }
+    if (expr.callee.path.segments.length !== 1) {
+      return notFound<TypeId>();
+    }
+    const intrinsicName: string = expr.callee.path.segments[0]!.name;
+    if (intrinsicName !== "size_of" && intrinsicName !== "align_of") {
+      return notFound<TypeId>();
+    }
+    const argExpr: Expr = expr.args[0]!.expr;
+    if (argExpr.kind !== "Path") {
+      return notFound<TypeId>();
+    }
+    const typeId: TypeId = this.resolveTypeNode({
+      kind: "Path",
+      path: argExpr.path,
+      span: argExpr.span,
+    });
+    const repr: TypeRepr = this.interner.resolve(typeId);
+    if (repr.kind !== "TypeVar") {
+      return notFound<TypeId>();
+    }
+    return ok<TypeId, NotFound>(typeId);
+  }
+
+  /**
    * Lower a `Call` expression.
    *
    * @param expr - The expression.
@@ -5775,18 +5890,15 @@ export class CfgBuilder {
     if (layoutFoldRes.ok) {
       return layoutFoldRes.value;
     }
-    // 2-segment path callees like `msg.as_slice()` are parsed as
-    // `Call(Path("msg.as_slice"), args)`. When the first segment is a
-    // local variable and the call resolves to a Tier 1 inherent
-    // instance method (Spec §8.4 Tier 1, §8.5), the receiver must be
-    // passed as the first argument to the C function (mirroring
-    // Aster's `self` parameter convention). `extractCalleeDefId`
-    // records the receiver LocalId in {@link pendingInstanceReceiver}
-    // when it resolves such a call; we emit a `Borrow` instruction
-    // below to take the address of the receiver local and pass the
-    // resulting reference (matching the method signature's
-    // `self: ref Self` parameter convention).
-    const argOperands: Operand[] = expr.args.map((arg: Arg): Operand => this.lowerExpr(arg.expr));
+    // `size_of(T)` / `align_of(T)` where `T` is a generic parameter has
+    // no value to lower. A value lowering of `T` is an Error-typed Null,
+    // which monomorphization preserves and codegen rejects (F0906). Carry
+    // the TypeVar on a Null operand so substitution instantiates it and
+    // the size_of intrinsic emits `sizeof(<concrete>)`.
+    const layoutTypeArg: LookupResult<TypeId> = this.layoutIntrinsicTypeArgument(expr);
+    const argOperands: Operand[] = layoutTypeArg.ok
+      ? [this.makeConstOperand({ kind: "Null", type: layoutTypeArg.value })]
+      : expr.args.map((arg: Arg): Operand => this.lowerExpr(arg.expr));
     // Resolve the callee's DefId (if it's a direct path call).
     // `extractCalleeDefId` may set `pendingInstanceReceiver` as a
     // side effect when the call resolves to an instance method.
@@ -6889,11 +7001,25 @@ export class CfgBuilder {
     methodName: string,
   ): LookupResult<DefId> {
     let recvRepr: TypeRepr = this.interner.resolve(recvTypeId);
-    // Strip Ref / Ptr / MutBypass wrappers to access the underlying
-    // aggregate's DefId (Spec §6.6: method resolution auto-dereferences
-    // through references).
-    while (recvRepr.kind === "Ref" || recvRepr.kind === "Ptr" || recvRepr.kind === "MutBypass") {
+    // `extend ptr T` / `extend ref T` / `extend mut T` / `extend [T; N]`
+    // methods are keyed by the constructor (Spec §4.2 / §6.10). Resolve
+    // those before peeling wrappers. Raw `ptr` is not auto-dereferenced.
+    const constructorMethod: LookupResult<DefId> = this.constructorInstanceMethod(
+      recvRepr,
+      methodName,
+    );
+    if (constructorMethod.ok) {
+      return constructorMethod;
+    }
+    // Peel `ref` / `mut` and `MutBypass` so methods on the referent
+    // remain reachable. One step for a borrow; repeat only while the
+    // wrapper is still a borrow or MutBypass (not a raw pointer).
+    while (recvRepr.kind === "Ref" || recvRepr.kind === "MutBypass") {
       recvRepr = this.interner.resolve(recvRepr.inner);
+      const peeled: LookupResult<DefId> = this.constructorInstanceMethod(recvRepr, methodName);
+      if (peeled.ok) {
+        return peeled;
+      }
     }
     if (recvRepr.kind === "Any") {
       for (const iface of recvRepr.interfaces) {
@@ -7219,7 +7345,44 @@ export class CfgBuilder {
       const primDefId: DefId | null = builtinDefIdForPrim(repr.prim);
       return primDefId !== null ? ok<DefId, NotFound>(primDefId) : notFound<DefId>();
     }
+    // Spec §4.2 / §6.10 constructor extend keys.
+    if (repr.kind === "Ptr") {
+      const entry: BuiltinEntry | undefined = BUILTINS_BY_NAME.get("ptr");
+      return entry !== undefined ? ok<DefId, NotFound>(entry.defId) : notFound<DefId>();
+    }
+    if (repr.kind === "Ref") {
+      const entry: BuiltinEntry | undefined = BUILTINS_BY_NAME.get(repr.mutable ? "mut" : "ref");
+      return entry !== undefined ? ok<DefId, NotFound>(entry.defId) : notFound<DefId>();
+    }
+    if (repr.kind === "Array") {
+      const entry: BuiltinEntry | undefined = BUILTINS_BY_NAME.get("array");
+      return entry !== undefined ? ok<DefId, NotFound>(entry.defId) : notFound<DefId>();
+    }
     return notFound<DefId>();
+  }
+
+  /**
+   * Inherent method registered on a built-in constructor receiver.
+   *
+   * @param repr       - Receiver type before auto-deref.
+   * @param methodName - Method name.
+   * @returns The method DefId, or `NotFound` when this receiver is not
+   *   a constructor with that method.
+   */
+  private constructorInstanceMethod(repr: TypeRepr, methodName: string): LookupResult<DefId> {
+    if (repr.kind !== "Ptr" && repr.kind !== "Ref" && repr.kind !== "Array") {
+      return notFound<DefId>();
+    }
+    const idRes: LookupResult<DefId> = this.typeDefIdOfRepr(repr);
+    if (!idRes.ok) {
+      return notFound<DefId>();
+    }
+    const key: string = `${idRes.value as number}::${methodName}`;
+    const method: DefId | undefined = this.extendInstanceMethods.get(key);
+    if (method === undefined) {
+      return notFound<DefId>();
+    }
+    return ok<DefId, NotFound>(method);
   }
 
   /**
@@ -15275,9 +15438,9 @@ export class CfgBuilder {
         open: false,
       });
     }
-    // Phase 1: When the resolved type is a StructRecord, emit Aggregate
-    // fields in canonical alphabetical order so operand positions agree
-    // with the C layout. Source order must not control MIR field positions.
+    // Named struct / enum / union aggregates follow declaration order
+    // (Spec §4 / §6: field order is declaration order). Source order of
+    // a struct literal is not the layout order.
     let aggregateFields: Operand[];
     const structRepr: TypeRepr = this.interner.resolve(structType);
     if (structRepr.kind === "StructRecord") {
@@ -15296,6 +15459,35 @@ export class CfgBuilder {
           type: fieldType !== undefined ? fieldType : this.interner.intern(errorType()),
         });
       });
+    } else if (
+      structRepr.kind === "Struct" ||
+      structRepr.kind === "Enum" ||
+      structRepr.kind === "Union" ||
+      structRepr.kind === "Opaque"
+    ) {
+      const sig: Signature = this.signatureChecker.signatureOf(structRepr.defId);
+      if (sig.fields.length > 0 && sig.fields.length === fieldOperandsByName.size) {
+        aggregateFields = sig.fields.map((fi): Operand => {
+          const op: Operand | undefined = fieldOperandsByName.get(fi.name);
+          if (op !== undefined) {
+            return op;
+          }
+          let fieldTy: TypeRepr = fi.ty;
+          if (structRepr.args.length > 0 && sig.genericParams.length > 0) {
+            fieldTy = this.signatureChecker.substituteTypeVars(
+              fieldTy,
+              sig.genericParams,
+              structRepr.args,
+            );
+          }
+          return this.makeConstOperand({
+            kind: "Null",
+            type: this.interner.intern(fieldTy),
+          });
+        });
+      } else {
+        aggregateFields = fieldOperandsSourceOrder;
+      }
     } else {
       aggregateFields = fieldOperandsSourceOrder;
     }

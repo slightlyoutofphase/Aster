@@ -39,6 +39,7 @@ import {
   encodeAmuVisibilityByte,
 } from "./AmuFormat";
 import {
+  type AmuClosureRecord,
   type DeferSite,
   type MirBody,
   type MirFunction,
@@ -780,7 +781,49 @@ function encodeMirFunction(fn: MirFunction, types: readonly AmuTypeNode[]): Uint
     sink.writeU8(1);
     encodeBody(sink, fn.body);
   }
+  // Closure trailer (Master Plan §17.7). The body stores only the
+  // placeholder null assignment; codegen needs the captured env and
+  // the closure's own MIR to replace it.
+  const closures: readonly AmuClosureRecord[] = fn.closures ?? [];
+  sink.writeU32(closures.length);
+  for (const closure of closures) {
+    encodeClosureRecord(sink, closure);
+  }
   return sink.toBytes();
+}
+
+/**
+ * Encode one closure site and its nested sites.
+ *
+ * @param sink - Destination buffer.
+ * @param closure - The closure record.
+ */
+function encodeClosureRecord(sink: ByteSink, closure: AmuClosureRecord): void {
+  sink.writeU32(closure.closureIndex);
+  sink.writeU32(closure.closureLocalId);
+  sink.writeU8(closure.moveCapture ? 1 : 0);
+  sink.writeU32(closure.paramTypeIds.length);
+  for (const tid of closure.paramTypeIds) {
+    sink.writeU32(tid);
+  }
+  sink.writeU32(closure.returnTypeId);
+  sink.writeU32(closure.raisesTypeIds.length);
+  for (const tid of closure.raisesTypeIds) {
+    sink.writeU32(tid);
+  }
+  sink.writeU32(closure.captures.length);
+  for (const cap of closure.captures) {
+    sink.writeCString(cap.name);
+    sink.writeU32(cap.captureLocalId);
+    sink.writeU32(cap.typeId);
+    sink.writeU8(cap.byReference ? 1 : 0);
+    sink.writeU8(cap.mode);
+  }
+  encodeBody(sink, closure.body);
+  sink.writeU32(closure.nested.length);
+  for (const nested of closure.nested) {
+    encodeClosureRecord(sink, nested);
+  }
 }
 
 /** Maps each BinaryOp to its 1-byte opcode. */
@@ -1753,7 +1796,7 @@ export function writeAmu(module: MirModule): Uint8Array {
   // MirModule are indices into the selectively retained `signatureBlobs` /
   // `irBlocks` arrays, or `AMU_IR_BLOCK_SENTINEL` for items deliberately
   // excluded from Section 5. Under selective Section 5 retention
-  // (const/meta/generic/@inline only), ordinary functions carry
+  // (const/meta/generic/@inline functions and const/static initializers only), ordinary functions carry
   // `irIdx === AMU_IR_BLOCK_SENTINEL`; their Sec3 `irBlockOffset` must
   // serialize as the sentinel, never as `0` or a stale in-range index that
   // points at a different function's block.

@@ -1,0 +1,262 @@
+module ipnsort_test
+
+use core.{Less, Ordering}
+use std.{println}
+use std.ipnsort.{sort, sort_by, sort_freeze, sort_by_freeze, Freeze}
+use std.num.{ilog2}
+use std.slice.{reverse}
+
+// ============================================================================
+// ipnsort test suite
+// ============================================================================
+// Every case sorts generated data through the public ipnsort entry points and
+// compares the result element-by-element against a reference order computed by
+// an independent merge sort. Elements carry a payload derived from their key,
+// so a torn or mixed-up element copy is detected as well as a misplaced one.
+// The program exits with 0 and prints one `<group> <check count>` line per
+// group only when every check passes; any failure panics with its group name.
+
+// ----------------------------------------------------------------------------
+// Deterministic pseudo random numbers (SplitMix64)
+// ----------------------------------------------------------------------------
+
+struct Rng do
+    state: U64
+end
+
+extend Rng do
+    pub fun new(seed: U64) -> Rng = Rng { state: seed }
+
+    pub fun next_u64(self: mut Rng) -> U64 do
+        self.state = self.state +% 0x9E3779B97F4A7C15_u64
+        var z: U64 = self.state
+        z = (z ^ (z >> 30)) *% 0xBF58476D1CE4E5B9_u64
+        z = (z ^ (z >> 27)) *% 0x94D049BB133111EB_u64
+        z ^ (z >> 31)
+    end
+
+    pub fun below(self: mut Rng, bound: U64) -> U64 = self.next_u64() % bound
+end
+
+// ----------------------------------------------------------------------------
+// Element contract of the suite
+// ----------------------------------------------------------------------------
+
+interface Keyed do
+    // Order-preserving projection of the element onto U64.
+    fun key(self: ref Self) -> U64
+    // Whether the payload still matches the key it was built from.
+    fun intact(self: ref Self) -> Bool
+end
+
+conform I32 to Keyed do
+    fun key(self: ref I32) -> U64 = (((*self) as I64) + 2147483648) as U64
+    fun intact(self: ref I32) -> Bool = true
+end
+
+fun make_i32(k: U64) -> I32 = ((k as I64) - 2147483648) as I32
+
+// ----------------------------------------------------------------------------
+// Reference sort and data patterns
+// ----------------------------------------------------------------------------
+
+fun merge_sort_u64(v: mut Span[U64], scratch: mut Span[U64]) do
+    let n = v.len
+    var width: Usize = 1
+    while width < n do
+        var start: Usize = 0
+        while start < n do
+            let mid: Usize = if start + width < n then start + width else n end
+            let finish: Usize = if start + width * 2 < n then start + width * 2 else n end
+            var i: Usize = start
+            var j: Usize = mid
+            var k: Usize = start
+            while i < mid and j < finish do
+                if *v[j] < *v[i] then
+                    scratch[k] = *v[j]
+                    j += 1
+                else
+                    scratch[k] = *v[i]
+                    i += 1
+                end
+                k += 1
+            end
+            while i < mid do
+                scratch[k] = *v[i]
+                i += 1
+                k += 1
+            end
+            while j < finish do
+                scratch[k] = *v[j]
+                j += 1
+                k += 1
+            end
+            start += width * 2
+        end
+
+        var c: Usize = 0
+        while c < n do
+            v[c] = *scratch[c]
+            c += 1
+        end
+        width *= 2
+    end
+end
+
+fun reduce_key(value: U64, key_mod: U64) -> U64 = if key_mod == 0 then value else value % key_mod end
+
+const PATTERN_COUNT: Usize = 15
+
+// Fills `keys` according to `pattern`; `key_mod` bounds the key space (0 means the full U64 range).
+fun fill_pattern(pattern: Usize, key_mod: U64, rng: mut Rng, keys: mut Span[U64], scratch: mut Span[U64]) do
+    let n = keys.len
+    let log: Usize = if n < 2 then 1 else ilog2(n) as Usize end
+    var i: Usize = 0
+    while i < n do
+        keys[i] = match pattern do
+            case 0 => reduce_key(rng.next_u64(), key_mod)
+            case 1 => reduce_key(rng.below(2), key_mod)
+            case 2 => reduce_key(rng.below(4), key_mod)
+            case 3 => reduce_key(rng.below(16), key_mod)
+            case 4 => reduce_key(rng.below(311), key_mod)
+            case 5 => reduce_key(rng.below(1024), key_mod)
+            case 6 => reduce_key(i as U64, key_mod)
+            case 7 => reduce_key((n - 1 - i) as U64, key_mod)
+            case 8 => 66
+            case 12 => reduce_key(rng.below((log as U64) * 100 + 1), key_mod)
+            else => reduce_key(rng.next_u64(), key_mod)
+        end
+        i += 1
+    end
+
+    // Patterns built from sorted pieces of random data.
+    if pattern == 9 or pattern == 10 then
+        // Sorted prefix of 95% / 50% followed by random data.
+        let percent: Usize = if pattern == 9 then 95 else 50 end
+        let prefix = n * percent / 100
+        merge_sort_u64(keys[0..prefix], scratch[0..prefix])
+    else if pattern == 11 or pattern == 13 or pattern == 14 then
+        // Saw: consecutive chunks sorted ascending (11), descending (13) or in a random direction (14).
+        let chunks: Usize = if log == 0 then 1 else log end
+        let chunk_len: Usize = if n / chunks == 0 then 1 else n / chunks end
+        var start: Usize = 0
+        while start < n do
+            let finish: Usize = if start + chunk_len < n then start + chunk_len else n end
+            merge_sort_u64(keys[start..finish], scratch[start..finish])
+            let descending: Bool = if pattern == 13 then true else if pattern == 14 then rng.below(2) == 1 else false end
+            if descending then
+                reverse(keys[start..finish])
+            end
+            start += chunk_len
+        end
+    end
+end
+
+// ----------------------------------------------------------------------------
+// Check bookkeeping
+// ----------------------------------------------------------------------------
+
+var static CHECKS: Usize = 0
+
+fun count_check() do
+    unsafe do
+        CHECKS += 1
+    end
+end
+
+fun take_checks() -> Usize do
+    unsafe do
+        let n = CHECKS
+        CHECKS = 0
+        n
+    end
+end
+
+fun fail(group: Text) do
+    println("FAILED")
+    println("{}", group)
+    panic "ipnsort test failure"
+end
+
+// Verifies `data[0..n]` against the reference key order and the payload integrity.
+fun verify_sorted[T](group: Text, data: ref Span[T], reference: ref Span[U64], n: Usize) where T: Keyed do
+    var i: Usize = 0
+    while i < n do
+        let item: ref T = data[i]
+        if item.key() != *reference[i] or !item.intact() then
+            fail(group)
+        end
+        i += 1
+    end
+    count_check()
+end
+
+// ----------------------------------------------------------------------------
+// Public API matrix: every entry point on every pattern and length
+// ----------------------------------------------------------------------------
+
+const LENGTHS: [Usize; 38] = [
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 15, 16, 17, 20, 21, 24, 30, 32, 33, 35, 40, 50, 63, 64,
+    65, 100, 128, 200, 311, 500, 1000, 1024, 2048, 3000, 5000, 8192
+]
+
+fun check_matrix[T](group: Text, make: (U64) -> T, key_mod: U64, seed: U64, max_len: Usize) where T: Less, T: Keyed, T: Freeze do
+    var rng = Rng.new(seed)
+    var data: [T; 8192] = [make(0) for move _ in 0..8192]
+    var keys: [U64; 8192] = [0 for move _ in 0..8192]
+    var reference: [U64; 8192] = [0 for move _ in 0..8192]
+    var scratch: [U64; 8192] = [0 for move _ in 0..8192]
+
+    for move len in LENGTHS do
+        if len <= max_len then
+            for move pattern in 0..PATTERN_COUNT do
+                fill_pattern(pattern, key_mod, mut rng, keys[0..len], scratch[0..len])
+
+                var r: Usize = 0
+                while r < len do
+                    reference[r] = *keys[r]
+                    r += 1
+                end
+                merge_sort_u64(reference[0..len], scratch[0..len])
+
+                for move variant in 0..4 do
+                    var i: Usize = 0
+                    while i < len do
+                        data[i] = make(*keys[i])
+                        i += 1
+                    end
+
+                    var cmp = fun(a: ref T, b: ref T) -> Ordering do
+                        if a.lt(b) then
+                            Ordering.less
+                        else if b.lt(a) then
+                            Ordering.greater
+                        else
+                            Ordering.equal
+                        end
+                    end
+
+                    match variant do
+                        case 0 => sort[T](data[0..len])
+                        case 1 => sort_freeze[T](data[0..len])
+                        case 2 => sort_by[T](data[0..len], mut cmp)
+                        else => sort_by_freeze[T](data[0..len], mut cmp)
+                    end
+                    verify_sorted[T](group, data[0..len], reference[0..len], len)
+                end
+            end
+        end
+    end
+end
+
+// ----------------------------------------------------------------------------
+// Driver
+// ----------------------------------------------------------------------------
+
+pub fun main() -> I32 do
+    check_matrix[I32]("matrix_i32", make_i32, 4294967296, 1, 8192)
+    let checks = take_checks()
+    println("matrix_i32")
+    println("{}", checks)
+    return 0
+end

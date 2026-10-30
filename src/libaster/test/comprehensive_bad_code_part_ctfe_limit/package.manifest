@@ -1,13 +1,13 @@
 {
     name: "test_comprehensive_bad_part_ctfe_limit",
-    hash: "0xd34e3267b7fd1425bcc4c3c5e7b92b35bae45158fe8b0be037d33666236b74e8",
+    hash: "0xe8653d54501b951fef9cf16471fbcbd2fa1fd2195c2d42535af879502984d1fb",
     version: "1.0.0",
     target: "executable",
     modules: [
         "test.comprehensive_bad_code_part_ctfe_limit"
     ],
     dependencies: {
-        "core": { version: "^1.0.0", hash: "0x5a1f92a4f883e4261ed319e40c03e4e483133540929ed9d899fb7999226a16f4" }
+        "core": { version: "^1.0.0", hash: "0x06a50da89a6743402f5bca384c54c4bd1ad22309946a54869d165c47a2ffd2e8" }
     },
     meta_capabilities: {
         read_env: false,

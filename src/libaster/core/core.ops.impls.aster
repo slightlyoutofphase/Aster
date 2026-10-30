@@ -34,6 +34,7 @@ meta fun impl_binary_op(
 
             // The TypeScript C-emitter intercepts this attribute and emits: (self op_token other)
             @intrinsic(#{op_expr})
+            @allow(unused)
             fun #{method_name}(self: #{Target}, other: #{Target}) -> #{Target} do
                 panic "Compiler failure: Intrinsic was not intercepted by C backend."
             end
@@ -289,6 +290,7 @@ meta fun impl_assign_op(
             // Notice: `self` is a mutable borrow!
             @intrinsic(#{op_expr})
             @borrowstrip
+            @allow(unused)
             fun #{method_name}(self: mut #{Target}, other: #{Target}) do
                 panic "Compiler failure: Assignment intrinsic was not intercepted."
             end
@@ -561,6 +563,7 @@ meta fun impl_compare_op(
         conform #{Target} to #{Trait} do
             @intrinsic(#{op_expr})
             @borrowstrip
+            @allow(unused)
             fun #{method_name}(self: ref #{Target}, other: ref #{Target}) -> Bool do
                 panic "Compiler failure: Intrinsic comparison not intercepted."
             end

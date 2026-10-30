@@ -1,0 +1,368 @@
+module std.ipnsort_quicksort
+
+use core.{Finalizer, Maybe}
+use std.ipnsort_heapsort.{heapsort}
+use std.ipnsort_pivot.{choose_pivot}
+use std.ipnsort_smallsort.{UnstableSmallSort, small_sort, small_sort_threshold}
+use std.mem.{
+    ManuallyDrop, forget, copy, copy_nonoverlapping, ptr_add, ptr_sub, ptr_offset_from_unsigned,
+    ptr_read, ptr_eq, ptr_lt, ptr_ge
+}
+use std.num.{bool_to_usize}
+use std.slice.{as_mut_ptr, get_unchecked, split_at_mut, swap}
+
+/// Sorts `v` recursively.
+///
+/// If the slice had a predecessor in the original array, it is specified as `ancestor_pivot`.
+///
+/// `limit` is the number of allowed imbalanced partitions before switching to `heapsort`. If zero,
+/// this function will immediately switch to heapsort.
+///
+/// SAFETY: Unless `strategy` is `fallback`, `T` must be free of interior mutability (Rust's
+/// `Freeze`), see [`small_sort`].
+pub unsafe fun quicksort[T](
+    v_start: mut Span[T],
+    ancestor_pivot_start: Maybe[ref T],
+    limit_start: U32,
+    is_less: mut (ref T, ref T) -> Bool,
+    strategy: UnstableSmallSort
+) do
+    var v: mut Span[T] = v_start
+    var ancestor_pivot: Maybe[ref T] = ancestor_pivot_start
+    var limit: U32 = limit_start
+
+    loop do
+        if v.len <= small_sort_threshold(strategy) then
+            unsafe do
+                small_sort[T](v, is_less, strategy)
+            end
+            return
+        end
+
+        // If too many bad pivot choices were made, simply fall back to heapsort in order to
+        // guarantee `O(N x log(N))` worst-case.
+        if limit == 0 then
+            heapsort[T](v, is_less)
+            return
+        end
+
+        limit -= 1
+
+        // Choose a pivot and try guessing whether the slice is already sorted.
+        let pivot_pos = choose_pivot[T](v, is_less)
+
+        // If the chosen pivot is equal to the predecessor, then it's the smallest element in the
+        // slice. Partition the slice into elements equal to and elements greater than the pivot.
+        // This case is usually hit when the slice contains many duplicate elements.
+        if let some(p) = ancestor_pivot then
+            // SAFETY: We assume choose_pivot yields an in-bounds position.
+            if !is_less(p, unsafe do get_unchecked(v, pivot_pos) end) then
+                var is_less_rev = fun(a: ref T, b: ref T) -> Bool = !is_less(b, a)
+                let num_lt = partition[T](v, pivot_pos, mut is_less_rev)
+
+                // Continue sorting elements greater than the pivot. We know that `num_lt` contains
+                // the pivot. So we can continue after `num_lt`.
+                v = v[(num_lt + 1)..v.len]
+                ancestor_pivot = Maybe[ref T].none
+                continue
+            end
+        end
+
+        // Partition the slice.
+        let num_lt = partition[T](v, pivot_pos, is_less)
+
+        // Split the slice into `left`, `pivot`, and `right`.
+        let (left, pivot_and_right) = split_at_mut(v, num_lt)
+        let (pivot_slot, right) = split_at_mut(pivot_and_right, 1)
+        let pivot: ref T = pivot_slot[0]
+
+        // Recurse into the left side. We have a fixed recursion limit, testing shows no real
+        // benefit for recursing into the shorter side.
+        unsafe do
+            quicksort[T](left, ancestor_pivot, limit, is_less, strategy)
+        end
+
+        // Continue with the right side.
+        v = right
+        ancestor_pivot = Maybe[ref T].some(pivot)
+    end
+end
+
+// TODO move to main docs.
+// Instead of swapping one pair at the time, it is more efficient to perform a cyclic
+// permutation. This is not strictly equivalent to swapping, but produces a similar
+// result using fewer memory operations.
+//
+// Example cyclic permutation to swap A,B,C,D with W,X,Y,Z
+//
+// A -> TMP
+// Z -> A   | Z,B,C,D ___ W,X,Y,Z
+//
+// Loop iter 1
+// B -> Z   | Z,B,C,D ___ W,X,Y,B
+// Y -> B   | Z,Y,C,D ___ W,X,Y,B
+//
+// Loop iter 2
+// C -> Y   | Z,Y,C,D ___ W,X,C,B
+// X -> C   | Z,Y,X,D ___ W,X,C,B
+//
+// Loop iter 3
+// D -> X   | Z,Y,X,D ___ W,D,C,B
+// W -> D   | Z,Y,X,W ___ W,D,C,B
+//
+// TMP -> W | Z,Y,X,W ___ A,D,C,B
+
+const MAX_BRANCHLESS_PARTITION_SIZE: Usize = 96
+
+/// Takes the input slice `v` and re-arranges elements such that when the call returns normally
+/// all elements that compare true for `is_less(elem, pivot)` where `pivot == v[pivot_pos]` are
+/// on the left side of `v` followed by the other elements, notionally considered greater or
+/// equal to `pivot`.
+///
+/// Returns the number of elements that are compared true for `is_less(elem, pivot)`.
+///
+/// If `is_less` does not implement a total order the resulting order and return value are
+/// unspecified. All original elements will remain in `v` and any possible modifications via
+/// interior mutability will be observable. Same is true if `is_less` panics.
+fun partition[T](v: mut Span[T], pivot: Usize, is_less: mut (ref T, ref T) -> Bool) -> Usize do
+    let len = v.len
+
+    // Allows for panic-free code-gen by proving this property to the compiler.
+    if len == 0 then
+        return 0
+    end
+
+    // Allows for panic-free code-gen by proving this property to the compiler.
+    if pivot >= len then
+        panic "partition pivot is out of bounds"
+    end
+
+    // Place the pivot at the beginning of slice.
+    swap(v, 0, pivot)
+    let (pivot_slot, v_without_pivot) = split_at_mut(v, 1)
+
+    // A partition function signature of the form `(v: mut Span[T], pivot: ref T)` guarantees that
+    // pivot and v can't alias. It's possible to copy the pivot value into a stack value, but this
+    // creates issues for types with interior mutability mandating a drop guard.
+    let pivot_ref: ref T = pivot_slot[0]
+
+    // Specialize for types that are relatively cheap to copy, where branchless optimizations
+    // have large leverage e.g. `u64` and `String`.
+    let num_lt: Usize = if size_of(T) <= MAX_BRANCHLESS_PARTITION_SIZE then
+        partition_lomuto_branchless_cyclic[T](v_without_pivot, pivot_ref, is_less)
+    else
+        partition_hoare_branchy_cyclic[T](v_without_pivot, pivot_ref, is_less)
+    end
+
+    // Place the pivot between the two partitions.
+    swap(v, 0, num_lt)
+
+    num_lt
+end
+
+/// See [`partition`].
+fun partition_hoare_branchy_cyclic[T](v: mut Span[T], pivot: ref T, is_less: mut (ref T, ref T) -> Bool) -> Usize do
+    let len = v.len
+
+    if len == 0 then
+        return 0
+    end
+
+    // Optimized for large types that are expensive to move. Not optimized for integers. Optimized
+    // for small code-gen, assuming that is_less is an expensive operation that generates
+    // substantial amounts of code or a call. And that copying elements will likely be a call to
+    // memcpy. Using 2 `ptr::copy_nonoverlapping` has the chance to be faster than
+    // `ptr::swap_nonoverlapping` because `memcpy` can use wide SIMD based on runtime feature
+    // detection. Benchmarks support this analysis.
+
+    // SAFETY: The left-to-right scanning loop performs a bounds check, where we know that `left >=
+    // v_base && left < right && right <= v_base.add(len)`. The right-to-left scanning loop performs
+    // a bounds check ensuring that `right` is in-bounds. We checked that `len` is more than zero,
+    // which means that unconditional `right = right.sub(1)` is safe to do. The exit check makes
+    // sure that `left` and `right` never alias, making `ptr::copy_nonoverlapping` safe. The
+    // drop-guard `gap` ensures that should `is_less` panic we always overwrite the duplicate in the
+    // input. `gap.pos` stores the previous value of `right` and starts at `right` and so it too is
+    // in-bounds. We never pass the saved `gap.value` to `is_less` while it is inside the `GapGuard`
+    // thus any changes via interior mutability will be observed.
+    unsafe do
+        let v_base = as_mut_ptr(v)
+
+        // The Rust original holds an `Option<GapGuard<T>>` that is filled by the first swap pair.
+        // Here the guard is armed by it instead, and until then holds an unused bit copy of the first
+        // element that finalizing never reads.
+        var gap = GapGuard[T] { pos: v_base, value: ManuallyDrop.new(ptr_read(v_base)), armed: false }
+
+        var left: ptr T = v_base
+        var right: ptr T = ptr_add(v_base, len)
+
+        loop do
+            // Find the first element greater than the pivot.
+            while ptr_lt(left, right) and is_less(ref *left, pivot) do
+                left = ptr_add(left, 1)
+            end
+
+            // Find the last element equal to the pivot.
+            loop do
+                right = ptr_sub(right, 1)
+                if ptr_ge(left, right) or is_less(ref *right, pivot) then
+                    break
+                end
+            end
+
+            if ptr_ge(left, right) then
+                break
+            end
+
+            // Swap the found pair of out-of-order elements via cyclic permutation.
+            let is_first_swap_pair = !gap.armed
+
+            if is_first_swap_pair then
+                gap.pos = right
+                gap.value = ManuallyDrop.new(ptr_read(left))
+                gap.armed = true
+            end
+
+            // Single place where we instantiate ptr::copy_nonoverlapping in the partition.
+            if !is_first_swap_pair then
+                copy_nonoverlapping(left, gap.pos, 1)
+            end
+            gap.pos = right
+            copy_nonoverlapping(right, left, 1)
+
+            left = ptr_add(left, 1)
+        end
+
+        // `gap` goes out of scope and overwrites the last wrong-side element on the right side
+        // with the first wrong-side element of the left side that was initially overwritten by the
+        // first wrong-side element on the right side element.
+        ptr_offset_from_unsigned(left, v_base)
+    end
+end
+
+struct PartitionState[T] do
+    // The current element that is being looked at, scans left to right through slice.
+    right: ptr T
+    // Counts the number of elements that compared less-than.
+    num_lt: Usize
+    // Gap guard that tracks the temporary duplicate in the input.
+    gap: GapGuardRaw[T]
+end
+
+fun partition_lomuto_branchless_cyclic[T](v: mut Span[T], pivot: ref T, is_less: mut (ref T, ref T) -> Bool) -> Usize do
+    // Novel partition implementation by Lukas Bergdoll and Orson Peters. Branchless Lomuto
+    // partition paired with a cyclic permutation.
+
+    let len = v.len
+    let v_base = as_mut_ptr(v)
+
+    if len == 0 then
+        return 0
+    end
+
+    // SAFETY: We checked that `len` is more than zero, which means that reading `v_base` is safe to
+    // do. From there we have a bounded loop where `v_base.add(i)` is guaranteed in-bounds. `v` and
+    // `pivot` can't alias because of type system rules. The drop-guard `gap` ensures that should
+    // `is_less` panic we always overwrite the duplicate in the input. `gap.pos` stores the previous
+    // value of `right` and starts at `v_base` and so it too is in-bounds. Given `UNROLL_LEN == 2`
+    // after the main loop we either have A) the last element in `v` that has not yet been processed
+    // because `len % 2 != 0`, or B) all elements have been processed except the gap value that was
+    // saved at the beginning with `ptr::read(v_base)`. In the case A) the loop will iterate twice,
+    // first performing loop_body to take care of the last element that didn't fit into the unroll.
+    // After that the behavior is the same as for B) where we use the saved value as `right` to
+    // overwrite the duplicate. If this very last call to `is_less` panics the saved value will be
+    // copied back including all possible changes via interior mutability. If `is_less` does not
+    // panic and the code continues we overwrite the duplicate and do `right = right.add(1)`, this
+    // is safe to do with `gap.value` because `T` is the same as `[T; 1]` and generating a
+    // pointer one past the allocation is safe.
+    unsafe do
+        var loop_body = fun(state: mut PartitionState[T]) do
+            let right_is_lt = is_less(ref *state.right, pivot)
+            let left = ptr_add(v_base, state.num_lt)
+
+            copy(left, state.gap.pos, 1)
+            copy_nonoverlapping(state.right, left, 1)
+
+            state.gap.pos = state.right
+            state.num_lt += bool_to_usize(right_is_lt)
+
+            state.right = ptr_add(state.right, 1)
+        end
+
+        // Ideally we could just use GapGuard in PartitionState, but the reference that is
+        // materialized when calling `loop_body` would create a mutable reference to the parent
+        // struct that contains the gap value, invalidating the pointer created from a reference to
+        // the gap value in the cleanup loop.
+        let gap_value = ManuallyDrop.new(ptr_read(v_base))
+
+        var state = PartitionState[T] {
+            num_lt: 0,
+            right: ptr_add(v_base, 1),
+            gap: GapGuardRaw[T] { pos: v_base, value: gap_value.as_ptr() }
+        }
+
+        // Manual unrolling that works well on x86, Arm and with opt-level=s without murdering
+        // compile-times. Leaving this to the compiler yields ok to bad results.
+        let unroll_len: Usize = if size_of(T) <= 16 then 2 else 1 end
+
+        let unroll_end = ptr_add(v_base, len - (unroll_len - 1))
+        while ptr_lt(state.right, unroll_end) do
+            if unroll_len == 2 then
+                loop_body(mut state)
+                loop_body(mut state)
+            else
+                loop_body(mut state)
+            end
+        end
+
+        // Single instantiate `loop_body` for both the unroll cleanup and cyclic permutation
+        // cleanup. Optimizes binary-size and compile-time.
+        let end_ptr = ptr_add(v_base, len)
+        loop do
+            let is_done = ptr_eq(state.right, end_ptr)
+            state.right = if is_done then state.gap.value else state.right end
+
+            loop_body(mut state)
+
+            if is_done then
+                break
+            end
+        end
+
+        // The gap was closed by the last `loop_body` call, so the guard must not run: forgetting the
+        // whole state instead of only `state.gap` avoids a partial move out of a finalizable value.
+        let num_lt = state.num_lt
+        forget(state)
+        num_lt
+    end
+end
+
+struct GapGuard[T] do
+    pos: ptr T
+    value: ManuallyDrop[T]
+    armed: Bool
+end
+
+conform GapGuard to Finalizer do
+    fun finalize(self: mut Self) do
+        if self.armed then
+            unsafe do
+                copy_nonoverlapping(self.value.as_ptr(), self.pos, 1)
+            end
+        end
+    end
+end
+
+/// Ideally this wouldn't be needed and we could just use the regular GapGuard.
+/// See comment in [`partition_lomuto_branchless_cyclic`].
+struct GapGuardRaw[T] do
+    pos: ptr T
+    value: ptr T
+end
+
+conform GapGuardRaw to Finalizer do
+    fun finalize(self: mut Self) do
+        unsafe do
+            copy_nonoverlapping(self.value, self.pos, 1)
+        end
+    end
+end

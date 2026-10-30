@@ -1,13 +1,13 @@
 {
     name: "test_comprehensive_bad_part_utf8",
-    hash: "0x8d07260fec3348cef8495ca159310a5aece52babcdd58cb290cf60c3ee8746be",
+    hash: "0x2333b8cc16d5eafce8c1f7af7daa63821937910b7a0975527ee98c130608d180",
     version: "1.0.0",
     target: "executable",
     modules: [
         "test.comprehensive_bad_code_part_utf8"
     ],
     dependencies: {
-        "core": { version: "^1.0.0", hash: "0x5a1f92a4f883e4261ed319e40c03e4e483133540929ed9d899fb7999226a16f4" }
+        "core": { version: "^1.0.0", hash: "0x06a50da89a6743402f5bca384c54c4bd1ad22309946a54869d165c47a2ffd2e8" }
     },
     meta_capabilities: {
         read_env: false,

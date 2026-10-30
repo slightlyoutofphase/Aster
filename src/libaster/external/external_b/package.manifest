@@ -1,13 +1,13 @@
 {
     name: "external_b",
-    hash: "0x09d5930185c2baffe45ec8f6d5b08447ea893ef11d17ffecaa332eff01bcff19",
+    hash: "0x1049c5ca6861e45f365f293a70059eced4c91881b93842ea8aad38fe77540041",
     version: "1.0.0",
     target: "library",
     modules: [
         "external_b"
     ],
     dependencies: {
-        "core": { version: "^1.0.0", hash: "0x5a1f92a4f883e4261ed319e40c03e4e483133540929ed9d899fb7999226a16f4" }
+        "core": { version: "^1.0.0", hash: "0x06a50da89a6743402f5bca384c54c4bd1ad22309946a54869d165c47a2ffd2e8" }
     },
     meta_capabilities: {
         read_env: false,

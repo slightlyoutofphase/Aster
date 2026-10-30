@@ -291,6 +291,7 @@ end
 - Raw pointers: `ptr T`
 - Anonymous sum types (union types): `A | B | C`
 - Existential interface values: `any Interface`
+- Built-in pointer, borrow, and array type constructors (ptr T, ref T, mut T, and [T; N]) may also have extend and conform blocks defined for them using their canonical parameter names T and const N: Nat (e.g., extend ptr T do in core.aster). Structural tuples (A, B, C), function types (A, B) -> R, anonymous sum types A | B, and existential values any Interface cannot have independent extend or conform blocks.
 
 ### 4.3 Nominal types
 
@@ -896,10 +897,10 @@ end
 ### Rules
 
 - Each `(Type, Interface)` pair has at most one active conformance *per lexical scope*.
-- **Implicit Generic Inheritance:** When conforming or extending a generic type, the developer does *not* redeclare generic binders (no `conform[T]...`). The generic parameters defined on the original `struct` or `enum` are implicitly inherited into the lexical scope. Concrete specialization is achieved safely and unambiguously via equality constraints in the `where` clause (e.g., `where Element == I32`). This completely eliminates the "shadowing trap" and "typo trap" common in other generic syntax models.
+- **Implicit Generic Inheritance:** When conforming or extending a nominal generic type (or an intrinsic type from Section 4.1 like Span[T]), the developer does not redeclare generic binders (no conform[T]...); the generic parameters defined on the original declaration are implicitly inherited into the lexical scope (e.g., extend Graph do). For built-in prefix and array type constructors that lack a nominal declaration (ptr T, ref T, mut T, [T; N]), the canonical type parameter T (and const N: Nat) is bound directly in the target type expression (e.g., extend ptr T do or conform [T; N] to ...). If an existing nominal type is supplied instead (e.g., conform ref Matrix to ...), it targets that concrete type and inherits its generic parameters, if any. Concrete specialization of a generic parameter is always achieved via equality constraints in the where clause (e.g., where T == U8).
 - **No Orphan Rules (Lexical Coherence):** Aster completely eliminates the Orphan Rule through Lexically Scoped Witness Resolution. You can implement any interface for any type anywhere. Conformances are treated as implicit, lexically scoped objects (Witness Tables). If Module C calls a function in Module A that requires a conformance, the compiler silently passes the Witness Table representing the specific conformance active in Module C's lexical scope as a hidden argument.
 - **Overlapping Conformances:** Overlaps are perfectly legal. If a lexical scope imports multiple conflicting conformances, the compiler flags an ambiguity *only when the interface is invoked*. The developer must explicitly disambiguate at the conflict site using `using conform`.
-- **Structural Conformance Limits:** Conformances can strictly only be applied to nominal types (`struct`, `enum`, `opaque type`). Anonymous sum types (`A | B`), intersection types (`A & B`), and open structural records natively reject independent conformances, avoiding massive coherence and overlap ambiguity.
+- **Structural Conformance Limits**: Conformances and extensions can only be applied to nominal types (struct, enum, opaque type), compiler-intrinsic types (Section 4.1), and built-in pointer, borrow, and array constructors (ptr T, ref T, mut T, [T; N]). Anonymous sum types (A | B), intersection types (A & B), tuples, and structural records ({ ... }) natively reject independent conformances and extensions, avoiding coherence and overlap ambiguity.
 - Conformance is explicit; the compiler never invents it.
 - **Dispatch Rules & Trait Objects:** Dispatching `any Interface` methods uses a stable vtable ABI structure pointing to the specific conforming implementations. If you use dynamic dispatch, the compiler constructs the vtable at the exact line of code where the concrete type is coerced into the `any` object, using whichever conformance is *currently in lexical scope*.
 
@@ -940,6 +941,7 @@ end
 - Overlapping `extend` blocks targeting the exact same inherent method name for the same type, whether in the same or separate modules, trigger a direct compilation error.
 - **Generic Type Capture:** A nested type implicitly captures all generic parameters and const generics of its enclosing `extend` block. Inside `extend Graph`, a declared `struct Edge` intrinsically knows what `Node` is.
 - **No Instance Capture:** Nested types are purely compile-time namespace and type-scoping constructs. They **never** contain hidden pointers to an instance of the outer type, ensuring memory layout (`size_of` and `align_of`) remains strictly predictable and zero-overhead.
+- **Valid Target Types & Generic Binding**: extend follows the exact same target and generic-binding rules as conform (Section 6.10). Nominal and Section 4.1 intrinsic types inherit their declared generic parameters implicitly (extend Graph do), while built-in pointer, borrow, and array constructors bind their canonical parameter T (and const N: Nat) directly in the target type (extend ptr T do). Anonymous sum types, intersection types, tuples, function types, and structural records cannot be extended.
 
 ### Why
 
@@ -2559,9 +2561,10 @@ A flat array of the upstream modules this module relied upon during compilation.
 - **Usage:** During workspace resolution queries, before the compiler loads any exported symbols from this AMU, it must iterate this manifest. If the current build environment's resolved hash for a dependency does not perfectly match the `Dependency AMU Hash` recorded here, the compiler immediately aborts with an Integrity Mismatch error, preventing the ingestion of mutated or out-of-sync type graphs.
 
 #### Section 3: The Export Interface (Signatures)
-A flat lookup array of all structs, enums, interfaces, and function signatures accessible outside the module.
+A flat lookup array of all structs, enums, interfaces, function signatures, and `const`/`static` items accessible outside the module.
 - `[Canonical ID (U32)] [Item Kind (U8)] [Name StringIndex (U32)] [Signature Hash (U64)] [Signature Offset (U32)] [IR Block Offset (U32)]`
 - **Sentinel Rules:** If an item is fully compiled into the target object (`.o`) file and does not require deferred monomorphization or compile-time execution (i.e., it is an ordinary function), its `IR Block Offset` is strictly written as `0xFFFFFFFF` to indicate the absence of an IR block.
+- **Constants and Statics:** The value of every `const` and `static` item is produced by compile-time execution of its initializer, so such an item's `IR Block Offset` always addresses its initializer IR block (Section 5), never the sentinel. A downstream compiler that has no upstream source (including one evaluating a private item referenced from a serialized generic or `@inline` body) obtains the item's value solely from this block.
 - **Usage (Incremental Builds):** The build system compares the `Signature Hash` to determine if a downstream module must be recompiled, as detailed in Section 14.3.2.
 - **Usage (Signature Queries):** When resolving a function call or type import, the compiler follows the `Signature Offset` to read a lightweight, serialized payload of the item's external contract (parameters, return types, generic bounds). This provides full type-safety without touching executable code.
 - **Usage (Monomorphization Queries):** Only when the compiler must inline a value or monomorphize a generic function does it follow the `IR Block Offset` to deserialize the executable logic into memory.
@@ -2578,7 +2581,7 @@ When a downstream compiler needs to resolve a generic bound like `T: Sequence`, 
 3. **Monomorphization Queries:** Only when the compiler actively needs to generate machine code for an instantiated function does it follow the `IR Block Offset` to deserialize the executable logic.
 
 #### Section 5: Typed IR Blocks
-This section contains the actual executable logic for `const fun`, `meta fun`, generic functions awaiting monomorphization, and functions explicitly marked `@inline`.
+This section contains the actual executable logic for `const fun`, `meta fun`, generic functions awaiting monomorphization, functions explicitly marked `@inline`, and the initializer of every `const` and `static` item.
 - **Block Layout:** This section is a contiguous sequence of IR blocks. To ensure the compiler can safely allocate memory and avoid buffer overruns, every IR block strictly begins with a `U32` length prefix specifying the **exact number of serialized bytes** that follow for this block (excluding the 4-byte prefix itself).
 - **Node Structure:** Instructions are stored as flat arrays of fixed-width nodes (e.g., 16-byte SSA quadruples). To accommodate instructions requiring variadic operands (like function calls with multiple arguments), the primary instruction node encodes an overflow count, dictating that it strictly consumes the subsequent $N$ contiguous nodes in the array. All local variable names are entirely stripped and replaced with De Bruijn indices or SSA-style registers.
 - **Linkage:** Function calls and type references inside the IR are strictly linked using Canonical IDs (`U32`), never string names. The 32-bit integer space of a Canonical ID is explicitly partitioned via bit-masking to denote origin:
@@ -2586,7 +2589,7 @@ This section contains the actual executable logic for `const fun`, `meta fun`, g
   2. *Local Space:* Acts as a direct index into this AMU's Export Interface (Section 3).
   3. *Foreign Space:* Acts as an index into a local Foreign Symbol Table (embedded adjacent to Section 2), which pairs a Dependency Manifest index with the remote AMU's Canonical ID.
 - **Usage (Meta-Expansion Queries):** The query engine deserializes meta fun IR blocks into the sandboxed compiler VM to execute compile-time code generation.
-- **Usage (CTFE Queries):** The query engine deserializes const fun IR blocks to execute the Compile-Time Function Evaluation engine.
+- **Usage (CTFE Queries):** The query engine deserializes const fun IR blocks, and the initializer IR block of a `const` or `static` item, to execute the Compile-Time Function Evaluation engine.
 - **Usage (Monomorphization Queries):** The query engine deserializes generic IR blocks, substituting type parameters to generate concrete functions for the leaf module.
 
 #### Section 6: The Query Dependency Graph

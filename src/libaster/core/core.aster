@@ -29,7 +29,8 @@ extend MutBypass do
     // Compiler intrinsic that bitcasts ownership into the opaque bypass type
     // natively at the IR level without triggering static drop analysis on the caller.
     @intrinsic("mut_bypass_new")
-    pub fun new(value: T) -> MutBypass[T] do
+    @allow(unused)
+    pub const fun new(value: T) -> MutBypass[T] do
         panic "Compiler Intrinsic: MutBypass creation is evaluated natively by the backend."
     end
 end
@@ -49,24 +50,37 @@ pub fun cancel_shield() -> CancelShield do
     panic "Compiler Intrinsic: Evaluated natively during State Machine generation."
 end
 
+extend ptr T do
+    pub const fun test(self: ptr T) -> Bool = true
+end
+
+pub const fun test_test(i: I32) -> Bool do
+  unsafe do
+    let x: ptr I32 = addr(i)
+    x.test()
+  end
+end
+
+pub const TEST_TEST_SENTINEL: Bool = test_test(69420)
+
 extend Maybe do
-    pub fun is_some(self: ref Maybe[T]) -> Bool do
+    pub const fun is_some(self: ref Maybe[T]) -> Bool do
         match self do
             case some(_) => true
             case none    => false
         end
     end
 
-    pub fun is_none(self: ref Maybe[T]) -> Bool = !self.is_some()
+    pub const fun is_none(self: ref Maybe[T]) -> Bool = !self.is_some()
 
-    pub fun expect(self: Maybe[T], msg: Text) -> T do
+    pub const fun expect(self: Maybe[T], msg: Text) -> T do
         match self do
             case some(val) => val
             case none      => panic msg
         end
     end
 
-    pub fun unwrap_or(self: Maybe[T], default: T) -> T do
+    pub const fun unwrap_or(self: Maybe[T], default: T) -> T do
         match self do
             case some(val) => val
             case none      => default
@@ -264,6 +278,7 @@ conform Text to Subscript[Range] do
         end
     end
 
+    @allow(unused)
     fun at_mut(self: mut Text, index: Range) -> mut Span[Byte] do
         panic "Text is fundamentally immutable; cannot be sliced mutably."
     end
@@ -293,6 +308,7 @@ conform Text to Subscript[RangeInclusive] do
         end
     end
 
+    @allow(unused)
     fun at_mut(self: mut Text, index: RangeInclusive) -> mut Span[Byte] do
         panic "Text is fundamentally immutable; cannot be sliced mutably."
     end
@@ -373,7 +389,7 @@ pub struct Waker do
 end
 
 extend Waker do
-    pub fun wake(self: Waker) do
+    pub const fun wake(self: Waker) do
         (self.wake_fn)(self)
     end
 end
@@ -409,6 +425,7 @@ end
 // Compiler intrinsic to cooperatively yield execution until a background cancellation 
 // completely unwinds and destroys its state machine frames.
 @intrinsic("aster_await_cancellation")
+@allow(unused)
 pub async fun aster_await_cancellation(coro_ptr: ptr Void) -> Void do
     panic "Compiler Intrinsic: Evaluated natively by the backend"
 end
@@ -419,7 +436,9 @@ pub fun aster_is_unwinding() -> Bool do
     panic "Compiler Intrinsic: Evaluated natively by the backend"
 end
 
-// Safe static function pointer target for synchronous polling blocks
+// Safe static function pointer target for synchronous polling blocks.
+// The `Waker` parameter is the function-pointer signature; the body is empty.
+@allow(unused)
 fun aster_dummy_wake(w: Waker) do end
 
 extend Task do

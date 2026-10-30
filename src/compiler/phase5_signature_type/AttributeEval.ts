@@ -41,6 +41,8 @@
  *    name resolution to expose the macro in the Value namespace; if a
  *    standard function call targets this identifier, the compiler wraps
  *    the invocation in an unquote block (Spec §13.2).
+ *  - `@allow(unused)` — Silences Spec §14.5.2 unused-name warnings for
+ *    that function. The argument is the lint name `unused`.
  *
  * ## Generic parameter bound verification (§11.3)
  *
@@ -260,7 +262,7 @@ export class AttributeEval {
    */
   public validate(decl: Decl): void {
     // Only declarations that carry attributes are validated.
-    if (decl.kind === "Import" || decl.kind === "ErrorDecl") {
+    if (decl.kind === "ErrorDecl") {
       return;
     }
     const attrs: readonly Attribute[] = decl.attributes;
@@ -308,6 +310,18 @@ export class AttributeEval {
         `Attribute @${name} is only valid on struct / enum / union / opaque type declarations; got ${decl.kind}`,
         attr.span,
       );
+      return;
+    }
+    if (name === "allow") {
+      if (!isFunction && decl.kind !== "Import") {
+        this.emitError(
+          E0410_ATTRIBUTE_INVALID_TARGET,
+          `Attribute @allow is only valid on function or use declarations; got ${decl.kind}`,
+          attr.span,
+        );
+        return;
+      }
+      this.validateAllow(attr);
       return;
     }
     if (FUNCTION_ATTRIBUTES.has(name) && !isFunction) {
@@ -402,6 +416,10 @@ export class AttributeEval {
       return;
     }
     // `inline`, `noinline`, `nodiscard`: no arguments expected.
+    if (name === "allow") {
+      this.validateAllow(attr);
+      return;
+    }
     if (name === "inline" || name === "noinline" || name === "nodiscard") {
       if (attr.args.length !== 0) {
         this.emitError(
@@ -428,6 +446,38 @@ export class AttributeEval {
       `unknown attribute @${name}: not a compiler-recognized annotation and not provided by an imported meta package (Spec §13.2)`,
       attr.span,
     );
+  }
+
+  /**
+   * Validate `@allow(unused)`.
+   *
+   * Spec §14.5.2 requires unused-name warnings unless they are explicitly
+   * silenced. The only lint name accepted here is `unused`.
+   *
+   * @param attr - The attribute AST node.
+   */
+  private validateAllow(attr: Attribute): void {
+    if (attr.args.length === 0) {
+      this.emitError(
+        E0411_ATTRIBUTE_INVALID_ARGUMENT,
+        "Attribute @allow requires a lint name, such as `unused`",
+        attr.span,
+      );
+      return;
+    }
+    for (const arg of attr.args) {
+      const lintName: string | null =
+        arg.kind === "Path" && arg.path.segments.length === 1 ? arg.path.segments[0]!.name : null;
+      if (lintName !== "unused") {
+        this.emitError(
+          E0411_ATTRIBUTE_INVALID_ARGUMENT,
+          lintName !== null
+            ? `Attribute @allow does not recognize lint "${lintName}"; the supported lint is \`unused\``
+            : "Attribute @allow arguments must be lint names, such as `unused`",
+          arg.span,
+        );
+      }
+    }
   }
 
   /**
@@ -657,14 +707,13 @@ export class AttributeEval {
 
   /**
    * Return the attributes attached to a declaration. Returns an empty
-   * array for declarations that do not carry attributes (`ImportDecl`,
-   * `ErrorDecl`).
+   * array for declarations that do not carry attributes (`ErrorDecl`).
    *
    * @param decl - The declaration.
    * @returns The attribute list (possibly empty).
    */
   private declAttributes(decl: Decl): readonly Attribute[] {
-    if (decl.kind === "Import" || decl.kind === "ErrorDecl") {
+    if (decl.kind === "ErrorDecl") {
       return [];
     }
     return decl.attributes;

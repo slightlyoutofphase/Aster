@@ -176,7 +176,11 @@ import { metaValueToExpr, exprContainsUnquote } from "../phase6_meta_ctfe/QuoteE
 import { BodyChecker, type CrossModuleTypeResolver } from "../phase7_body_type/BodyChecker";
 import { bodyTypeErrorRelated } from "../phase7_body_type/ExprChecker";
 import { BorrowChecker, type MirOfResult } from "../phase8_borrow/BorrowChecker";
-import type { MirFunction, MirModule } from "../mir/MirNodes";
+import {
+  amuRecordsFromClosureSites,
+  closureSitesFromAmuRecords,
+} from "../phase8_borrow/CfgBuilder";
+import type { AmuClosureRecord, MirFunction, MirModule } from "../mir/MirNodes";
 import {
   LswrResolver,
   type LswrResolution,
@@ -497,6 +501,16 @@ export class QueryOrchestrator {
   private interner: TypeInterner = new TypeInterner();
   /** The signature checker (Phase 5). */
   private checker: SignatureChecker | null = null;
+  /**
+   * Encoded generic-parameter id → live DefId, keyed by package hash.
+   *
+   * A type and its extend methods share one parameter DefId in source
+   * (Spec §6.10 implicit generic inheritance). Each AMU signature
+   * contract records that same id. Decoding every contract with a fresh
+   * DefId splits the parameter in two, so MIR TypeVars and the
+   * monomorphizer's substitution keys no longer match (Master Plan §15.4).
+   */
+  private readonly amuGenericParamByPackage: Map<string, DefId> = new Map();
   /** The body checker (Phase 7). */
   private bodyChecker: BodyChecker | null = null;
   /** The borrow checker (Phase 8). */
@@ -2172,7 +2186,11 @@ export class QueryOrchestrator {
       const evalResult = await this.ctfe.evalMirFunction(mirDefId, mir, args);
       if (evalResult.ok) {
         this.constEvalCount += 1;
-        if (constDecl !== undefined || staticDecl !== undefined) {
+        if (
+          constDecl !== undefined ||
+          staticDecl !== undefined ||
+          this.isAmuBackedConstStatic(targetDefId)
+        ) {
           this.constValuesByDefId.set(targetDefId, evalResult.value);
         }
         return ok<MetaValue | null, readonly Diagnostic[]>(evalResult.value);
@@ -2190,11 +2208,17 @@ export class QueryOrchestrator {
       // quality-of-implementation event, not a program error.
       if (!this.quietCtfeKeys.has(interned)) {
         for (const e of evalResult.error) {
+          const ctfeName: string | undefined =
+            e.defId !== null ? this.defTable.lookup(e.defId)?.name : undefined;
+          const ctfeWho: string =
+            ctfeName !== undefined && ctfeName.length > 0
+              ? `"${ctfeName}"`
+              : `DefId ${e.defId ?? "?"}`;
           this.engine.emit(
             makeDiagnostic(
               "error",
               e.code,
-              `CTFE: ${e.message} (DefId ${e.defId ?? "?"})`,
+              `CTFE: ${e.message} (${ctfeWho})`,
               spanForErr,
               makeModuleId(
                 this.ephemeralUnquoteModuleId.get(mirDefId) ??
@@ -2486,17 +2510,23 @@ export class QueryOrchestrator {
     if (result.mir.body === null && !isBuiltinDefId(defId as DefId)) {
       const decl = this.borrowChecker.funDeclOf(defId as DefId);
       if (decl !== undefined && decl.body !== null) {
+        // A body that failed typechecking is refused as a null MIR body
+        // on purpose (`poisonedBody`). Phase 7 already recorded the
+        // source diagnostic, or the borrow checker recorded E0400 for a
+        // poison leak. Reporting that as a fatal with no source location
+        // hides the actual error.
+        if (result.poisonedBody === true) {
+          return err<readonly Diagnostic[], MirOfResult>([]);
+        }
         // An AST body exists but lowering produced no MIR body —
-        // an internal invariant violation. The previous failure carried an
-        // EMPTY diagnostics array, so every dependent computation halted
-        // with no explanation anywhere in the output. Fail with a real
-        // ICE naming the function instead (F0014).
+        // an internal invariant violation (missing module scope, or a
+        // re-entrant demand). Point at the function declaration.
         const sym = this.defTable.lookup(defId as DefId);
         const diag: Diagnostic = makeDiagnostic(
           "fatal",
           "F0014",
           `mir_of: lowering produced no MIR body for "${sym?.name ?? String(defId)}" despite a non-empty AST body`,
-          SYNTHETIC_SPAN,
+          decl.span,
           this.defIdToModuleId.get(defId) ?? makeModuleId(0),
         );
         this.engine.emit(diag);
@@ -2562,12 +2592,7 @@ export class QueryOrchestrator {
         continue;
       }
       await ctx.demand<number, Signature>("signature_of", exportDefId);
-      if (
-        exportEntry.kind === "constant" &&
-        (this.constDeclByDefId.has(exportDefId) || this.ephemeralUnquoteExprs.has(exportDefId))
-      ) {
-        await this.demandCtfeEvalKey(ctx, exportDefId);
-      }
+      await this.demandConstStaticInitializer(ctx, exportDefId);
     }
     // Demand mir_of for every exportable fun in this module (Promise.all).
     const mirDemands: Array<Promise<Result<MirOfResult, readonly Diagnostic[]>>> = [];
@@ -2674,6 +2699,18 @@ export class QueryOrchestrator {
         irBlockCount: 0,
       });
     }
+    // The package AMU is rewritten after every module, so each write must
+    // carry the same const/static initializer IR: lower the sibling modules'
+    // items first (memoized; the sibling's own provider reuses the result).
+    for (const siblingId of pkg.moduleIds) {
+      const sibling: ResolvedModule | undefined = this.resolvedModules.get(siblingId);
+      if (siblingId === moduleId || sibling === undefined) {
+        continue;
+      }
+      for (const siblingDefId of sibling.topLevelDefIds) {
+        await this.demandConstStaticInitializer(ctx, siblingDefId);
+      }
+    }
     const writeResult: { written: boolean; exportCount: number; irBlockCount: number } =
       this.writeAmuCacheForPackage(pkg);
     return ok<MirOfModuleResult, readonly Diagnostic[]>({
@@ -2683,6 +2720,29 @@ export class QueryOrchestrator {
       irBlockCount: writeResult.irBlockCount,
     });
   };
+
+  /**
+   * Demand `ctfe_eval` for a source-declared top-level `const` / `static`
+   * item so its initializer MIR exists for the AMU Section 5 writer
+   * (Master Plan §18.2). A DefId that is not such an item returns without
+   * a demand.
+   *
+   * @param ctx       - The query context.
+   * @param itemDefId - The candidate item DefId.
+   */
+  private async demandConstStaticInitializer(ctx: QueryContext, itemDefId: DefId): Promise<void> {
+    const entry: SymbolEntry | undefined = this.defTable.lookup(itemDefId);
+    if (entry === undefined) {
+      return;
+    }
+    const isConstItem: boolean =
+      entry.kind === "constant" &&
+      (this.constDeclByDefId.has(itemDefId) || this.ephemeralUnquoteExprs.has(itemDefId));
+    const isStaticItem: boolean = entry.kind === "static" && this.staticDeclByDefId.has(itemDefId);
+    if (isConstItem || isStaticItem) {
+      await this.demandCtfeEvalKey(ctx, itemDefId);
+    }
+  }
 
   /**
    * The `update_amu_cache` root query provider (`--emit amu`, §6.2 / §5).
@@ -5455,6 +5515,12 @@ export class QueryOrchestrator {
       if (id === AST_ARENA_CONSTRUCT_DEFID || isBuiltinDefId(id)) {
         return "const";
       }
+      // An AMU-backed const/static item executes its initializer IR block
+      // directly; that body is compile-time code by definition (§6.3).
+      const itemKind: SymbolEntry["kind"] | undefined = this.defTable.lookup(id)?.kind;
+      if (itemKind === "constant" || itemKind === "static") {
+        return "const";
+      }
       // Source-declared and AMU-primed kinds (Phase 8 item 3: primeSignature
       // restores meta/extern from typed contract metadata).
       if (this.checker !== null) {
@@ -5632,6 +5698,17 @@ export class QueryOrchestrator {
     // `LookupResult<string>` internally and bridge to `string | null` at
     // the boundary so the callback matches the `setTypeEntryNameProvider`
     // parameter type without a bare `return null` error sentinel.
+    this.ctfe.setValueNameProvider((defId: DefId): string | null => {
+      const r: LookupResult<string> = (() => {
+        const entry: SymbolEntry | undefined = this.defTable.lookup(defId);
+        if (entry === undefined || entry.name.length === 0) {
+          return notFound<string>();
+        }
+        return ok<string, NotFound>(entry.name);
+      })();
+      const out: string | null = r.ok ? r.value : null;
+      return out;
+    });
     this.ctfe.setTypeEntryNameProvider((defId: DefId): string | null => {
       const r: LookupResult<string> = (() => {
         const entry: SymbolEntry | undefined = this.defTable.lookup(defId);
@@ -5798,7 +5875,11 @@ export class QueryOrchestrator {
       // return absent;` eslint evasion.
       const r: LookupResult<MetaValue> = await (async () => {
         // Only const/static DefIds have CTFE-evaluable initializers.
-        if (!this.constDeclByDefId.has(defId) && !this.staticDeclByDefId.has(defId)) {
+        if (
+          !this.constDeclByDefId.has(defId) &&
+          !this.staticDeclByDefId.has(defId) &&
+          !this.isAmuBackedConstStatic(defId)
+        ) {
           return notFound<MetaValue>();
         }
         // Fast path: the value was already computed by a prior ctfe_eval
@@ -6484,7 +6565,11 @@ export class QueryOrchestrator {
         // AMU-backed — its reader/export MUST exist.
         const backed: bigint | undefined = this.amuBackedDefIdPackageHash.get(d);
         if (backed !== undefined) {
-          return { hash: backed, amuBacked: true };
+          // A def in the package currently being compiled from source is
+          // stamped during the AMU write, before a reader necessarily
+          // exists. That is not an imported AMU dependency: a missing
+          // cache entry must fall through to source instead of E0902.
+          return { hash: backed, amuBacked: !this.defHasLoadableSource(d) };
         }
         const res: LookupResult<bigint> = this.packageHashForDefId(d);
         return res.ok ? { hash: res.value, amuBacked: false } : null;
@@ -6579,13 +6664,15 @@ export class QueryOrchestrator {
     const cache = this.driver.cacheManager;
     const previousRes: LookupResult<AmuReader> = cache.getPreviousReaderForPackageKey(pkg.name);
     const previous: AmuReader | null = previousRes.ok ? previousRes.value : null;
-    // Collect selective IR blocks (const/meta/generic/@inline only) while
+    // Collect selective IR blocks (const/meta/generic/@inline functions and
+    // const/static initializers only) while
     // still consulting mirOf for ordinary functions for in-memory use.
     // Convert to portable MIR (dense type-table indices) before AMU write.
     // Phase 7: collect session MIR first; portable Canonical-ID remapping
     // happens inside buildMirModuleForPackage once Sec3/Sec2b indices exist.
     const selectiveSessionMir: MirFunction[] = [];
     const selectiveIrSessionDefIds: DefId[] = [];
+    const selectiveClosureSites: MirOfResult["closureSites"][] = [];
     for (const moduleIdNum of pkg.moduleIds) {
       const resolved = this.resolvedModules.get(moduleIdNum);
       if (resolved === undefined) {
@@ -6609,6 +6696,7 @@ export class QueryOrchestrator {
           if (mirResult.mir.body !== null && this.shouldEmitIrBlock(defId, decl)) {
             selectiveSessionMir.push(mirResult.mir);
             selectiveIrSessionDefIds.push(defId);
+            selectiveClosureSites.push(mirResult.closureSites);
           }
         }
       }
@@ -6617,6 +6705,7 @@ export class QueryOrchestrator {
         if (mirResult.mir.body !== null && this.shouldEmitIrBlock(extDefId, extDecl)) {
           selectiveSessionMir.push(mirResult.mir);
           selectiveIrSessionDefIds.push(extDefId);
+          selectiveClosureSites.push(mirResult.closureSites);
         }
       }
       // Phase 8 item 1: extend instance methods (e.g. Task[T].cancel)
@@ -6628,6 +6717,30 @@ export class QueryOrchestrator {
         if (mirResult.mir.body !== null && this.shouldEmitIrBlock(instDefId, instDecl)) {
           selectiveSessionMir.push(mirResult.mir);
           selectiveIrSessionDefIds.push(instDefId);
+          selectiveClosureSites.push(mirResult.closureSites);
+        }
+      }
+      // Every const/static item carries its initializer IR (§18.2 Section 5):
+      // downstream `ctfe_eval` of the item has no source to lower. The block is
+      // the ephemeral body `ctfe_eval` executes, re-bound to the item's own DefId.
+      for (const itemDefId of resolved.topLevelDefIds) {
+        const itemKind: SymbolEntry["kind"] | undefined = this.defTable.lookup(itemDefId)?.kind;
+        if (itemKind !== "constant" && itemKind !== "static") {
+          continue;
+        }
+        const initBodyDefId: DefId | undefined = this.constInitEphemeralDefId.get(itemDefId);
+        if (initBodyDefId === undefined) {
+          continue;
+        }
+        const initMir: MirOfResult = this.borrowChecker.mirOf(initBodyDefId);
+        if (initMir.mir.body !== null) {
+          selectiveSessionMir.push({
+            defId: itemDefId,
+            signatureType: initMir.mir.signatureType,
+            body: initMir.mir.body,
+          });
+          selectiveIrSessionDefIds.push(itemDefId);
+          selectiveClosureSites.push([]);
         }
       }
     }
@@ -6635,6 +6748,7 @@ export class QueryOrchestrator {
       pkg,
       selectiveSessionMir,
       selectiveIrSessionDefIds,
+      selectiveClosureSites,
     );
     // Phase 7 item 9 / Phase 8 item 10: refuse to cache an empty or
     // linkage-failed module (Taint Barrier). Never write poison AMU bytes.
@@ -6757,7 +6871,8 @@ export class QueryOrchestrator {
    * Exports ALL top-level DefIds from each module's DefTable (mapped to
    * {@link AmuItemKind}). Signature blobs are encoded via
    * {@link encodeAmuSignatureContract}; `irBlockOffset` is set only for
-   * const/meta/generic/`@inline` functions (§14.3.1 Section 5).
+   * const/meta/generic/`@inline` functions and const/static item
+   * initializers (§14.3.1 Section 5).
    *
    * @param pkg               - The package summary.
    * @param sessionIrBlocks   - Selective session MIR functions for Section 5.
@@ -6770,6 +6885,7 @@ export class QueryOrchestrator {
     pkg: WorkspaceDagPackage,
     sessionIrBlocks: readonly MirFunction[],
     irSessionDefIds: readonly DefId[],
+    sessionClosureSites: readonly MirOfResult["closureSites"][],
   ): MirModule | null {
     const moduleHash: bigint = this.parsePackageHash(pkg);
     const stringSet: Set<string> = new Set();
@@ -7211,20 +7327,49 @@ export class QueryOrchestrator {
         }
       }
     }
+    const noteSessionDef = (id: DefId): void => {
+      const n: number = id;
+      if (n < 0) {
+        return;
+      }
+      if (localDefIds.has(n) || sec3IndexBySessionDefId.has(n)) {
+        return;
+      }
+      if (isBuiltinDefId(id) || id === AST_ARENA_CONSTRUCT_DEFID) {
+        return;
+      }
+      noteForeign(n);
+    };
     for (const mir of sessionIrBlocks) {
-      this.collectSessionMirDefIds(mir, (id: DefId): void => {
-        const n: number = id;
-        if (n < 0) {
-          return;
+      this.collectSessionMirDefIds(mir, noteSessionDef);
+    }
+    // Closure bodies are not part of the enclosing MirFunction. Their
+    // callees still need Sec2b rows or the write fails closed.
+    const harvestClosureSites = (sites: MirOfResult["closureSites"]): void => {
+      for (const site of sites) {
+        this.collectSessionMirDefIds(
+          { defId: -1 as DefId, signatureType: site.returnTypeId, body: site.bodyMir },
+          noteSessionDef,
+        );
+        const noteType = (tid: TypeId): void => {
+          this.collectForeignDefIdsFromType(this.interner.resolve(tid), (n: number): void => {
+            noteSessionDef(n as DefId);
+          });
+        };
+        for (const cap of site.captures) {
+          noteType(cap.typeId);
         }
-        if (localDefIds.has(n) || sec3IndexBySessionDefId.has(n)) {
-          return;
+        for (const tid of site.paramTypeIds) {
+          noteType(tid);
         }
-        if (isBuiltinDefId(id) || id === AST_ARENA_CONSTRUCT_DEFID) {
-          return;
+        for (const tid of site.raisesTypeIds) {
+          noteType(tid);
         }
-        noteForeign(n);
-      });
+        harvestClosureSites(site.nestedClosureSites);
+      }
+    };
+    for (const sites of sessionClosureSites) {
+      harvestClosureSites(sites);
     }
     // Harvest conformance targets/interfaces bound to DEPENDENCY
     // defs into Sec2b (same-package ones were promoted to Sec3 above;
@@ -7377,8 +7522,13 @@ export class QueryOrchestrator {
     }
     for (let i: number = 0; i < sessionIrBlocks.length; i++) {
       const sessionMir: MirFunction = sessionIrBlocks[i]!;
+      const sites = sessionClosureSites[i] ?? [];
+      const withClosures: MirFunction =
+        sites.length === 0
+          ? sessionMir
+          : { ...sessionMir, closures: amuRecordsFromClosureSites(sites) };
       const portable: { fn: MirFunction; types: AmuTypeNode[] } = this.toPortableMirCanonical(
-        sessionMir,
+        withClosures,
         this.interner,
         mapSessionToCanonical,
         stringsFinal,
@@ -8731,6 +8881,38 @@ export class QueryOrchestrator {
   }
 
   /**
+   * Whether a missing AMU reader for `defId` is a hard error.
+   *
+   * Imported source-free defs must have a reader. Defs whose owning
+   * module still has source are compiled from that source when the
+   * cache entry is absent (the in-progress package write stamps them
+   * before the file exists).
+   *
+   * @param defId - DefId whose Sec5 intercept missed.
+   * @returns `true` when the miss should be reported as E0902.
+   */
+  private shouldReportMissingAmu(defId: DefId): boolean {
+    if (!this.amuBackedDefIdPackageHash.has(defId)) {
+      return false;
+    }
+    return !this.defHasLoadableSource(defId);
+  }
+
+  /**
+   * Whether `defId`'s owning module has `.aster` source in this session.
+   *
+   * @param defId - Any session DefId.
+   * @returns `true` when source lowering is a valid fallback.
+   */
+  private defHasLoadableSource(defId: DefId): boolean {
+    const owner: ModuleId | undefined = this.defIdToModuleId.get(defId);
+    if (owner === undefined) {
+      return false;
+    }
+    return this.isModuleSourceAvailable(owner);
+  }
+
+  /**
    * Whether the package owning `moduleId` has loadable `.aster` sources.
    *
    * AMU-only / source-denied packages return `false` (Phase 8 gate).
@@ -9299,12 +9481,7 @@ export class QueryOrchestrator {
           const methodGpIds: DefId[] = [];
           const methodRemap: Map<number, DefId> = new Map(typeVarRemap);
           for (const gp of fnTyNode.genericParams) {
-            const fresh: DefId = this.defTable.allocDefId(
-              "genericParam",
-              gp.name,
-              SYNTHETIC_SPAN,
-              ifaceDefId,
-            );
+            const fresh: DefId = this.liveAmuGenericParam(packageHash, gp.id, gp.name, ifaceDefId);
             methodGpIds.push(fresh);
             methodRemap.set(gp.id, fresh);
           }
@@ -10122,7 +10299,7 @@ export class QueryOrchestrator {
           makeDiagnostic(
             "fatal",
             "E0902",
-            `unsatisfiable source-denied dependency "${pkg.name}": source denied + no recorded objects; ordinary bodies unavailable (§18.5 selective-IR stores only const/meta/generic/@inline MIR in the AMU — build the dependency with source available once to record its artifacts, or grant source access)`,
+            `unsatisfiable source-denied dependency "${pkg.name}": source denied + no recorded objects; ordinary bodies unavailable (§18.5 selective-IR stores only const/meta/generic/@inline function MIR and const/static initializer MIR in the AMU — build the dependency with source available once to record its artifacts, or grant source access)`,
             SYNTHETIC_SPAN,
             pkg.moduleIds.length > 0 ? makeModuleId(pkg.moduleIds[0]!) : null,
           ),
@@ -10265,7 +10442,9 @@ export class QueryOrchestrator {
       // IS no source fallback downstream, so the miss would resurface as
       // a confusing unrelated failure). Report E0902 loudly, then fall
       // through; the error diagnostic fails the build either way.
-      if (this.amuBackedDefIdPackageHash.has(defId)) {
+      // Source-available defs are excluded: the package being compiled
+      // stamps its own DefIds before the cache file exists.
+      if (this.shouldReportMissingAmu(defId)) {
         this.engine.emit(
           makeDiagnostic(
             "error",
@@ -10288,7 +10467,7 @@ export class QueryOrchestrator {
       // Same discipline: an AMU-backed DefId always has a Sec3 export row
       // (the producer writes the row and the backed-hash map together), so
       // a miss is corrupt/truncated AMU data, never a legitimate miss.
-      if (this.amuBackedDefIdPackageHash.has(defId)) {
+      if (this.shouldReportMissingAmu(defId)) {
         this.engine.emit(
           makeDiagnostic(
             "error",
@@ -10398,7 +10577,7 @@ export class QueryOrchestrator {
       branchCount: 0,
       diagnosticCount: 0,
       typeInfoAccessorCallees: new Set<DefId>(),
-      closureSites: [],
+      closureSites: closureSitesFromAmuRecords(mir.closures ?? []),
       asyncBlockSites: [],
     };
     if (this.borrowChecker !== null) {
@@ -10522,6 +10701,24 @@ export class QueryOrchestrator {
       return byCanonRes;
     }
     return notFound<AmuExportEntry>();
+  }
+
+  /**
+   * Whether `defId` is a top-level `const` or `static` item primed from a
+   * dependency AMU (no AST declaration exists for it in this session).
+   *
+   * Such an item is evaluated by `ctfe_eval` from its Section 5 initializer
+   * IR block (Master Plan §18.2), not from a source declaration.
+   *
+   * @param defId - The DefId to classify.
+   * @returns `true` when the DefId is an AMU-backed const/static item.
+   */
+  private isAmuBackedConstStatic(defId: DefId): boolean {
+    if (!this.amuBackedDefIdPackageHash.has(defId)) {
+      return false;
+    }
+    const kind: SymbolEntry["kind"] | undefined = this.defTable.lookup(defId)?.kind;
+    return kind === "constant" || kind === "static";
   }
 
   /**
@@ -11504,6 +11701,39 @@ export class QueryOrchestrator {
   }
 
   /**
+   * Live DefId for an encoded generic parameter inside one package.
+   *
+   * The same encoded id always returns the same DefId so a nominal type
+   * and an extend method that inherited that parameter stay one TypeVar
+   * (Spec §6.10). A null package hash has no stable id space and allocates
+   * a fresh parameter.
+   *
+   * @param packageHash - Package identity hash, or `null`.
+   * @param encodedId   - Generic-parameter id stored in the AMU.
+   * @param name        - Source name of the parameter.
+   * @param owner       - DefId that owns the parameter if it is allocated now.
+   * @returns The live generic-parameter DefId.
+   */
+  private liveAmuGenericParam(
+    packageHash: bigint | null,
+    encodedId: number,
+    name: string,
+    owner: DefId,
+  ): DefId {
+    if (packageHash === null) {
+      return this.defTable.allocDefId("genericParam", name, SYNTHETIC_SPAN, owner);
+    }
+    const key: string = `${packageHash.toString()}:${String(encodedId)}`;
+    const existing: DefId | undefined = this.amuGenericParamByPackage.get(key);
+    if (existing !== undefined) {
+      return existing;
+    }
+    const fresh: DefId = this.defTable.allocDefId("genericParam", name, SYNTHETIC_SPAN, owner);
+    this.amuGenericParamByPackage.set(key, fresh);
+    return fresh;
+  }
+
+  /**
    * Reconstruct a {@link Signature} from an AMU contract for intercept priming.
    *
    * Nominal type references inside the contract are resolved by
@@ -11551,12 +11781,7 @@ export class QueryOrchestrator {
     const typeVarRemap: Map<number, DefId> = new Map();
     const genericParams: DefId[] = [];
     for (const g of contract.genericParams) {
-      const fresh: DefId = this.defTable.allocDefId(
-        "genericParam",
-        g.name,
-        SYNTHETIC_SPAN,
-        liveDefId,
-      );
+      const fresh: DefId = this.liveAmuGenericParam(packageHash, g.id, g.name, liveDefId);
       typeVarRemap.set(g.id, fresh);
       genericParams.push(fresh);
     }
@@ -11570,12 +11795,7 @@ export class QueryOrchestrator {
           continue;
         }
         for (const gp of field.ty.genericParams) {
-          const fresh: DefId = this.defTable.allocDefId(
-            "genericParam",
-            gp.name,
-            SYNTHETIC_SPAN,
-            liveDefId,
-          );
+          const fresh: DefId = this.liveAmuGenericParam(packageHash, gp.id, gp.name, liveDefId);
           typeVarRemap.set(gp.id, fresh);
         }
       }
@@ -12060,6 +12280,50 @@ export class QueryOrchestrator {
    * @returns Remapped MIR plus its portable type and DefId-name tables.
    */
   /**
+   * Remap every TypeId in a closure record, including its body and nested sites.
+   *
+   * @param record - Closure record.
+   * @param mapId - TypeId mapper (session→portable index, or portable index→session).
+   * @param mapDef - DefId mapper.
+   * @param readStrByIndex - String-pool reader used while remapping the body.
+   * @param decodeStr - Whether Str constants are pool indices to decode.
+   * @param stringPool - Pool used when encoding Str constants.
+   * @returns The remapped record.
+   */
+  private remapClosureRecord(
+    record: AmuClosureRecord,
+    mapId: (tid: TypeId) => TypeId,
+    mapDef: (id: DefId) => DefId,
+    readStrByIndex: (index: number) => string | null,
+    decodeStr: boolean,
+    stringPool: readonly string[],
+  ): AmuClosureRecord {
+    return {
+      closureIndex: record.closureIndex,
+      closureLocalId: record.closureLocalId,
+      moveCapture: record.moveCapture,
+      paramTypeIds: record.paramTypeIds.map((tid: number): number => mapId(makeTypeId(tid))),
+      returnTypeId: mapId(makeTypeId(record.returnTypeId)),
+      raisesTypeIds: record.raisesTypeIds.map((tid: number): number => mapId(makeTypeId(tid))),
+      captures: record.captures.map((cap) => ({
+        ...cap,
+        typeId: mapId(makeTypeId(cap.typeId)),
+      })),
+      body: this.remapMirBodyTypesPortable(
+        record.body,
+        mapId,
+        mapDef,
+        readStrByIndex,
+        decodeStr,
+        stringPool,
+      ),
+      nested: record.nested.map((nested: AmuClosureRecord): AmuClosureRecord =>
+        this.remapClosureRecord(nested, mapId, mapDef, readStrByIndex, decodeStr, stringPool),
+      ),
+    };
+  }
+
+  /**
    * Convert session MIR to portable Section 5 MIR with partitioned
    * Canonical IDs on every `GlobalRef` / nominal type DefId (Phase 7
    * items 1, 3, 6, 10).
@@ -12091,6 +12355,8 @@ export class QueryOrchestrator {
     const mapDefAndStr = (id: DefId): DefId => mapDef(id);
     const signatureType: TypeId = internPortable(fn.signatureType);
     const portableDefId: DefId = mapDef(fn.defId);
+    const mapStr = (idx: number): string | null =>
+      idx >= 0 && idx < stringPool.length ? (stringPool[idx] as string) : null;
     const body: MirBody | null =
       fn.body === null
         ? null
@@ -12098,13 +12364,30 @@ export class QueryOrchestrator {
             fn.body,
             internPortable,
             mapDefAndStr,
-            (idx: number): string | null =>
-              idx >= 0 && idx < stringPool.length ? (stringPool[idx] as string) : null,
+            mapStr,
             false,
             stringPool,
           );
+    const closures: AmuClosureRecord[] | undefined =
+      fn.closures === undefined
+        ? undefined
+        : fn.closures.map((record: AmuClosureRecord): AmuClosureRecord =>
+            this.remapClosureRecord(
+              record,
+              internPortable,
+              mapDefAndStr,
+              mapStr,
+              false,
+              stringPool,
+            ),
+          );
     return {
-      fn: { defId: portableDefId, signatureType, body },
+      fn: {
+        defId: portableDefId,
+        signatureType,
+        body,
+        ...(closures !== undefined ? { closures } : {}),
+      },
       types: table,
     };
   }
@@ -12157,13 +12440,27 @@ export class QueryOrchestrator {
         const targetSig: Signature = this.checker.signatureOf(extendTarget);
         for (const gp of targetSig.genericParams) {
           const gpEntry: SymbolEntry | undefined = this.defTable.lookup(gp);
-          if (gpEntry !== undefined) {
+          if (gpEntry !== undefined && !gpsByName.has(gpEntry.name)) {
             gpsByName.set(gpEntry.name, gp);
           }
         }
       }
       const collectTypeVars = (node: AmuTypeNode): void => {
         if (node.kind === "TypeVar") {
+          // Prefer the package-scoped identity allocated with the
+          // signature contracts. Name matching is only the fallback,
+          // and a function parameter wins over an extended type's
+          // same-named parameter: monomorphization substitutes the
+          // function's genericParams.
+          if (packageHash !== null) {
+            const shared: DefId | undefined = this.amuGenericParamByPackage.get(
+              `${packageHash.toString()}:${String(node.id)}`,
+            );
+            if (shared !== undefined) {
+              typeVarRemap.set(node.id, shared);
+              return;
+            }
+          }
           const liveGp: DefId | undefined = gpsByName.get(node.name);
           if (liveGp !== undefined) {
             typeVarRemap.set(node.id, liveGp);
@@ -12266,10 +12563,17 @@ export class QueryOrchestrator {
             readStrByIndex,
             /*decodeStr*/ true,
           );
+    const closures: AmuClosureRecord[] | undefined =
+      mir.closures === undefined
+        ? undefined
+        : mir.closures.map((record: AmuClosureRecord): AmuClosureRecord =>
+            this.remapClosureRecord(record, mapId, mapDef, readStrByIndex, true, []),
+          );
     return {
       defId: liveDefId,
       signatureType: mapId(mir.signatureType),
       body,
+      ...(closures !== undefined ? { closures } : {}),
     };
   }
 

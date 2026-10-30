@@ -1416,7 +1416,11 @@ export class BodyChecker {
         unusedParams.push({ name: p.name.name, span: p.name.span });
       }
     }
-    exprChecker.warnUnusedBindings(unusedParams, body);
+    // Spec §14.5.2: unused-name warnings are on unless explicitly silenced.
+    // `@allow(unused)` on the function silences them for that body.
+    if (!this.functionAllowsUnused(decl)) {
+      exprChecker.warnUnusedBindings(unusedParams, body);
+    }
     // Pop the body scope. Module-level and body-level `using conform`
     // masks die with the body (their lexical scope never escapes the
     // enclosing function).
@@ -1498,6 +1502,34 @@ export class BodyChecker {
       bodyDiagnosticCount: 0,
       exprTyping: exprChecker.takeExprTyping(),
     };
+  }
+
+  /**
+   * Whether `@allow(unused)` silences unused-name warnings for `decl`.
+   *
+   * Spec §14.5.2 requires those warnings unless they are explicitly
+   * silenced. Argument shape is checked by attribute validation; this
+   * only detects the silence.
+   *
+   * @param decl - The function being checked.
+   * @returns `true` when unused names in this function should not be warned.
+   */
+  private functionAllowsUnused(decl: FunDecl): boolean {
+    for (const attr of decl.attributes) {
+      if (attr.name !== "allow") {
+        continue;
+      }
+      for (const arg of attr.args) {
+        if (
+          arg.kind === "Path" &&
+          arg.path.segments.length === 1 &&
+          arg.path.segments[0]!.name === "unused"
+        ) {
+          return true;
+        }
+      }
+    }
+    return false;
   }
 
   /**

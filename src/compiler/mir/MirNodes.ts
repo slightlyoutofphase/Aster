@@ -457,6 +457,39 @@ export interface MirBody {
  * This is the unit stored in AMU Section 5 (§18.2). The `body` is `null` for
  * extern / foreign declarations that have no local MIR.
  */
+/**
+ * One captured variable of a closure, in the Section 5 trailer.
+ *
+ * TypeIds are session ids before the AMU write and type-table indices
+ * inside the serialized block.
+ */
+export interface AmuClosureCapture {
+  readonly name: string;
+  readonly captureLocalId: number;
+  readonly typeId: number;
+  readonly byReference: boolean;
+  /** `0` shared, `1` unique. */
+  readonly mode: number;
+}
+
+/**
+ * Closure metadata stored with a function's Section 5 MIR.
+ *
+ * The body itself only contains the placeholder null assignment. Codegen
+ * replaces that assignment from this record (Master Plan §17.7).
+ */
+export interface AmuClosureRecord {
+  readonly closureIndex: number;
+  readonly closureLocalId: number;
+  readonly moveCapture: boolean;
+  readonly paramTypeIds: readonly number[];
+  readonly returnTypeId: number;
+  readonly raisesTypeIds: readonly number[];
+  readonly captures: readonly AmuClosureCapture[];
+  readonly body: MirBody;
+  readonly nested: readonly AmuClosureRecord[];
+}
+
 export interface MirFunction {
   /** The function's canonical {@link DefId}. */
   readonly defId: DefId;
@@ -464,6 +497,11 @@ export interface MirFunction {
   readonly signatureType: TypeId;
   /** The lowered MIR body, or `null` for extern declarations. */
   readonly body: MirBody | null;
+  /**
+   * Closure sites for this function. Present on AMU-round-tripped MIR.
+   * Absent on MIR that was lowered from source in this session.
+   */
+  readonly closures?: readonly AmuClosureRecord[];
 }
 
 /**
@@ -504,7 +542,8 @@ export interface MirModule {
   readonly signatureBlobs: readonly AmuSignatureBlob[];
   /**
    * Typed IR blocks for Section 5 (kind = MIR): const/meta/generic/@inline
-   * functions only. Ordinary functions use the IR sentinel in Section 3.
+   * functions and the initializer of every const/static item. Ordinary
+   * functions use the IR sentinel in Section 3.
    *
    * Before write, each export's `irBlockOffset` is an index into this array
    * or {@link AMU_IR_BLOCK_SENTINEL}. After write/read, absolute offsets.

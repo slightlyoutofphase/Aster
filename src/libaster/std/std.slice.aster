@@ -1,0 +1,78 @@
+module std.slice
+
+use std.mem.{ptr_add, swap_nonoverlapping}
+
+/// The `(data, len)` pair every `Span[T]` borrow lowers to (Spec §4.1).
+@repr(C)
+struct RawSpan[T] do
+    data: ptr T
+    len: Usize
+end
+
+/// Address of the first element (`<[T]>::as_ptr`).
+@inline
+pub fun as_ptr[T](v: ref Span[T]) -> ptr T do
+    unsafe do
+        (*(addr(v) as ptr RawSpan[T])).data
+    end
+end
+
+/// Address of the first element (`<[T]>::as_mut_ptr`).
+@inline
+pub fun as_mut_ptr[T](v: mut Span[T]) -> ptr T do
+    unsafe do
+        (*(addr(v) as ptr RawSpan[T])).data
+    end
+end
+
+/// Element reference without a bounds check (`<[T]>::get_unchecked`);
+/// the caller guarantees `index < v.len`.
+@inline
+pub unsafe fun get_unchecked[T](v: ref Span[T], index: Usize) -> ref T do
+    unsafe do
+        // A thin reference has the layout of a raw pointer, which is how `Text` slicing builds borrows too.
+        let element: ptr T = ptr_add(as_ptr(v), index)
+        *(addr(element) as ptr ref T)
+    end
+end
+
+/// Swaps the elements at `a` and `b` (`<[T]>::swap`); panics when either is out of bounds.
+pub fun swap[T](v: mut Span[T], a: Usize, b: Usize) do
+    let len = v.len
+    if a >= len or b >= len then
+        panic "slice index out of bounds in swap"
+    end
+
+    if a != b then
+        unsafe do
+            let base = as_mut_ptr(v)
+            swap_nonoverlapping(ptr_add(base, a), ptr_add(base, b), 1)
+        end
+    end
+end
+
+/// Reverses the order of the elements in place (`<[T]>::reverse`).
+pub fun reverse[T](v: mut Span[T]) do
+    let len = v.len
+    var i: Usize = 0
+    while i < len / 2 do
+        swap(v, i, len - 1 - i)
+        i += 1
+    end
+end
+
+/// Divides one mutable span into two at `mid` (`<[T]>::split_at_mut`);
+/// panics when `mid > v.len`.
+pub fun split_at_mut[T](v: mut Span[T], mid: Usize) -> (mut Span[T], mut Span[T]) where return depends(v) do
+    let len = v.len
+    if mid > len then
+        panic "mid > len in split_at_mut"
+    end
+
+    unsafe do
+        let base = as_mut_ptr(v)
+        let left = RawSpan[T] { data: base, len: mid }
+        let right = RawSpan[T] { data: ptr_add(base, mid), len: len - mid }
+        (move *(addr(left) as ptr mut Span[T]), move *(addr(right) as ptr mut Span[T]))
+    end
+end

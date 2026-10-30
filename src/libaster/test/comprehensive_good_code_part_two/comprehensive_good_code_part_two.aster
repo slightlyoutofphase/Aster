@@ -8,8 +8,9 @@
 
 module test.comprehensive_good_code_part_two
 
-use core.{Text, Bytes, Span, Bool, Char, Finalizer}
+use core.{Text, Bytes, Span, Bool, Char, Finalizer, Equatable}
 use core.meta_ast.{TypeNode}
+use std.slice.{split_at_mut}
 
 // ============================================================================
 // 1. LEXICAL AND LITERAL FEATURES
@@ -232,6 +233,8 @@ use external_a.ExtService as ServiceA
 use external_b.ExtService as ServiceB
 
 use external_a.Target as TargetA
+use external_a.EXT_A_CONST as ExtAConst
+use external_a.ext_a_const_sum as extAConstSum
 use external_b.Target as TargetB
 
 pub fun test_overlapping_conformance_resolution() -> U32 do
@@ -245,6 +248,16 @@ pub fun test_overlapping_conformance_resolution() -> U32 do
     let val_b = tb.perform() // Resolves to val + 200 -> 210
     
     val_a + val_b
+end
+
+/// Cross-package `pub const` plus an `@inline` function that also reads the
+/// private derived constant. Mismatch panics so the exit-0 runtime gate fails.
+pub fun test_external_a_const() -> U32 do
+    let sum: U32 = extAConstSum()
+    if sum != ExtAConst + (ExtAConst + 1) then
+        panic "external_a const mismatch"
+    end
+    sum
 end
 
 // ============================================================================
@@ -277,6 +290,99 @@ pub fun test_derive_and_runtime_info() do
     end
 end
 
+// ============================================================================
+// 11. CODEGEN REGRESSIONS
+// ============================================================================
+// Each check panics on mismatch so the exit-0 link gate fails.
+// The shapes are the ones that failed while linking ipnsort:
+// generic layout intrinsics, a non-generic enum inside a generic
+// function, declaration-order struct literals, a generic closure that
+// captures `ref T`, and `split_at_mut` headers used after the call returns.
+
+pub enum ProbeStrategy do
+    fallback
+    general
+end
+
+pub struct FieldOrderProbe do
+    pub first: U32
+    pub second: U32
+    pub third: U32
+end
+
+fun generic_layout[T](expect_size: Usize, expect_align: Usize) -> Bool do
+    size_of(T) == expect_size and align_of(T) == expect_align and size_of(U64) == 8 and align_of(U64) == 8
+end
+
+fun roundtrip_strategy[T](strategy: ProbeStrategy) -> ProbeStrategy do
+    let _ = size_of(T)
+    strategy
+end
+
+fun probe_captured_ref[T](pivot: ref T, value: ref T) -> Bool where T: Equatable do
+    let same = fun(left: ref T, right: ref T) -> Bool do
+        left.eq(pivot) and right.eq(right)
+    end
+    same(value, pivot)
+end
+
+fun span_windows(v: mut Span[I32]) -> I32 do
+    let (left, right) = split_at_mut(v, 2)
+    let (mid, tail) = split_at_mut(right, 1)
+    *left[0] + *left[1] + *mid[0] + *tail[0]
+end
+
+fun first_after_rebind(v: mut Span[I32]) -> I32 do
+    var window: mut Span[I32] = v
+    let (head, rest) = split_at_mut(window, 1)
+    let _ = head
+    window = rest
+    *window[0]
+end
+
+pub fun test_codegen_regressions() do
+    if !generic_layout[I32](4, 4) then
+        panic "generic size_of I32"
+    end
+    if !generic_layout[U64](8, 8) then
+        panic "generic size_of U64"
+    end
+
+    let strategy = roundtrip_strategy[I32](ProbeStrategy.general)
+    let strategy_ok = match strategy do
+        case ProbeStrategy.general => true
+        else => false
+    end
+    if !strategy_ok then
+        panic "non-generic enum inside generic function"
+    end
+
+    let row = FieldOrderProbe { third: 30, first: 10, second: 20 }
+    if row.first != 10 or row.second != 20 or row.third != 30 then
+        panic "struct field declaration order"
+    end
+
+    let pivot: I32 = 7
+    let same: I32 = 7
+    let other: I32 = 8
+    if !probe_captured_ref[I32](ref pivot, ref same) then
+        panic "captured ref equality"
+    end
+    if probe_captured_ref[I32](ref pivot, ref other) then
+        panic "captured ref inequality"
+    end
+
+    var data: [I32; 4] = [10, 20, 30, 40]
+    if span_windows(data[0..=3]) != 100 then
+        panic "split_at_mut headers"
+    end
+    if first_after_rebind(data[0..=3]) != 20 then
+        panic "mut span rebind"
+    end
+end
+
 pub fun main() -> I32 do
-  return 0
+    let _ = test_external_a_const()
+    test_codegen_regressions()
+    return 0
 end

@@ -1,0 +1,724 @@
+module std.ipnsort_smallsort
+
+use core.{Finalizer}
+use std.mem.{
+    ManuallyDrop, forget, copy, copy_nonoverlapping, ptr_add, ptr_sub, ptr_wrapping_add,
+    ptr_wrapping_sub, ptr_read, ptr_eq, ptr_lt
+}
+use std.num.{bool_to_usize}
+use std.slice.{as_mut_ptr}
+
+// Rust selects the small-sort through the `UnstableSmallSortTypeImpl` trait, specializing on the
+// auto traits `Freeze` and `IS_COPY`. Aster has neither specialization nor auto traits, so the
+// choice is the explicit `UnstableSmallSort` value instead: `fallback` is sound for every `T`,
+// `general` and `network` require `T` to be free of interior mutability (`std.ipnsort.Freeze`).
+
+/// Optimal number of comparisons, and good perf.
+const SMALL_SORT_FALLBACK_THRESHOLD: Usize = 16
+
+/// SAFETY: If you change this value, you have to adjust [`small_sort_general`] !
+const SMALL_SORT_GENERAL_THRESHOLD: Usize = 32
+
+/// [`small_sort_general`] uses [`sort8_stable`] as primitive and does a kind of ping-pong merge,
+/// where the output of the first two [`sort8_stable`] calls is stored at the end of the scratch
+/// buffer. This simplifies panic handling and avoids additional copies. This affects the required
+/// scratch buffer size.
+///
+/// SAFETY: If you change this value, you have to adjust [`small_sort_general`] !
+const SMALL_SORT_GENERAL_SCRATCH_LEN: Usize = SMALL_SORT_GENERAL_THRESHOLD + 16
+
+/// SAFETY: If you change this value, you have to adjust [`small_sort_network`] !
+/// The network small-sort needs scratch space for exactly as many elements as it sorts.
+const SMALL_SORT_NETWORK_THRESHOLD: Usize = 32
+
+/// Using a stack array, could cause a stack overflow if the type `T` is very large. To be
+/// conservative we limit the usage of small-sorts that require a stack array to types that fit
+/// within this limit.
+const MAX_STACK_ARRAY_SIZE: Usize = 4096
+
+/// Number of 16-byte aligned words backing the scratch stack array; covers `MAX_STACK_ARRAY_SIZE`
+/// bytes for any `T` with an alignment of at most 16.
+const STACK_ARRAY_WORDS: Usize = 256
+
+/// Size in bytes of the 16-byte aligned stack array that `small_sort_network` merges into.
+const NETWORK_STACK_ARRAY_BYTES: Usize = 256
+
+/// The small-sort implementation used once a partition is small enough.
+@derive(Copy)
+pub enum UnstableSmallSort do
+    fallback
+    general
+    network
+end
+
+/// For which input length <= return value of this function, is it valid to call `small_sort`.
+@inline
+pub fun small_sort_threshold(strategy: UnstableSmallSort) -> Usize do
+    match strategy do
+        case UnstableSmallSort.fallback => SMALL_SORT_FALLBACK_THRESHOLD
+        case UnstableSmallSort.general => SMALL_SORT_GENERAL_THRESHOLD
+        case UnstableSmallSort.network => SMALL_SORT_NETWORK_THRESHOLD
+    end
+end
+
+/// Sorts `v` using strategies optimized for small sizes.
+///
+/// A `strategy` that `T` cannot support, because its stack scratch array would not fit, degrades
+/// to `fallback`.
+///
+/// SAFETY: Unless `strategy` is `fallback`, `T` must be free of interior mutability (Rust's
+/// `Freeze`): the comparison function runs on temporary copies of the elements.
+@inline
+pub unsafe fun small_sort[T](v: mut Span[T], is_less: mut (ref T, ref T) -> Bool, strategy: UnstableSmallSort) do
+    match supported_strategy[T](strategy) do
+        case UnstableSmallSort.fallback => small_sort_fallback[T](v, is_less)
+        case UnstableSmallSort.general => small_sort_general[T](v, is_less)
+        case UnstableSmallSort.network => small_sort_network[T](v, is_less)
+    end
+end
+
+/// Picks the best strategy `T` supports, which the `T: Freeze` specialization of the Rust original
+/// selects at compile time.
+pub fun choose_unstable_small_sort[T]() -> UnstableSmallSort do
+    if has_efficient_in_place_swap[T]() and size_of(T) * SMALL_SORT_NETWORK_THRESHOLD <= MAX_STACK_ARRAY_SIZE then
+        // Heuristic for int like types.
+        return UnstableSmallSort.network
+    end
+
+    if size_of(T) * SMALL_SORT_GENERAL_SCRATCH_LEN <= MAX_STACK_ARRAY_SIZE then
+        return UnstableSmallSort.general
+    end
+
+    UnstableSmallSort.fallback
+end
+
+// Clamps `requested` to what `T` can run: the scratch array must be large and aligned enough.
+fun supported_strategy[T](requested: UnstableSmallSort) -> UnstableSmallSort do
+    if align_of(T) > 16 then
+        return UnstableSmallSort.fallback
+    end
+
+    let best = choose_unstable_small_sort[T]()
+    match requested do
+        case UnstableSmallSort.fallback => UnstableSmallSort.fallback
+        case UnstableSmallSort.general => match best do
+            case UnstableSmallSort.fallback => UnstableSmallSort.fallback
+            case UnstableSmallSort.general => UnstableSmallSort.general
+            case UnstableSmallSort.network => UnstableSmallSort.general
+        end
+        case UnstableSmallSort.network => best
+    end
+end
+
+fun small_sort_fallback[T](v: mut Span[T], is_less: mut (ref T, ref T) -> Bool) do
+    if v.len >= 2 then
+        insertion_sort_shift_left[T](v, 1, is_less)
+    end
+end
+
+fun small_sort_general[T](v: mut Span[T], is_less: mut (ref T, ref T) -> Bool) do
+    // Uninitialized scratch space for `SMALL_SORT_GENERAL_SCRATCH_LEN` elements.
+    var stack_array: [U128; 256] = [0 for move _ in 0..256]
+
+    unsafe do
+        let scratch_base = addr(stack_array[0]) as ptr T
+        small_sort_general_with_scratch[T](v, scratch_base, SMALL_SORT_GENERAL_SCRATCH_LEN, is_less)
+    end
+end
+
+fun small_sort_general_with_scratch[T](v: mut Span[T], scratch_base: ptr T, scratch_len: Usize, is_less: mut (ref T, ref T) -> Bool) do
+    let len = v.len
+    if len < 2 then
+        return
+    end
+
+    if scratch_len < len + 16 then
+        panic "small_sort_general scratch buffer is too small"
+    end
+
+    let v_base = as_mut_ptr(v)
+    let len_div_2 = len / 2
+
+    // SAFETY: See individual comments.
+    unsafe do
+        let presorted_len: Usize = if size_of(T) <= 16 and len >= 16 then
+            // SAFETY: scratch_base is valid and has enough space.
+            sort8_stable[T](v_base, scratch_base, ptr_add(scratch_base, len), is_less)
+            sort8_stable[T](
+                ptr_add(v_base, len_div_2),
+                ptr_add(scratch_base, len_div_2),
+                ptr_add(scratch_base, len + 8),
+                is_less
+            )
+
+            8
+        else if len >= 8 then
+            // SAFETY: scratch_base is valid and has enough space.
+            sort4_stable[T](v_base, scratch_base, is_less)
+            sort4_stable[T](ptr_add(v_base, len_div_2), ptr_add(scratch_base, len_div_2), is_less)
+
+            4
+        else
+            copy_nonoverlapping(v_base, scratch_base, 1)
+            copy_nonoverlapping(ptr_add(v_base, len_div_2), ptr_add(scratch_base, len_div_2), 1)
+
+            1
+        end
+
+        let offsets: [Usize; 2] = [0, len_div_2]
+        for move offset in offsets do
+            // SAFETY: at this point dst is initialized with presorted_len elements.
+            // We extend this to desired_len, src is valid for desired_len elements.
+            let src = ptr_add(v_base, offset)
+            let dst = ptr_add(scratch_base, offset)
+            let desired_len: Usize = if offset == 0 then
+                len_div_2
+            else
+                len - len_div_2
+            end
+
+            for move i in presorted_len..desired_len do
+                copy_nonoverlapping(ptr_add(src, i), ptr_add(dst, i), 1)
+                insert_tail[T](dst, ptr_add(dst, i), is_less)
+            end
+        end
+
+        // SAFETY: see comment in `CopyOnDrop::drop`.
+        let drop_guard = CopyOnDrop[T] { src: scratch_base, dst: v_base, len: len }
+
+        // SAFETY: at this point scratch_base is fully initialized, allowing us
+        // to use it as the source of our merge back into the original array.
+        // If a panic occurs we ensure the original array is restored to a valid
+        // permutation of the input through drop_guard. This technique is similar
+        // to ping-pong merging.
+        bidirectional_merge[T](drop_guard.src, drop_guard.len, drop_guard.dst, is_less)
+        forget(drop_guard)
+    end
+end
+
+struct CopyOnDrop[T] do
+    src: ptr T
+    dst: ptr T
+    len: Usize
+end
+
+conform CopyOnDrop to Finalizer do
+    fun finalize(self: mut Self) do
+        // SAFETY: `src` must contain `len` initialized elements, and dst must
+        // be valid to write `len` elements.
+        unsafe do
+            copy_nonoverlapping(self.src, self.dst, self.len)
+        end
+    end
+end
+
+fun small_sort_network[T](v: mut Span[T], is_less: mut (ref T, ref T) -> Bool) do
+    // This implementation is tuned to be efficient for integer types.
+
+    let len = v.len
+    if len < 2 then
+        return
+    end
+
+    if len > SMALL_SORT_NETWORK_THRESHOLD or size_of(T) * len > NETWORK_STACK_ARRAY_BYTES then
+        panic "small_sort_network input does not fit the scratch array"
+    end
+
+    // Uninitialized scratch space for `SMALL_SORT_NETWORK_SCRATCH_LEN` elements.
+    var stack_array: [U128; 16] = [0 for move _ in 0..16]
+
+    let len_div_2 = len / 2
+    let no_merge = len < 18
+
+    let v_base = as_mut_ptr(v)
+    let initial_region_len: Usize = if no_merge then len else len_div_2 end
+
+    // The region being sorted is `v[region_start..region_start + region_len]`.
+    var region_start: Usize = 0
+    var region_len: Usize = initial_region_len
+
+    // Avoid compiler unrolling, we *really* don't want that to happen here for binary-size reasons.
+    loop do
+        let region: mut Span[T] = v[region_start..(region_start + region_len)]
+
+        let presorted_len: Usize = if region.len >= 13 then
+            sort13_optimal[T](region, is_less)
+            13
+        else if region.len >= 9 then
+            sort9_optimal[T](region, is_less)
+            9
+        else
+            1
+        end
+
+        insertion_sort_shift_left[T](region, presorted_len, is_less)
+
+        if no_merge then
+            return
+        end
+
+        if region_start != 0 then
+            break
+        end
+
+        // SAFETY: The right side of `v` based on `len_div_2` is guaranteed in-bounds.
+        region_start = len_div_2
+        region_len = len - len_div_2
+    end
+
+    // SAFETY: We checked that T is Freeze and thus observation safe.
+    // Should is_less panic v was not modified in parity_merge and retains it's original input.
+    // scratch and v must not alias and scratch has v.len() space.
+    unsafe do
+        let scratch_base = addr(stack_array[0]) as ptr T
+        bidirectional_merge[T](v_base, len, scratch_base, is_less)
+        copy_nonoverlapping(scratch_base, v_base, len)
+    end
+end
+
+/// Swap two values in the slice pointed to by `v_base` at the position `a_pos` and `b_pos` if the
+/// value at position `b_pos` is less than the one at position `a_pos`.
+pub unsafe fun swap_if_less[T](v_base: ptr T, a_pos: Usize, b_pos: Usize, is_less: mut (ref T, ref T) -> Bool) do
+    // SAFETY: the caller must guarantee that `a` and `b` each added to `v_base` yield valid
+    // pointers into `v_base`, and are properly aligned, and part of the same allocation.
+    unsafe do
+        let v_a = ptr_add(v_base, a_pos)
+        let v_b = ptr_add(v_base, b_pos)
+
+        // PANIC SAFETY: if is_less panics, no scratch memory was created and the slice should still be
+        // in a well defined state, without duplicates.
+
+        // Important to only swap if it is more and not if it is equal. is_less should return false for
+        // equal, so we don't swap.
+        let should_swap = is_less(ref *v_b, ref *v_a)
+
+        // This is a branchless version of swap if.
+        // The equivalent code with a branch would be:
+        //
+        // if should_swap {
+        //     ptr::swap(left, right, 1);
+        // }
+
+        // The goal is to generate cmov instructions here.
+        let left_swap = if should_swap then v_b else v_a end
+        let right_swap = if should_swap then v_a else v_b end
+
+        let right_swap_tmp = ManuallyDrop.new(ptr_read(right_swap))
+        copy(left_swap, v_a, 1)
+        copy_nonoverlapping(right_swap_tmp.as_ptr(), v_b, 1)
+    end
+end
+
+// Never inline this function to avoid code bloat. It still optimizes nicely and has practically no
+// performance impact.
+@noinline
+fun sort9_optimal[T](v: mut Span[T], is_less: mut (ref T, ref T) -> Bool) do
+    // SAFETY: caller must ensure v.len() >= 9.
+    if v.len < 9 then
+        panic "sort9_optimal requires at least 9 elements"
+    end
+
+    let v_base = as_mut_ptr(v)
+
+    // Optimal sorting network see:
+    // https://bertdobbelaere.github.io/sorting_networks.html.
+
+    // SAFETY: We checked the len.
+    unsafe do
+        swap_if_less[T](v_base, 0, 3, is_less)
+        swap_if_less[T](v_base, 1, 7, is_less)
+        swap_if_less[T](v_base, 2, 5, is_less)
+        swap_if_less[T](v_base, 4, 8, is_less)
+        swap_if_less[T](v_base, 0, 7, is_less)
+        swap_if_less[T](v_base, 2, 4, is_less)
+        swap_if_less[T](v_base, 3, 8, is_less)
+        swap_if_less[T](v_base, 5, 6, is_less)
+        swap_if_less[T](v_base, 0, 2, is_less)
+        swap_if_less[T](v_base, 1, 3, is_less)
+        swap_if_less[T](v_base, 4, 5, is_less)
+        swap_if_less[T](v_base, 7, 8, is_less)
+        swap_if_less[T](v_base, 1, 4, is_less)
+        swap_if_less[T](v_base, 3, 6, is_less)
+        swap_if_less[T](v_base, 5, 7, is_less)
+        swap_if_less[T](v_base, 0, 1, is_less)
+        swap_if_less[T](v_base, 2, 4, is_less)
+        swap_if_less[T](v_base, 3, 5, is_less)
+        swap_if_less[T](v_base, 6, 8, is_less)
+        swap_if_less[T](v_base, 2, 3, is_less)
+        swap_if_less[T](v_base, 4, 5, is_less)
+        swap_if_less[T](v_base, 6, 7, is_less)
+        swap_if_less[T](v_base, 1, 2, is_less)
+        swap_if_less[T](v_base, 3, 4, is_less)
+        swap_if_less[T](v_base, 5, 6, is_less)
+    end
+end
+
+// Never inline this function to avoid code bloat. It still optimizes nicely and has practically no
+// performance impact.
+@noinline
+fun sort13_optimal[T](v: mut Span[T], is_less: mut (ref T, ref T) -> Bool) do
+    // SAFETY: caller must ensure v.len() >= 13.
+    if v.len < 13 then
+        panic "sort13_optimal requires at least 13 elements"
+    end
+
+    let v_base = as_mut_ptr(v)
+
+    // Optimal sorting network see:
+    // https://bertdobbelaere.github.io/sorting_networks.html.
+
+    // SAFETY: We checked the len.
+    unsafe do
+        swap_if_less[T](v_base, 0, 12, is_less)
+        swap_if_less[T](v_base, 1, 10, is_less)
+        swap_if_less[T](v_base, 2, 9, is_less)
+        swap_if_less[T](v_base, 3, 7, is_less)
+        swap_if_less[T](v_base, 5, 11, is_less)
+        swap_if_less[T](v_base, 6, 8, is_less)
+        swap_if_less[T](v_base, 1, 6, is_less)
+        swap_if_less[T](v_base, 2, 3, is_less)
+        swap_if_less[T](v_base, 4, 11, is_less)
+        swap_if_less[T](v_base, 7, 9, is_less)
+        swap_if_less[T](v_base, 8, 10, is_less)
+        swap_if_less[T](v_base, 0, 4, is_less)
+        swap_if_less[T](v_base, 1, 2, is_less)
+        swap_if_less[T](v_base, 3, 6, is_less)
+        swap_if_less[T](v_base, 7, 8, is_less)
+        swap_if_less[T](v_base, 9, 10, is_less)
+        swap_if_less[T](v_base, 11, 12, is_less)
+        swap_if_less[T](v_base, 4, 6, is_less)
+        swap_if_less[T](v_base, 5, 9, is_less)
+        swap_if_less[T](v_base, 8, 11, is_less)
+        swap_if_less[T](v_base, 10, 12, is_less)
+        swap_if_less[T](v_base, 0, 5, is_less)
+        swap_if_less[T](v_base, 3, 8, is_less)
+        swap_if_less[T](v_base, 4, 7, is_less)
+        swap_if_less[T](v_base, 6, 11, is_less)
+        swap_if_less[T](v_base, 9, 10, is_less)
+        swap_if_less[T](v_base, 0, 1, is_less)
+        swap_if_less[T](v_base, 2, 5, is_less)
+        swap_if_less[T](v_base, 6, 9, is_less)
+        swap_if_less[T](v_base, 7, 8, is_less)
+        swap_if_less[T](v_base, 10, 11, is_less)
+        swap_if_less[T](v_base, 1, 3, is_less)
+        swap_if_less[T](v_base, 2, 4, is_less)
+        swap_if_less[T](v_base, 5, 6, is_less)
+        swap_if_less[T](v_base, 9, 10, is_less)
+        swap_if_less[T](v_base, 1, 2, is_less)
+        swap_if_less[T](v_base, 3, 4, is_less)
+        swap_if_less[T](v_base, 5, 7, is_less)
+        swap_if_less[T](v_base, 6, 8, is_less)
+        swap_if_less[T](v_base, 2, 3, is_less)
+        swap_if_less[T](v_base, 4, 5, is_less)
+        swap_if_less[T](v_base, 6, 7, is_less)
+        swap_if_less[T](v_base, 8, 9, is_less)
+        swap_if_less[T](v_base, 3, 4, is_less)
+        swap_if_less[T](v_base, 5, 6, is_less)
+    end
+end
+
+/// Sorts range [begin, tail] assuming [begin, tail) is already sorted.
+///
+/// # Safety
+/// begin < tail and p must be valid and initialized for all begin <= p <= tail.
+unsafe fun insert_tail[T](begin: ptr T, tail: ptr T, is_less: mut (ref T, ref T) -> Bool) do
+    // SAFETY: see individual comments.
+    unsafe do
+        // SAFETY: in-bounds as tail > begin.
+        var sift = ptr_sub(tail, 1)
+        if !is_less(ref *tail, ref *sift) then
+            return
+        end
+
+        // SAFETY: after this read tail is never read from again, as we only ever
+        // read from sift, sift < tail and we only ever decrease sift. Thus this is
+        // effectively a move, not a copy. Should a panic occur, or we have found
+        // the correct insertion position, gap_guard ensures the element is moved
+        // back into the array.
+        let tmp = ManuallyDrop.new(ptr_read(tail))
+        var gap_guard = CopyOnDrop[T] { src: tmp.as_ptr(), dst: tail, len: 1 }
+
+        loop do
+            // SAFETY: we move sift into the gap (which is valid), and point the
+            // gap guard destination at sift, ensuring that if a panic occurs the
+            // gap is once again filled.
+            copy_nonoverlapping(sift, gap_guard.dst, 1)
+            gap_guard.dst = sift
+
+            if ptr_eq(sift, begin) then
+                break
+            end
+
+            // SAFETY: we checked that sift != begin, thus this is in-bounds.
+            sift = ptr_sub(sift, 1)
+            if !is_less(ref *tmp.as_ptr(), ref *sift) then
+                break
+            end
+        end
+    end
+end
+
+/// Sort `v` assuming `v[..offset]` is already sorted.
+pub fun insertion_sort_shift_left[T](v: mut Span[T], offset: Usize, is_less: mut (ref T, ref T) -> Bool) do
+    let len = v.len
+    if offset == 0 or offset > len then
+        panic "insertion_sort_shift_left requires 0 < offset <= len"
+    end
+
+    // SAFETY: see individual comments.
+    unsafe do
+        // We write this basic loop directly using pointers, as when we use a
+        // for loop LLVM likes to unroll this loop which we do not want.
+        // SAFETY: v_end is the one-past-end pointer, and we checked that
+        // offset <= len, thus tail is also in-bounds.
+        let v_base = as_mut_ptr(v)
+        let v_end = ptr_add(v_base, len)
+        var tail = ptr_add(v_base, offset)
+        while !ptr_eq(tail, v_end) do
+            // SAFETY: v_base and tail are both valid pointers to elements, and
+            // v_base < tail since we checked offset != 0.
+            insert_tail[T](v_base, tail, is_less)
+
+            // SAFETY: we checked that tail is not yet the one-past-end pointer.
+            tail = ptr_add(tail, 1)
+        end
+    end
+end
+
+/// SAFETY: The caller MUST guarantee that `v_base` is valid for 4 reads and
+/// `dst` is valid for 4 writes. The result will be stored in `dst[0..4]`.
+pub unsafe fun sort4_stable[T](v_base: ptr T, dst: ptr T, is_less: mut (ref T, ref T) -> Bool) do
+    // By limiting select to picking pointers, we are guaranteed good cmov code-gen
+    // regardless of type T's size. Further this only does 5 instead of 6
+    // comparisons compared to a stable transposition 4 element sorting-network,
+    // and always copies each element exactly once.
+
+    // SAFETY: all pointers have offset at most 3 from v_base and dst, and are
+    // thus in-bounds by the precondition.
+    unsafe do
+        // Stably create two pairs a <= b and c <= d.
+        let c1 = is_less(ref *ptr_add(v_base, 1), ref *v_base)
+        let c2 = is_less(ref *ptr_add(v_base, 3), ref *ptr_add(v_base, 2))
+        let a = ptr_add(v_base, bool_to_usize(c1))
+        let b = ptr_add(v_base, bool_to_usize(!c1))
+        let c = ptr_add(v_base, bool_to_usize(c2) + 2)
+        let d = ptr_add(v_base, bool_to_usize(!c2) + 2)
+
+        // Compare (a, c) and (b, d) to identify max/min. We're left with two
+        // unknown elements, but because we are a stable sort we must know which
+        // one is leftmost and which one is rightmost.
+        // c3, c4 | min max unknown_left unknown_right
+        //  0,  0 |  a   d    b         c
+        //  0,  1 |  a   b    c         d
+        //  1,  0 |  c   d    a         b
+        //  1,  1 |  c   b    a         d
+        let c3 = is_less(ref *c, ref *a)
+        let c4 = is_less(ref *d, ref *b)
+        let min = select_ptr[T](c3, c, a)
+        let max = select_ptr[T](c4, b, d)
+        let unknown_left = select_ptr[T](c3, a, select_ptr[T](c4, c, b))
+        let unknown_right = select_ptr[T](c4, d, select_ptr[T](c3, b, c))
+
+        // Sort the last two unknown elements.
+        let c5 = is_less(ref *unknown_right, ref *unknown_left)
+        let lo = select_ptr[T](c5, unknown_right, unknown_left)
+        let hi = select_ptr[T](c5, unknown_left, unknown_right)
+
+        copy_nonoverlapping(min, dst, 1)
+        copy_nonoverlapping(lo, ptr_add(dst, 1), 1)
+        copy_nonoverlapping(hi, ptr_add(dst, 2), 1)
+        copy_nonoverlapping(max, ptr_add(dst, 3), 1)
+    end
+end
+
+@inline
+fun select_ptr[T](cond: Bool, if_true: ptr T, if_false: ptr T) -> ptr T do
+    if cond then
+        if_true
+    else
+        if_false
+    end
+end
+
+/// SAFETY: The caller MUST guarantee that `v_base` is valid for 8 reads and
+/// writes, `scratch_base` and `dst` MUST be valid for 8 writes. The result will
+/// be stored in `dst[0..8]`.
+unsafe fun sort8_stable[T](v_base: ptr T, dst: ptr T, scratch_base: ptr T, is_less: mut (ref T, ref T) -> Bool) do
+    // SAFETY: these pointers are all in-bounds by the precondition of our function.
+    unsafe do
+        sort4_stable[T](v_base, scratch_base, is_less)
+        sort4_stable[T](ptr_add(v_base, 4), ptr_add(scratch_base, 4), is_less)
+    end
+
+    // SAFETY: scratch_base[0..8] is now initialized, allowing us to merge back
+    // into dst.
+    unsafe do
+        bidirectional_merge[T](scratch_base, 8, dst, is_less)
+    end
+end
+
+@inline
+unsafe fun merge_up[T](left_start: ptr T, right_start: ptr T, dst_start: ptr T, is_less: mut (ref T, ref T) -> Bool) -> (ptr T, ptr T, ptr T) do
+    var left_src: ptr T = left_start
+    var right_src: ptr T = right_start
+    var dst: ptr T = dst_start
+
+    // This is a branchless merge utility function.
+    // The equivalent code with a branch would be:
+    //
+    // if !is_less(&*right_src, &*left_src) {
+    //     ptr::copy_nonoverlapping(left_src, dst, 1);
+    //     left_src = left_src.add(1);
+    // } else {
+    //     ptr::copy_nonoverlapping(right_src, dst, 1);
+    //     right_src = right_src.add(1);
+    // }
+    // dst = dst.add(1);
+
+    // SAFETY: The caller must guarantee that `left_src`, `right_src` are valid
+    // to read and `dst` is valid to write, while not aliasing.
+    unsafe do
+        let is_l = !is_less(ref *right_src, ref *left_src)
+        let src = if is_l then left_src else right_src end
+        copy_nonoverlapping(src, dst, 1)
+        right_src = ptr_add(right_src, bool_to_usize(!is_l))
+        left_src = ptr_add(left_src, bool_to_usize(is_l))
+        dst = ptr_add(dst, 1)
+    end
+
+    (left_src, right_src, dst)
+end
+
+@inline
+unsafe fun merge_down[T](left_start: ptr T, right_start: ptr T, dst_start: ptr T, is_less: mut (ref T, ref T) -> Bool) -> (ptr T, ptr T, ptr T) do
+    var left_src: ptr T = left_start
+    var right_src: ptr T = right_start
+    var dst: ptr T = dst_start
+
+    // This is a branchless merge utility function.
+    // The equivalent code with a branch would be:
+    //
+    // if !is_less(&*right_src, &*left_src) {
+    //     ptr::copy_nonoverlapping(right_src, dst, 1);
+    //     right_src = right_src.wrapping_sub(1);
+    // } else {
+    //     ptr::copy_nonoverlapping(left_src, dst, 1);
+    //     left_src = left_src.wrapping_sub(1);
+    // }
+    // dst = dst.sub(1);
+
+    // SAFETY: The caller must guarantee that `left_src`, `right_src` are valid
+    // to read and `dst` is valid to write, while not aliasing.
+    unsafe do
+        let is_l = !is_less(ref *right_src, ref *left_src)
+        let src = if is_l then right_src else left_src end
+        copy_nonoverlapping(src, dst, 1)
+        right_src = ptr_wrapping_sub(right_src, bool_to_usize(is_l))
+        left_src = ptr_wrapping_sub(left_src, bool_to_usize(!is_l))
+        dst = ptr_sub(dst, 1)
+    end
+
+    (left_src, right_src, dst)
+end
+
+/// Merge the `len` elements at `src`, assuming `src[..len / 2]` and `src[len / 2..]` are sorted.
+/// The Rust original takes the source as a slice; the raw parts are passed instead because Aster
+/// cannot materialize a borrowed span from a raw pointer without an input borrow to depend on.
+///
+/// Original idea for bi-directional merging by Igor van den Hoven (quadsort),
+/// adapted to only use merge up and down. In contrast to the original
+/// parity_merge function, it performs 2 writes instead of 4 per iteration.
+///
+/// # Safety
+/// The caller must guarantee that `dst` is valid for `len` writes.
+/// Also `src` and `dst` must not alias and `len` must be >= 2.
+///
+/// Note that T must be Freeze, the comparison function is evaluated on outdated
+/// temporary 'copies' that may not end up in the final array.
+unsafe fun bidirectional_merge[T](src: ptr T, len: Usize, dst_base: ptr T, is_less: mut (ref T, ref T) -> Bool) do
+    // It helps to visualize the merge:
+    //
+    // Initial:
+    //
+    //  |dst (in dst)
+    //  |left               |right
+    //  v                   v
+    // [xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx]
+    //                     ^                   ^
+    //                     |left_rev           |right_rev
+    //                                         |dst_rev (in dst)
+    //
+    // After:
+    //
+    //                      |dst (in dst)
+    //        |left         |           |right
+    //        v             v           v
+    // [xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx]
+    //       ^             ^           ^
+    //       |left_rev     |           |right_rev
+    //                     |dst_rev (in dst)
+    //
+    // In each iteration one of left or right moves up one position, and one of
+    // left_rev or right_rev moves down one position, whereas dst always moves
+    // up one position and dst_rev always moves down one position. Assuming
+    // the input was sorted and the comparison function is correctly implemented
+    // at the end we will have left == left_rev + 1, and right == right_rev + 1,
+    // fully consuming the input having written it to dst.
+
+    let len_div_2 = len / 2
+    if len_div_2 == 0 then
+        panic "bidirectional_merge requires at least 2 elements"
+    end
+
+    // SAFETY: no matter what the result of the user-provided comparison function
+    // is, all 4 read pointers will always be in-bounds. Writing `dst` and `dst_rev`
+    // will always be in bounds if the caller guarantees that `dst` is valid for
+    // `len` writes.
+    unsafe do
+        var left: ptr T = src
+        var right: ptr T = ptr_add(src, len_div_2)
+        var dst: ptr T = dst_base
+
+        var left_rev: ptr T = ptr_add(src, len_div_2 - 1)
+        var right_rev: ptr T = ptr_add(src, len - 1)
+        var dst_rev: ptr T = ptr_add(dst_base, len - 1)
+
+        for move _ in 0..len_div_2 do
+            let (up_left, up_right, up_dst) = merge_up[T](left, right, dst, is_less)
+            left = up_left
+            right = up_right
+            dst = up_dst
+
+            let (down_left, down_right, down_dst) = merge_down[T](left_rev, right_rev, dst_rev, is_less)
+            left_rev = down_left
+            right_rev = down_right
+            dst_rev = down_dst
+        end
+
+        let left_end = ptr_wrapping_add(left_rev, 1)
+        let right_end = ptr_wrapping_add(right_rev, 1)
+
+        // Odd length, so one element is left unconsumed in the input.
+        if len % 2 != 0 then
+            let left_nonempty = ptr_lt(left, left_end)
+            let last_src = if left_nonempty then left else right end
+            copy_nonoverlapping(last_src, dst, 1)
+            left = ptr_add(left, bool_to_usize(left_nonempty))
+            right = ptr_add(right, bool_to_usize(!left_nonempty))
+        end
+
+        // We now should have consumed the full input exactly once. This can
+        // only fail if the comparison operator fails to be Ord, in which case
+        // we will panic and never access the inconsistent state in dst.
+        if !ptr_eq(left, left_end) or !ptr_eq(right, right_end) then
+            panic_on_ord_violation()
+        end
+    end
+end
+
+@noinline
+fun panic_on_ord_violation() -> Never do
+    panic "Ord violation"
+end
+
+fun has_efficient_in_place_swap[T]() -> Bool = size_of(T) <= size_of(U64)

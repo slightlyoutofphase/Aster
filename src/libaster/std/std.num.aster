@@ -1,0 +1,20 @@
+module std.num
+
+/// Returns `floor(log2(value))` (`usize::ilog2`); `value` must be non-zero.
+pub fun ilog2(value: Usize) -> U32 do
+    if value == 0 then
+        panic "argument of integer logarithm must be positive"
+    end
+
+    var remaining: Usize = value
+    var log: U32 = 0
+    while remaining > 1 do
+        remaining = remaining >> 1
+        log += 1
+    end
+    log
+end
+
+/// Rust's `bool as usize`.
+@inline
+pub fun bool_to_usize(value: Bool) -> Usize = if value then 1 else 0 end

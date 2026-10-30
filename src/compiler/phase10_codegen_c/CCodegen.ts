@@ -1401,6 +1401,45 @@ export class CCodegen {
           returnsVoid,
         ),
     );
+    expr.setConstLiteralResolver((defId: DefId): string | null =>
+      this.constLiteralForGlobalRef(defId),
+    );
+  }
+
+  /**
+   * C literal for a `const` GlobalRef when CTFE produced an integer or
+   * boolean (Master Plan §17.18).
+   *
+   * `static` items keep their symbols: their address is observable.
+   * A missing or non-scalar value returns `null` so the use site emits
+   * the mangled symbol instead.
+   *
+   * @param defId - The referenced item.
+   * @returns A C literal, or `null`.
+   */
+  private constLiteralForGlobalRef(defId: DefId): string | null {
+    const entry: SymbolEntry | undefined = this.defTable.lookup(defId);
+    if (entry === undefined || entry.kind !== "constant") {
+      const noLiteral: string | null = null;
+      return noLiteral;
+    }
+    const metaValue: MetaValue | undefined = this.constValues.get(defId);
+    if (metaValue === undefined || (metaValue.kind !== "Int" && metaValue.kind !== "Bool")) {
+      const noLiteral: string | null = null;
+      return noLiteral;
+    }
+    const sig: Signature = this.checker.signatureOf(defId);
+    const lowered: { readonly ok: boolean; readonly expr: string } = this.lowerMetaValueToCLiteral(
+      metaValue,
+      sig.selfType,
+      defId,
+      entry.name,
+    );
+    if (!lowered.ok) {
+      const noLiteral: string | null = null;
+      return noLiteral;
+    }
+    return lowered.expr;
   }
 
   /**
@@ -3807,11 +3846,18 @@ export class CCodegen {
       // need substitution.  This can happen in two forms:
       //   (a) args contain TypeVar TypeIds whose ids are keys in the
       //       mono substitution map (the normal case for source-built MIR),
-      //   (b) args are empty but the signature's self-parameter type has
-      //       the same defId with populated args (the AMU-loaded case
-      //       where the MIR local references the generic definition with
-      //       no args recorded — the TypeVar was not materialized as an
-      //       arg TypeId in the serialized MIR).
+      //   (b) args are empty but the aggregate's own signature is generic
+      //       (the AMU-loaded case where the MIR local references the
+      //       generic definition with no args recorded — the TypeVar was
+      //       not materialized as an arg TypeId in the serialized MIR).
+      // A non-generic aggregate (`UnstableSmallSort` has no type
+      // parameters) is already concrete. Treating every empty argument
+      // list as form (b) would stamp the enclosing function's type
+      // arguments onto that aggregate and emit a typedef no caller
+      // produces.
+      const aggregateIsGeneric: boolean =
+        innerDefId !== undefined &&
+        this.checker.signatureOf(innerDefId as DefId).genericParams.length > 0;
       const hasUnsubstitutedArg: boolean =
         isAggregate &&
         mono.substs.types.size > 0 &&
@@ -3819,7 +3865,7 @@ export class CCodegen {
           const argRepr: TypeRepr = this.interner.resolve(arg);
           return argRepr.kind === "TypeVar" && mono.substs.types.has(argRepr.id);
         }) ||
-          innerArgs.length === 0);
+          (innerArgs.length === 0 && aggregateIsGeneric));
       if (isAggregate && hasUnsubstitutedArg) {
         // For function signatures, selfType is the Fn type (the
         // function's own type), not the type of the self parameter.
@@ -3965,6 +4011,29 @@ export class CCodegen {
   }
 
   /**
+   * Whether the top-level const/static item `name` of `resolved` is `pub`
+   * (external C linkage, Master Plan §17.18).
+   *
+   * Source-resolved modules read the AST modifier. An AMU-primed module has
+   * no AST, so the §6.1 tier its dependency contract recorded on the
+   * module-scope binding decides instead.
+   *
+   * @param resolved - The resolved module that declares the item.
+   * @param name     - The source-level name of the const/static.
+   * @returns `true` iff the item is `pub`.
+   */
+  private isConstStaticItemPublic(resolved: ResolvedModule, name: string): boolean {
+    const astDecl: LookupResult<ConstDecl | StaticDecl> = this.findConstStaticAstDecl(
+      resolved,
+      name,
+    );
+    if (astDecl.ok) {
+      return this.isConstStaticPub(astDecl.value);
+    }
+    return resolved.moduleScope.lookupLocal("value", name)?.visibility === "public";
+  }
+
+  /**
    * Whether `defId` denotes a top-level `constant` (immutable const item)
    * DefTable entry. Used as the safety predicate for the MirCleanup
    * const-item materialization retargeting pass: `Constant(GlobalRef)`
@@ -4005,11 +4074,7 @@ export class CCodegen {
         if (entry.kind !== "constant" && entry.kind !== "static") {
           continue;
         }
-        const astDecl: LookupResult<ConstDecl | StaticDecl> = this.findConstStaticAstDecl(
-          resolved,
-          entry.name,
-        );
-        const isPub: boolean = astDecl.ok && this.isConstStaticPub(astDecl.value);
+        const isPub: boolean = this.isConstStaticItemPublic(resolved, entry.name);
         if (entry.kind === "constant" && !isPub && !referenced.has(defId)) {
           continue;
         }
@@ -4038,11 +4103,7 @@ export class CCodegen {
       // prototype in the shared workspace header so other translation
       // units can reference the symbol. Non-pub decls are invisible to
       // other TUs (Namespace Firewall, Spec §6.1).
-      const astDecl: LookupResult<ConstDecl | StaticDecl> = this.findConstStaticAstDecl(
-        resolved,
-        entry.name,
-      );
-      const isPub: boolean = astDecl.ok && this.isConstStaticPub(astDecl.value);
+      const isPub: boolean = this.isConstStaticItemPublic(resolved, entry.name);
       if (!isPub) {
         continue;
       }
@@ -5133,11 +5194,7 @@ export class CCodegen {
       if (entry.kind !== "constant" && entry.kind !== "static") {
         continue;
       }
-      const astDecl: LookupResult<ConstDecl | StaticDecl> = this.findConstStaticAstDecl(
-        resolved,
-        entry.name,
-      );
-      const isPub: boolean = astDecl.ok && this.isConstStaticPub(astDecl.value);
+      const isPub: boolean = this.isConstStaticItemPublic(resolved, entry.name);
       // Suppress dead `const` definitions: per Spec §6.3, const "has no
       // runtime storage unless materialized for ABI reasons." When CTFE
       // fully evaluates an initializer (e.g. `const T = S + 2` → 42),
@@ -6023,8 +6080,12 @@ export class CCodegen {
       const innerArgs: TypeId[] = isAggregate ? (innerRepr as { args: TypeId[] }).args : [];
       // Same dual-check as emitMonoPrototype: handle both the
       // normal case (args contain TypeVar keys in the subst map)
-      // and the AMU-loaded case (args empty but signature's
-      // self-type carries generic args for the same defId).
+      // and the AMU-loaded case (args empty on a generic aggregate).
+      // Non-generic aggregates keep their concrete typedef; see
+      // emitMonoPrototype.
+      const aggregateIsGeneric: boolean =
+        innerDefId !== undefined &&
+        this.checker.signatureOf(innerDefId as DefId).genericParams.length > 0;
       const hasUnsubstitutedArg: boolean =
         isAggregate &&
         mono.substs.types.size > 0 &&
@@ -6032,7 +6093,7 @@ export class CCodegen {
           const argRepr: TypeRepr = this.interner.resolve(arg);
           return argRepr.kind === "TypeVar" && mono.substs.types.has(argRepr.id);
         }) ||
-          innerArgs.length === 0);
+          (innerArgs.length === 0 && aggregateIsGeneric));
       if (isAggregate && hasUnsubstitutedArg) {
         let selfRepr: TypeRepr = sig.selfType;
         const selfIsAggregate: boolean =

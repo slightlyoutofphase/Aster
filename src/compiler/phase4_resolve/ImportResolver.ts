@@ -60,6 +60,11 @@ export interface ImportBinding {
   readonly span: SourceSpan;
   /** Whether the import was `pub use` (re-export). */
   readonly isPub: boolean;
+  /**
+   * Whether the `use` declaration carries `@allow(unused)`, silencing
+   * Spec §14.5.2 unused-import warnings for every name it introduces.
+   */
+  readonly allowUnused: boolean;
 }
 
 /**
@@ -143,8 +148,33 @@ function finalSegmentName(path: Path): string {
  * @param out    - The accumulator for import bindings.
  * @param errors - The accumulator for resolution errors.
  */
+/**
+ * Whether a `use` declaration carries `@allow(unused)`.
+ *
+ * @param decl - The import declaration.
+ * @returns `true` when unused-import warnings for its names are silenced.
+ */
+function importAllowsUnused(decl: ImportDecl): boolean {
+  for (const attr of decl.attributes) {
+    if (attr.name !== "allow") {
+      continue;
+    }
+    for (const arg of attr.args) {
+      if (
+        arg.kind === "Path" &&
+        arg.path.segments.length === 1 &&
+        arg.path.segments[0]!.name === "unused"
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 function processImport(decl: ImportDecl, out: ImportBinding[], errors: ImportResolveError[]): void {
   const pub: boolean = isPubUse(decl);
+  const allowUnused: boolean = importAllowsUnused(decl);
   const path: Path = decl.path;
   if (path.segments.length === 0) {
     errors.push({
@@ -164,6 +194,7 @@ function processImport(decl: ImportDecl, out: ImportBinding[], errors: ImportRes
         itemName: item.name,
         span: item.span,
         isPub: pub,
+        allowUnused,
       });
     }
     return;
@@ -176,6 +207,7 @@ function processImport(decl: ImportDecl, out: ImportBinding[], errors: ImportRes
       itemName: null,
       span: decl.span,
       isPub: pub,
+      allowUnused,
     });
     return;
   }
@@ -187,6 +219,7 @@ function processImport(decl: ImportDecl, out: ImportBinding[], errors: ImportRes
     itemName: null,
     span: decl.span,
     isPub: pub,
+    allowUnused,
   });
 }
 

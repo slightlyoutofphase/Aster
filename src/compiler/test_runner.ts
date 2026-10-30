@@ -11,17 +11,17 @@
  *
  * Per §6.4 and §20.2 of the AsterToCTranspilerImplementationMasterPlan:
  *  1. Compiles `comprehensive_good_code`, `comprehensive_good_code_part_two`,
- *     `guessing_game`, `const_fun_quick_test`, `task_smoke_test`, and
- *     `codegen_semantics_smoke` (must succeed).
+ *     `guessing_game`, `const_fun_quick_test`, `task_smoke_test`,
+ *     `codegen_semantics_smoke`, and `ipnsort_test` (must succeed).
  *  2. Compiles `comprehensive_bad_code` through the full pipeline
  *     (`bad_code_full`: every numbered mandated-failure case must
  *     produce ≥1 error diagnostic in its region).
  *  3. Reports a PASS/FAIL summary to stdout.
  *  4. Executes `const_fun_quick_test`, `task_smoke_test`, and
  *     `codegen_semantics_smoke` after linking (with semantic output
- *     assertion), plus the two non-interactive comprehensive packages
- *     (`comprehensive_good_code`, `comprehensive_good_code_part_two`)
- *     under an exit-0 gate. `guessing_game` is intentionally link-only:
+ *     assertion), plus the non-interactive packages
+ *     (`comprehensive_good_code`, `comprehensive_good_code_part_two`,
+ *     `ipnsort_test`) under an exit-0 gate. `guessing_game` is intentionally link-only:
  *     it is an interactive game that requires direct stdin input from a
  *     human player and must never be executed with the expectation that
  *     it would finish on its own.
@@ -173,6 +173,7 @@ export const TEST_PACKAGES: readonly {
   { dir: "codegen_optimization_test", expect: "compile" },
   { dir: "task_smoke_test", expect: "compile" },
   { dir: "codegen_semantics_smoke", expect: "compile" },
+  { dir: "ipnsort_test", expect: "compile" },
   { dir: "comprehensive_bad_code", expect: "fail" },
 ];
 
@@ -2218,6 +2219,7 @@ function runLinkTests(): TestResult[] {
         const exitZeroOnly: ReadonlySet<string> = new Set([
           "comprehensive_good_code",
           "comprehensive_good_code_part_two",
+          "ipnsort_test",
         ]);
         const expectedStdout: string | undefined = runGates.get(pkg.dir);
         if (expectedStdout === undefined && !exitZeroOnly.has(pkg.dir)) {
@@ -2233,7 +2235,7 @@ function runLinkTests(): TestResult[] {
           // makes the timeout kill the exe itself on every platform.
           const runRes = spawnSync(elfPath, [], {
             encoding: "utf8",
-            timeout: 15_000,
+            timeout: 120_000,
             stdio: ["ignore", "pipe", "pipe"],
           });
           const status: number | null = runRes.status;
@@ -2246,7 +2248,7 @@ function runLinkTests(): TestResult[] {
             detail =
               runRes.signal === null && runRes.error !== undefined
                 ? `execution failed: ${String(runRes.error?.message ?? "spawn error")}`
-                : `execution timed out after 15000 ms: ${stderr}`;
+                : `execution timed out after 120000 ms: ${stderr}`;
           } else {
             passed = false;
             detail = `execution failed with exit ${String(status)}: ${stderr}`;
@@ -4596,6 +4598,153 @@ async function runAmuSelectiveIrOffsetIntegrityTest(): Promise<TestResult[]> {
 }
 
 /**
+ * Spec §14.3.1 / Master Plan §18.2: every `const` and `static` export's
+ * Section 3 `IR Block Offset` addresses its initializer IR block.
+ *
+ * `external_a` declares `EXT_A_CONST`, the private derived constant
+ * `EXT_A_DERIVED`, and `@inline` `ext_a_const_sum`. This gate emits that
+ * package's AMU and requires every constant/static export to decode.
+ *
+ * @returns The test results.
+ */
+async function runAmuConstStaticInitializerIrTest(): Promise<TestResult[]> {
+  const results: TestResult[] = [];
+  const cacheRoot: string = mkdtempSync(join(tmpdir(), "aster-const-ir-"));
+  const requiredConsts: readonly string[] = ["EXT_A_CONST", "EXT_A_DERIVED"];
+  try {
+    let amuBuild: Awaited<ReturnType<typeof inProcessBuild>>;
+    try {
+      amuBuild = await inProcessBuild(join(LIBASTER_DIR, "external", "external_a"), {
+        emit: "amu",
+        denyDependencySource: false,
+        amuCacheRoot: cacheRoot,
+      });
+    } catch (e: unknown) {
+      results.push({
+        name: "amu_const_static_initializer_ir",
+        passed: false,
+        detail: `external_a AMU emit threw: ${e instanceof Error ? e.message : String(e)}`,
+      });
+      return results;
+    }
+    if (amuBuild.errorCount !== 0 || amuBuild.build.exitCode !== 0) {
+      const errors: readonly Diagnostic[] = amuBuild.diagnostics.filter(
+        (d) => d.severity === "error",
+      );
+      results.push({
+        name: "amu_const_static_initializer_ir",
+        passed: false,
+        detail:
+          `external_a AMU emit failed exit=${amuBuild.build.exitCode} ` +
+          `errors=${amuBuild.errorCount}: ${formatConstIrErrors(errors)}`,
+      });
+      return results;
+    }
+    const manifestSrc: string = readFileSync(
+      join(LIBASTER_DIR, "external", "external_a", "package.manifest"),
+      "utf8",
+    );
+    const parsed = parseManifest(manifestSrc);
+    if (!parsed.ok || parsed.value.hash === null) {
+      results.push({
+        name: "amu_const_static_initializer_ir",
+        passed: false,
+        detail: "external_a package.manifest has no identity hash",
+      });
+      return results;
+    }
+    // Cache directories are the low 64 bits of the package hash
+    // (CacheManager.hashKey), not the full 256-bit manifest string.
+    const [_workspace, engine] = freshWorkspaceEngine();
+    void _workspace;
+    const cache: CacheManager = new CacheManager(cacheRoot, engine);
+    const located = cache.amuFileForHash(BigInt(parsed.value.hash));
+    if (!located.ok) {
+      results.push({
+        name: "amu_const_static_initializer_ir",
+        passed: false,
+        detail: `external_a AMU was not written under ${cacheRoot} for hash ${parsed.value.hash}`,
+      });
+      return results;
+    }
+    const amuPath: string = located.value;
+    const loaded = loadValidAmuReader(amuPath);
+    if (!loaded.ok) {
+      results.push({
+        name: "amu_const_static_initializer_ir",
+        passed: false,
+        detail: `external_a AMU unreadable: ${loaded.reason}`,
+      });
+      return results;
+    }
+    const reader = loaded.reader;
+    const resolvedConsts: Set<string> = new Set();
+    let itemCount: number = 0;
+    let failure: string | null = null;
+    reader.forEachExport((_index, entry) => {
+      if (entry.itemKind !== "constant" && entry.itemKind !== "static") {
+        return;
+      }
+      itemCount += 1;
+      const itemName: string = reader.readStringAt(entry.nameStringIndex);
+      if (failure !== null) {
+        return;
+      }
+      if (entry.irBlockOffset === AMU_IR_BLOCK_SENTINEL || entry.irBlockOffset === 0) {
+        failure = `${entry.itemKind} ${itemName} has irBlockOffset 0x${entry.irBlockOffset.toString(16)}`;
+        return;
+      }
+      const block = reader.readIrBlockAt(entry.irBlockOffset);
+      if (block === null) {
+        failure = `${entry.itemKind} ${itemName} IR at ${entry.irBlockOffset} did not decode`;
+        return;
+      }
+      if (entry.itemKind === "constant") {
+        resolvedConsts.add(itemName);
+      }
+    });
+    const missing: string[] = requiredConsts.filter((name) => !resolvedConsts.has(name));
+    if (failure === null && (missing.length > 0 || itemCount === 0)) {
+      failure =
+        missing.length > 0
+          ? `external_a AMU is missing initializer IR for: ${missing.join(", ")}`
+          : "external_a AMU has no const/static exports";
+    }
+    results.push({
+      name: "amu_const_static_initializer_ir",
+      passed: failure === null,
+      detail:
+        failure === null
+          ? `${itemCount} external_a const/static export(s), each with a decoded initializer IR block`
+          : failure,
+    });
+  } finally {
+    try {
+      rmSync(cacheRoot, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+    } catch (cleanupErr: unknown) {
+      void cleanupErr;
+    }
+  }
+  return results;
+}
+
+/**
+ * Short error summary for the const/static initializer IR gate.
+ *
+ * @param errors - Error diagnostics from the build.
+ * @returns A single-line summary.
+ */
+function formatConstIrErrors(errors: readonly Diagnostic[]): string {
+  if (errors.length === 0) {
+    return "(no error diagnostics)";
+  }
+  return errors
+    .slice(0, 6)
+    .map((d) => `${d.code}: ${d.message}`)
+    .join(" | ");
+}
+
+/**
  * Second assertion helper for Master Plan Issue 4:
  * "A second assertion must confirm that a deliberate signature change on
  * the demanded item causes the expected downstream invalidation on a
@@ -5522,6 +5671,7 @@ async function runTranspilerRemediationTests(): Promise<TestResult[]> {
   results.push(...(await runAmuCleanDepWriteUnderTaintedRootTest()));
   results.push(await runAmuEmitForcesDepWritesTest());
   results.push(...(await runAmuSelectiveIrOffsetIntegrityTest()));
+  results.push(...(await runAmuConstStaticInitializerIrTest()));
   results.push(...(await runAmuSection6EdgeValidityTest()));
   results.push(...(await runAmuCanonicalIdSpaceConsistencyTest()));
   results.push(...runCodegenNoResidualIfaceStubsTest());

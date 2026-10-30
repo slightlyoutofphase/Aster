@@ -1,6 +1,6 @@
 {
     name: "test_comprehensive_bad_part_privacy",
-    hash: "0x010384ea0622d04c0bb0ba0113656eea83487e53ddd5c6f4320f49ea99603d7f",
+    hash: "0x0d769b3b77dc5baade3d5494b2c27c8925bc7679c4ea765f139ea6c450ce05e2",
     version: "1.0.0",
     target: "executable",
     modules: [
@@ -8,8 +8,8 @@
         "test.comprehensive_bad_code_part_privacy"
     ],
     dependencies: {
-        "core": { version: "^1.0.0", hash: "0x5a1f92a4f883e4261ed319e40c03e4e483133540929ed9d899fb7999226a16f4" },
-        "std": { version: "^1.0.0", hash: "0xd59e112fba065be81c1d96c289ee243ebdf9faf0e63bcf29f83ebb7f03b6f44b" }
+        "core": { version: "^1.0.0", hash: "0x06a50da89a6743402f5bca384c54c4bd1ad22309946a54869d165c47a2ffd2e8" },
+        "std": { version: "^1.0.0", hash: "0x1a53df022c3f77eb8cc117a4a02fa0f42e0a3d35d3ed3e0d9ac038141b9a9791" }
     },
     meta_capabilities: {
         read_env: false,

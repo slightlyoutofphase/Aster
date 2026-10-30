@@ -1127,8 +1127,8 @@ When `signature_of` resolves a `conform` or `extend` block containing a `delegat
 When a macro or constant needs to be evaluated, the Query Engine invokes `ctfe_eval(DefId)`.
 
 **Solving the Compile-Time Paradox Natively:**
-The MetaVM is a sandboxed **MIR bytecode interpreter**. To execute a `meta fun` or `const fun`, the `ctfe_eval` query internally demands `mir_of(DefId)`.
-1. If the macro is in a pre-compiled dependency, `mir_of` queries the `AmuReader` to extract the bytecode from Section 5 of the `.amu`.
+The MetaVM is a sandboxed **MIR bytecode interpreter**. To execute a `meta fun`, a `const fun`, or the initializer of a `const` or `static` item, the `ctfe_eval` query internally demands `mir_of(DefId)`.
+1. If the item is in a pre-compiled dependency, `mir_of` queries the `AmuReader` to extract the bytecode from Section 5 of the `.amu` (the function body, or the item's initializer block).
 2. If the macro is defined locally, the Query Engine recursively demands `typecheck_body(DefId)` for the macro itself, which naturally typechecks it and lowers it into MIR *just in time* for the MetaVM to execute it.
 
 The MetaVM executes using the following internal runtime values:
@@ -2492,6 +2492,7 @@ A flat, packed array. Each entry is **25 bytes**:
 
 **Sentinel Rule:** If an item is fully compiled into the target object (`.o`) file and does not require deferred monomorphization, its `IR Block Offset` is strictly written as `0xFFFFFFFF`.
 - **Exception:** Functions marked `const fun` or `meta fun` must ALWAYS serialize their MIR blocks into Section 5 to enable Compile-Time Function Evaluation in downstream modules, even if they are fully compiled into the target `.o` file.
+- **Exception (Items):** Every `const` and `static` item must ALWAYS serialize its initializer as an IR block bound to the item's own Section 3 export (the same zero-parameter body `ctfe_eval` executes for the item). A downstream module without upstream source then evaluates the item's value from Section 5 — including a private item referenced from a serialized generic or `@inline` body — even when the item is materialized in the target `.o` file.
 
 #### Section 4: Conformance Manifest (Witness Tables)
 A flat, packed array. Each entry is **40 bytes**:
@@ -2506,7 +2507,7 @@ A flat, packed array. Each entry is **40 bytes**:
 
 #### Section 5: Typed IR Blocks
 Contiguous, sequentially packed binary representations of the intermediate representation (MIR) nodes.
-**Contents (§14.3.1):** This section contains the actual executable logic for `const fun`, `meta fun`, generic functions awaiting monomorphization, AND explicitly `@inline` functions.
+**Contents (§14.3.1):** This section contains the actual executable logic for `const fun`, `meta fun`, generic functions awaiting monomorphization, explicitly `@inline` functions, AND the initializer of every `const` and `static` item.
 - Each distinct IR block begins with a `uint32` length prefix specifying the number of serialized instruction bytes.
 - **Node Structure:** Instructions are stored as flat arrays of fixed-width MIR nodes. To accommodate instructions requiring variadic operands, the primary instruction node encodes an overflow count, dictating that it strictly consumes the subsequent $N$ contiguous nodes.
 - **Linkage:** Function calls and type references are strictly linked using Canonical IDs (`uint32`). The 32-bit integer space is explicitly partitioned via bit-masking to denote origin: Intrinsic Space (compiler primitives), Local Space (index into Section 3), and Foreign Space (index into the Foreign Symbol Table).

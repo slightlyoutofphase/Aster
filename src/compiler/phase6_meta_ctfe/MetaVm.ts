@@ -677,6 +677,12 @@ export class MetaVm {
    */
   private readonly evalBodyStack: MirBody[] = [];
   /**
+   * MIR body of the instruction currently being executed. Place types are
+   * read from this body so a nested `const`/`meta` call that has already
+   * pushed its own frame cannot retype the caller's places.
+   */
+  private placeTypeBody: MirBody | null = null;
+  /**
    * Optional synchronous enum variant-index resolver (Master Plan §17.24).
    * Used by the MIR `Aggregate` rvalue evaluator to tag enum-variant /
    * Maybe aggregate values with their variant declaration index so that
@@ -1406,7 +1412,7 @@ export class MetaVm {
       this.popCapabilities();
       this.emitError(
         E0403_META_CALLS_NON_CONST,
-        `Cannot evaluate DefId ${defId}: no MIR available (function not yet lowered)`,
+        `Cannot evaluate ${this.describeDef(defId)}: no MIR available`,
         defId,
       );
       return err(this.errors.slice());
@@ -1416,7 +1422,7 @@ export class MetaVm {
       this.popCapabilities();
       this.emitError(
         E0403_META_CALLS_NON_CONST,
-        `Cannot evaluate DefId ${defId}: MIR body is null (extern or abstract)`,
+        `Cannot evaluate ${this.describeDef(defId)}: MIR body is null (extern or abstract)`,
         defId,
       );
       return err(this.errors.slice());
@@ -1655,7 +1661,7 @@ export class MetaVm {
     // keeps the top entry equal to the currently executing frame's body.
     this.evalBodyStack.push(body);
     try {
-      return await this.execBodyFrame(body, args, defId);
+      return await this.execBodyFrameWork(body, args, defId);
     } finally {
       this.evalBodyStack.pop();
     }
@@ -1670,7 +1676,7 @@ export class MetaVm {
    * @param defId - The DefId of the executing function.
    * @returns The frame's return value.
    */
-  private async execBodyFrame(
+  private async execBodyFrameWork(
     body: MirBody,
     args: readonly MetaValue[],
     defId: DefId,
@@ -1769,6 +1775,30 @@ export class MetaVm {
    * @returns The outcome: jump, return, or continue.
    */
   private async execInstr(
+    instr: MirInstr,
+    locals: MetaValue[],
+    defId: DefId,
+    body: MirBody,
+  ): Promise<InstrOutcome> {
+    const prevBody: MirBody | null = this.placeTypeBody;
+    this.placeTypeBody = body;
+    try {
+      return await this.execInstrTagged(instr, locals, defId, body);
+    } finally {
+      this.placeTypeBody = prevBody;
+    }
+  }
+
+  /**
+   * Execute one instruction with {@link placeTypeBody} already set.
+   *
+   * @param instr  - The instruction.
+   * @param locals - The locals array (mutated in place).
+   * @param defId  - The DefId of the executing function.
+   * @param body   - The enclosing MIR body.
+   * @returns The outcome: jump, return, or continue.
+   */
+  private async execInstrTagged(
     instr: MirInstr,
     locals: MetaValue[],
     defId: DefId,
@@ -3215,15 +3245,19 @@ export class MetaVm {
   /**
    * The declared static type of a frame local.
    *
-   * Reads the currently executing body ({@link evalBodyStack} top) — the
-   * only frame whose places are being evaluated at this moment.
+   * Reads {@link placeTypeBody} when an instruction is executing, and
+   * otherwise the {@link evalBodyStack} top. Nested const/meta evaluation
+   * pushes its own body before the caller's place walk has finished;
+   * typing the caller's place from that inner body drops the static type
+   * and turns a legal reference dereference into E0501.
    *
    * @param localIdx - The local's index.
    * @returns The local's declared `TypeId`, or failure when the body or
    *          declaration is unavailable.
    */
   private baseLocalStaticType(localIdx: number): LookupResult<TypeId> {
-    const body: MirBody | undefined = this.evalBodyStack[this.evalBodyStack.length - 1];
+    const body: MirBody | undefined =
+      this.placeTypeBody ?? this.evalBodyStack[this.evalBodyStack.length - 1];
     if (body === undefined) {
       return notFound<TypeId>();
     }
@@ -4577,6 +4611,12 @@ export class MetaVm {
   private typeEntryNameProvider: ((defId: DefId) => string | null) | null = null;
 
   /**
+   * Source name of any DefId, used so CTFE failures name the function
+   * instead of printing only its numeric id.
+   */
+  private valueNameProvider: ((defId: DefId) => string | null) | null = null;
+
+  /**
    * Set the intrinsic-name lookup callback.
    *
    * @param provider - The callback.
@@ -4593,6 +4633,30 @@ export class MetaVm {
    */
   public setTypeEntryNameProvider(provider: (defId: DefId) => string | null): void {
     this.typeEntryNameProvider = provider;
+  }
+
+  /**
+   * Set the callback that prints a DefId's source name in CTFE errors.
+   *
+   * @param provider - Maps a DefId to its symbol name, or `null`.
+   */
+  public setValueNameProvider(provider: (defId: DefId) => string | null): void {
+    this.valueNameProvider = provider;
+  }
+
+  /**
+   * Render a DefId for a diagnostic, preferring its source name.
+   *
+   * @param defId - The DefId to describe.
+   * @returns `"name"` when known, otherwise `DefId N`.
+   */
+  private describeDef(defId: DefId): string {
+    const named: string | null =
+      this.valueNameProvider !== null ? this.valueNameProvider(defId) : null;
+    if (named !== null && named.length > 0) {
+      return `"${named}"`;
+    }
+    return `DefId ${defId as number}`;
   }
 
   /**

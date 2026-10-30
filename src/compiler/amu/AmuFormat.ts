@@ -250,7 +250,12 @@ export const AMU_HEADER_SIZE: number = 44;
 // slots `a` / `b`; Section-5 bodies written by older compilers decode
 // with absent guards, but the version bump makes every stale cache
 // rebuild loudly so guard semantics are never silently missing.
-export const AMU_CURRENT_VERSION: number = 10;
+// v11: Section 5 additionally carries the initializer IR of every `const` and
+// `static` item, bound to the item's own Section 3 export (non-sentinel
+// `irBlockOffset`). A v10 cache has none, so a source-denied consumer cannot
+// `ctfe_eval` a dependency constant; stale files are rejected and rebuilt
+// atomically. The wire format is unchanged.
+export const AMU_CURRENT_VERSION: number = 11;
 
 /**
  * Size in bytes of one fixed-width MIR node in Section 5 (Phase 8 item 7 /

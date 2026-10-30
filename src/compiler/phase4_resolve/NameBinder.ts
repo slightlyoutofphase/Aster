@@ -576,7 +576,8 @@ function absentName(): string | null {
  * Count source-name occurrences of `name` in an AST fragment.
  *
  * Every identifier-shaped `name` field counts, including the import
- * that introduced it. A name that occurs only inside import
+ * that introduced it and a use nested in a declaration name
+ * (`fun #{Imported}`). A name that occurs only inside import
  * declarations is unused (Spec §14.5.2).
  *
  * @param root - AST nodes to walk.
@@ -603,7 +604,9 @@ function countNameOccurrences(root: unknown, name: string): number {
       count += 1;
     }
     for (const key of Object.keys(rec)) {
-      if (key === "name") {
+      // A declaration's `name` may be a nested DeclIdent
+      // (`fun #{imported}`), which is a use of that identifier.
+      if (key === "name" && (rec["name"] === null || typeof rec["name"] !== "object")) {
         continue;
       }
       visit(rec[key]);
@@ -865,6 +868,7 @@ export class NameBinder {
     readonly name: string;
     readonly span: SourceSpan;
     readonly fileId: number;
+    readonly allowUnused: boolean;
   }[] = [];
   /**
    * Every module-level `using conform T to I` directive seen by the
@@ -1098,6 +1102,12 @@ export class NameBinder {
       const symKind: SymbolKind = "intrinsic";
       const entry: SymbolEntry = makeIntrinsicSymbolEntry(b.defId, symKind, b.name);
       this.defTable.registerPreallocated(entry);
+      // Constructor keys (`ptr`, `ref`, `mut`, `array`) exist so
+      // `extend ptr T` can be addressed by DefId. They are not nominal
+      // prelude names (Spec §4.2).
+      if (!b.visibleInPrelude) {
+        continue;
+      }
       const ns: Namespace = b.kind === "intrinsicFn" ? "value" : "type";
       // Prelude symbols are universally available (Spec §6.2) — record the
       // public tier so firewall gates never refuse them.
@@ -3284,6 +3294,14 @@ export class NameBinder {
     if (ty.kind === "Where") {
       return this.resolveTypeToDefId(ty.base);
     }
+    // Spec §4.2 / §6.10: `extend ptr T`, `extend ref T`, `extend mut T`,
+    // and `extend [T; N]` name the built-in constructor, binding the
+    // canonical parameter in the target expression. A resolved nominal
+    // under the wrapper (`conform ref Matrix`) keeps the nominal DefId.
+    const constructorId: LookupResult<DefId> = this.constructorExtendDefId(ty);
+    if (constructorId.ok) {
+      return constructorId.value;
+    }
     // Spec §7.7: `conform ref Matrix to Add[ref Matrix]` overloads
     // operators on borrowed types. The witness / method lookup key is
     // still the underlying nominal type's DefId (method resolution
@@ -3324,6 +3342,74 @@ export class NameBinder {
     }
     const value: DefId | null = null;
     return value;
+  }
+
+  /**
+   * DefId of a built-in constructor extend/conform target.
+   *
+   * Spec §4.2 / §6.10: `ptr T`, `ref T`, `mut T`, and `[T; N]` are
+   * constructors, not nominal types. When the inner type is the
+   * canonical unbound parameter (`T`), the extend key is the constructor.
+   * When the inner type already names a nominal or builtin type
+   * (`ref Matrix`), this is `NotFound` and the caller uses that nominal.
+   *
+   * @param ty - An extend or conform target type.
+   * @returns The constructor DefId, or `NotFound` when `ty` is not that form.
+   */
+  private constructorExtendDefId(ty: TypeNode): LookupResult<DefId> {
+    const name: LookupResult<string> = this.constructorExtendName(ty);
+    if (!name.ok) {
+      return notFound<DefId>();
+    }
+    const id: DefId | null = builtinDefIdByName(name.value);
+    if (id === null) {
+      return notFound<DefId>();
+    }
+    return ok<DefId, NotFound>(id);
+  }
+
+  /**
+   * Builtin name of a constructor extend target (`"ptr"`, `"ref"`,
+   * `"mut"`, or `"array"`).
+   *
+   * @param ty - An extend or conform target type.
+   * @returns The constructor's builtin name, or `NotFound`.
+   */
+  private constructorExtendName(ty: TypeNode): LookupResult<string> {
+    if (ty.kind === "Ptr" && this.isCanonicalConstructorParameter(ty.inner)) {
+      return ok<string, NotFound>("ptr");
+    }
+    if (ty.kind === "Ref" && this.isCanonicalConstructorParameter(ty.inner)) {
+      return ok<string, NotFound>(ty.mutable ? "mut" : "ref");
+    }
+    if (ty.kind === "Array" && this.isCanonicalConstructorParameter(ty.elem)) {
+      return ok<string, NotFound>("array");
+    }
+    return notFound<string>();
+  }
+
+  /**
+   * Whether `ty` is the unbound canonical parameter of a constructor
+   * extend (`T` in `extend ptr T`).
+   *
+   * A single-segment path that does not already denote a type is that
+   * parameter. `Matrix` in `extend ref Matrix` resolves and is not one.
+   *
+   * @param ty - The inner type of a pointer, borrow, or array constructor.
+   * @returns `true` when `ty` introduces the constructor's type parameter.
+   */
+  private isCanonicalConstructorParameter(ty: TypeNode): boolean {
+    if (ty.kind !== "Path" || ty.path.segments.length !== 1) {
+      return false;
+    }
+    const name: string = ty.path.segments[0]!.name;
+    if (name.length === 0 || BUILTINS_BY_NAME.has(name)) {
+      return false;
+    }
+    if (lookupInScopeChain(this.currentScope, "type", name) !== null) {
+      return false;
+    }
+    return true;
   }
 
   /**
@@ -3454,6 +3540,7 @@ export class NameBinder {
           name: binding.localName,
           span: binding.span,
           fileId: binding.span.file,
+          allowUnused: binding.allowUnused,
         });
       }
     };
@@ -3823,7 +3910,7 @@ export class NameBinder {
         file.decls.filter((d: Decl): boolean => d.kind === "Import"),
         tracked.name,
       );
-      if (inFile === inImports) {
+      if (inFile === inImports && !tracked.allowUnused) {
         this.bindingErrors.push({
           code: W0015_UNUSED,
           message: `unused import "${tracked.name}"`,

@@ -56,6 +56,7 @@ import {
   decodeAmuVisibilityByte,
 } from "./AmuFormat";
 import {
+  type AmuClosureRecord,
   type BasicBlock,
   type BinaryOp,
   type BlockId,
@@ -1030,6 +1031,82 @@ function decodeMirFunction(src: ByteSource): LookupResult<{
 }
 
 /**
+ * Decode the closure trailer that follows a function body.
+ *
+ * @param src - Byte source positioned at the closure count.
+ * @returns The closure records, or `NotFound` when the trailer is truncated.
+ */
+function decodeClosureTrailer(src: ByteSource): LookupResult<readonly AmuClosureRecord[]> {
+  const count: number = src.readU32();
+  const closures: AmuClosureRecord[] = [];
+  for (let i: number = 0; i < count; i += 1) {
+    const one: LookupResult<AmuClosureRecord> = decodeClosureRecord(src);
+    if (!one.ok) {
+      return notFound<readonly AmuClosureRecord[]>();
+    }
+    closures.push(one.value);
+  }
+  return ok<readonly AmuClosureRecord[], NotFound>(closures);
+}
+
+/**
+ * Decode one closure record.
+ *
+ * @param src - Byte source.
+ * @returns The record, or `NotFound` when the body fails to decode.
+ */
+function decodeClosureRecord(src: ByteSource): LookupResult<AmuClosureRecord> {
+  const closureIndex: number = src.readU32();
+  const closureLocalId: number = src.readU32();
+  const moveCapture: boolean = src.readU8() !== 0;
+  const paramCount: number = src.readU32();
+  const paramTypeIds: number[] = [];
+  for (let i: number = 0; i < paramCount; i += 1) {
+    paramTypeIds.push(src.readU32());
+  }
+  const returnTypeId: number = src.readU32();
+  const raisesCount: number = src.readU32();
+  const raisesTypeIds: number[] = [];
+  for (let i: number = 0; i < raisesCount; i += 1) {
+    raisesTypeIds.push(src.readU32());
+  }
+  const captureCount: number = src.readU32();
+  const captures: AmuClosureRecord["captures"][number][] = [];
+  for (let i: number = 0; i < captureCount; i += 1) {
+    const name: string = src.readCString();
+    const captureLocalId: number = src.readU32();
+    const typeId: number = src.readU32();
+    const byReference: boolean = src.readU8() !== 0;
+    const mode: number = src.readU8();
+    captures.push({ name, captureLocalId, typeId, byReference, mode });
+  }
+  const bodyRes: LookupResult<MirBody> = decodeBody(src);
+  if (!bodyRes.ok) {
+    return notFound<AmuClosureRecord>();
+  }
+  const nestedCount: number = src.readU32();
+  const nested: AmuClosureRecord[] = [];
+  for (let i: number = 0; i < nestedCount; i += 1) {
+    const nestedRes: LookupResult<AmuClosureRecord> = decodeClosureRecord(src);
+    if (!nestedRes.ok) {
+      return notFound<AmuClosureRecord>();
+    }
+    nested.push(nestedRes.value);
+  }
+  return ok<AmuClosureRecord, NotFound>({
+    closureIndex,
+    closureLocalId,
+    moveCapture,
+    paramTypeIds,
+    returnTypeId,
+    raisesTypeIds,
+    captures,
+    body: bodyRes.value,
+    nested,
+  });
+}
+
+/**
  * The AMU reader: a thin wrapper over a `Buffer` + `DataView` providing
  * zero-allocation access to the sections of a `.amu` file, plus on-demand MIR
  * block deserialization.
@@ -1758,12 +1835,20 @@ export class AmuReader {
       // silently-wrong code.
       return notFound<{ mir: MirFunction; types: AmuTypeNode[] }>();
     }
-    const decoded = decodedRes.value;
+    let decoded = decodedRes.value;
     const consumed: number = src.position - blockStart;
     // len includes the kind byte already consumed.
     const expectedPayload: number = len - 1;
-    if (consumed !== expectedPayload) {
-      src.skip(expectedPayload - consumed);
+    const leftover: number = expectedPayload - consumed;
+    if (leftover > 0) {
+      const closuresRes: LookupResult<readonly AmuClosureRecord[]> = decodeClosureTrailer(src);
+      if (!closuresRes.ok) {
+        return notFound<{ mir: MirFunction; types: AmuTypeNode[] }>();
+      }
+      decoded = {
+        ...decoded,
+        mir: { ...decoded.mir, closures: closuresRes.value },
+      };
     }
     return ok<{ mir: MirFunction; types: AmuTypeNode[] }, NotFound>(decoded);
   }

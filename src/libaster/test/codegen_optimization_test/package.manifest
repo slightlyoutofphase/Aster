@@ -1,14 +1,14 @@
 {
     name: "codegen_optimization_test",
-    hash: "0x10a0909a5d561bdefcdaeacec65eee76879214c0f30177a15812e18b6bab2eea",
+    hash: "0x922a651fefa101ca6befc55c85710347ca37fa052aeb79652d994b12c7351b87",
     version: "1.0.0",
     target: "executable",
     modules: [
         "codegen_optimization_test"
     ],
     dependencies: {
-        "core": { version: "^1.0.0", hash: "0x5a1f92a4f883e4261ed319e40c03e4e483133540929ed9d899fb7999226a16f4" },
-        "std": { version: "^1.0.0", hash: "0xd59e112fba065be81c1d96c289ee243ebdf9faf0e63bcf29f83ebb7f03b6f44b" }
+        "core": { version: "^1.0.0", hash: "0x06a50da89a6743402f5bca384c54c4bd1ad22309946a54869d165c47a2ffd2e8" },
+        "std": { version: "^1.0.0", hash: "0x1a53df022c3f77eb8cc117a4a02fa0f42e0a3d35d3ed3e0d9ac038141b9a9791" }
     },
     meta_capabilities: {
         read_env: false,

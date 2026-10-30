@@ -321,6 +321,12 @@ export class CExprLowering {
    */
   private functionItemTrampolineRegistrar: FunctionItemTrampolineRegistrar | null = null;
   /**
+   * CTFE literal for a `const` item, used when a `GlobalRef` would
+   * otherwise name a symbol with internal linkage. `null` means the
+   * use site emits the mangled symbol.
+   */
+  private constLiteralResolver: ((defId: DefId) => string | null) | null = null;
+  /**
    * Interface-method DefIds invoked on non-existential receivers (Tier
    * 2/3 TypeVar / bound calls). CCodegen emits linkable stubs for these
    * symbols so translation units compile before monomorphization
@@ -452,6 +458,21 @@ export class CExprLowering {
     registrar: FunctionItemTrampolineRegistrar | null,
   ): void {
     this.functionItemTrampolineRegistrar = registrar;
+  }
+
+  /**
+   * Install the resolver that turns a `const` GlobalRef into its CTFE
+   * literal (Master Plan §17.18).
+   *
+   * A private `const` has C internal linkage. An `@inline` body copied
+   * into another translation unit still names that const; emitting the
+   * literal keeps the use site from depending on a symbol the header
+   * does not declare.
+   *
+   * @param resolver - Callback from DefId to a C literal, or `null`.
+   */
+  public setConstLiteralResolver(resolver: ((defId: DefId) => string | null) | null): void {
+    this.constLiteralResolver = resolver;
   }
 
   /**
@@ -755,6 +776,15 @@ export class CExprLowering {
           entry.kind === "opaqueType";
         if (isTypeEntry) {
           return mangleTypeName(modulePath, entry.name);
+        }
+        // `const` items are values, not addresses (Master Plan §17.18).
+        // Substitute the CTFE literal so a private const referenced from
+        // an inlined body does not require a cross-TU declaration.
+        if (entry.kind === "constant" && this.constLiteralResolver !== null) {
+          const literal: string | null = this.constLiteralResolver(c.defId);
+          if (literal !== null) {
+            return literal;
+          }
         }
         const mangled: string =
           this.functionNameMangler !== null
@@ -1063,11 +1093,9 @@ export class CExprLowering {
     // Master Plan §17.7: if this local is an env-mapped closure-body
     // capture, emit `<envVarName>-><fieldName>` (a field of the
     // closure's env struct) instead of the usual `_l{index}` local
-    // name. The local has no C storage — its Place references lower
-    // directly to env-field accesses. Deref projections (auto-added
-    // for `byReference` captures by the CfgBuilder's `placeOfLocal`)
-    // wrap the env-field access in `(*...)` to yield the captured
-    // value.
+    // name. The local has no C storage. A by-reference env field is
+    // a pointer; one dereference yields the captured value. The MIR
+    // place does not add a second `Deref` for that pointer.
     const envMapping = this.envMappings.get(localIdNum);
     if (envMapping !== undefined) {
       // For byReference captures, the env field is a POINTER (`T* _cap_<name>`)
@@ -3519,6 +3547,15 @@ export class CExprLowering {
     if (effectiveRepr.kind === "Array") {
       return `((${cTypeName}){ ._data = { ${fieldExprs.join(", ")} } })`;
     }
+    // Copy each referent into `_store_i`. The call site retargets the
+    // reference fields at those copies once the tuple sits in the caller.
+    const stores = this.layout.refTupleStoreLayouts(effectiveType);
+    if (stores !== null && stores.length === fieldExprs.length) {
+      const stored: string[] = fieldExprs.map(
+        (expr: string, i: number): string => `._${i} = ${expr}, ._store_${i} = *(${expr})`,
+      );
+      return `((${cTypeName}){ ${stored.join(", ")} })`;
+    }
     return `((${cTypeName}){ ${fieldExprs.join(", ")} })`;
   }
 
@@ -4455,6 +4492,24 @@ export class CExprLowering {
           }
           const builtinCallback = this.intrinsics.lookup(entry.name);
           if (builtinCallback !== undefined) {
+            // `size_of` / `align_of` take a type, not a value (Master
+            // Plan §16.3.1). The MIR argument is a placeholder
+            // (`NULL`, or a GlobalRef naming the type), so the C
+            // operand must be the argument's C type name. Using the
+            // placeholder text emits `sizeof(NULL)` or a value symbol
+            // that is not a type.
+            if (entry.name === "size_of" || entry.name === "align_of") {
+              const typeArgId: TypeId | undefined =
+                argTypeIds !== undefined ? argTypeIds[0] : undefined;
+              if (typeArgId === undefined) {
+                this.reportUnresolvedCallee?.(
+                  "F0904",
+                  `@intrinsic("${entry.name}") without type-argument information`,
+                );
+                return "";
+              }
+              return builtinCallback([this.layout.layoutOf(typeArgId).cTypeName]);
+            }
             return builtinCallback(args);
           }
         }

@@ -71,6 +71,7 @@ extend TypeNode do
 
     /// Evaluated intrinsically by the compiler during compile-time.
     @intrinsic("type_node_is_generic_instantiation_of")
+    @allow(unused)
     pub const fun is_generic_instantiation_of(self: ref TypeNode, template: TypeNode) -> Bool do
         panic "Compiler Intrinsic: TypeNode.is_generic_instantiation_of() is evaluated at compile-time."
     end
@@ -78,6 +79,7 @@ end
 
 extend Ident do
     @intrinsic("ast_ident_new")
+    @allow(unused)
     pub const fun new(name: Text) -> Ident do
         panic "Compiler Intrinsic: Evaluated at compile-time"
     end
@@ -102,21 +104,25 @@ extend Expr do
     end
 
     @intrinsic("expr_from_text")
+    @allow(unused)
     pub const fun from_text(val: Text) -> Expr do
         panic "Compiler Intrinsic"
     end
 
     @intrinsic("expr_from_usize")
+    @allow(unused)
     pub const fun from_usize(val: Usize) -> Expr do
         panic "Compiler Intrinsic"
     end
 
     @intrinsic("expr_from_byte")
+    @allow(unused)
     pub const fun from_byte(val: Byte) -> Expr do
         panic "Compiler Intrinsic"
     end
 
     @intrinsic("expr_from_bool")
+    @allow(unused)
     pub const fun from_bool(val: Bool) -> Expr do
         panic "Compiler Intrinsic"
     end
@@ -129,6 +135,7 @@ extend AstList do
     end
 
     @intrinsic("ast_list_get")
+    @allow(unused)
     pub const fun get(self: AstList[T], index: Usize) -> T do
         panic "Compiler Intrinsic"
     end

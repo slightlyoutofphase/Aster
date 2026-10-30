@@ -1,0 +1,18 @@
+{
+    name: "ipnsort_test",
+    hash: "0x636f89f5dbd0e4b9758bd8ee36577f741cf12969f4f7110a73d9503c067044c5",
+    version: "1.0.0",
+    target: "executable",
+    modules: [
+        "ipnsort_test"
+    ],
+    dependencies: {
+        "core": { version: "^1.0.0", hash: "0x06a50da89a6743402f5bca384c54c4bd1ad22309946a54869d165c47a2ffd2e8" },
+        "std": { version: "^1.0.0", hash: "0x1a53df022c3f77eb8cc117a4a02fa0f42e0a3d35d3ed3e0d9ac038141b9a9791" }
+    },
+    meta_capabilities: {
+        read_env: false,
+        filesystem: false,
+        network: false
+    }
+}

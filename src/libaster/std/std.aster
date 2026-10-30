@@ -1,13 +1,17 @@
 module std
 
 use core.{
-    Equatable, Finalizer, Duplicate, Maybe, Sequence, Allocator, Text, 
+    Finalizer, Duplicate, Maybe, Text, 
     MemoryOrder, malloc, free, memcpy, open, close, read, write,
     I8, I16, I32, I64, I128, Isize,
     U8, U16, U32, U64, U128, Usize,
     F32, F64, Bool, Char
 }
-use core.meta_ast.{Expr, Pattern, Decl, Ident, AstList}
+@allow(unused)
+use core.{Equatable, Sequence, Allocator}
+use core.meta_ast.{Expr, Decl, Ident, AstList}
+@allow(unused)
+use core.meta_ast.{Pattern}
 
 // ============================================================================
 // 1. C FFI Extensions

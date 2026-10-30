@@ -1,0 +1,146 @@
+module std.mem
+
+use core.{MutBypass, memcpy}
+
+extern "C" do
+    pub fun memmove(dest: ptr Void, src: ptr Void, n: Usize) -> ptr Void
+end
+
+// ============================================================================
+// Raw pointer helpers (Rust's `core::ptr`)
+// ============================================================================
+
+/// Offsets `p` forward by `count` elements (`<*mut T>::add`).
+@inline
+pub unsafe fun ptr_add[T](p: ptr T, count: Usize) -> ptr T do
+    unsafe do
+        (p as Usize + count * size_of(T)) as ptr T
+    end
+end
+
+/// Offsets `p` backward by `count` elements (`<*mut T>::sub`).
+@inline
+pub unsafe fun ptr_sub[T](p: ptr T, count: Usize) -> ptr T do
+    unsafe do
+        (p as Usize - count * size_of(T)) as ptr T
+    end
+end
+
+/// Offsets `p` forward by `count` elements, wrapping on address overflow
+/// (`<*mut T>::wrapping_add`). Never dereference a result that left its allocation.
+@inline
+pub fun ptr_wrapping_add[T](p: ptr T, count: Usize) -> ptr T do
+    unsafe do
+        (p as Usize +% count *% size_of(T)) as ptr T
+    end
+end
+
+/// Offsets `p` backward by `count` elements, wrapping on address underflow
+/// (`<*mut T>::wrapping_sub`).
+@inline
+pub fun ptr_wrapping_sub[T](p: ptr T, count: Usize) -> ptr T do
+    unsafe do
+        (p as Usize -% count *% size_of(T)) as ptr T
+    end
+end
+
+/// Distance in elements from `origin` to `p` (`offset_from_unsigned`);
+/// the caller guarantees `p >= origin`, both into one allocation.
+@inline
+pub unsafe fun ptr_offset_from_unsigned[T](p: ptr T, origin: ptr T) -> Usize do
+    unsafe do
+        ((p as Usize) - (origin as Usize)) / size_of(T)
+    end
+end
+
+/// Address equality of two raw pointers.
+@inline
+pub fun ptr_eq[T](a: ptr T, b: ptr T) -> Bool do
+    unsafe do
+        (a as Usize) == (b as Usize)
+    end
+end
+
+/// Address ordering `a < b` of two raw pointers.
+@inline
+pub fun ptr_lt[T](a: ptr T, b: ptr T) -> Bool do
+    unsafe do
+        (a as Usize) < (b as Usize)
+    end
+end
+
+/// Address ordering `a >= b` of two raw pointers.
+@inline
+pub fun ptr_ge[T](a: ptr T, b: ptr T) -> Bool do
+    unsafe do
+        (a as Usize) >= (b as Usize)
+    end
+end
+
+/// Bitwise read of the `T` at `src` (`ptr::read`); the source keeps its bits,
+/// so the caller must avoid finalizing both copies.
+@inline
+pub unsafe fun ptr_read[T](src: ptr T) -> T do
+    unsafe do
+        move *src
+    end
+end
+
+/// Copies `count` elements from `src` to `dst`; the regions may overlap (`ptr::copy`).
+@inline
+pub unsafe fun copy[T](src: ptr T, dst: ptr T, count: Usize) do
+    unsafe do
+        let _ = memmove(dst as ptr Void, src as ptr Void, count * size_of(T))
+    end
+end
+
+/// Copies `count` elements from `src` to `dst`; the regions must not overlap
+/// (`ptr::copy_nonoverlapping`).
+@inline
+pub unsafe fun copy_nonoverlapping[T](src: ptr T, dst: ptr T, count: Usize) do
+    unsafe do
+        let _ = memcpy(dst as ptr Void, src as ptr Void, count * size_of(T))
+    end
+end
+
+/// Swaps `count` elements between two non-overlapping regions (`ptr::swap_nonoverlapping`).
+pub unsafe fun swap_nonoverlapping[T](a: ptr T, b: ptr T, count: Usize) do
+    unsafe do
+        var i: Usize = 0
+        while i < count do
+            let pa = ptr_add(a, i)
+            let pb = ptr_add(b, i)
+            let tmp = ManuallyDrop.new(ptr_read(pa))
+            copy_nonoverlapping(pb, pa, 1)
+            copy_nonoverlapping(tmp.as_ptr(), pb, 1)
+            i += 1
+        end
+    end
+end
+
+// ============================================================================
+// Ownership suppression (Rust's `core::mem`)
+// ============================================================================
+
+/// Holds a `T` that is never finalized automatically (`mem::ManuallyDrop`).
+pub struct ManuallyDrop[T] do
+    slot: MutBypass[T]
+end
+
+extend ManuallyDrop do
+    pub fun new(value: T) -> ManuallyDrop[T] do
+        ManuallyDrop[T] { slot: MutBypass.new(move value) }
+    end
+
+    /// Address of the held value; valid for as long as `self` is.
+    pub fun as_ptr(self: ref ManuallyDrop[T]) -> ptr T do
+        unsafe do
+            addr(self.slot) as ptr T
+        end
+    end
+end
+
+/// Takes ownership of `value` without finalizing it (`mem::forget`).
+pub fun forget[T](value: T) do
+    let _bypass = MutBypass[T].new(move value)
+end

@@ -77,6 +77,7 @@ import type {
   ClosureSiteMetadata,
   AsyncBlockSiteMetadata,
 } from "../phase8_borrow/CfgBuilder";
+import { closureSitesFromAmuRecords } from "../phase8_borrow/CfgBuilder";
 import type { ConformanceEnv, WitnessId } from "../phase4_resolve/ConformanceEnv";
 import type {
   UsingConformDirective,
@@ -567,24 +568,7 @@ export class Monomorphizer {
     // body MIR reference the source function's generic params. Apply
     // the same substitution so the C codegen sees concrete types.
     const substitutedClosureSites: readonly ClosureSiteMetadata[] = sourceMir.closureSites.map(
-      (site: ClosureSiteMetadata): ClosureSiteMetadata => {
-        const substBodyMir: MirBody = this.substituteMirBody(site.bodyMir, substs);
-        return {
-          ...site,
-          captures: site.captures.map((cap: ClosureCaptureMetadata): ClosureCaptureMetadata => ({
-            ...cap,
-            typeId: this.substituteType(cap.typeId, substs),
-          })),
-          paramTypeIds: site.paramTypeIds.map((tid: TypeId): TypeId =>
-            this.substituteType(tid, substs),
-          ),
-          returnTypeId: this.substituteType(site.returnTypeId, substs),
-          raisesTypeIds: site.raisesTypeIds.map((tid: TypeId): TypeId =>
-            this.substituteType(tid, substs),
-          ),
-          bodyMir: substBodyMir,
-        };
-      },
+      (site: ClosureSiteMetadata): ClosureSiteMetadata => this.substituteClosureSite(site, substs),
     );
     const substitutedAsyncBlockSites: readonly AsyncBlockSiteMetadata[] =
       sourceMir.asyncBlockSites.map((site: AsyncBlockSiteMetadata): AsyncBlockSiteMetadata => {
@@ -759,7 +743,7 @@ export class Monomorphizer {
       branchCount: 0,
       diagnosticCount: 0,
       typeInfoAccessorCallees: new Set<DefId>(),
-      closureSites: [],
+      closureSites: closureSitesFromAmuRecords(mir.closures ?? []),
       asyncBlockSites: [],
     };
     this.borrowChecker.primeMir(primed);
@@ -813,6 +797,12 @@ export class Monomorphizer {
       id: l.id,
       type: this.substituteType(l.type, substs),
       mutable: l.mutable,
+      ...(l.span !== undefined ? { span: l.span } : {}),
+      ...(l.globalDefId !== undefined ? { globalDefId: l.globalDefId } : {}),
+      // Closure bodies address captures through this mapping. Dropping it
+      // makes a specialized generic closure emit an uninitialized `_lN`
+      // and a stray deref instead of `_c->_cap_<name>`.
+      ...(l.envMapping !== undefined ? { envMapping: l.envMapping } : {}),
     }));
     // Witness-aware associated-type projection over the
     // SPECIALIZED body. A template MIR call destination may still carry
@@ -1564,6 +1554,36 @@ export class Monomorphizer {
       locals: body.locals,
       argCount: body.argCount,
       blocks: newBlocks,
+    };
+  }
+
+  /**
+   * Apply a monomorphization substitution to one closure site and its
+   * nested sites (Master Plan §17.7).
+   *
+   * @param site   - Source closure site.
+   * @param substs - The instantiation's substitutions.
+   * @returns The site with concrete TypeIds and a substituted body.
+   */
+  private substituteClosureSite(site: ClosureSiteMetadata, substs: Substs): ClosureSiteMetadata {
+    return {
+      ...site,
+      captures: site.captures.map((cap: ClosureCaptureMetadata): ClosureCaptureMetadata => ({
+        ...cap,
+        typeId: this.substituteType(cap.typeId, substs),
+      })),
+      paramTypeIds: site.paramTypeIds.map((tid: TypeId): TypeId =>
+        this.substituteType(tid, substs),
+      ),
+      returnTypeId: this.substituteType(site.returnTypeId, substs),
+      raisesTypeIds: site.raisesTypeIds.map((tid: TypeId): TypeId =>
+        this.substituteType(tid, substs),
+      ),
+      bodyMir: this.substituteMirBody(site.bodyMir, substs),
+      nestedClosureSites: site.nestedClosureSites.map(
+        (nested: ClosureSiteMetadata): ClosureSiteMetadata =>
+          this.substituteClosureSite(nested, substs),
+      ),
     };
   }
 
